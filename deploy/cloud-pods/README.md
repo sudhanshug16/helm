@@ -15,6 +15,9 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 - **Firewall.** `firewall.sh` keeps every pod away from the host's private network, except name servers. The commands below run it. Without it a pod could read and change everybody's `/workspace`: its traffic has the host's address, and EFS trusts that. The rules are the host's, in place before Docker starts. If they can't be set at boot, Docker doesn't start either: `systemctl status helm-pods-firewall`. `sudo nft list table inet helm_pods` shows them.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
 - **Limits.** A pod gets `HELM_CLOUD_POD_MEMORY` and `HELM_CLOUD_POD_CPUS`, 4 GB and 2 by default, and 4096 processes. Linux counts threads there: helmd with Chromium and one page is about 170, each further tab about 14.
+- **Tools.** The image has what nearly every job needs, and fonts for all scripts. What is large or seldom needed (Bun, compilers, Go, PostgreSQL, ffmpeg, pandoc) agents install in the home folder, which is on `/data` and comes first on their PATH. `packages/daemon/src/agents/cloud-pod.ts` is the note that tells them all this: it has to stay true for `Dockerfile.pod`, and `smoke.ts` tries its promises. The list of tools and the idea of such a note come from [t3os](https://github.com/pingdotgg/t3os).
+- **Out of memory.** Linux kills what agents started before helmd, so a runaway build doesn't take the chats with it.
+- **The machine's kernel.** `sysctl.conf` allows more file watchers and memory areas than Ubuntu, for dev servers and databases. A pod can't change these. The commands that set up and update a machine install it.
 - **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation, and no upload or other request on its way. A request in which nothing moved for two minutes counts as hung and is cut off. Restart does it at once, also for a pod that hangs. So does a new Hub key, which the pod gets whenever its owner signs out a device: whoever had that device may have something running in it. The files stay. Once no container uses the old image, the agent removes that too. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
 - **Deleted accounts.** When the Hub deletes an account, the agent removes both containers, the old one and the person's folders.
@@ -47,6 +50,7 @@ VERSION=$(git describe --tags)
 git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol packages/core packages/daemon packages/hub apps/desktop/ardia-plugin/src/shared deploy/cloud-pods \
   | ssh ubuntu@<host> "rm -rf /opt/helm/packages /opt/helm/apps /opt/helm/deploy/cloud-pods && tar -xf - -C /opt/helm && cd /opt/helm \
       && sudo sh deploy/cloud-pods/firewall.sh \
+      && sudo install -m 644 deploy/cloud-pods/sysctl.conf /etc/sysctl.d/90-helm-pods.conf && sudo sysctl -q --system \
       && docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=$VERSION -f deploy/cloud-pods/Dockerfile.pod . \
       && HELM_CLOUD_REGION=us-east-1 docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build"
 ```
@@ -86,6 +90,14 @@ These ran as root and kept some files inside the container. Update the Hub and t
    docker image ls --filter dangling=true                          # the old images, unless Docker removed them itself
    docker image rm <id>
    ```
+
+## A screen for desktop apps (planned, not built)
+
+Chromium without a window did every web job we measured, so a pod has no screen. It would take one only for desktop and Electron apps, or to let the owner sign in to a website or watch. Measured in a pod on ARM:
+
+- Xvnc, openbox, xdotool and ImageMagick's `import`: 158 MB in the image (43 MB to download). Debian has them for ARM and x86_64.
+- The screen alone: 32 MB of memory, up in 0.1 s. Chromium with a window: 485 MB and 140 threads.
+- One screen for each pod, started when it is first used and stopped when idle. Xvnc listens on a Unix socket only (`-rfbport -1 -rfbunixpath`), and helmd passes the picture on behind Helm's own login. Tools for the agent: screenshot, click, drag, type, key, scroll, list windows, start a program. Shells start without `DISPLAY`, or a stray line of Python in Bash (`import os`) starts ImageMagick's `import` and waits for a click.
 
 ## Test
 

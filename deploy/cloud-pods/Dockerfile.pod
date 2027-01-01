@@ -71,10 +71,8 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/c
 
 COPY --from=build /app/packages/daemon/dist/bin/helmd /usr/local/bin/helmd
 COPY deploy/cloud-pods/start.sh /usr/local/bin/helm-pod-start
-# helmd contains Bun, so that costs nothing. And Codex starts a login shell, which would forget the PATH below.
-RUN printf '#!/bin/sh\nBUN_BE_BUN=1 exec /usr/local/bin/helmd "$@"\n' >/usr/local/bin/bun \
-  && printf '#!/bin/sh\nBUN_BE_BUN=1 exec /usr/local/bin/helmd x "$@"\n' >/usr/local/bin/bunx \
-  && chmod 755 /usr/local/bin/bun /usr/local/bin/bunx /usr/local/bin/helm-pod-start \
+# Codex starts a login shell, which would forget the PATH below.
+RUN chmod 755 /usr/local/bin/helm-pod-start \
   && printf 'for dir in go/bin .cargo/bin .bun/bin .local/bin; do\n  if [ -d "$HOME/$dir" ]; then PATH="$HOME/$dir:$PATH"; fi\ndone\nunset dir\n' >/etc/profile.d/helm.sh
 
 # Not root: Claude Code refuses to skip permission prompts as root, and Chromium to start its sandbox. The home folder,
@@ -87,6 +85,7 @@ USER 1000:1000
 ENV HOME=/data/home \
     PATH=/data/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     NPM_CONFIG_PREFIX=/data/home/.local \
+    LANG=C.UTF-8 \
     HELM_CLOUD_POD=1 \
     HELM_HOST=0.0.0.0 \
     HELM_PORT=4242 \

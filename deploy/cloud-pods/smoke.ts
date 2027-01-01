@@ -101,6 +101,29 @@ async function main(): Promise<void> {
   const dom = await inPod(`chromium --headless=new --disable-dev-shm-usage --dump-dom 'data:text/html,<p id=a></p><script>a.textContent="six times seven is "+6*7</script>' 2>&1`);
   check("Chromium opens a data: page, with its sandbox on", dom.includes("six times seven is 42"), dom.slice(-3000));
 
+  // What packages/daemon/src/agents/cloud-pod.ts promises the agents, in the login shell Codex uses.
+  const asAgent = (script: string) => inPod(`bash -lc ${$.escape(script)}`);
+  check("the tools agents are told of are there",
+    (await asAgent("for tool in git gh python3 pip uv uvx npm pnpm make sqlite3 jq rg fd convert pdftotext pdftoppm file less ps zip xz wget rsync tree; do command -v $tool >/dev/null || echo $tool; done; python3 -c 'import openpyxl, venv'")) === "");
+  check("pnpm runs", /^\d+\.\d+/.test(await asAgent("cd /tmp && pnpm --version")));
+  check("programs count the pod's own processors", (await inPod(`tr '\\0' '\\n' < ${process}/environ | grep OMP_NUM_THREADS`)) === "OMP_NUM_THREADS=2");
+  const commit = "cd $(mktemp -d) && git init -q && touch a && git add a && git commit -qm a && git log -1 --format='%an <%ae>'";
+  check("git knows whose pod it is", (await asAgent(commit)) === "Smoke <smoke@example.com>");
+  const fonts = (await inPod("for c in 1f642 928 b95 995 627 4f60 3042 ac00; do fc-list :charset=$c family | head -1 | grep -q . || echo $c; done"));
+  check("there are letters for emoji, Hindi, Tamil, Bengali, Arabic, Chinese, Japanese and Korean", fonts === "", fonts);
+  await asAgent("npm install -g --no-fund --no-audit cowsay@1.6.0 && uv tool install -q pycowsay==0.0.0.2");
+  const installed = async (after: string) => check(`what an agent installed runs after ${after}`, (await asAgent("cowsay npm | grep -c npm && pycowsay uv | grep -c uv")) === "1\n1");
+  await installed("installing it");
+  await asAgent("mkdir -p ~/page && cd ~/page && npm init -y >/dev/null && npm install --no-fund --no-audit playwright-core@1.57.0");
+  const page390 = await asAgent(`cd ~/page && node -e '(async () => {
+    const browser = await require("playwright-core").chromium.launch({ channel: "chrome" });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.on("console", (message) => console.log(message.text()));
+    await page.setContent("<script>console.log(innerWidth)</script>");
+    await browser.close();
+  })()'`);
+  check("Playwright finds the installed Chromium, sandbox on", page390 === "390", page390);
+
   const { HostConfig, Config, Mounts, NetworkSettings } = await inspect(browser);
   check("the public browser is unprivileged and alone",
     HostConfig.ReadonlyRootfs && Config.User === "65534:65534" && !Mounts.length && !Object.keys(HostConfig.PortBindings ?? {}).length && HostConfig.Memory === 1024 ** 3
@@ -165,6 +188,7 @@ async function main(): Promise<void> {
   });
   check("the new container has the new image", (await inspect(pod)).Config.Labels.smoke === "2");
   await kept("a new image");
+  await installed("a new image");
   // The agent does this after it has looked at every pod: every five minutes, and when it starts.
   await $`docker ${compose} restart cloud-agent`.env(composeEnv).quiet();
   await agentAnswers();
