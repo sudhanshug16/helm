@@ -54,7 +54,7 @@ test "the menu, from top to bottom" {
     let app = some_app()
     let labels = helm.tray.lines(app, 0).map { i => i.label.clone() }
     if std.os.target() is .Linux {
-        assert labels == ["Helm is starting…", "", "Screen recording isn’t on Linux yet", "Open Ardia", "Setup window isn’t on Linux yet", "Open at Login", "", "Quit Helm"]
+        assert labels == ["Helm is starting…", "", "Screen recording isn’t on Linux yet", "Open Ardia", "Set Up…", "Open at Login", "", "Quit Helm"]
     } else {
         assert labels == ["Helm is starting…", "", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "", "Quit Helm"]
     }

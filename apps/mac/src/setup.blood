@@ -231,13 +231,6 @@ priv fn add(mut app: helm.App) {
 // --- The window -------------------------------------------------------------------------------------------------------------
 
 priv fn show(mut app: helm.App, closes_itself: bool) needs { helm.Quick } {
-    if std.os.target() is .Linux {
-        // Step 4 adds the GTK4 setup window; until then tell the person plainly instead of silently doing nothing.
-        if !closes_itself {
-            helm.notices.show(mut app, helm.notices.Notice { text: "Setup window isn’t on Linux yet. Open Ardia to finish setting up Helm." })
-        }
-        return
-    }
     if app.setup.open { if app.config.bundle == helm.RELEASED { helm.setup.Native.front() } } else {
         app.setup.open = true
         app.setup.drawn = ""
@@ -322,6 +315,4 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
 }
 
 /// "Set Up…" in the menu.
-pub fn menu(_app: helm.App) -> Vec<helm.Item> {
-    if std.os.target() is .Linux { [helm.Item.read("Setup window isn’t on Linux yet")] } else { [helm.Item.press("setup", "show", "Set Up…")] }
-}
+pub fn menu(_app: helm.App) -> Vec<helm.Item> { [helm.Item.press("setup", "show", "Set Up…")] }

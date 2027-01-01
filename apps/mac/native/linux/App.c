@@ -205,9 +205,16 @@ static bool read_startup_args(char *url_out, size_t url_cap, bool *quiet_out) {
 static int  lock_fd = -1;
 static int  inst_sock = -1;
 static char inst_sock_path[PATH_MAX] = "";
+static char app_dir_path[PATH_MAX] = "";
 static int  sig_fd = -1;
 static int  wake_pipe[2] = {-1, -1};
 static volatile sig_atomic_t stopping = 0;
+
+bool HelmLinuxAppDir(char *out, size_t cap) {
+    if (!app_dir_path[0] || !out || cap == 0) return false;
+    snprintf(out, cap, "%s", app_dir_path);
+    return true;
+}
 
 void HelmLinuxWake(void) {
     if (wake_pipe[1] >= 0) {
@@ -302,6 +309,22 @@ static void handle_instance_connections(void) {
             if (u[0]) HelmLinuxPost("app", "link", u);
         } else if (strncmp(buf, "reopened", 8) == 0) {
             HelmLinuxPost("app", "reopened", "");
+        } else if (!HelmLinuxIsReleased() && strncmp(buf, "say\n", 4) == 0) {
+            // Test-build IPC (mirrors apps/mac/native/App.m): say\n<to>\n<kind>\n<data>\n
+            char *to = buf + 4;
+            char *nl1 = strchr(to, '\n');
+            if (nl1) {
+                *nl1 = '\0';
+                char *kind = nl1 + 1;
+                char *nl2 = strchr(kind, '\n');
+                if (nl2) {
+                    *nl2 = '\0';
+                    char *data = nl2 + 1;
+                    size_t dlen = strlen(data);
+                    if (dlen > 0 && data[dlen - 1] == '\n') data[dlen - 1] = '\0';
+                    HelmLinuxPost(to, kind, data);
+                }
+            }
         }
         const char ack = 'k';
         ssize_t _w = write(cfd, &ack, 1);
@@ -316,6 +339,7 @@ int32_t helm_only_one(const uint8_t *folder, size_t length) {
     memcpy(dir, folder, length);
     dir[length] = '\0';
     HelmLinuxMkdirP(dir, 0700);
+    snprintf(app_dir_path, sizeof(app_dir_path), "%s", dir);
     snprintf(lock_path, sizeof(lock_path), "%s/app.lock", dir);
     snprintf(sock_path, sizeof(sock_path), "%s/instance.sock", dir);
 
@@ -355,10 +379,30 @@ void helm_signals(void) {
 
 // --- Main loop ----------------------------------------------------------------------------------------------------------
 
+void HelmLinuxHandleWakeFd(void) {
+    if (wake_pipe[0] < 0) return;
+    uint8_t drain[64];
+    while (read(wake_pipe[0], drain, sizeof(drain)) > 0) {}
+}
+
+void HelmLinuxHandleSignalFd(void) {
+    if (sig_fd < 0) return;
+    struct signalfd_siginfo info;
+    while (read(sig_fd, &info, sizeof(info)) == (ssize_t)sizeof(info)) {
+        helm_ends();
+        HelmLinuxPost("app", "ending", "");
+    }
+}
+
+void HelmLinuxHandleInstanceFd(void) {
+    handle_instance_connections();
+}
+
 void helm_run(void) {
     if (pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
         wake_pipe[0] = wake_pipe[1] = -1;
     }
+    HelmLinuxUiInit();
     HelmLinuxTrayStart();
     HelmLinuxNoticesStart(HelmLinuxSessionBus());
     HelmLinuxPowerStart();
@@ -369,40 +413,33 @@ void helm_run(void) {
     HelmLinuxPost("app", "started", has_url ? "link" : "");
     if (has_url) HelmLinuxPost("app", "link", start_url);
 
-    while (!stopping) {
-        struct pollfd fds[5];
-        int nfds = 0;
-        int wake_ix = -1, sig_ix = -1, inst_ix = -1, dbus_ix = -1, pwr_ix = -1;
-        if (wake_pipe[0] >= 0) { wake_ix = nfds; fds[nfds++] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN }; }
-        if (sig_fd >= 0)       { sig_ix  = nfds; fds[nfds++] = (struct pollfd){ .fd = sig_fd,       .events = POLLIN }; }
-        if (inst_sock >= 0)    { inst_ix = nfds; fds[nfds++] = (struct pollfd){ .fd = inst_sock,    .events = POLLIN }; }
-        int dfd = HelmLinuxTrayFd();
-        if (dfd >= 0)          { dbus_ix = nfds; fds[nfds++] = (struct pollfd){ .fd = dfd,          .events = POLLIN }; }
-        int pfd = HelmLinuxPowerFd();
-        if (pfd >= 0)          { pwr_ix  = nfds; fds[nfds++] = (struct pollfd){ .fd = pfd,          .events = POLLIN }; }
+    if (HelmLinuxUiReady()) {
+        HelmLinuxUiRunLoop(wake_pipe[0], sig_fd, inst_sock, HelmLinuxTrayFd(), HelmLinuxPowerFd());
+    } else {
+        while (!stopping) {
+            struct pollfd fds[5];
+            int nfds = 0;
+            int wake_ix = -1, sig_ix = -1, inst_ix = -1, dbus_ix = -1, pwr_ix = -1;
+            if (wake_pipe[0] >= 0) { wake_ix = nfds; fds[nfds++] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN }; }
+            if (sig_fd >= 0)       { sig_ix  = nfds; fds[nfds++] = (struct pollfd){ .fd = sig_fd,       .events = POLLIN }; }
+            if (inst_sock >= 0)    { inst_ix = nfds; fds[nfds++] = (struct pollfd){ .fd = inst_sock,    .events = POLLIN }; }
+            int dfd = HelmLinuxTrayFd();
+            if (dfd >= 0)          { dbus_ix = nfds; fds[nfds++] = (struct pollfd){ .fd = dfd,          .events = POLLIN }; }
+            int pfd = HelmLinuxPowerFd();
+            if (pfd >= 0)          { pwr_ix  = nfds; fds[nfds++] = (struct pollfd){ .fd = pfd,          .events = POLLIN }; }
 
-        int rc = poll(fds, (nfds_t)nfds, 100);
-        if (rc < 0 && errno == EINTR) continue;
+            int rc = poll(fds, (nfds_t)nfds, 100);
+            if (rc < 0 && errno == EINTR) continue;
 
-        if (wake_ix >= 0 && (fds[wake_ix].revents & POLLIN)) {
-            uint8_t drain[64];
-            while (read(wake_pipe[0], drain, sizeof(drain)) > 0) {}
+            if (wake_ix >= 0 && (fds[wake_ix].revents & POLLIN)) HelmLinuxHandleWakeFd();
+            if (sig_ix >= 0 && (fds[sig_ix].revents & POLLIN))   HelmLinuxHandleSignalFd();
+            if (inst_ix >= 0 && (fds[inst_ix].revents & POLLIN)) HelmLinuxHandleInstanceFd();
+            (void)dbus_ix;
+            (void)pwr_ix;
+            HelmLinuxTrayPump();
+            HelmLinuxNoticesPump(HelmLinuxSessionBus());
+            HelmLinuxPowerPump();
         }
-        if (sig_ix >= 0 && (fds[sig_ix].revents & POLLIN)) {
-            struct signalfd_siginfo info;
-            while (read(sig_fd, &info, sizeof(info)) == (ssize_t)sizeof(info)) {
-                helm_ends();
-                HelmLinuxPost("app", "ending", "");
-            }
-        }
-        if (inst_ix >= 0 && (fds[inst_ix].revents & POLLIN)) {
-            handle_instance_connections();
-        }
-        (void)dbus_ix;
-        (void)pwr_ix;
-        HelmLinuxTrayPump();
-        HelmLinuxNoticesPump(HelmLinuxSessionBus());
-        HelmLinuxPowerPump();
     }
 
     if (inst_sock >= 0) { close(inst_sock); inst_sock = -1; }
@@ -416,6 +453,7 @@ void helm_run(void) {
 void helm_exit(void) {
     stopping = 1;
     HelmLinuxWake();
+    HelmLinuxUiStopLoop();
 }
 
 void helm_fail(const uint8_t *why, size_t length) {
@@ -605,31 +643,6 @@ int32_t helm_login_set(int32_t on) {
     fprintf(f, "[Desktop Entry]\nType=Application\nName=Helm\nExec=\"%s\" --helm-quiet\nIcon=helm\nX-GNOME-Autostart-enabled=true\n", exec_path);
     fclose(f);
     return 1;
-}
-
-void helm_ask(const uint8_t *json, size_t length) {
-    // Until Step 4 adds GTK4 dialogs, answer the requested module immediately so Quit never hangs.
-    const char *p = (const char *)json, *end = p + length;
-    char to[64] = "quit", kind[64] = "answer";
-    p = HelmJsonSkipWs(p, end);
-    if (p < end && *p == '{') {
-        p++;
-        while (p < end) {
-            p = HelmJsonSkipWs(p, end);
-            if (p >= end || *p == '}') break;
-            if (*p == ',') { p++; continue; }
-            char k[64] = "";
-            p = HelmJsonParseStr(p, end, k, sizeof(k));
-            if (!p) break;
-            p = HelmJsonSkipWs(p, end);
-            if (p >= end || *p != ':') break;
-            p = HelmJsonSkipWs(p + 1, end);
-            if (strcmp(k, "to") == 0 && p < end && *p == '"') p = HelmJsonParseStr(p, end, to, sizeof(to)) ?: end;
-            else if (strcmp(k, "kind") == 0 && p < end && *p == '"') p = HelmJsonParseStr(p, end, kind, sizeof(kind)) ?: end;
-            else p = HelmJsonSkipVal(p, end);
-        }
-    }
-    HelmLinuxPost(to, kind, "yes");
 }
 
 void helm_open_in(const uint8_t *app, size_t app_len, const uint8_t *url, size_t url_len,

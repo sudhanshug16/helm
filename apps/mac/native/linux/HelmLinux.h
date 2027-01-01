@@ -16,6 +16,10 @@ void    HelmLinuxMkdirP(const char *dir, unsigned int mode);
 bool    HelmLinuxIsReleased(void);
 bool    HelmLinuxBundleValue(const char *key, char *out, size_t cap);
 void    HelmLinuxSpawnDetached(const char *prog, char *const argv[]);
+bool    HelmLinuxAppDir(char *out, size_t cap);
+void    HelmLinuxHandleWakeFd(void);
+void    HelmLinuxHandleSignalFd(void);
+void    HelmLinuxHandleInstanceFd(void);
 
 // Session D-Bus: Tray + dbusmenu + shared session bus (Tray.c)
 void            HelmLinuxTrayStart(void);
@@ -42,10 +46,26 @@ void HelmLinuxPowerPump(void);
 bool HelmLinuxOpenFolderDbus(const char *path, bool reveal_item);
 bool HelmLinuxFindExecutable(const char *name, char *out, size_t cap);
 
-// Minimal JSON string/value helpers shared across C files (Tray.c)
+// GTK4 + gtk4-layer-shell UI runtime (Ui.c)
+typedef void (*HelmUiFn)(void *ctx);
+bool HelmLinuxUiInit(void);
+bool HelmLinuxUiReady(void);
+bool HelmLinuxUiLayerShellSupported(void);
+void HelmLinuxUiRunLoop(int wake_fd, int sig_fd, int inst_fd, int dbus_fd, int power_fd);
+void HelmLinuxUiStopLoop(void);
+void HelmLinuxUiDispatch(HelmUiFn fn, void *ctx);
+void HelmLinuxUiPrimaryMonitor(int *x, int *y, int *w, int *h);
+void HelmLinuxUiNoteWindow(const char *name, bool visible, bool layer_shell, const char *kb_mode, const char *detail);
+void HelmLinuxUiCopyText(const char *text);
+
+// Minimal JSON string/value helpers shared across C files (Tray.c & Ui.c)
 const char *HelmJsonSkipWs(const char *p, const char *end);
 const char *HelmJsonParseStr(const char *p, const char *end, char *out, size_t cap);
 const char *HelmJsonSkipVal(const char *p, const char *end);
 const char *HelmJsonRawVal(const char *p, const char *end, const char **start_out, size_t *len_out);
+bool        HelmJsonFieldStr(const char *obj, size_t len, const char *key, char *out, size_t cap);
+bool        HelmJsonFieldBool(const char *obj, size_t len, const char *key, bool fallback);
+double      HelmJsonFieldNum(const char *obj, size_t len, const char *key, double fallback);
+bool        HelmJsonFieldRaw(const char *obj, size_t len, const char *key, const char **start_out, size_t *len_out);
 
 #endif

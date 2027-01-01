@@ -56,10 +56,9 @@ pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick
         "dictation.sync" | "dictation.hotkey" => if linux { .No("Dictation is not available on Linux yet.") } else { helm.dictation.call(mut app, call) }
         "recordings.list" | "recordings.retry" | "recordings.delete" => helm.dictation.call(mut app, call)
         "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget" => if linux { .No("Dictation is not available on Linux yet.") } else { helm.dictation.call(mut app, call) }
-        "pointAsk.get" | "pointAsk.set" => helm.point.call(mut app, call)
-        "pointAsk.start" => if linux { .No("Ask Helm is not available on Linux yet.") } else { helm.point.call(mut app, call) }
+        "pointAsk.get" | "pointAsk.start" | "pointAsk.set" => helm.point.call(mut app, call)
         "recorder.open" | "clips.export" => if linux { .No("Screen recording is not available on Linux yet.") } else { helm.clips.call(mut app, call) }
-        "search.open" | "search.more" => if linux { .No("Quick search is not available on Linux yet.") } else { helm.search.call(mut app, call) }
+        "search.open" | "search.more" => helm.search.call(mut app, call)
         "chat.onScreen" => helm.feed.call(mut app, call)
         "cli.status" | "cli.install" => helm.cli.call(mut app, call)
         "logs.open" | "telemetry.get" | "telemetry.set" | "diagnostics.get" => helm.report.call(mut app, call)
