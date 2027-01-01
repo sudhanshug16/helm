@@ -1112,7 +1112,7 @@ try {
     # Extract the resource-patched shipping helm.exe (Helm icon + ComCtl32 v6 + PerMonitorV2 + /SUBSYSTEM:WINDOWS)
     # from Phase 4's package so Phase 5 verifies and screenshots the exact shipping binary!
     $phase5AppDir = Join-Path $room5 "bin"
-    Expand-Archive -Path (Join-Path $pkg1Dir "Helm_1.0.0_x64.zip") -DestinationPath $phase5AppDir -Force
+    Expand-Archive -Path $zip1 -DestinationPath $phase5AppDir -Force
     $phase5Exe = Join-Path $phase5AppDir "helm.exe"
     $helm5 = Start-HelmProcess -ExePath $phase5Exe -Room $room5 -Port 4350 -BundleId "dev.helm.windows.ci.ui" -ExtraEnv @{
         HELM_TEST_AUDIO_FILE = $wav5
