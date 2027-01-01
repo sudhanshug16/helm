@@ -265,7 +265,13 @@ void HelmWinDrawFluentButton(const DRAWITEMSTRUCT *dis, const HelmWinTheme *th, 
     HGDIOBJ of = SelectObject(hdc, f);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, ink);
-    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT trc = rc;
+    int hpad = HelmWinScale(10, dpi);
+    if (trc.right - trc.left > hpad * 2 + 8) {
+        trc.left += hpad;
+        trc.right -= hpad;
+    }
+    DrawTextW(hdc, text, -1, &trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     SelectObject(hdc, of);
 }
 

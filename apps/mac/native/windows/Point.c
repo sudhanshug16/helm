@@ -48,6 +48,28 @@ static POINT   mk_start = { 0, 0 };
 static POINT   mk_cur = { 0, 0 };
 static int     mk_vx = 0, mk_vy = 0;
 
+static bool    pt_can_drop = false;
+static bool    pt_can_point = true;
+static bool    pt_can_dictate = false;
+static bool    pt_can_open = false;
+
+static void pt_input_rect(HWND hwnd, int dpi, RECT *out) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int cw = rc.right - rc.left;
+    int pad = HelmWinScale(14, dpi);
+    int gap = HelmWinScale(6, dpi);
+    int ask_w = HelmWinScale(64, dpi);
+    int mic_w = HelmWinScale(50, dpi);
+    int right_edge = cw - pad - ask_w - gap;
+    if (pt_can_dictate) right_edge -= (mic_w + gap);
+    if (right_edge < pad + HelmWinScale(120, dpi)) right_edge = pad + HelmWinScale(120, dpi);
+    out->left   = pad;
+    out->top    = HelmWinScale(46, dpi);
+    out->right  = right_edge;
+    out->bottom = HelmWinScale(82, dpi);
+}
+
 static void layout_pt_window(int dpi);
 static void apply_pt_show_json(const char *data, size_t data_len);
 
@@ -85,9 +107,9 @@ static LRESULT CALLBACK pt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             SelectObject(hdc, ob);
             SelectObject(hdc, op);
             DeleteObject(pen);
-            // Rounded Fluent input card around EDIT box
-            RECT in_rc = { HelmWinScale(14, dpi), HelmWinScale(46, dpi),
-                           rc.right - HelmWinScale(148, dpi), HelmWinScale(82, dpi) };
+            // Rounded Fluent input card around EDIT box (computed dynamically from client width)
+            RECT in_rc;
+            pt_input_rect(hwnd, dpi, &in_rc);
             HelmWinFillRoundRect(hdc, in_rc, HelmWinScale(8, dpi), pt_theme.card, pt_theme.border);
             return 1;
         }
@@ -143,21 +165,56 @@ static LRESULT CALLBACK pt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
 static void layout_pt_window(int dpi) {
     if (!pt_hwnd) return;
+    RECT rc;
+    GetClientRect(pt_hwnd, &rc);
+    int cw = rc.right - rc.left;
+    if (cw < HelmWinScale(320, dpi)) cw = HelmWinScale(460, dpi);
+
     HFONT f_body  = HelmWinUiFontDpi(0, dpi);
     HFONT f_small = HelmWinUiFontDpi(3, dpi);
     HFONT f_bold  = HelmWinUiFontDpi(1, dpi);
 
-    MoveWindow(pt_ctx,   HelmWinScale(16, dpi),  HelmWinScale(14, dpi), HelmWinScale(328, dpi), HelmWinScale(22, dpi), TRUE);
-    MoveWindow(pt_drop,  HelmWinScale(348, dpi), HelmWinScale(10, dpi), HelmWinScale(28, dpi),  HelmWinScale(26, dpi), TRUE);
-    MoveWindow(pt_pick,  HelmWinScale(382, dpi), HelmWinScale(10, dpi), HelmWinScale(128, dpi), HelmWinScale(26, dpi), TRUE);
-    MoveWindow(pt_close, HelmWinScale(516, dpi), HelmWinScale(10, dpi), HelmWinScale(28, dpi),  HelmWinScale(26, dpi), TRUE);
+    int pad = HelmWinScale(14, dpi);
+    int gap = HelmWinScale(6, dpi);
 
-    MoveWindow(pt_edit,  HelmWinScale(22, dpi),  HelmWinScale(54, dpi), HelmWinScale(380, dpi), HelmWinScale(22, dpi), TRUE);
-    MoveWindow(pt_mic,   HelmWinScale(420, dpi), HelmWinScale(46, dpi), HelmWinScale(54, dpi),  HelmWinScale(36, dpi), TRUE);
-    MoveWindow(pt_ask,   HelmWinScale(480, dpi), HelmWinScale(46, dpi), HelmWinScale(64, dpi),  HelmWinScale(36, dpi), TRUE);
+    // Top row: [ctx badge ... ] [x drop?] [Point at screen?] [x close]
+    int close_w = HelmWinScale(28, dpi);
+    int close_x = cw - pad - close_w;
+    int rx = close_x;
+    int pick_w = HelmWinScale(124, dpi);
+    int pick_x = rx - gap - pick_w;
+    if (pt_can_point) rx = pick_x;
+    int drop_w = HelmWinScale(28, dpi);
+    int drop_x = rx - gap - drop_w;
+    if (pt_can_drop) rx = drop_x;
+    int ctx_w = rx - gap - pad;
+    if (ctx_w < HelmWinScale(80, dpi)) ctx_w = HelmWinScale(80, dpi);
 
-    MoveWindow(pt_err,   HelmWinScale(16, dpi),  HelmWinScale(90, dpi), HelmWinScale(396, dpi), HelmWinScale(34, dpi), TRUE);
-    MoveWindow(pt_open,  HelmWinScale(420, dpi), HelmWinScale(90, dpi), HelmWinScale(124, dpi), HelmWinScale(30, dpi), TRUE);
+    MoveWindow(pt_ctx,   pad,     HelmWinScale(14, dpi), ctx_w,   HelmWinScale(20, dpi), TRUE);
+    MoveWindow(pt_drop,  drop_x,  HelmWinScale(10, dpi), drop_w,  HelmWinScale(26, dpi), TRUE);
+    MoveWindow(pt_pick,  pick_x,  HelmWinScale(10, dpi), pick_w,  HelmWinScale(26, dpi), TRUE);
+    MoveWindow(pt_close, close_x, HelmWinScale(10, dpi), close_w, HelmWinScale(26, dpi), TRUE);
+
+    // Middle row: [rounded edit box] [Mic?] [Ask]
+    int ask_w = HelmWinScale(64, dpi);
+    int ask_x = cw - pad - ask_w;
+    int mic_w = HelmWinScale(50, dpi);
+    int mic_x = ask_x - gap - mic_w;
+    RECT in_rc;
+    pt_input_rect(pt_hwnd, dpi, &in_rc);
+    int ed_pad = HelmWinScale(10, dpi);
+    MoveWindow(pt_edit, in_rc.left + ed_pad, HelmWinScale(55, dpi),
+               (in_rc.right - in_rc.left) - ed_pad * 2, HelmWinScale(20, dpi), TRUE);
+    MoveWindow(pt_mic,  mic_x, HelmWinScale(46, dpi), mic_w, HelmWinScale(36, dpi), TRUE);
+    MoveWindow(pt_ask,  ask_x, HelmWinScale(46, dpi), ask_w, HelmWinScale(36, dpi), TRUE);
+
+    // Bottom row (error / Open in Ardia)
+    int open_w = HelmWinScale(124, dpi);
+    int open_x = cw - pad - open_w;
+    int err_w = (pt_can_open ? open_x - gap : cw - pad) - pad;
+    if (err_w < HelmWinScale(100, dpi)) err_w = HelmWinScale(100, dpi);
+    MoveWindow(pt_err,  pad,    HelmWinScale(90, dpi), err_w,  HelmWinScale(34, dpi), TRUE);
+    MoveWindow(pt_open, open_x, HelmWinScale(90, dpi), open_w, HelmWinScale(30, dpi), TRUE);
 
     SendMessageW(pt_ctx,   WM_SETFONT, (WPARAM)f_small, TRUE);
     SendMessageW(pt_drop,  WM_SETFONT, (WPARAM)f_small, TRUE);
@@ -578,7 +635,6 @@ static void apply_pt_show_json(const char *data, size_t data_len) {
     HelmWinStyleWindow(pt_hwnd, pt_theme.dark, true, true);
 
     int dpi = HelmWinDpiForHwnd(pt_hwnd);
-    layout_pt_window(dpi);
 
     char app[128] = "", detail[256] = "", err[512] = "";
     bool reading = false, can_drop = false, can_point = false, can_dictate = false, busy = false, can_open = false;
@@ -591,6 +647,10 @@ static void apply_pt_show_json(const char *data, size_t data_len) {
     HelmParseJsonBool(data, data_len, "can_dictate", &can_dictate);
     HelmParseJsonBool(data, data_len, "busy", &busy);
     HelmParseJsonBool(data, data_len, "can_open", &can_open);
+    pt_can_drop = can_drop;
+    pt_can_point = can_point;
+    pt_can_dictate = can_dictate;
+    pt_can_open = can_open;
 
     char badge[384] = "";
     if (reading) snprintf(badge, sizeof(badge), "Reading screen...");
@@ -612,14 +672,14 @@ static void apply_pt_show_json(const char *data, size_t data_len) {
     EnableWindow(pt_ask, busy ? FALSE : TRUE);
     EnableWindow(pt_edit, busy ? FALSE : TRUE);
 
-    int fx = 200, fy = 120, fw = 560, fh = (err[0] || can_open) ? 136 : 98;
+    int fx = 200, fy = 120, fw = 480, fh = (err[0] || can_open) ? 136 : 98;
     const char *fs = NULL; size_t fl = 0;
     if (HelmParseJsonSlice(data, data_len, "frame", &fs, &fl)) {
         fx = (int)HelmParseJsonNumber(fs, fl, "x", fx);
         fy = (int)HelmParseJsonNumber(fs, fl, "y", fy);
         int rw = (int)HelmParseJsonNumber(fs, fl, "width", fw);
         int rh = (int)HelmParseJsonNumber(fs, fl, "height", fh);
-        if (rw >= 420) fw = rw;
+        if (rw >= 460) fw = rw;
         if (rh >= 98) fh = rh;
     }
     int sw = HelmWinScale(fw, dpi), sh = HelmWinScale(fh, dpi);
@@ -630,6 +690,7 @@ static void apply_pt_show_json(const char *data, size_t data_len) {
     if (fx < work.left) fx = work.left;
     if (fy < work.top) fy = work.top;
     SetWindowPos(pt_hwnd, HWND_TOPMOST, fx, fy, sw, sh, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    layout_pt_window(dpi);
     if (!IsWindowVisible(pt_hwnd)) {
         ShowWindow(pt_hwnd, SW_SHOW);
         SetForegroundWindow(pt_hwnd);

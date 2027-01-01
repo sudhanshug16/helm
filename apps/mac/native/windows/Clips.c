@@ -416,11 +416,15 @@ static BOOL CALLBACK enum_clip_win(HWND hwnd, LPARAM data) {
     SrcAcc *sa = (SrcAcc *)data;
     if (sa->count >= 12) return FALSE;
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == sa->own_pid) return TRUE;
     wchar_t wt[128] = L"";
     if (GetWindowTextW(hwnd, wt, 128) <= 0) return TRUE;
+    if (wcscmp(wt, L"Program Manager") == 0 || wcscmp(wt, L"Default IME") == 0 || wcscmp(wt, L"MSCTFIME UI") == 0) {
+        return TRUE;
+    }
     RECT rc;
     if (!GetWindowRect(hwnd, &rc)) return TRUE;
     long w = (long)(rc.right - rc.left), h = (long)(rc.bottom - rc.top);

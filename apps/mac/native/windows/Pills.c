@@ -397,6 +397,8 @@ static void render_cp_from_json(const char *json, size_t len) {
     if (HelmParseJsonSlice(json, len, "modes", &ms, &ml) && ml >= 2 && *ms == '[') {
         const char *cur = ms + 1, *end = ms + ml, *is = NULL; size_t il = 0;
         int mx = 18;
+        int mode_idx = 0;
+        static const int MODE_W[3] = { 164, 120, 120 };
         while (HelmJsonNextArrayElem(&cur, end, &is, &il) && cp_btn_count < CP_MAX_BTNS) {
             char mid[64] = "", mname[64] = "";
             HelmParseJsonString(is, il, "id", mid, sizeof(mid));
@@ -405,14 +407,16 @@ static void render_cp_from_json(const char *json, size_t len) {
             snprintf(cp_btn_id[idx], sizeof(cp_btn_id[idx]), "mode");
             snprintf(cp_btn_val[idx], sizeof(cp_btn_val[idx]), "%s", mid);
             cp_btn_active[idx] = (strcmp(mid, cur_mode) == 0);
+            int bw = (mode_idx < 3) ? MODE_W[mode_idx] : 120;
             wchar_t wn[64];
             HelmWinUtf8ToWide(mname, strlen(mname), wn, 64);
             HWND b = CreateWindowExW(0, L"BUTTON", wn, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                     HelmWinScale(mx, dpi), HelmWinScale(y, dpi), HelmWinScale(124, dpi), HelmWinScale(32, dpi),
+                                     HelmWinScale(mx, dpi), HelmWinScale(y, dpi), HelmWinScale(bw, dpi), HelmWinScale(32, dpi),
                                      cp_hwnd, (HMENU)(UINT_PTR)(CP_BTN_BASE + (UINT)idx), inst, NULL);
             SendMessageW(b, WM_SETFONT, (WPARAM)f_small, TRUE);
             HelmWinSetAccessibleName(b, wn);
-            mx += 132;
+            mx += bw + 8;
+            mode_idx++;
         }
         y += 44;
     }
@@ -421,7 +425,7 @@ static void render_cp_from_json(const char *json, size_t len) {
         wchar_t wn[256];
         HelmWinUtf8ToWide(note, strlen(note), wn, 256);
         HWND st = CreateWindowExW(0, L"STATIC", wn, WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                  HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(388, dpi), HelmWinScale(44, dpi),
+                                  HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(420, dpi), HelmWinScale(44, dpi),
                                   cp_hwnd, NULL, inst, NULL);
         SendMessageW(st, WM_SETFONT, (WPARAM)f_body, TRUE);
         y += 50;
@@ -437,7 +441,7 @@ static void render_cp_from_json(const char *json, size_t len) {
         }
     } else {
         HWND hdr = CreateWindowExW(0, L"STATIC", L"Choose screen or window", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                   HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(388, dpi), HelmWinScale(20, dpi),
+                                   HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(420, dpi), HelmWinScale(20, dpi),
                                    cp_hwnd, NULL, inst, NULL);
         SendMessageW(hdr, WM_SETFONT, (WPARAM)f_small, TRUE);
         y += 24;
@@ -457,11 +461,11 @@ static void render_cp_from_json(const char *json, size_t len) {
                 const char *lbl = sname[0] ? sname : sid;
                 HelmWinUtf8ToWide(lbl, strlen(lbl), wn, 128);
                 HWND b = CreateWindowExW(0, L"BUTTON", wn, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                         HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(388, dpi), HelmWinScale(32, dpi),
+                                         HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(420, dpi), HelmWinScale(34, dpi),
                                          cp_hwnd, (HMENU)(UINT_PTR)(CP_BTN_BASE + (UINT)idx), inst, NULL);
                 SendMessageW(b, WM_SETFONT, (WPARAM)f_body, TRUE);
                 HelmWinSetAccessibleName(b, wn);
-                y += 38;
+                y += 40;
                 shown++;
             }
         }
@@ -472,12 +476,12 @@ static void render_cp_from_json(const char *json, size_t len) {
     HelmWinUtf8ToWide(rlbl, strlen(rlbl), wr, 64);
     DWORD rstyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | (strcmp(ready_s, "1") == 0 ? 0 : WS_DISABLED);
     HWND rb = CreateWindowExW(0, L"BUTTON", wr, rstyle,
-                              HelmWinScale(276, dpi), HelmWinScale(y + 10, dpi), HelmWinScale(130, dpi), HelmWinScale(36, dpi),
+                              HelmWinScale(308, dpi), HelmWinScale(y + 10, dpi), HelmWinScale(130, dpi), HelmWinScale(36, dpi),
                               cp_hwnd, (HMENU)(UINT_PTR)IDC_CP_REC, inst, NULL);
     SendMessageW(rb, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(1, dpi), TRUE);
     HelmWinSetAccessibleName(rb, wr);
 
-    RECT adj = { 0, 0, HelmWinScale(424, dpi), HelmWinScale(y + 62, dpi) };
+    RECT adj = { 0, 0, HelmWinScale(456, dpi), HelmWinScale(y + 62, dpi) };
     AdjustWindowRectEx(&adj, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_EXSTYLE));
     int cw = adj.right - adj.left, ch_h = adj.bottom - adj.top;
     RECT work;
