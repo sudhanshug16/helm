@@ -115,6 +115,10 @@ const MAX_LISTED_FILES = 5;
 const ATTACHMENTS_WAIT_MS = 60_000;
 /** A file attached to a message this new may not have left its machine yet. */
 const NEW_MESSAGE_MS = 30_000;
+/** How long a turn takes the Hub's word that it doesn't have a file. When one comes after all, the next sync brings it. */
+const ABSENT_MS = 10 * 60_000;
+/** How many attachments a turn asks for at once. */
+const ATTACHMENTS_AT_ONCE = 4;
 /** The longest that chats wait for the files attached to their messages. After that they go first, and the files go on uploading. */
 const ATTACHMENTS_FIRST_MS = 5_000;
 /** How many attachments go ahead of one page of chats, the newest first. The rest follows with the other files. */
@@ -188,6 +192,8 @@ export class HubSyncRelay {
   private readonly expected = new Map<string, number>();
   /** Uploads under way, so that no file goes up twice at the same time. */
   private readonly uploads = new Map<string, Promise<HubSyncFileEntry>>();
+  /** Attachments that a Hub didn't have, by its address and their id, and when it said so. */
+  private readonly absent = new Map<string, number>();
   private decision: HubCloudFolderStatus["decision"] = null;
   /** Paths deleted through Helm since the last sync: these need no confirmation. */
   private readonly deletedPaths = new Set<string>();
@@ -421,11 +427,13 @@ export class HubSyncRelay {
    */
   async fetchAttachments(messages: readonly Pick<ThreadMessage, "attachments" | "createdAt">[], timeoutMs = ATTACHMENTS_WAIT_MS): Promise<void> {
     const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+    const conn = this.deps.hubClient.getActiveConnection();
+    if (!cfg.enabled || cfg.syncData === false || !conn) return;
     const store = new AttachmentStore(this.deps.attachmentsDir);
+    const key = (id: string) => `${conn.url} ${id}`;
     let missing = messages.toReversed().flatMap(({ attachments, createdAt }) => attachments.flatMap((attachment) => {
       const id = uploadedAttachmentId(attachment);
-      return id && !store.get(id) ? [{ id, createdAt }] : [];
+      return id && !store.get(id) && Date.now() - (this.absent.get(key(id)) ?? 0) > ABSENT_MS ? [{ id, createdAt }] : [];
     }));
     if (!missing.length) return;
     const until = Date.now() + timeoutMs;
@@ -433,14 +441,19 @@ export class HubSyncRelay {
       while (Date.now() < until) {
         // Asked before the download, so that an upload which ends in between is not missed.
         const { activeTransfers } = await this.getFleetStatus();
-        const coming: typeof missing = [];
-        for (const file of missing) {
-          if (Date.now() >= until) return;
-          if (store.get(file.id) || (await this.pullAttachmentOnDemand(file.id))) continue;
-          const isUploading = activeTransfers.some((t) => t.namespace === "attachments" && t.direction === "upload" && t.path.startsWith(`${file.id}.`));
-          if (isUploading || Date.now() - Date.parse(file.createdAt) < NEW_MESSAGE_MS) coming.push(file);
-        }
-        missing = coming;
+        const coming = new Set<(typeof missing)[number]>();
+        const queue = [...missing];
+        await Promise.all(Array.from({ length: ATTACHMENTS_AT_ONCE }, async () => {
+          for (let file; Date.now() < until && (file = queue.shift());) {
+            const { id, createdAt } = file;
+            const answer = store.get(id) ? "saved" : await this.pullAttachmentOnDemand(id);
+            if (answer === "saved") continue;
+            const isUploading = activeTransfers.some((t) => t.namespace === "attachments" && t.direction === "upload" && t.path.startsWith(`${id}.`));
+            if (isUploading || Date.now() - Date.parse(createdAt) < NEW_MESSAGE_MS) coming.add(file);
+            else if (answer === "absent") this.absent.set(key(id), Date.now());
+          }
+        }));
+        missing = missing.filter((file) => coming.has(file));
         if (!missing.length) return;
         await sleep(400);
       }
@@ -896,27 +909,27 @@ export class HubSyncRelay {
    * On-demand attachment pull: if a pod receives a message referencing an attachment uploaded
    * on another device before the next periodic sync tick, pull `<id>.meta.json` and its payload from Hub!
    */
-  async pullAttachmentOnDemand(attachmentId: string): Promise<boolean> {
+  async pullAttachmentOnDemand(attachmentId: string): Promise<"saved" | "absent" | "failed"> {
     const conn = this.deps.hubClient.getActiveConnection();
-    if (!conn) return false;
+    if (!conn) return "failed";
     const transport = this.fileTransport(conn);
     try {
       const metaName = `${attachmentId}.meta.json`;
       const metaBytes = await transport.downloadFile("attachments", metaName, async (_file, chunks) => Buffer.concat(await Array.fromAsync(chunks)));
-      if (!metaBytes) return false;
+      if (!metaBytes) return "absent";
       const meta = JSON.parse(metaBytes.toString("utf8")) as { file?: string };
-      if (!meta.file || meta.file.includes("/") || meta.file.includes("..")) return false;
+      if (!meta.file || meta.file.includes("/") || meta.file.includes("..")) return "failed";
       mkdirSync(this.deps.attachmentsDir, { recursive: true, mode: 0o700 });
       const payload = join(this.deps.attachmentsDir, meta.file);
       const saved = await transport.downloadFile("attachments", meta.file, async ({ sha256 }, chunks) => {
         await saveFile(payload, chunks, { sha256, mode: 0o600 });
         return true;
       });
-      if (!saved) return false;
+      if (!saved) return "absent";
       writeFileSync(join(this.deps.attachmentsDir, metaName), metaBytes, { mode: 0o600 });
-      return existsSync(payload);
+      return "saved";
     } catch {
-      return false;
+      return "failed";
     }
   }
 

@@ -10,6 +10,9 @@ const RECENT_CHATS = 20;
 /** How long the phone waits for pods to catch up with it, before it takes what they have: see `pull`. */
 const WAIT_FOR_PODS_MS = 24 * 60 * 60_000;
 
+/** A sync brought something that the phone has no room for. */
+class NoRoomError extends Error {}
+
 /**
  * Keeps `ChatStore` up to date: live events while connected, and after any gap whatever changed since the stored cursor.
  * It is the pod that `HelmStreamStore` sees, whose chat lists then come from the phone's disk.
@@ -45,14 +48,24 @@ export class ChatSync implements StreamPod {
   callSystem: PodClient["callSystem"] = (method, input, signal) => this.pod.callSystem(method, input, signal);
 
   async rpc<M extends RpcMethod>(method: M, input: RpcInput<M>): Promise<RpcOutput<M>> {
-    if (method === "threads.list" && this.store.durable) {
-      await this.sync();
+    if (method === "threads.list" && this.store.durable && await this.syncs()) {
       const { status = "active", limit = 100 } = input as { status?: ThreadStatus; limit?: number };
       const items = this.store.threads(status, limit + 1);
       // Unless the store turned out to be damaged.
       if (this.store.durable) return { items: items.slice(0, limit), ...(items.length > limit && { nextCursor: "more" }) } as RpcOutput<M>;
     }
     return this.pod.rpc(method, input);
+  }
+
+  /** False when the phone has no room for what a sync brought. Then a list has to come from the pod. */
+  private async syncs(): Promise<boolean> {
+    try {
+      await this.sync();
+      return true;
+    } catch (error) {
+      if (error instanceof NoRoomError) return false;
+      throw error;
+    }
   }
 
   start() {
@@ -83,14 +96,14 @@ export class ChatSync implements StreamPod {
 
   private record(event: HelmStreamEvent) {
     try {
-      this.keep(event);
+      this.keepEvent(event);
     } catch (error) {
       // The phone is full, say. The chat on screen still gets the event, and the next sync brings it again.
       console.warn("Helm could not keep a chat on this phone:", error instanceof Error ? error.message : error);
     }
   }
 
-  private keep(event: HelmStreamEvent) {
+  private keepEvent(event: HelmStreamEvent) {
     const { behind } = this;
     switch (event.type) {
       case "thread.created":
@@ -133,22 +146,33 @@ export class ChatSync implements StreamPod {
     for (let more = true; more && this.store.durable;) {
       const ahead = this.store.ahead();
       const cursor = ahead?.cursor ?? this.store.cursor();
+      const { replaced } = this.store;
       const page = await this.pod.rpc("threads.changes", {
         ...(cursor && { cursor }), toolPreviewChars: TOOL_PREVIEW_REQUEST_CHARS, toolBudgetChars: TOOL_BUDGET_CHARS,
       });
       if (this.pod.getSnapshot().revision !== revision) return;
+      // A new database has nothing, so this page alone would leave a gap.
+      if (this.store.replaced !== replaced) continue;
       const behind = Object.keys(page.behind).length > 0;
       if (ahead && (!behind || Date.now() - ahead.since >= WAIT_FOR_PODS_MS)) {
-        this.store.settle(page.behind);
+        this.keep(() => this.store.settle(page.behind));
         continue;
       }
       this.behind = behind;
-      this.store.save(page, {
-        behind, replace: page.full, ...(behind ? { ahead: { cursor: page.cursor, since: ahead?.since ?? Date.now() } } : { cursor: page.cursor }),
-      });
       this.handOn(page.messages);
+      this.keep(() => this.store.save(page, {
+        behind, replace: page.full, ...(behind ? { ahead: { cursor: page.cursor, since: ahead?.since ?? Date.now() } } : { cursor: page.cursor }),
+      }));
       this.onRuns(page.runs.filter((run) => this.store.run(run.threadId)?.id === run.id));
-      more = page.more;
+      more = page.more || this.store.replaced !== replaced;
+    }
+  }
+
+  private keep(write: () => void) {
+    try {
+      write();
+    } catch (error) {
+      throw new NoRoomError(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -173,8 +197,8 @@ export class ChatSync implements StreamPod {
         });
         if (this.pod.getSnapshot().revision !== revision) return;
         if (!page) continue;
-        this.store.savePage(threadId, page.items);
         this.handOn(page.items);
+        if (!this.store.savePage(threadId, page.items)) return;
       }
     } catch {
       // Offline again.

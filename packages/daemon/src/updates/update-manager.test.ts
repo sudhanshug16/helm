@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   DaemonSystemMethods, nowIso, PeerUpdateRequest, type ClientUpdateRegistration, type HelmStreamEvent,
-  type PeerUpdateStatus, type UpdateApplyResult,
+  PeerUpdateStatus, type UpdateApplyResult,
 } from "@helm/protocol";
 import { cleanupDirs, MESH_TOKEN, openStream, startDaemon, until } from "../__tests__/helpers";
 import { MESH_TOKEN_HEADER, SIGNATURE_HEADER, signBody, verifyBody } from "../mesh/sync-manager";
 import { CHECKSUM_NAME, type Release } from "./release-client";
+import { UpdateInstaller } from "./installer";
 import { UpdateManager } from "./update-manager";
 
 const VERSION = "0.2.0";
@@ -214,6 +215,24 @@ test("an older target cannot downgrade the daemon or any Desktop client", async 
   expect((await manager.apply({ scope: "daemon" })).started).toBe(false);
   expect((await manager.apply({ scope: "client" }, desktop.clientId)).started).toBe(false);
   expect(operations).toEqual([]);
+});
+
+test("a Cloud Pod's helmd comes with its image: no update is offered or sent, and it isn't called up to date when it is behind", async () => {
+  const installer = new UpdateInstaller({} as never, { platform: "linux", arch: "x64", env: { HELM_SELF_UPDATE: "0" } });
+  const self = fixture({ installer }).manager;
+  expect((await self.check()).pods).toMatchObject([{ podId: "pod_a", phase: "idle", updateAvailable: false }]);
+  const peer = PeerUpdateStatus.parse({ ...(await self.localStatus()), clients: [] });
+
+  const { manager } = fixture({
+    pod: () => ({ podId: "laptop", podName: "Laptop", baseUrl: "http://laptop:4242", daemonVersion: VERSION }),
+    peers: () => [{ baseUrl: peer.pod.baseUrl, podId: peer.pod.podId }],
+    readPeer: async () => peer,
+  });
+  const cloud = async () => (await manager.check()).pods.find(({ podId }) => podId === "pod_a");
+  expect(await cloud()).toMatchObject({ phase: "idle", updateAvailable: false, latestVersion: VERSION });
+  expect((await manager.apply({ scope: "mesh", includeDesktop: false })).targets).toEqual([]);
+  peer.pod.daemonVersion = VERSION;
+  expect(await cloud()).toMatchObject({ phase: "up_to_date" });
 });
 
 test("a computer that still has the old Windows app is offered helmd.exe only, without an error", async () => {

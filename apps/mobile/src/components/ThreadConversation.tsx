@@ -78,7 +78,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     if (!live) return;
     let active = true;
     void pod.rpc("threads.messages", messagePage(threadId)).then((page) => {
-      chats.savePage(threadId, page.items);
+      chats.savePage(threadId, page.items); // Shown also when the phone has no room for it.
       if (!active) return;
       setMessages((current) => mergeMessages(current, page.items));
       if (!pagedOlder.current) setCursor(page.nextCursor);

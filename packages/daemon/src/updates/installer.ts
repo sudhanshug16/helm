@@ -86,6 +86,7 @@ export async function ensureSiblingHelmSymlink(helmdPath: string, os: string = p
 
 export class UpdateInstaller {
   private readonly os: string;
+  /** Which releases this helmd can install. Empty in a Cloud Pod: there the host's new image brings a new helmd. */
   readonly platform: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly home: string;
@@ -94,8 +95,8 @@ export class UpdateInstaller {
 
   constructor(private readonly releases: ReleaseClient, private readonly hooks: InstallerHooks = {}) {
     this.os = hooks.platform ?? process.platform;
-    this.platform = platformKey(this.os, hooks.arch);
     this.env = hooks.env ?? process.env;
+    this.platform = this.env.HELM_SELF_UPDATE === "0" ? "" : platformKey(this.os, hooks.arch);
     this.home = hooks.home ?? homedir();
     this.run = hooks.run ?? run;
     this.detached = hooks.detached ?? detached;

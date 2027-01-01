@@ -214,6 +214,53 @@ test("a file that turns out to be damaged during a sync: the chats come from the
   expect(t.methods()).toEqual(["threads.changes", "threads.list"]);
 });
 
+test("a file that turns out to be damaged while chats sync is replaced, and the new one has every chat", async () => {
+  for (const damagedAt of ["before the page", "while it is stored"]) {
+    const core = newCore();
+    const threads = Array.from({ length: 3 }, (_, i) => core.createThread({ title: `T${i}`, kind: "side_chat" }));
+    const sql: Sql = openSql();
+    sql.startOver = () => openSql();
+    const t = phone(core, sql);
+    await t.catchUp();
+    // Only this one is new, so a page that follows the old cursor has nothing else.
+    say(core, threads[0]!.id, "news");
+    const fail = () => { throw new Error("database disk image is malformed"); };
+    t.hooks.onPage = () => {
+      t.hooks.onPage = undefined;
+      sql.tx = fail;
+      if (damagedAt === "before the page") t.emit({ type: "thread.updated", thread: threads[1]! } as HelmStreamEvent);
+    };
+    const page = await t.sync.rpc("threads.list", { status: "active", limit: 10 });
+    await Bun.sleep(20);
+    expect([damagedAt, t.store.replaced, t.store.durable]).toEqual([damagedAt, true, true]);
+    expect(page.items.map((thread) => thread.title)).toEqual(expect.arrayContaining(["T0", "T1", "T2"]));
+    expect(t.store.messages(threads[0]!.id).map((message) => message.content)).toEqual(["news"]);
+    expect(t.store.cursor()).toEqual(core.getSyncCursor());
+  }
+});
+
+test("a full phone still shows what a sync brought, and lists the chats as the pod has them", async () => {
+  const core = newCore();
+  const thread = core.createThread({ title: "Shared", kind: "side_chat" });
+  const sql = openSql();
+  const t = phone(core, sql);
+  await t.catchUp();
+  const arrived: string[] = [];
+  t.sync.onMessages((messages) => arrived.push(...messages.map((message) => message.content)));
+  const { run } = sql;
+  sql.run = (statement, params) => { if (/^INSERT/.test(statement)) throw new Error("database or disk is full"); run(statement, params); };
+  say(core, thread.id, "the reply");
+  const newer = core.createThread({ title: "Made meanwhile", kind: "side_chat" });
+  const page = await t.sync.rpc("threads.list", { status: "active", limit: 10 });
+  expect(arrived).toEqual(["the reply"]);
+  expect(page.items.map(({ id }) => id)).toContain(newer.id);
+  // With room again nothing is missing.
+  sql.run = run;
+  await t.catchUp();
+  expect(t.store.messages(thread.id).map((message) => message.content)).toEqual(["the reply"]);
+  expect(t.store.cursor()).toEqual(core.getSyncCursor());
+});
+
 test("live events are stored at once; removing the last pod removes its chats", async () => {
   const core = newCore();
   const t = phone(core);

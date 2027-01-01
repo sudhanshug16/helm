@@ -8,13 +8,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { $ } from "bun";
-import { CdpBrowserPod } from "../../packages/daemon/src/browser/cdp-browser";
+import { CdpBrowserPod, MAX_TABS } from "../../packages/daemon/src/browser/cdp-browser";
 import { BROWSER_IMAGE } from "../../packages/hub/src/cloud-agent/server";
 
 if (process.platform !== "linux" || !process.env.CI) throw new Error("smoke.ts runs on a CI machine only");
 
 $.cwd(resolve(import.meta.dir, "../.."));
 const IMAGE = "helm-cloud-pod:latest";
+const VERSION = "0.0.0-smoke";
 const key = (prefix: string) => `${prefix}${randomBytes(24).toString("hex")}`;
 const adminKey = key("hka_");
 const agentToken = key("hca_");
@@ -48,7 +49,7 @@ async function api(token: string, method: string, path: string, body?: unknown):
 const tagPodImage = (version: number) => $`docker build -q -t ${IMAGE} - < ${new Response(`FROM helm-cloud-pod:built\nENV HELM_TELEMETRY=0 DO_NOT_TRACK=1\nLABEL smoke=${version}\n`)}`.quiet();
 
 async function main(): Promise<void> {
-  await $`docker build -t helm-cloud-pod:built -f deploy/cloud-pods/Dockerfile.pod .`;
+  await $`docker build -t helm-cloud-pod:built --build-arg HELM_BUILD_VERSION=${VERSION} -f deploy/cloud-pods/Dockerfile.pod .`;
   await tagPodImage(1);
   console.log(`pod image: ${Math.round(Number(await $`docker image inspect -f ${"{{.Size}}"} ${IMAGE}`.text()) / 1e6)} MB`);
   await $`docker pull -q ${BROWSER_IMAGE}`; // The agent does this by itself, but a pod made before it is done has no public browser yet.
@@ -77,8 +78,9 @@ async function main(): Promise<void> {
     return reply.result.output;
   };
 
-  const { podId } = await health();
+  const { podId, version } = await health();
   check("helmd is healthy, through the Hub", podId);
+  check("helmd knows its version", version === VERSION, version);
   const list = await fetch(`${hub}/pods/me/api/rpc`, {
     method: "POST", headers: { authorization: `Bearer ${userKey}`, "content-type": "application/json" }, body: JSON.stringify({ id: "smoke", method: "agents.list", params: {} }),
   });
@@ -104,6 +106,16 @@ async function main(): Promise<void> {
   check("the public browser refuses private addresses, and the page opens in Chromium", opened.engine === "chromium" && !/answer|connection|have it/.test(opened.note), opened);
   const shot = await tool("helm_browser_action", { tabId: opened.tab.tabId, action: { kind: "screenshot" } });
   check("helmd takes a screenshot in Chromium", shot.engine === "chromium" && shot.screenshot?.base64.length > 1000, shot.error);
+
+  // Each tab is about 14 processes. That was too many for the pod long before this.
+  const openPage = async () => (await tool("helm_browser_open", { mode: "managed-pod", url: "http://127.0.0.1:4242/health" })).tabs.length as number;
+  let tabs = 0;
+  for (let i = 0; i < MAX_TABS + 10; i++) tabs = await openPage();
+  check(`${MAX_TABS + 10} pages open, and the oldest close`, tabs === MAX_TABS, tabs);
+  const chromium = () => inPod(`for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q -- '--remote-debugging-port' && ! grep -q -- --type= $p/cmdline && basename $p; done; true`);
+  const hung = await chromium();
+  await inPod(`kill -STOP ${hung.split("\n").join(" ")}`);
+  check("a Chromium that hangs is started again", (await openPage()) === 1 && (await chromium()) !== hung, hung);
 
   const page = await tool("helm_browser_open", { mode: "public", url: "https://example.com/" });
   check("a public page opens in the pod's own Blood Browser", page.engine === "blood" && page.tab.title === "Example Domain", page);
@@ -134,7 +146,7 @@ async function main(): Promise<void> {
   await api(adminKey, "POST", `/api/admin/cloud/pods/${userId}/stop`, {});
   check("a pod can be stopped", !(await inspect(pod)).State.Running);
   await kept("a stop, and using it starts it");
-  const before = (await inspect(pod)).Id;
+  const { Id: before, Image: oldImage } = await inspect(pod);
   // As a Chromium leaves it that was killed in a container of another name.
   await inPod("ln -sfn another-container-42 /data/browser-profile/SingletonLock");
   await tagPodImage(2);
@@ -145,6 +157,10 @@ async function main(): Promise<void> {
   });
   check("the new container has the new image", (await inspect(pod)).Config.Labels.smoke === "2");
   await kept("a new image");
+  // The agent does this after it has looked at every pod: every five minutes, and when it starts.
+  await $`docker ${compose} restart cloud-agent`.env(composeEnv).quiet();
+  await until("the old image is removed", async () => (await $`docker image inspect ${oldImage}`.nothrow().quiet()).exitCode !== 0);
+  check("the old image is removed, and no other", (await $`docker image inspect ${IMAGE} helm-cloud-pod:built ${BROWSER_IMAGE}`.nothrow().quiet()).exitCode === 0);
   const synced = await syncPod();
   check("syncing goes on in the new container, and nothing is deleted or doubled", !synced.deleted && !synced.conflicts && (await inPod("ls /workspace")) === "agent.txt\nlaptop.sh\nsmoke", synced);
   const reopened = await tool("helm_browser_open", { mode: "public", url: "http://127.0.0.1:4242/health" });

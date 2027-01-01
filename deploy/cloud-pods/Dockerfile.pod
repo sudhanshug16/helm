@@ -2,7 +2,9 @@
 #
 # One person's always-on helmd, with Claude Code, Codex and Chromium (linux/amd64 and linux/arm64).
 #
-#   docker build -t helm-cloud-pod:latest -f deploy/cloud-pods/Dockerfile.pod .      # from the repository root
+#   docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=0.2.18 -f deploy/cloud-pods/Dockerfile.pod .
+#
+# from the repository root, with the version of what is checked out.
 #
 # The Cloud Pod Agent runs it (packages/hub/src/cloud-agent/server.ts) with /data and /workspace mounted, the person's
 # tokens in its environment and seccomp.json, without which Chromium's sandbox can't start.
@@ -22,10 +24,14 @@ COPY packages/core packages/core
 COPY packages/daemon packages/daemon
 # The page scripts helmd shares with Ardia's plugin.
 COPY apps/desktop/ardia-plugin/src/shared apps/desktop/ardia-plugin/src/shared
-ARG HELM_BUILD_VERSION=
-RUN bun run --cwd packages/daemon build:binary
+# What helmd says it is: in Helm, in error reports, and to other pods.
+ARG HELM_BUILD_VERSION
+RUN test -n "$HELM_BUILD_VERSION" || { echo "Add --build-arg HELM_BUILD_VERSION=<version>, for example \$(git describe --tags)" >&2; exit 1; }; \
+  bun run --cwd packages/daemon build:binary
 
 FROM node:24-trixie-slim
+# The Cloud Pod Agent removes images with this label once a newer one has their name and no container uses them.
+LABEL helm.image=cloud-pod
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates chromium curl fonts-liberation git openssh-client unzip \
   && rm -rf /var/lib/apt/lists/*
@@ -53,6 +59,7 @@ ENV HOME=/data/home \
     HELM_TAILSCALE=0 \
     HELM_PLAYWRIGHT_IDLE_MS=600000 \
     HELM_UPDATE_CHECK_MS=0 \
+    HELM_SELF_UPDATE=0 \
     DISABLE_AUTOUPDATER=1
 
 VOLUME ["/data", "/workspace"]

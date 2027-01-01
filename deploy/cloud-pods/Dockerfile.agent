@@ -1,6 +1,8 @@
 # Regional Cloud Pod Agent image (runs on each regional AWS EC2 host).
 # It works through the host's Docker socket and gives folders to the pods' user, so it runs as root.
 FROM oven/bun:1.4.3-debian
+# See Dockerfile.pod.
+LABEL helm.image=cloud-agent
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl docker-cli \
   && command -v docker \

@@ -8,6 +8,8 @@ export class FakeDocker {
   readonly networks = new Set<string>();
   readonly containers = new Map<string, { running: boolean; label: string; args: string[]; env: string }>();
   images: Record<string, string> = { "helm-cloud-pod:latest": "sha256:one", [BROWSER_IMAGE]: "sha256:blood" };
+  /** Images that lost their name to a newer one, and the containers that were made from them. */
+  oldImages: Record<string, string[]> = {};
   /** Containers that can't be run. */
   broken = "";
   /** Containers that can't be started again. */
@@ -24,6 +26,12 @@ export class FakeDocker {
     const container = this.containers.get(name);
     switch (args[0]) {
       case "image":
+        if (args[1] === "ls") return ok(args.includes("dangling=true") && args.includes("label=helm.image") ? Object.keys(this.oldImages).join("\n") : "every image");
+        if (args[1] === "rm") {
+          if (!this.oldImages[name] || this.oldImages[name].some((container) => this.containers.has(container))) return no("it is being used");
+          delete this.oldImages[name];
+          return ok();
+        }
         return this.images[name] ? ok(this.images[name]) : no("No such image");
       case "pull":
         this.images[name] = "sha256:pulled";

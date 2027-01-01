@@ -60,6 +60,7 @@ test("a pod runs without new privileges, with Chromium's sandbox allowed, and is
   expect(options).toContain("--security-opt no-new-privileges");
   expect(options).toContain(`-v ${join(root, "pods/u1/data")}:/data -v ${join(root, "pods/u1/workspace")}:/workspace`);
   expect(options).toContain("-p 127.0.0.1:45000:4242");
+  expect(Number(options.match(/--pids-limit (\d+)/)![1])).toBeGreaterThan(2_000); // Chromium with 45 small pages had 786.
   expect(options).not.toContain("hk_pod_key");
 
   const { env } = docker.containers.get(POD)!;
@@ -128,6 +129,22 @@ test("the agent itself moves running pods to a new image, but not while there is
   docker.containers.get(POD)!.running = false;
   await agent.reconcile();
   expect(docker.containers.get(POD)!.running).toBe(false);
+});
+
+test("the images that pods have moved away from are removed, once no container uses them", async () => {
+  const { docker, state, agent, call } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  docker.oldImages = { "sha256:one": [POD], "sha256:zero": [] };
+  // As Docker does when the pod is made anew.
+  docker.before = ([command, name]) => { if (command === "rm" && name === POD) docker.oldImages["sha256:one"] = []; };
+  state.activeRuns = 1;
+  await agent.reconcile();
+  expect(Object.keys(docker.oldImages)).toEqual(["sha256:one"]);
+  state.activeRuns = 0;
+  await agent.reconcile();
+  expect(docker.oldImages).toEqual({});
+  expect(docker.calls.flat()).not.toContain("--force");
 });
 
 test("a container from before the pod's files were all kept outside it is not removed, only stopped and renamed", async () => {
