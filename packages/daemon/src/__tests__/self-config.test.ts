@@ -1,10 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { HelmCore } from "@helm/core";
 import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, helmAgentTemplate } from "@helm/protocol";
-import { AutoCorrector } from "../events/auto-correct";
-import { EventBus } from "../events/bus";
-import { SecretStore } from "../secrets";
-import { silentLogger } from "../util/log";
 import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -54,16 +49,9 @@ test("connector tools reject raw credentials, sanitize output, and trigger live 
   }
 });
 
-test("disabling or deleting built-in event connectors takes effect without restarting", async () => {
+test("disabling a built-in event connector takes effect without restarting", async () => {
   const t = await startDaemon();
   try {
-    const cron = t.daemon.cron.connector!;
-    t.daemon.cron.upsert({ name: "every-minute", schedule: "* * * * *" });
-    const at = new Date();
-    expect(await t.daemon.cron.tick(at)).toEqual(["every-minute"]);
-    await tool(t, "connector_delete", { id: cron.id });
-    expect(await t.daemon.cron.tick(new Date(at.getTime() + 60_000))).toEqual([]);
-
     const android = t.daemon.core.events.getConnectorByKind("android", "Android")!;
     await tool(t, "connector_upsert", { id: android.id, enabled: false });
     const response = await fetch(`${t.url}/api/events/android`, {
@@ -71,7 +59,7 @@ test("disabling or deleting built-in event connectors takes effect without resta
       headers: { authorization: `Bearer ${OWNER_TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify({
         type: "notification_received", notificationKey: "notification", packageName: "com.example",
-        appName: "Example", title: "Hello", text: "Test", canInlineReply: false, postedAt: at.toISOString(),
+        appName: "Example", title: "Hello", text: "Test", canInlineReply: false, postedAt: new Date().toISOString(),
       }),
     });
     expect(response.status).toBe(403);
@@ -92,7 +80,7 @@ test("routing tools update and list rules, and event tools filter by status and 
     await tool(t, "routing_upsert", { ...rule, name: "Ignore billing", priority: 35 });
     const { rules } = await tool(t, "routing_list");
     expect(rules[0]).toMatchObject({ id: rule.id, name: "Ignore billing", targetRoleName: role.name, priority: 35 });
-    const { event } = t.daemon.bus.ingest({
+    const { event } = t.daemon.core.ingestEvent({
       source: "slack", connectorId: t.daemon.slack.connector!.id,
       dedupeKey: "routing-test", channelOrRepo: "C123", summary: "Billing note",
     });
@@ -180,48 +168,7 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
   }
 });
 
-test("auto-correction reconnects eligible Slack only after the age and cooldown windows", async () => {
-  let now = Date.now();
-  const core = new HelmCore({ clock: () => new Date(now) });
-  const bus = new EventBus(core, silentLogger);
-  const secrets = new SecretStore(undefined, {});
-  const connector = bus.ensureConnector("slack", "Slack", { socketMode: true, appToken: "secret:app", botToken: "secret:bot" });
-  let reloads = 0;
-  const corrector = new AutoCorrector({
-    core, bus, secrets, logger: silentLogger,
-    isAnchor: () => true,
-    slackConnector: () => core.events.getConnector(connector.id),
-    reloadSlack: async () => { reloads++; },
-  });
-  try {
-    corrector.start();
-    await corrector.runCheck();
-
-    secrets.set("app", "valid-app");
-    now += 120_001;
-    await corrector.runCheck();
-    expect(reloads).toBe(0);
-    secrets.set("bot", "valid-bot");
-    core.setConnectorStatus(connector.id, "error");
-    now += 119_999;
-    await corrector.runCheck();
-    expect(reloads).toBe(0);
-    now += 1;
-    await corrector.runCheck();
-    expect(reloads).toBe(1);
-    now += 599_999;
-    await corrector.runCheck();
-    expect(reloads).toBe(1);
-    now += 1;
-    await corrector.runCheck();
-    expect(reloads).toBe(2);
-  } finally {
-    corrector.stop();
-    core.close();
-  }
-});
-
-test("a live agent configures Slack and routes a channel using only references from the secret card", async () => {
+test("a live agent connects Slack using only references from the secret card", async () => {
   let openedWith: string | null = null;
   let socket: SlackSocket | undefined;
   class SlackSocket {
@@ -254,13 +201,10 @@ test("a live agent configures Slack and routes a channel using only references f
     const slack = t.daemon.slack.connector!;
     t.llm.setScript([
       { toolCalls: [{ name: "helm_request_secret", input: {
-        title: "Set up Slack", reason: "Connect channel C123",
+        title: "Set up Slack", reason: "Connect the workspace",
         fields: [{ name: "app", label: "Slack app token", secretName: "slack-app" }],
       } }] },
       { toolCalls: [{ name: "helm_connector_upsert", input: { id: slack.id, config: { socketMode: true, appToken: "secret:slack-app" } } }] },
-      { toolCalls: [{ name: "helm_routing_upsert", input: {
-        name: "Ops", source: "slack", matchPattern: "C123:**", targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "create_task",
-      } }] },
       { text: "Slack setup saved." },
     ]);
     const { runId } = await t.rpc("run.dispatch", { agent: "helm", content: "Hook up Slack #ops" });
@@ -272,15 +216,6 @@ test("a live agent configures Slack and routes a channel using only references f
       status: "connected", config: { appToken: "secret:slack-app" },
     });
     expect(socket).toBeDefined();
-    socket?.receive({
-      type: "events_api", payload: {
-        type: "event_callback", event: { type: "message", channel: "C123", user: "U123", ts: "123", text: "Create a billing task" },
-      },
-    });
-    expect(t.daemon.core.listEvents({ source: "slack" }).items).toEqual([
-      expect.objectContaining({ status: "routed", routedRoleId: DEFAULT_MAIN_AGENT_ID }),
-    ]);
-    expect(t.daemon.core.listTasks({}).items.some((task) => task.title === "Create a billing task")).toBe(true);
     expect(JSON.stringify(t.llm.requests)).not.toContain(raw);
   } finally {
     stream.close();

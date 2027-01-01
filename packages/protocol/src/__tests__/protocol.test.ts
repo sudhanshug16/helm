@@ -4,25 +4,34 @@ import {
   canTransitionTask,
   ArdiaMessage,
   compareHlc,
+  DaemonSystemMethods,
   decodeHlc,
+  DEFAULT_MAIN_AGENT_ID,
   encodeHlc,
   EventRoutingRule,
   formatTaskKey,
   globMatch,
   HelmServerFrame,
   HelmStreamEvent,
+  HubEventsDoneRequest,
   isIdOf,
   isPRReadyToShip,
   isQuietTime,
+  isTerminalRunStatus,
   matchRoutingRule,
   ModelConfig,
   newId,
+  NOBODY,
   parseRpcParams,
   parseTaskKey,
+  PodId,
   PROTOCOL_VERSION,
   QuietTimeConfig,
   RpcMethods,
   RpcResponse,
+  runOnOf,
+  SLACK_MENTIONS_TRIGGER_ID,
+  SLACK_TRIGGER_ID,
   Task,
   TaskCreateInput,
   TaskId,
@@ -30,6 +39,7 @@ import {
   TaskUpdateInput,
   Thread,
   tickHlc,
+  TriggerId,
   ulid,
   ulidTime,
 } from "../index";
@@ -163,6 +173,29 @@ describe("policy", () => {
     expect(isQuietTime(ny, new Date("2026-12-07T12:00:00Z"))).toBe(true); // 07:00 in NY
     expect(isQuietTime({ ...cfg, enabled: false }, new Date("2026-12-07T23:30:00Z"))).toBe(false);
     expect(QuietTimeConfig.safeParse({ enabled: true, startHour: 5, endHour: 5 }).success).toBe(false);
+  });
+});
+
+describe("triggers", () => {
+  test("a new status ends a run, and a chat names its computer in one of two ways", () => {
+    expect(isTerminalRunStatus("skipped")).toBe(true);
+    const [pinnedPodId, firstPodId] = [newId("pod"), newId("pod")] as [PodId, PodId];
+    expect(runOnOf({ pinnedPodId })).toEqual({ podId: pinnedPodId, only: true });
+    expect(runOnOf({ firstPodId })).toEqual({ podId: firstPodId, only: false });
+    expect(runOnOf({})).toBeUndefined();
+    expect(PodId.safeParse(NOBODY).success).toBe(true);
+    // The chat with the tail of a trigger's id is that trigger's own. Helm's main chat is nobody's.
+    for (const id of [SLACK_TRIGGER_ID, SLACK_MENTIONS_TRIGGER_ID]) expect(TriggerId.parse(id).slice(4)).not.toBe(DEFAULT_MAIN_AGENT_ID.slice(4));
+  });
+
+  test("a change names only what it changes, and a chat is kept on a computer unless said otherwise", () => {
+    const id = newId("trigger");
+    expect(DaemonSystemMethods["triggers.save"].input.parse({ id, enabled: false })).toEqual({ id, enabled: false });
+    expect(DaemonSystemMethods["triggers.save"].input.parse({ when: { kind: "event", topic: "helm.run.failed" }, runOn: null }))
+      .toEqual({ when: { kind: "event", topic: "helm.run.failed", about: [] }, runOn: null });
+    expect(DaemonSystemMethods["triggers.save"].input.safeParse({ when: { kind: "cron", cron: "0 9 * * *" } }).success).toBe(false);
+    expect(parseRpcParams("threads.setPod", { threadId: newId("thread"), podId: null })).toMatchObject({ only: true });
+    expect(HubEventsDoneRequest.safeParse({ ids: Array(101).fill("evt") }).success).toBe(false);
   });
 });
 

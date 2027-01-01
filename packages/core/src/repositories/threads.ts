@@ -41,6 +41,7 @@ interface ThreadRow {
   handoff_json: string | null;
   branch_from_message_id: string | null;
   pinned_pod_id: string | null;
+  first_pod_id: string | null;
   status: string;
   auto_archive_on_task_land: number;
   unread_count: number;
@@ -94,6 +95,7 @@ const threadFromRow = (r: ThreadRow): Thread =>
     parentThreadId: opt(r.parent_thread_id) as ThreadId | undefined,
     branchFromMessageId: opt(r.branch_from_message_id) as MessageId | undefined,
     pinnedPodId: opt(r.pinned_pod_id) as PodId | undefined,
+    firstPodId: r.pinned_pod_id ? undefined : opt(r.first_pod_id) as PodId | undefined,
     status: r.status as ThreadStatus,
     autoArchiveOnTaskLand: r.auto_archive_on_task_land === 1,
     unreadCount: r.unread_count,
@@ -166,8 +168,9 @@ export interface CreateThreadInput {
   parentThreadId?: string;
   handoff?: Thread["handoff"];
   branchFromMessageId?: string;
-  /** The only pod that may run it; default the parent thread's. */
+  /** The only pod that may run it, or the one that runs it while it is there; default the parent thread's. */
   pinnedPodId?: PodId;
+  firstPodId?: PodId;
   /** Defaults to the role's `autoArchiveSideChats` for side chats linked to a task. */
   autoArchiveOnTaskLand?: boolean;
 }
@@ -454,6 +457,7 @@ export class ThreadRepository {
     }
     return this.ctx.db.tx(() => {
       const parent = input.parentThreadId ? this.require(input.parentThreadId) : undefined;
+      const place = input.pinnedPodId || input.firstPodId ? input : parent;
       const now = nowOf(this.ctx);
       const autoArchive =
         input.autoArchiveOnTaskLand ?? (kind === "side_chat" && !!input.taskId && Boolean(role?.autoArchiveSideChats));
@@ -477,7 +481,8 @@ export class ThreadRepository {
         ...(input.handoff && { handoff_json: JSON.stringify(input.handoff) }),
         parent_thread_id: input.parentThreadId ?? null,
         branch_from_message_id: input.branchFromMessageId ?? null,
-        pinned_pod_id: input.pinnedPodId ?? parent?.pinnedPodId ?? null,
+        pinned_pod_id: place?.pinnedPodId ?? null,
+        first_pod_id: place?.pinnedPodId ? null : place?.firstPodId ?? null,
         status: "active",
         auto_archive_on_task_land: autoArchive ? 1 : 0,
         unread_count: 0,
@@ -769,10 +774,11 @@ export class ThreadRepository {
     return this.require(threadId);
   }
 
-  /** Let only `podId` run the chat, or any pod (`null`). `updated_at` is kept, as in `setTitle`. */
-  setPod(threadId: string, podId: PodId | null): Thread {
+  /** Let only `podId` run the chat (`only`), or first, or any pod (`null`). `updated_at` is kept, as in `setTitle`. */
+  setPod(threadId: string, podId: PodId | null, only: boolean): Thread {
     this.require(threadId);
-    this.ctx.oplog.commit("threads", threadId, "patch", { pinned_pod_id: podId });
+    // Both, so that of two changes on two computers one counts as a whole.
+    this.ctx.oplog.commit("threads", threadId, "patch", { pinned_pod_id: only ? podId : null, first_pod_id: only ? null : podId });
     return this.require(threadId);
   }
 

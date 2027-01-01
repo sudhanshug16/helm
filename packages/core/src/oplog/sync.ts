@@ -25,6 +25,9 @@ import { HelmError } from "../util/errors";
  * Tables materialized from the op log, with their primary-key column.
  * Everything else (op_log, embeddings cache, event inbox, pods, leases,
  * local_meta) is per-pod state and never replicated.
+ *
+ * Never drop a table or a column that was here, also one that nothing uses any more: a pod refuses an op that names
+ * something it does not know, and then every later op of the pod that wrote it. A new computer could not load the history.
  */
 export const SYNCED_TABLES = {
   settings: "key",
@@ -53,6 +56,7 @@ export const SYNCED_TABLES = {
   matter_links: "id",
   skills: "id",
   user_habits: "id",
+  triggers: "id",
 } as const;
 export type SyncedTable = keyof typeof SYNCED_TABLES;
 

@@ -1153,6 +1153,30 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE threads ADD COLUMN pinned_pod_id TEXT;
     `,
   },
+  {
+    version: 21,
+    name: "triggers",
+    sql: `
+      CREATE TABLE triggers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        when_json TEXT NOT NULL,
+        say TEXT NOT NULL DEFAULT '',
+        thread_id TEXT NOT NULL,
+        home_pod_id TEXT NOT NULL,
+        since TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      ALTER TABLE agent_runs ADD COLUMN trigger_id TEXT;
+      ALTER TABLE agent_runs ADD COLUMN due_at TEXT;
+      ALTER TABLE agent_runs ADD COLUMN topic TEXT;
+      CREATE INDEX idx_agent_runs_trigger ON agent_runs(trigger_id, created_at);
+      ALTER TABLE threads ADD COLUMN first_pod_id TEXT;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

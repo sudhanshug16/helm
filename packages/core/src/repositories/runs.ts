@@ -3,6 +3,7 @@ import {
   isTerminalRunStatus,
   MAX_RUN_EPOCH,
   newId,
+  NOBODY,
   TERMINAL_RUN_STATUSES,
   type AgentId,
   type AgentRun,
@@ -12,6 +13,7 @@ import {
   type RunId,
   type TaskId,
   type ThreadId,
+  type TriggerId,
 } from "@helm/protocol";
 import type { SqlParam } from "../db/database";
 import type { Fields } from "../oplog/sync";
@@ -35,6 +37,9 @@ interface RunRow {
   cached_tokens: number;
   estimated_cost_usd: number;
   trigger_event_id: string | null;
+  trigger_id: string | null;
+  due_at: string | null;
+  topic: string | null;
   started_at: string | null;
   finished_at: string | null;
   summary: string | null;
@@ -59,6 +64,9 @@ const runFromRow = (r: RunRow): AgentRun =>
     cachedTokens: r.cached_tokens,
     estimatedCostUsd: r.estimated_cost_usd,
     triggerEventId: opt(r.trigger_event_id) as EventId | undefined,
+    triggerId: opt(r.trigger_id) as TriggerId | undefined,
+    dueAt: opt(r.due_at),
+    topic: opt(r.topic),
     startedAt: opt(r.started_at),
     finishedAt: opt(r.finished_at),
     summary: opt(r.summary),
@@ -67,14 +75,20 @@ const runFromRow = (r: RunRow): AgentRun =>
   });
 
 export interface NewRunInput {
+  /** When it is made from what started it (`HelmCore.startOnce`). */
+  id?: RunId;
   agentId: string;
   threadId: string;
   taskId?: string;
   model?: string;
   triggerEventId?: string;
+  triggerId?: TriggerId;
+  dueAt?: string;
+  topic?: string;
   podId: PodId;
-  /** `queued` (default) or `running` (stamps startedAt). */
-  status?: "queued" | "running";
+  /** `queued` (default), `running` (stamps startedAt), or `skipped` with the reason in `error`: nobody will begin it. */
+  status?: "queued" | "running" | "skipped";
+  error?: string;
   /** The message it is queued for. */
   messageId?: string;
 }
@@ -144,7 +158,7 @@ export class RunRepository {
   start(input: NewRunInput): AgentRun {
     const role = this.roles.require(input.agentId);
     if (!this.ctx.db.get("SELECT 1 FROM threads WHERE id = ?", input.threadId)) throw notFound("thread", input.threadId);
-    const id = newId("run");
+    const id = input.id ?? newId("run");
     const now = nowOf(this.ctx);
     const status = input.status ?? "queued";
     this.ctx.oplog.commit("agent_runs", id, "upsert", {
@@ -162,10 +176,13 @@ export class RunRepository {
       cached_tokens: 0,
       estimated_cost_usd: 0,
       trigger_event_id: input.triggerEventId ?? null,
+      trigger_id: input.triggerId,
+      due_at: input.dueAt,
+      topic: input.topic,
       started_at: status === "running" ? now : null,
-      finished_at: null,
+      finished_at: status === "skipped" ? now : null,
       summary: null,
-      error: null,
+      error: input.error ?? null,
       waiting_json: input.messageId ? JSON.stringify([input.messageId]) : null,
       created_at: now,
     });
@@ -173,8 +190,22 @@ export class RunRepository {
   }
 
   setWaiting(id: string, messageIds: readonly string[]): AgentRun {
-    this.ctx.oplog.commit("agent_runs", id, "patch", { waiting_json: JSON.stringify(messageIds) });
-    return this.require(id);
+    return this.write(this.require(id), { waiting_json: JSON.stringify(messageIds) });
+  }
+
+  /** This pod's run answers these messages now, and stands for the due time. */
+  join(id: string, messageIds: readonly string[], dueAt: string | undefined): AgentRun {
+    return this.write(this.requireHeld(id), { waiting_json: JSON.stringify(messageIds), due_at: dueAt });
+  }
+
+  /** End a run that nobody began, and that nobody else has. */
+  skip(id: string, why: { error: string } | { summary: string }): AgentRun {
+    return this.ctx.db.tx(() => {
+      const run = this.require(id);
+      if (run.status !== "queued" || run.startedAt) throw conflict(`run ${id} is ${run.status} and has begun`);
+      if (run.podId !== NOBODY && run.podId !== this.ctx.podId) throw conflict(`run ${id} belongs to ${run.podId}`);
+      return this.write(run, { status: "skipped", finished_at: nowOf(this.ctx), ...why });
+    });
   }
 
   setRoutedModel(id: string, model: string): void {
@@ -260,7 +291,7 @@ export class RunRepository {
   }
 
   list(
-    q: { threadId?: string; taskId?: string; status?: AgentRunStatus[]; limit?: number; cursor?: string } = {},
+    q: { threadId?: string; taskId?: string; triggerId?: string; status?: AgentRunStatus[]; limit?: number; cursor?: string } = {},
   ): { items: AgentRun[]; nextCursor?: string } {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
@@ -268,6 +299,7 @@ export class RunRepository {
     const params: SqlParam[] = [];
     if (q.threadId) (where.push("thread_id = ?"), params.push(q.threadId));
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
+    if (q.triggerId) (where.push("trigger_id = ?"), params.push(q.triggerId));
     if (q.status) (where.push(`status IN (${placeholders(q.status.length)})`), params.push(...q.status));
     const rows = this.ctx.db.all<RunRow>(
       `SELECT * FROM agent_runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
@@ -277,6 +309,11 @@ export class RunRepository {
       offset,
     );
     return pageResult(rows.map(runFromRow), limit, offset);
+  }
+
+  /** The newest due time of a trigger that has a run, however that ended. */
+  lastDue(triggerId: string): string | undefined {
+    return this.ctx.db.get<{ due_at: string | null }>("SELECT MAX(due_at) AS due_at FROM agent_runs WHERE trigger_id = ?", triggerId)?.due_at ?? undefined;
   }
 
   /** The run an event started, if any. */

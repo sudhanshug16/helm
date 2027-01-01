@@ -26,3 +26,13 @@ test("every pod picks the same one: the owner's order first, then by id", () => 
   expect(pickPod({ ...placement, off: online as PodId[] }, online)).toBeUndefined();
   expect(pickPod(RunPlacement.parse({}), [])).toBeUndefined();
 });
+
+test("a computer that is always on comes after the owner's order and before the rest", () => {
+  const online = ["pod_b", "pod_a", "pod_d", "pod_c"];
+  const pick = (order: string[], here?: string, off: string[] = []) => pickPod({ order, off } as RunPlacement, online, here, ["pod_d", "pod_c"]);
+  expect(pick(["here"])).toBe("pod_c"); // nobody is here: a trigger, or the phone
+  expect(pick(["here"], "pod_b")).toBe("pod_b");
+  expect(pick(["pod_x", "pod_a"])).toBe("pod_a");
+  expect(pick(["here"], undefined, ["pod_c"])).toBe("pod_d");
+  expect(pick(["here"], undefined, ["pod_c", "pod_d"])).toBe("pod_a");
+});

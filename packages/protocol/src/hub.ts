@@ -206,6 +206,10 @@ export const HubQueuedEventSchema = z.object({
 });
 export type HubQueuedEvent = z.infer<typeof HubQueuedEventSchema>;
 
+/** `POST /api/events/done`: the Hub has the turns that these events started, so nobody needs them any more. */
+export const HubEventsDoneRequest = z.object({ ids: z.array(z.string().min(1)).min(1).max(100) });
+export type HubEventsDoneRequest = z.infer<typeof HubEventsDoneRequest>;
+
 /** One of a user's computers takes an event, for an automation or for one way of handling it, so that it happens once. */
 export const HubEventClaimRequestSchema = z.object({
   /** An automation's id, or one of `HUB_EVENT_HANDLERS`. */

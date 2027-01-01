@@ -103,8 +103,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       const chars = p.toolPreviewChars;
       return { message: chars === undefined ? message : mapToolCalls(message, (call) => previewToolCall(call, chars)) };
     },
-    "threads.send": async (p, ctx) =>
-      core.sendToThread(p.threadId, {
+    "threads.send": async (p, ctx) => {
+      if (p.timezone) core.noteTimezone(p.timezone);
+      return core.sendToThread(p.threadId, {
         ...(p.messageId && { id: p.messageId }),
         content: p.content,
         attachments: p.attachments,
@@ -114,7 +115,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
         wake: p.wake,
         targetPodId: p.targetPodId,
         ...(p.delivery ? { delivery: p.delivery } : {}),
-      }),
+        fromPhone: p.from === "phone",
+      });
+    },
     "threads.search": async (p) => core.searchThreads(p),
     "threads.markRead": async (p) => {
       core.markThreadRead(p.threadId);
@@ -125,7 +128,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return { ok: true as const };
     },
     "threads.unarchive": async (p) => ({ thread: core.unarchiveThread(p.threadId) }),
-    "threads.setPod": async (p) => ({ thread: core.setThreadPod(p.threadId, p.podId) }),
+    "threads.setPod": async (p) => ({ thread: core.setThreadPod(p.threadId, p.podId, p.only) }),
     "threads.linkTask": async (p) => {
       const { thread, task } = core.linkThreadToTask(p.threadId, p.taskId);
       return task ? { thread, task } : { thread };

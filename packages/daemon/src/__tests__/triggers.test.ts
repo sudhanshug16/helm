@@ -1,0 +1,90 @@
+import { afterAll, expect, test } from "bun:test";
+import { newId, SLACK_TRIGGER_ID, type PodId, type TriggerView } from "@helm/protocol";
+import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+
+afterAll(() => cleanupDirs());
+
+const DAILY = { kind: "repeat", cron: "0 9 * * *", timezone: "UTC" };
+const save = async (t: TestDaemon, input: object): Promise<TriggerView> => (await t.rpc("triggers.save", input)).item;
+
+test("a schedule has a chat of its own, runs on request also when it is off, and its chat outlives it", async () => {
+  const t = await startDaemon({ script: () => ({ text: "Done." }) });
+  try {
+    const made = await save(t, { name: "Morning", when: DAILY, say: "Look at the pull requests" });
+    expect(made).toMatchObject({ name: "Morning", enabled: true, threadId: `thr_${made.id.slice(4)}`, homePodId: t.daemon.core.podId, inWords: expect.any(String) });
+    expect(t.daemon.core.getThread(made.threadId)).toMatchObject({ title: "Morning", kind: "side_chat" });
+    // Without a name its chat is called like it.
+    const unnamed = await save(t, { when: DAILY, say: "Read the mail\nand sort it" });
+    expect([unnamed.name, t.daemon.core.getThread(unnamed.threadId)?.title]).toEqual(["Read the mail", "Read the mail"]);
+
+    await save(t, { id: made.id, enabled: false });
+    t.daemon.core.archiveThread(made.threadId);
+    const { threadId, runId } = await t.rpc("triggers.runNow", { id: made.id });
+    expect(await t.daemon.runtime.waitForRun(runId)).toMatchObject({ status: "completed", threadId: made.threadId, triggerId: made.id });
+    expect(t.daemon.core.runs.require(runId).dueAt).toBeUndefined();
+    expect(t.daemon.core.listThreadMessages(threadId).items.map((m) => [m.authorType, m.content])).toEqual([["agent", "Done."], ["system", "Look at the pull requests"]]);
+    const { items } = await t.rpc("triggers.list");
+    expect(items.map((item: TriggerView) => item.name)).toEqual(["Morning", "Read the mail", "Slack"]);
+    expect(items[0]).toMatchObject({ enabled: false, lastRun: { id: runId, status: "completed" } });
+    expect((await t.rpc("runs.list", { triggerId: made.id })).items.map((run: { id: string }) => run.id)).toEqual([runId]);
+
+    expect(await t.rpc("triggers.delete", { id: made.id })).toEqual({ ok: true });
+    expect((await t.rpc("triggers.list")).items).toHaveLength(2);
+    expect(t.daemon.core.getThread(made.threadId)).toBeDefined();
+  } finally {
+    await t.stop();
+  }
+});
+
+test("a computer for a schedule is a computer for its own chat, never for the chat it was made in", async () => {
+  const t = await startDaemon();
+  try {
+    const { core } = t.daemon;
+    const server = newId("pod") as PodId;
+    const chat = core.createThread({ title: "Plans" });
+    const made = await save(t, { when: DAILY, say: "Remind me", threadId: chat.id });
+    expect(made.threadId).toBe(chat.id);
+    expect((await save(t, { id: made.id, runOn: null })).threadId).toBe(chat.id); // as it is
+    const moved = await save(t, { id: made.id, runOn: { podId: server, only: true } });
+    expect(moved).toMatchObject({ threadId: `thr_${made.id.slice(4)}`, runOn: { podId: server, only: true }, say: "Remind me" });
+    expect(core.getThread(chat.id)?.pinnedPodId).toBeUndefined();
+    expect((await save(t, { id: made.id, runOn: { podId: server, only: false } })).runOn).toEqual({ podId: server, only: false });
+    expect((await save(t, { id: made.id, runOn: null })).runOn).toBeUndefined();
+    // Slack's chat is Helm's main chat, which stays where it is.
+    const slack = await save(t, { id: SLACK_TRIGGER_ID, runOn: { podId: server, only: true } });
+    expect(slack.threadId).not.toBe(core.ensureRoleMainThread().id);
+    expect(core.ensureRoleMainThread().pinnedPodId).toBeUndefined();
+  } finally {
+    await t.stop();
+  }
+});
+
+test("what cannot be done is refused, and leaves no chat behind", async () => {
+  const t = await startDaemon();
+  try {
+    const chats = () => t.daemon.core.listThreads().items.length;
+    const before = chats();
+    for (const input of [{ say: "Hi" }, { when: DAILY }, { when: DAILY, say: " " }, { id: newId("trigger"), name: "Gone" }]) await expect(save(t, input)).rejects.toThrow();
+    expect(chats()).toBe(before);
+    await expect(t.rpc("triggers.runNow", { id: SLACK_TRIGGER_ID })).rejects.toThrow(/without an event/);
+    await expect(t.rpc("triggers.delete", { id: newId("trigger") })).rejects.toThrow(/not_found/);
+  } finally {
+    await t.stop();
+  }
+});
+
+test("who decides: this computer without a Hub, and nobody while one that is set up does not answer", async () => {
+  const t = await startDaemon({ fetch: (async () => { throw new Error("no network"); }) as unknown as typeof fetch, env: { HUB_KEY: "hk_test" } });
+  try {
+    const { desk, hubClient, core } = t.daemon;
+    expect([desk.hubSetUp(), await desk.decides(), await desk.sync(), desk.leads()]).toEqual([false, "home", false, true]);
+    await hubClient.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
+    expect([desk.hubSetUp(), await desk.decides()]).toEqual([true, "wait"]);
+    await hubClient.configure({ syncData: false });
+    expect([desk.hubSetUp(), await desk.decides()]).toEqual([false, "home"]);
+    await t.rpc("run.dispatch", { content: "Hi", from: "phone", timezone: "Asia/Kolkata" });
+    expect(core.ownerTimezone()).toBe("Asia/Kolkata");
+  } finally {
+    await t.stop();
+  }
+});

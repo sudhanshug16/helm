@@ -831,6 +831,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "desktop.show_chat":
     case "desktop.show_page":
     case "desktop.show_tab":
+    case "trigger.updated":
     case "heartbeat":
       return {};
   }

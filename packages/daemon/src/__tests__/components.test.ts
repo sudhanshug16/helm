@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DEFAULT_FLAGSHIP_MODEL, type ModelConfig } from "@helm/protocol";
-import { cronMatches, parseCron } from "../events/connectors/cron";
 import { estimateCostUsd, LlmRouter, lookupPrice } from "../llm/router";
 import { SecretStore } from "../secrets";
 import { CliRunner } from "../tools/cli-runner";
@@ -194,36 +193,6 @@ describe("LLM router adapters (native fetch, streaming)", () => {
     expect(lookupPrice("gpt-5-mini-2026-01-01")?.input).toBe(0.25);
     expect(lookupPrice("unknown-model")).toBeUndefined();
     expect(estimateCostUsd("claude-haiku-5-5", { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0 })).toBeCloseTo(0.6, 8);
-  });
-});
-
-describe("cron", () => {
-  test("5-field parsing, ranges, steps, names, dom/dow OR semantics", () => {
-    const at = (iso: string) => new Date(iso);
-    expect(cronMatches("*/15 9-17 * * mon-fri", at("2026-12-07T09:30:00Z"))).toBe(true); // Monday
-    expect(cronMatches("*/15 9-17 * * mon-fri", at("2026-12-06T09:30:00Z"))).toBe(false); // Sunday
-    expect(cronMatches("0 0 1 * 0", at("2026-12-06T00:00:00Z"))).toBe(true); // Sunday, not the 1st
-    expect(cronMatches("@daily", at("2026-12-07T00:00:00Z"))).toBe(true);
-    expect(cronMatches("0 9 * * *", at("2026-12-07T14:00:00Z"), "America/New_York")).toBe(true);
-    expect(() => parseCron("61 * * * *")).toThrow();
-    expect(() => parseCron("* * *")).toThrow();
-  });
-
-  test("scheduler emits one deduped cron event per tick on the anchor; rules decide what happens", async () => {
-    const t = await startDaemon({ coreOptions: { seedDefaults: true } });
-    try {
-      await t.rpc("cron.jobs.upsert", { name: "daily-digest", schedule: "0 9 * * *", summary: "digest" });
-      const { roles } = await t.rpc("agents.list");
-      const orch = roles[0]; // Helm, the one agent
-      await t.rpc("routing.rules.upsert", { rule: { name: "digest", source: "cron", matchPattern: "daily-digest:**", targetRoleId: orch.id, action: "create_task" } });
-      expect((await t.rpc("cron.tick", { at: "2026-12-07T08:59:10Z" })).fired).toEqual([]);
-      expect((await t.rpc("cron.tick", { at: "2026-12-07T09:00:05Z" })).fired).toEqual(["daily-digest"]);
-      expect((await t.rpc("cron.tick", { at: "2026-12-07T09:00:40Z" })).fired).toEqual([]);
-      const tasks = (await t.rpc("tasks.list", {})).items.filter((x: { title: string }) => x.title === "digest");
-      expect(tasks.length).toBe(1);
-    } finally {
-      await t.stop();
-    }
   });
 });
 

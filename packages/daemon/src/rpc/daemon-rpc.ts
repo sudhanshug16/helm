@@ -1,25 +1,17 @@
-import { dispatchRpc, HelmError, type RpcContext } from "@helm/core";
+import { dispatchRpc, HelmError } from "@helm/core";
 import { DaemonSystemMethods, RpcMethods, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
+import { TriggerMethods } from "../triggers/rpc";
 import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { inspectChat, publishChatDebug } from "../debug/chat-debug";
 import { SlackSessionError } from "../slack/session";
+import { m, system, type DaemonMethod, type DaemonRpcContext } from "./method";
 
-/** `local`: the call comes from this computer itself. */
-type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal; local?: boolean };
-
-interface DaemonMethod<I extends z.ZodType = z.ZodType> {
-  input: I;
-  description: string;
-  handler: (params: z.output<I>, d: HelmDaemon, ctx: DaemonRpcContext) => Promise<unknown> | unknown;
-}
-
-const m = <I extends z.ZodType>(input: I, description: string, handler: DaemonMethod<I>["handler"]): DaemonMethod<I> => ({ input, description, handler });
 const Empty = z.object({}).default({});
 
 /** The registered MCP server `id`, or a `not_found` error. */
@@ -39,11 +31,6 @@ const oauthRpc = async <T>(fn: () => Promise<T> | T): Promise<T> => {
     throw e;
   }
 };
-const system = <I extends z.ZodType, O extends z.ZodType>(
-  spec: { input: I; output: O; description: string },
-  handler: (params: z.output<I>, daemon: HelmDaemon, ctx: DaemonRpcContext) => z.output<O> | Promise<z.output<O>>,
-) => m(spec.input, spec.description, async (params, daemon, ctx) => spec.output.parse(await handler(params, daemon, ctx)));
-
 /** Only for the Helm app on this computer: another one cannot know when this one sleeps. */
 const localOnly = (ctx: DaemonRpcContext): void => {
   if (!ctx.local) throw new HelmError("forbidden", "Only from this computer.");
@@ -51,10 +38,11 @@ const localOnly = (ctx: DaemonRpcContext): void => {
 
 /**
  * Daemon-level RPC methods (beyond the protocol's `RpcMethods`): agent
- * dispatch, browser status and Sites, MCP / CLI management, mesh
- * and cron control. Same envelope as protocol methods.
+ * dispatch, triggers, browser status and Sites, MCP / CLI management, and
+ * mesh control. Same envelope as protocol methods.
  */
 export const DaemonMethods = {
+  ...TriggerMethods,
   "board.dispatch": system(DaemonSystemMethods["board.dispatch"], (p, d) => d.bus.dispatchBoardTask(p.taskId, p.body, p.requestId)),
   "system.update_status": system(DaemonSystemMethods["system.update_status"], (_p, d) => d.updates.status()),
   "system.update_check": system(DaemonSystemMethods["system.update_check"], (_p, d) => d.updates.check()),
@@ -63,7 +51,10 @@ export const DaemonMethods = {
     d.updates.config(p);
     return d.updates.configChanged();
   }),
-  "run.dispatch": system(DaemonSystemMethods["run.dispatch"], (p, d) => d.runtime.dispatch(p)),
+  "run.dispatch": system(DaemonSystemMethods["run.dispatch"], (p, d) => {
+    if (p.timezone) d.core.noteTimezone(p.timezone);
+    return d.runtime.dispatch({ ...p, fromPhone: p.from === "phone" });
+  }),
   "runs.get": m(z.object({ runId: z.string() }), "Fetch one run.", (p, d) => {
     const run = d.core.runs.get(p.runId);
     if (!run) throw new HelmError("not_found", `run not found: ${p.runId}`);
@@ -178,13 +169,6 @@ export const DaemonMethods = {
   "mesh.join_info": system(DaemonSystemMethods["mesh.join_info"], (_p, d) => d.meshJoinInfo()),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
-
-  "cron.jobs.list": m(Empty, "Scheduled jobs.", (_p, d) => ({ jobs: d.cron.list() })),
-  "cron.jobs.upsert": m(z.record(z.string(), z.unknown()), "Create / update a cron job.", (p, d) => ({ job: d.cron.upsert(p) })),
-  "cron.jobs.remove": m(z.object({ name: z.string() }), "Remove a cron job.", (p, d) => ({ ok: d.cron.remove(p.name) })),
-  "cron.tick": m(z.object({ at: z.string().optional() }).default({}), "Evaluate cron jobs for a minute now.", async (p, d) => ({
-    fired: await d.cron.tick(p.at ? new Date(p.at) : undefined),
-  })),
 
   "agents.internal_model.get": system(DaemonSystemMethods["agents.internal_model.get"], (_p, d) => {
     const config = d.runtime.getInternalModel();

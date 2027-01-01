@@ -31,6 +31,8 @@ import { SecretRequest } from "./secret-requests";
  * 5. A claim counts two epochs. What a pod does without asking counts one: "go on here", and sending its run to another
  *    pod. So when both happened apart, what the Hub gave stands above it.
  * 6. Every process that was stopped is continued or killed: it stays stopped only while one of its runs waits for rule 2.
+ * 7. A run that no computer has yet is held by NOBODY, at epoch 1. The Hub gives it to whoever asks first, once it has
+ *    listened for POD_SILENT_MS. Without a Hub nothing is held by NOBODY.
  *
  * What is left:
  * - Programs of a computer that wakes up may run for a moment before helmd has stopped them.
@@ -225,8 +227,8 @@ export const RunPlacement = z.object({
 export type RunPlacement = z.infer<typeof RunPlacement>;
 export type RunPlacementInput = z.input<typeof RunPlacement>;
 
-/** A computer for lists: also one that only the Hub connects, which is no `PodNode` here. `off`: it runs no agents. */
-export const RunComputer = z.object({ podId: PodId, online: z.boolean(), off: z.literal(true).optional() });
+/** A computer for lists: also one that only the Hub connects, which is no `PodNode` here. `off`: it runs no agents. `alwaysOn`: a container in the cloud. */
+export const RunComputer = z.object({ podId: PodId, online: z.boolean(), off: z.literal(true).optional(), alwaysOn: z.literal(true).optional() });
 export type RunComputer = z.infer<typeof RunComputer>;
 
 /** Whether hold `a` stands above hold `b`: by epoch. The pod id settles what should not happen, two with the same epoch. */
@@ -234,10 +236,11 @@ export const outranks = (a: RunHold, b: RunHold): boolean => a.epoch > b.epoch |
 export const sameHold = (a: RunHold, b: RunHold): boolean => a.epoch === b.epoch && a.podId === b.podId;
 
 /**
- * The first pod of `online` in the owner's order; pods the order does not name come last, by id, so all pods agree.
+ * The first pod of `online` in the owner's order. Pods the order does not name come last, those of `alwaysOn` before the
+ * others, each by id, so all pods agree. `here` is left out for what nobody wrote on a computer: a trigger, the phone.
  * Undefined when none of them runs agents.
  */
-export function pickPod({ order, off }: RunPlacement, online: readonly string[], here?: string): string | undefined {
-  const on = online.filter((p) => !off.some((podId) => podId === p));
-  return order.map((p) => (p === "here" ? here : p)).find((p) => !!p && on.includes(p)) ?? [...on].sort()[0];
+export function pickPod({ order, off }: RunPlacement, online: readonly string[], here?: string, alwaysOn: readonly string[] = []): string | undefined {
+  const on = online.filter((p) => !off.some((podId) => podId === p)).sort();
+  return order.map((p) => (p === "here" ? here : p)).find((p) => !!p && on.includes(p)) ?? on.find((p) => alwaysOn.includes(p)) ?? on[0];
 }

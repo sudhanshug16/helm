@@ -2,7 +2,7 @@ import { z } from "zod";
 import { SkillEffort, SkillSlug } from "./skills";
 import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
 import { AcpPreset } from "./acp";
-import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
+import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId, TriggerId } from "./ids";
 import { TaskDomain } from "./work-graph";
 
 /** Direct API providers plus `acp`: a local ACP agent harness (no API key; it brings its own login). */
@@ -126,6 +126,8 @@ export const Thread = z
     branchFromMessageId: MessageId.optional(),
     /** The only computer that may run this chat. Without it the owner's order decides (`RunPlacement`). */
     pinnedPodId: PodId.optional(),
+    /** The computer that runs this chat while it is there; else the owner's order decides. Never together with `pinnedPodId`. */
+    firstPodId: PodId.optional(),
     status: ThreadStatus.default("active"),
     autoArchiveOnTaskLand: z.boolean().default(false),
     unreadCount: z.number().int().nonnegative().default(0),
@@ -142,6 +144,13 @@ export const Thread = z
     path: ["parentThreadId"],
   });
 export type Thread = z.infer<typeof Thread>;
+
+/** Where a chat runs. `only`: it waits for that computer. Else that one first, then the owner's order. */
+export const RunOn = z.object({ podId: PodId, only: z.boolean() });
+export type RunOn = z.infer<typeof RunOn>;
+/** Undefined: the owner's order. */
+export const runOnOf = ({ pinnedPodId, firstPodId }: Pick<Thread, "pinnedPodId" | "firstPodId">): RunOn | undefined =>
+  pinnedPodId ? { podId: pinnedPodId, only: true } : firstPodId && { podId: firstPodId, only: false };
 
 /**
  * How a message sent while the thread's agent is running reaches it: `steer` delivers it as soon as that ends nothing
@@ -176,10 +185,12 @@ export const AgentRunStatus = z.enum([
   "completed",
   "failed",
   "cancelled",
+  /** It never began. With `error` it was missed, which the owner hears of; with `summary` it was called off. */
+  "skipped",
 ]);
 export type AgentRunStatus = z.infer<typeof AgentRunStatus>;
 
-export const TERMINAL_RUN_STATUSES: readonly AgentRunStatus[] = ["completed", "failed", "cancelled"];
+export const TERMINAL_RUN_STATUSES: readonly AgentRunStatus[] = ["completed", "failed", "cancelled", "skipped"];
 export const isTerminalRunStatus = (s: AgentRunStatus): boolean => TERMINAL_RUN_STATUSES.includes(s);
 
 export const AgentRun = z.object({
@@ -187,7 +198,7 @@ export const AgentRun = z.object({
   agentId: AgentId,
   threadId: ThreadId,
   taskId: TaskId.optional(),
-  /** The pod that works on it now. A run can move to another one, or start again on the same one: then `epoch` grows. */
+  /** The pod that works on it now, or `NOBODY`. A run can move to another one, or start again on the same one: then `epoch` grows. */
   podId: PodId,
   epoch: z.number().int().positive().default(1),
   /** The agent said that it can only go on on `podId`: it waits for that computer, and nobody else takes it. */
@@ -199,6 +210,12 @@ export const AgentRun = z.object({
   cachedTokens: z.number().int().nonnegative().default(0),
   estimatedCostUsd: z.number().nonnegative().default(0),
   triggerEventId: EventId.optional(),
+  /** What started it. Without `dueAt` and `topic` somebody asked for it ("run now"). */
+  triggerId: TriggerId.optional(),
+  /** For a trigger that is a time: when it was due. It begins at most `LATE_MS` after that. */
+  dueAt: Timestamp.optional(),
+  /** For an event: what it was, as in `helm.run.failed`. Also without `triggerId`, in a chat that is linked to the thing. */
+  topic: z.string().optional(),
   startedAt: Timestamp.optional(),
   finishedAt: Timestamp.optional(),
   summary: z.string().optional(),

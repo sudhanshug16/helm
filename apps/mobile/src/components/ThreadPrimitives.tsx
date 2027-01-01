@@ -176,6 +176,7 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, waitsFor 
     case "completed": return "Completed";
     case "failed": return "Failed";
     case "cancelled": return "Stopped";
+    case "skipped": return "Skipped";
   }
 }
 

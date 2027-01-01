@@ -95,16 +95,16 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 Daemon RPC methods:
 
 - ACP: `acp.discover`
+- Triggers (`src/triggers`): `triggers.list`, `triggers.save`, `triggers.delete`, `triggers.runNow`
 - Agents and tools: `run.dispatch`, `runs.get`, `tools.list`, `tools.call`
 - Browser: `browser.status`, `browser.tabs.list`, `browser.stop_all`, `browser.pairing`
 - MCP and CLIs: `mcp.servers.list`, `mcp.servers.register`, `mcp.servers.remove`, `cli.list`, `cli.register`, `cli.run`
 - Mesh: `mesh.status`, `mesh.sync`, `mesh.join_info`, `mesh.add_peer`, `mesh.remove_peer`
-- Cron: `cron.jobs.list`, `cron.jobs.upsert`, `cron.jobs.remove`, `cron.tick`
 - Secrets: `secrets.set`, `secrets.list`
 
 ## Architecture
 
-- **Event bus** (`src/events`). Every connector normalizes its input into `core.ingestEvent`, which dedupes events and routes them with deterministic rules. No model call happens unless a rule asks for one: `wake_role` starts a run, `create_task` files a task, and anything else stays in the inbox. The Cron connector fires only on the mesh anchor, with one lease per tick.
+- **Event bus** (`src/events`). Every connector normalizes its input into `core.ingestEvent`, which dedupes events and routes them with deterministic rules. No model call happens unless a rule asks for one: `wake_role` starts a run, `create_task` files a task, and anything else stays in the inbox.
 - **Agent runtime** (`src/agents`). Each run loads the role's instructions, the summaries of recent memories (Matters), and the thread history. Agents use the same tool surface that `/mcp` exposes. Tool calls run without asking for approval: the agent checks in with the owner in chat when its instructions or the owner's habits call for it. Token use and cost are recorded on every turn. Side chats of ephemeral agents archive themselves and post their result to the task. Agent-to-agent chains stop after 6 hops; a T3 Code result, a schedule or another event starts the count again.
 - **LLM router** (`src/llm`) uses native `fetch` and streaming for every provider:
   - Anthropic Messages: adaptive thinking, `output_config.effort`, prompt caching on the system prompt and tools, eager tool-input streaming, thinking-block replay, and `fallbacks: "default"` on the first-party API for models that support it

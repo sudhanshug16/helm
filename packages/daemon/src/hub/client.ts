@@ -28,6 +28,7 @@ import {
   mergeHubConfig,
   parseHubJoinLink,
   requestHubJoin,
+  topicMatches,
   ulid,
   type HubAuditEntry,
   type HubClip,
@@ -137,31 +138,6 @@ export function redactSecrets(text: string): string {
   let out = text;
   for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
   return out;
-}
-
-/**
- * Glob over dotted/slash-delimited topics (`/` and `.` are equivalent so URL-style
- * `noscrubs/scrubber.deactivated` matches `noscrubs.scrubber.deactivated`):
- * `*` matches one segment (or part of one, e.g. `pull_*`), `**` matches zero or more segments.
- */
-export function topicMatches(pattern: string, topic: string): boolean {
-  const p = pattern.trim().replaceAll("/", ".").replace(/^\.+|\.+$/g, "").split(".").filter(Boolean);
-  const t = topic.trim().replaceAll("/", ".").replace(/^\.+|\.+$/g, "").split(".").filter(Boolean);
-  const seg = (pat: string, s: string) => {
-    if (pat === "*") return s.length > 0;
-    if (!pat.includes("*")) return pat === s;
-    const re = new RegExp(`^${pat.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^.]*")}$`);
-    return re.test(s);
-  };
-  const match = (i: number, j: number): boolean => {
-    if (i === p.length) return j === t.length;
-    if (p[i] === "**") {
-      for (let k = j; k <= t.length; k++) if (match(i + 1, k)) return true;
-      return false;
-    }
-    return j < t.length && seg(p[i] as string, t[j] as string) && match(i + 1, j + 1);
-  };
-  return match(0, 0);
 }
 
 /** A non-2xx hub response; the message is already redacted. */

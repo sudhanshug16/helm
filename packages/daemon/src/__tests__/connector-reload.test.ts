@@ -207,7 +207,7 @@ test("built-in connectors use deterministic IDs so two pods converge without dup
     second.daemon.core.pullFrom(first.daemon.core);
     const kindsA = first.daemon.core.listConnectors().connectors.map((c) => `${c.kind}:${c.name}`).sort();
     const kindsB = second.daemon.core.listConnectors().connectors.map((c) => `${c.kind}:${c.name}`).sort();
-    expect(kindsA).toEqual(["android:Android", "cron:Cron", "github:GitHub", "slack:Slack"]);
+    expect(kindsA).toEqual(["android:Android", "github:GitHub", "slack:Slack"]);
     expect(kindsB).toEqual(kindsA);
   } finally {
     await first.stop();

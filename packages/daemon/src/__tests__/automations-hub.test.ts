@@ -1,18 +1,14 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { HUB_SETTING_KEY, McpServerConfig, helmAgentTemplate, newId, type HubIdentity, type HubQueuedEvent, type HubWebhookId, type AutomationManifestInput } from "@helm/protocol";
+import { McpServerConfig, helmAgentTemplate, newId, type AutomationManifestInput, type HubIdentity } from "@helm/protocol";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appsAndAutomationsPromptSection, serverGuardFor } from "../agents/automation-tools";
 import { mcpAccessDeniedMessage, mcpServerInventory } from "../agents/mcp-access";
-import { DictationService } from "../dictation/service";
-import { HubClient, redactSecrets, TokenBucket, topicMatches } from "../hub/client";
-import { AutomationCronRunner } from "../automations/cron";
 import { findNPlusOneCalls, lintAutomationCode } from "../automations/lint";
 import { AutomationRunner } from "../automations/runner";
 import { AutomationStore, defaultGitAsyncRunner, type GitResult } from "../automations/store";
-import { SecretStore } from "../secrets";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { cleanupDirs, startDaemon } from "./helpers";
 
@@ -537,6 +533,15 @@ describe("AutomationRunner", () => {
     expect(notes).toEqual([expect.objectContaining({ automationId: "demo", title: "second run", body: "hi" })]);
   });
 
+  test("a missing MCP server is recorded on every run that somebody or an event asks for", async () => {
+    const { store, runner, core } = runnerSetup({});
+    store.save({ manifest: manifest({ requiredMcps: ["nope"] }), code: "export async function run() { return 1 }" });
+    for (const kind of ["manual", "manual", "webhook"] as const) {
+      expect(await runner.run("demo", { trigger: { kind } })).toMatchObject({ status: "error", triggerKind: kind, error: expect.stringContaining("nope") });
+    }
+    expect(core.automationRuns.list({ automationId: "demo", limit: 50 })).toHaveLength(3);
+  });
+
   test("render() returns a structured spec and onAction() updates it", async () => {
     const { store, runner, core } = runnerSetup({ "crm:list": () => json([{ id: "a", name: "Acme" }]) });
     store.save({
@@ -574,346 +579,20 @@ describe("AutomationRunner", () => {
     expect(sbx).toMatchObject({ mode: "sandbox", html: "<!doctype html><html><body>hello</body></html>", initialData: { n: 1 } });
   });
 
-  test("cron runner fires matching automations once per minute", async () => {
-    const { store, runner } = runnerSetup({});
-    store.save({ manifest: manifest({ triggers: [{ kind: "cron", expression: "*/5 * * * *", timezone: "UTC" }, { kind: "cron", expression: "* * * * *", timezone: "UTC" }] }), code: "export async function run() { return 1 }" });
-    store.save({ manifest: manifest({ id: "off", enabled: false, triggers: [{ kind: "cron", expression: "* * * * *" }] }), code: "export async function run() {}" });
-    const ran: string[] = [];
-    const cron = new AutomationCronRunner({ list: () => store.list(), run: async (s) => { ran.push(s.manifest.id); return runner.runSource(s, { trigger: { kind: "cron" } }); } });
-    const at = new Date("2026-12-11T10:05:20Z");
-    expect(await cron.tick(at)).toEqual(["demo"]);
-    expect(await cron.tick(new Date("2026-12-11T10:05:50Z"))).toEqual([]);
-    expect(await cron.tick(new Date("2026-12-11T10:06:01Z"))).toEqual(["demo"]);
-    expect(ran).toEqual(["demo", "demo"]);
-  });
-});
-
-/* -------------------------------------------------------------------------- */
-/* Cron automations blocked by a missing MCP server                             */
-/* -------------------------------------------------------------------------- */
-
-describe("cron automation with a missing required MCP server", () => {
-  const TICK_MS = 5 * 60_000;
-  const CODE = "export async function run() { return 1 }";
-  const server = (id: string) => ({ id, transport: "stdio", command: "unused" });
-
-  /** A real daemon on a fake clock; `ticks(n)` fires n consecutive 5-minute cron ticks through its own wiring. */
-  async function blockedDaemon(dataDir = tmp(), time = { now: Date.parse("2026-01-01T00:00:00Z") }) {
-    const t = await startDaemon({ coreOptions: { clock: () => new Date(time.now) }, config: { dataDir, dbPath: join(dataDir, "helm.db") } });
-    return {
-      t,
-      dataDir,
-      time,
-      save: (requiredMcps: string[]) => t.daemon.automationStore.save({
-        manifest: manifest({ triggers: [{ kind: "cron", expression: "*/5 * * * *", timezone: "UTC" }], requiredMcps }),
-        code: CODE,
-      }),
-      async ticks(n: number) {
-        for (let i = 0; i < n; i++) {
-          time.now += TICK_MS;
-          expect(await t.daemon.automationCron.tick()).toEqual(["demo"]);
-        }
-      },
-      rows: () => t.daemon.core.automationRuns.list({ automationId: "demo", limit: 500 }),
-    };
-  }
-
-  test("288 blocked ticks store one error run, and the list still shows the error", async () => {
-    const d = await blockedDaemon();
-    try {
-      d.save(["crm"]);
-      await d.ticks(288);
-      const rows = d.rows();
-      expect(rows).toHaveLength(1);
-      expect(rows[0]).toMatchObject({
-        status: "error", triggerKind: "cron", startedAt: "2026-01-01T00:05:00.000Z",
-        error: "required MCP server(s) not registered on this pod (test-pod): crm",
-      });
-      const list = await d.t.rpc("automations.list");
-      expect(list.items[0]).toMatchObject({ lastRunStatus: "error", lastRunAt: "2026-01-01T00:05:00.000Z", recentErrorCount: 1 });
-    } finally {
-      await d.t.stop();
-    }
-  });
-
-  test("records again only when the set of missing servers changes, and resumes once they are registered", async () => {
-    const d = await blockedDaemon();
-    try {
-      d.save(["crm", "db"]);
-      await d.ticks(3);
-      d.save(["db", "crm"]); // same set, other order
-      await d.ticks(3);
-      expect(d.rows().map((r) => r.error)).toEqual([expect.stringContaining(": crm, db")]);
-
-      d.t.daemon.mcpClients.register(server("crm"));
-      await d.ticks(3);
-      expect(d.rows().map((r) => r.error)).toEqual([expect.stringMatching(/: db$/), expect.stringContaining(": crm, db")]);
-
-      d.t.daemon.mcpClients.register(server("db"));
-      await d.ticks(2);
-      expect(d.rows().map((r) => r.status)).toEqual(["ok", "ok", "error", "error"]);
-
-      // Blocked again after a success is a new state change.
-      d.t.daemon.mcpClients.remove("db");
-      await d.ticks(3);
-      expect(d.rows().map((r) => r.status)).toEqual(["error", "ok", "ok", "error", "error"]);
-    } finally {
-      await d.t.stop();
-    }
-  });
-
-  test("a daemon restart does not record the same reason again", async () => {
-    const first = await blockedDaemon();
-    try {
-      first.save(["crm"]);
-      await first.ticks(2);
-      expect(first.rows()).toHaveLength(1);
-    } finally {
-      await first.t.stop();
-    }
-    const second = await blockedDaemon(first.dataDir, first.time);
-    try {
-      await second.ticks(3);
-      expect(second.rows()).toHaveLength(1);
-      second.t.daemon.mcpClients.register(server("crm"));
-      await second.ticks(1);
-      expect(second.rows().map((r) => r.status)).toEqual(["ok", "error"]);
-    } finally {
-      await second.t.stop();
-    }
-  });
-
-  test("manual and webhook runs still check and record the error every time", async () => {
-    const d = await blockedDaemon();
-    try {
-      d.save(["crm"]);
-      await d.ticks(2);
-      for (let i = 0; i < 2; i++) {
-        d.time.now += 1_000;
-        const { run } = await d.t.rpc("automations.run", { id: "demo" });
-        expect(run).toMatchObject({ status: "error", triggerKind: "manual", error: expect.stringContaining("crm") });
-      }
-      d.time.now += 1_000;
-      const hook = await d.t.daemon.automationRunner.run("demo", { trigger: { kind: "webhook", eventId: "evt_1" } });
-      expect(hook).toMatchObject({ status: "error", triggerKind: "webhook" });
-      expect(d.rows()).toHaveLength(4);
-      await d.ticks(2); // the newest row already gives this reason
-      expect(d.rows()).toHaveLength(4);
-    } finally {
-      await d.t.stop();
-    }
-  });
-});
-
-/* -------------------------------------------------------------------------- */
-/* HubClient                                                                    */
-/* -------------------------------------------------------------------------- */
-
-const IDENTITY: HubIdentity = {
-  hubId: "hub_1", userId: "usr_1", email: "dev@example.com", name: "Dev", role: "member",
-  gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: ["anthropic", "openai"],
-};
-
-function queued(seq: number, topic: string): HubQueuedEvent {
-  return { seq, id: `evt_${seq}`, topic, source: "github", webhookId: newId("hubWebhook") as HubWebhookId, payload: { n: seq }, headers: {}, receivedAt: "2026-12-11T00:00:00Z" };
-}
-
-function fakeHub(events: HubQueuedEvent[], claims: Record<string, boolean> = {}) {
-  const requests: { method: string; path: string; body?: any; auth?: string | null }[] = [];
-  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = new URL(String(input));
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    const auth = new Headers(init?.headers).get("authorization");
-    requests.push({ method: init?.method ?? "GET", path: url.pathname + url.search, body, auth });
-    if (auth !== "Bearer hk_test_key_123") return new Response("nope", { status: 401 });
-    if (url.pathname === "/api/me") return Response.json(IDENTITY);
-    if (url.pathname === "/api/webhooks") return Response.json({ webhooks: [{ id: newId("hubWebhook"), name: "CI", kind: "generic", url: "https://hub.test/webhooks/x", enabled: true, defaultTopic: "ci", createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z" }] });
-    if (url.pathname === "/api/events/poll") {
-      const after = Number(url.searchParams.get("afterSeq"));
-      const limit = Number(url.searchParams.get("limit"));
-      return Response.json({ events: events.filter((e) => e.seq > after).slice(0, limit) });
-    }
-    const claim = /^\/api\/events\/([^/]+)\/claim$/.exec(url.pathname);
-    if (claim) return Response.json({ claimed: claims[`${claim[1]} ${body.handler}`] ?? true });
-    return Response.json({ ok: true });
-  }) as typeof fetch;
-  return { requests, fetchImpl };
-}
-
-function hubSetup(events: HubQueuedEvent[] = [], opts: { claims?: Record<string, boolean>; automations?: ReturnType<typeof manifestOut>[] } = {}) {
-  const core = newCore();
-  const secrets = new SecretStore(undefined, { HUB_KEY: "hk_test_key_123" });
-  const hub = fakeHub(events, opts.claims);
-  let now = 1_000_000;
-  const ran: { automationId: string; eventId: string }[] = [];
-  const client = new HubClient({
-    core,
-    secrets,
-    fetch: hub.fetchImpl,
-    now: () => now,
-    listAutomations: () => opts.automations ?? [],
-    runWebhookAutomation: async (m, e) => {
-      ran.push({ automationId: m.id, eventId: e.id });
-    },
-  });
-  return { core, client, hub, ran, advance: (ms: number) => (now += ms) };
-}
-
-function manifestOut(id: string, topicPattern: string, updatedAt?: string) {
-  return { ...(updatedAt && { updatedAt }), id, name: id, description: "", kind: "headless" as const, scope: "personal" as const, version: "1.0.0", enabled: true,
-    triggers: [{ kind: "webhook" as const, topicPattern }], requiredMcps: [],
-    budget: { maxMcpCalls: 20, maxCallsPerTool: 5, maxDurationMs: 30_000, maxRowsReturned: 5_000, blockOnNPlusOne: false },
-    entryFile: "index.ts", tags: [] };
-}
-
-describe("HubClient", () => {
-  test("topic globs: * one segment, ** many, exact", () => {
-    expect(topicMatches("github.pull_request.*", "github.pull_request.opened")).toBe(true);
-    expect(topicMatches("github.*", "github.pull_request.opened")).toBe(false);
-    expect(topicMatches("github.**", "github.pull_request.opened")).toBe(true);
-    expect(topicMatches("**", "anything.at.all")).toBe(true);
-    expect(topicMatches("github.pull_*.opened", "github.pull_request.opened")).toBe(true);
-    expect(topicMatches("stripe.charge.failed", "stripe.charge.failed")).toBe(true);
-    expect(topicMatches("stripe.charge.failed", "stripe.charge.succeeded")).toBe(false);
-  });
-
-  test("token bucket refills evenly", () => {
-    let t = 0;
-    const b = new TokenBucket(6, () => t);
-    for (let i = 0; i < 6; i++) expect(b.take()).toBe(true);
-    expect(b.take()).toBe(false);
-    t += 10_000;
-    expect(b.available()).toBe(1);
-  });
-
-  test("configure + /api/me + test connection; deviceId is local and stable", async () => {
-    const { client, core, hub } = hubSetup();
-    expect(client.getStatus()).toMatchObject({ configured: false, connected: false });
-    const deviceId = client.deviceId();
-    expect(deviceId).toMatch(/^dev_/);
-    const status = await client.configure({ url: "https://hub.test/", apiKeyRef: "env:HUB_KEY", enabled: true });
-    expect(status).toMatchObject({ configured: true, connected: true, identity: { userId: "usr_1" }, config: { deviceId } });
-    expect(core.settings.get<Record<string, unknown>>(HUB_SETTING_KEY, {})).not.toHaveProperty("deviceId");
-    expect(hub.requests.at(-1)).toMatchObject({ path: "/api/me", auth: "Bearer hk_test_key_123" });
-
-    const bad = await client.testConnection({ apiKeyRef: "env:MISSING" });
-    expect(bad).toMatchObject({ ok: false, error: expect.stringContaining("env:MISSING") });
-    const good = await client.testConnection();
-    expect(good).toMatchObject({ ok: true, identity: { email: "dev@example.com" } });
-    expect(good.latencyMs).toBeGreaterThanOrEqual(0);
-  });
-
-  test("a saved key is never sent to another Hub's address", async () => {
-    const { client, hub } = hubSetup();
-    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
-    hub.requests.length = 0;
-    const typed = { url: "https://typed.example", enabled: true };
-    expect(await client.testConnection(typed)).toMatchObject({ ok: false, error: expect.stringContaining("Enter the API key for typed.example") });
-    await expect(client.configure(typed)).rejects.toThrow("belongs to hub.test");
-    // Nor by way of an empty address.
-    await client.configure({ url: "", enabled: false });
-    await expect(client.configure(typed)).rejects.toThrow("Enter the API key for typed.example");
-    expect(hub.requests).toEqual([]);
-    expect(client.getConfig().url).toBe("");
-
-    // With a key of its own it is used, and the same Hub needs none.
-    expect(await client.testConnection({ ...typed, apiKeyRef: "env:HUB_KEY" })).toMatchObject({ ok: true });
-    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
-    expect(await client.configure({ url: "https://hub.test/" })).toMatchObject({ connected: true });
-  });
-
-  test("event poll: glob match, each automation once per event, ack, and per-minute throttling", async () => {
-    const events = [
-      queued(1, "github.pull_request.opened"),
-      queued(2, "stripe.charge.failed"),
-      queued(3, "github.pull_request.closed"),
-      queued(4, "github.issue.opened"),
-      queued(5, "github.pull_request.opened"),
-    ];
-    const { client, hub, ran, advance, core } = hubSetup(events, {
-      claims: { "evt_3 pr": false },
-      automations: [manifestOut("pr", "github.pull_request.*"), manifestOut("all-gh", "github.**"), manifestOut("made-later", "github.**", "2026-12-12T00:00:00Z")],
-    });
-    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true, maxEventsPerMinute: 3, maxEventsPerBatch: 10 });
-
-    expect(await client.pollEvents()).toBe(3);
-    // made-later is newer than every event, so it runs on none.
-    // evt_1 → pr (claimed) + all-gh; evt_2 → nothing; evt_3 → another computer has pr, all-gh runs.
-    expect(ran).toEqual([
-      { automationId: "pr", eventId: "evt_1" },
-      { automationId: "all-gh", eventId: "evt_1" },
-      { automationId: "all-gh", eventId: "evt_3" },
-    ]);
-    expect(hub.requests.find((r) => r.path.startsWith("/api/events/poll"))?.path).toContain("limit=3");
-    expect(hub.requests.filter((r) => r.path.endsWith("/claim")).map((r) => `${r.path.split("/")[3]} ${r.body.handler}`)).toEqual(["evt_1 pr", "evt_1 all-gh", "evt_3 pr", "evt_3 all-gh"]);
-    expect(hub.requests.find((r) => r.path === "/api/events/ack")?.body).toMatchObject({ lastSeq: 3, deviceId: client.deviceId() });
-    expect(core.settings.get("local.hub.lastEventSeq", 0)).toBe(3);
-
-    // Bucket drained: a wake-up burst does not process more until tokens refill.
-    expect(await client.pollEvents()).toBe(0);
-    advance(20_000);
-    expect(await client.pollEvents()).toBe(1);
-    advance(60_000);
-    expect(await client.pollEvents()).toBe(1);
-    expect(client.getStatus().queuedEventsProcessed).toBe(5);
-    expect(ran.map((r) => r.eventId)).toEqual(["evt_1", "evt_1", "evt_3", "evt_4", "evt_5", "evt_5"]);
-  });
-
-  test("dictation proxy override", async () => {
-    const { client } = hubSetup();
-    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
-    expect(client.getDictationProxyOverride("sarvam")).toBeUndefined();
-    await client.configure({ proxyDictation: true });
-    expect(client.getDictationProxyOverride("sarvam")).toEqual({ baseUrl: "https://hub.test/proxy/dictation/sarvam", apiKey: "hk_test_key_123" });
-    expect(client.getDictationProxyOverride("groq")).toEqual({ baseUrl: "https://hub.test/proxy/dictation/groq/v1", apiKey: "hk_test_key_123" });
-    expect(topicMatches("noscrubs/scrubber.deactivated", "noscrubs.scrubber.deactivated")).toBe(true);
-    expect(topicMatches("noscrubs/*", "noscrubs.scrubber")).toBe(true);
-  });
-
-  test("DictationService sends Groq transcription through the hub proxy", async () => {
-    const urls: { url: string; auth: string | null }[] = [];
-    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-      urls.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
-      return Response.json({ text: "hello world" });
-    }) as typeof fetch;
-    const core = newCore();
-    const dictation = new DictationService({
-      core, secrets: new SecretStore(undefined, {}), env: {}, fetch: fetchImpl, retryDelayMs: 1,
-      getHubProxyOverride: (p) => ({ baseUrl: `https://hub.test/proxy/dictation/${p}`, apiKey: "hk_test_key_123" }),
-    });
-    expect(dictation.getStatus().providers.find((p) => p.id === "groq")?.available).toBe(true);
-    const res = await dictation.transcribe({ audioBase64: Buffer.from("abc").toString("base64"), provider: "groq", rawOnly: true });
-    expect(res.rawText).toBe("hello world");
-    expect(urls[0]).toEqual({ url: "https://hub.test/proxy/dictation/groq/audio/transcriptions", auth: "Bearer hk_test_key_123" });
-  });
-
-  test("issues are redacted, stored, and synced when connected", async () => {
-    const { client, core, hub } = hubSetup();
-    const offline = await client.createIssue({ kind: "helm_bug", severity: "low", title: "offline", description: "token sk-abcdefghijklmnop" });
-    expect(offline.syncedToHub).toBe(false);
-    expect(offline.description).not.toContain("abcdefghijklmnop");
-    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
-    const issue = await client.createIssue({
-      kind: "backend_n_plus_one", severity: "high", title: "orders N+1", description: "Authorization: Bearer abcdef0123456789xyz",
-      mcpServerId: "db", mcpTool: "list_orders",
-      attachments: [{ name: "log.txt", content: "key=hk_live_abcdef123456 and sk-ant-0123456789abcdef" }],
-    });
-    expect(issue.syncedToHub).toBe(true);
-    expect(core.issues.get(offline.id)?.syncedToHub).toBe(true);
-    const uploaded = hub.requests.filter((r) => r.path === "/api/issues").map((r) => JSON.stringify(r.body));
-    expect(uploaded).toHaveLength(2);
-    for (const body of uploaded) {
-      expect(body).not.toContain("abcdef0123456789xyz");
-      expect(body).not.toContain("hk_live_abcdef123456");
-      expect(body).not.toContain("0123456789abcdef\"");
-    }
-    expect(redactSecrets("Bearer abcdefghijkl sk-abcdefghijkl hk_abcdefgh")).toBe("Bearer [redacted] sk-[redacted] hk_[redacted]");
-  });
 });
 
 /* -------------------------------------------------------------------------- */
 /* Daemon RPC + agent tools                                                     */
 /* -------------------------------------------------------------------------- */
+
+/** A Hub with one webhook and no events. */
+const fakeHub = () => (async (input: string | URL | Request, init?: RequestInit) => {
+  const { pathname } = new URL(String(input));
+  if (new Headers(init?.headers).get("authorization") !== "Bearer hk_test_key_123") return new Response("nope", { status: 401 });
+  if (pathname === "/api/me") return Response.json({ hubId: "hub_1", userId: "usr_1", email: "dev@example.com", name: "Dev", role: "member", gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: ["anthropic", "openai"] });
+  if (pathname === "/api/webhooks") return Response.json({ webhooks: [{ id: newId("hubWebhook"), name: "CI", kind: "generic", url: "https://hub.test/webhooks/x", enabled: true, defaultTopic: "ci", createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z" }] });
+  return Response.json({ ok: true, events: [] });
+}) as typeof fetch;
 
 describe("daemon RPC", () => {
   test("automations.*, issues.*, hub.* and helm_report_issue / helm_hub_info", async () => {
@@ -978,10 +657,9 @@ describe("daemon RPC", () => {
   });
 
   test("a connected Hub tells the agent about the owner's webhooks", async () => {
-    const hub = fakeHub([]);
     const passthrough = globalThis.fetch;
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) =>
-      String(input).startsWith("https://hub.test") ? hub.fetchImpl(input, init) : passthrough(input, init)) as typeof fetch;
+      String(input).startsWith("https://hub.test") ? fakeHub()(input, init) : passthrough(input, init)) as typeof fetch;
     const t = await startDaemon({ fetch: fetchImpl, env: { HUB_KEY: "hk_test_key_123", ANTHROPIC_API_KEY: "own-key" } });
     try {
       await t.rpc("hub.configure", { config: { url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true } });

@@ -110,6 +110,8 @@ export interface DispatchInput {
   author?: { type: "owner" | "team_member" | "system"; id: string; name: string };
   /** The new message's id, chosen by the client: repeating it answers with the first attempt. */
   messageId?: MessageId;
+  /** Nobody wrote it on this computer. */
+  fromPhone?: boolean;
 }
 
 /** `AgentRuntime.complete()`: one tool-less internal request on a hidden `system_internal` thread. */
@@ -640,7 +642,7 @@ export class AgentRuntime {
     }
     const author = input.author ?? { type: "owner", id: "owner", name: "Owner" };
     if (input.content || input.attachments?.length) {
-      const r = core.sendToThread(thread.id, { ...(input.messageId && { id: input.messageId }), authorType: author.type, authorId: author.id, authorName: author.name, content: input.content ?? "", ...(input.attachments?.length ? { attachments: input.attachments } : {}), wake: true, targetPodId: input.targetPodId });
+      const r = core.sendToThread(thread.id, { ...(input.messageId && { id: input.messageId }), authorType: author.type, authorId: author.id, authorName: author.name, content: input.content ?? "", ...(input.attachments?.length ? { attachments: input.attachments } : {}), wake: true, targetPodId: input.targetPodId, fromPhone: input.fromPhone });
       // Only for a repeated message id: another pod has the message's run.
       if (!r.runId) throw new HelmError("conflict", "This message was already sent through another pod. Its run has not synced here yet.");
       return { runId: r.runId, threadId: thread.id, messageId: r.message.id };
@@ -649,7 +651,7 @@ export class AgentRuntime {
     const active = core.listActiveRuns().find((r) => r.threadId === thread.id && (r.status === "queued" || r.status === "running") && !this.deps.continuity().aside(r)
       && (!input.targetPodId || r.podId === input.targetPodId));
     if (active) return { runId: active.id, threadId: thread.id };
-    const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
+    const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId, fromPhone: input.fromPhone });
     return { runId: run.id, threadId: thread.id };
   }
 

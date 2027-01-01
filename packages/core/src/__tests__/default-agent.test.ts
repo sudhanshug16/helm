@@ -42,7 +42,7 @@ describe("ensureDefaultMainAgent", () => {
     const mains = core.listThreads({}).items.filter((t) => t.kind === "role_main");
     expect(mains.map((t) => t.id)).toEqual(["thr_00000000000000000000000001" as never]);
     expect(core.ensureRoleMainThread(DEFAULT_MAIN_AGENT_ID).id).toBe(mains[0]!.id);
-    expect(events.map((e) => e.type)).toEqual(["thread.created", "agent.default_changed"]);
+    expect(events.map((e) => e.type)).toEqual(["thread.created", "agent.default_changed", "trigger.updated"]);
     expect(defaultChanges(events)).toEqual([DEFAULT_MAIN_AGENT_ID]);
 
     expect(core.ensureDefaultMainAgent()).toEqual({ created: false });

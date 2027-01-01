@@ -1,5 +1,6 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerAutomationAndHubTools } from "./agents/automation-tools";
+import { registerTriggerTools } from "./agents/trigger-tools";
 import { registerWaitTool } from "./continuity/wait-tool";
 import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
@@ -16,7 +17,6 @@ import {
   saveFile,
 } from "./files/cloud-folder-sync";
 import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, unseenCommands, type HubTemplateDeps } from "./hub/template";
-import { AutomationCronRunner } from "./automations/cron";
 import { AutomationRunner } from "./automations/runner";
 import { AutomationStore } from "./automations/store";
 import { StudioService } from "./studio/service";
@@ -46,6 +46,7 @@ import {
   APP_KEY_HEADER,
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
+  LATE_MS,
   PROTOCOL_VERSION,
   toolValueBudget,
   templateCommands,
@@ -89,7 +90,6 @@ import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, st
 import { EventBus } from "./events/bus";
 import { ChatTitler } from "./agents/chat-titler";
 import { InternalEvents } from "./events/internal-events";
-import { CronScheduler } from "./events/connectors/cron";
 import { GithubConnector } from "./events/connectors/github";
 import { SlackConnector } from "./events/connectors/slack";
 import { SlackSessionStore } from "./slack/session";
@@ -112,6 +112,7 @@ import {
 } from "./mesh/sync-manager";
 import { detectTailscaleIpv4 } from "./mesh/tailscale";
 import { handleRpc } from "./rpc/daemon-rpc";
+import { Triggers, type Desk } from "./triggers";
 import { SecretStore } from "./secrets";
 import { handleMeshSecrets, MESH_SECRETS_PATH } from "./mesh/secrets-sync";
 import { STUDIO_MESH_SETTING_PREFIX } from "./studio/mesh-sync";
@@ -158,7 +159,7 @@ export interface HelmDaemonOptions {
   oldMemorySettleMs?: number;
   slackWebSocket?: typeof WebSocket;
   logger?: Logger;
-  /** Start background loops (mesh sync, cron, Slack socket mode). Default true. */
+  /** Start background loops (mesh sync, triggers, Slack socket mode). Default true. */
   background?: boolean;
   /** This machine's Tailscale IPv4 (default: network interfaces, then `tailscale ip -4`). Injected by tests. */
   detectTailscaleIp?: () => Promise<string | undefined>;
@@ -287,7 +288,10 @@ export class HelmDaemon {
   readonly github: GithubConnector;
   /** First-party GitHub PR watcher & shared webhook/poll event delivery pipeline. */
   readonly githubPrWatcher: GithubPrWatcher;
-  readonly cron: CronScheduler;
+  /** What the triggers may ask about computers. */
+  readonly desk: Desk;
+  /** Schedules, reminders and events that start Helm. */
+  readonly triggers: Triggers;
   readonly mesh: SyncManager;
   readonly updates: UpdateManager;
   readonly meshPeers: MeshPeerStore;
@@ -311,7 +315,6 @@ export class HelmDaemon {
   /** Git-backed Deterministic Automations workspace (`<dataDir>/workspace`). */
   readonly automationStore: AutomationStore;
   readonly automationRunner: AutomationRunner;
-  readonly automationCron: AutomationCronRunner;
   /** Helm Studio Apps: pod-local drafts, published copies and the Live runtime (`<dataDir>/studio`). */
   readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
@@ -454,8 +457,6 @@ export class HelmDaemon {
       mcp: this.mcpClients,
       podName: this.config.podName,
       logger: this.logger,
-      notify: (n) => this.emitAutomationEvent("automation.notify", n.title, { ...n }, `automation.notify:${n.runId}:${n.title}`),
-      emit: (topic, payload, src) => this.emitAutomationEvent(`automation.${topic}`, `${src.automationId}: ${topic}`, { ...payload, automationId: src.automationId, runId: src.runId }),
       hub: {
         userId: () => this.hubClient.identity?.userId,
         deviceId: () => this.hubClient.deviceId(),
@@ -474,15 +475,6 @@ export class HelmDaemon {
       sites: () => this.webApps.listApps().map((app) => app.id),
       identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
       core: this.core,
-    });
-    this.automationCron = new AutomationCronRunner({
-      list: () => this.automationStore.list(),
-      run: (source, scheduledFor) => this.automationRunner.runScheduled(source, {
-        trigger: { kind: "cron", eventId: `cron:${source.manifest.id}@${scheduledFor}`, event: { scheduledFor } },
-      }),
-      logger: this.logger,
-      clock: () => this.core.clock(),
-      isAnchor: () => this.mesh.isAnchor(),
     });
     this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined);
     this.android = new AndroidCommandQueue(() => this.core.clock());
@@ -642,7 +634,17 @@ export class HelmDaemon {
       slack: this.slack,
       logger: this.logger,
     });
-    this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
+    const hubSetUp = () => {
+      const { enabled, url, syncData } = this.hubClient.getConfig();
+      return enabled && !!url && syncData !== false;
+    };
+    const sync = async () => !!this.runHub() && this.hubSync.syncOps().then(() => true, () => false);
+    this.desk = {
+      hubSetUp, sync,
+      decides: async () => (!hubSetUp() ? "home" : await sync() ? "hub" : "wait"),
+      leads: () => this.mesh.isAnchor(),
+    };
+    this.triggers = new Triggers({ core: this.core, desk: this.desk, logger: this.logger, lateMs: LATE_MS });
 
     this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub, this.logger);
     this.autoCorrector = new AutoCorrector({
@@ -742,6 +744,7 @@ export class HelmDaemon {
       diagnostics: () => this.diagnostics(),
     });
     registerWaitTool(this.tools, () => this.continuity);
+    registerTriggerTools(this.tools, { core: this.core, triggers: this.triggers });
     registerAutomationAndHubTools(this.tools, {
       core: this.core,
       store: this.automationStore,
@@ -1424,26 +1427,6 @@ export class HelmDaemon {
     });
   }
 
-  /** Route an automation notification / emitted event into the event bus as an `internal` event. */
-  private emitAutomationEvent(channel: string, summary: string, payload: Record<string, unknown>, dedupeKey?: string): void {
-    try {
-      const connectorId = this.bus.ensureConnector("internal", "Internal").id;
-      this.bus.ingest({
-        source: "internal",
-        connectorId,
-        dedupeKey: dedupeKey ?? `${channel}:${crypto.randomUUID()}`,
-        actorId: typeof payload.automationId === "string" ? `automation:${payload.automationId}` : "automation",
-        actorName: typeof payload.automationName === "string" ? payload.automationName : "Automation",
-        isOwner: false,
-        channelOrRepo: channel.slice(0, 200),
-        summary: summary.slice(0, 300),
-        payload,
-      });
-    } catch (e) {
-      this.logger.warn("automation event emit failed", { channel, error: errorMessage(e) });
-    }
-  }
-
   /** Non-secret config exported into the automation workspace (`config/`) on hub sync. */
   private configSnapshot(): Record<string, unknown> {
     const hub = this.hubClient?.getConfig();
@@ -1486,7 +1469,6 @@ export class HelmDaemon {
     }
     if (!kind || kind === "automations") {
       try {
-        // The automation cron runner re-reads the store every tick, so imported schedules apply right away.
         this.automationStore.reconcilePersonalFromMesh();
       } catch (e) {
         this.logger.warn("automations mesh reconcile failed", { error: errorMessage(e) });
@@ -1517,8 +1499,7 @@ export class HelmDaemon {
       this.autoCorrector.start();
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
       this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
-      this.cron.start();
-      this.automationCron.start();
+      this.triggers.start();
       this.pruneAutomationRuns();
       this.retentionTimer = setInterval(() => this.pruneAutomationRuns(), 24 * 60 * 60_000);
       this.hubClient.start();
@@ -1566,6 +1547,7 @@ export class HelmDaemon {
     if (this.opts.seedMainAgent === false || this.env.HELM_SEED_MAIN_AGENT === "0") return;
     try {
       if (this.core.refreshShippedInstructions()) this.logger.info("updated Helm's instructions to the current shipped text");
+      this.core.seedSlackTrigger();
       if (!this.core.needsDefaultMainAgent()) return;
       const modelConfig = this.opts.mainAgentModel
         ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);
@@ -1596,8 +1578,7 @@ export class HelmDaemon {
     this.harnessAccess.stop();
     this.secretRequests.stop();
     this.mesh.stop();
-    this.cron.stop();
-    this.automationCron.stop();
+    this.triggers.stop();
     this.hubClient.stop();
     this.hubSync.stop();
     this.githubPrWatcher.stop();
