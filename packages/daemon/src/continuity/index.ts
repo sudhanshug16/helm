@@ -807,7 +807,7 @@ export class RunContinuity {
     }
     const { core } = this.deps;
     const run = core.runs.get(runId);
-    if (!run || isTerminalRunStatus(run.status) || run.podId === core.podId) return false;
+    if (!run || isTerminalRunStatus(run.status) || run.podId === core.podId || run.podId === NOBODY) return false;
     if (run.podId !== NOBODY && this.online().includes(run.podId)) return false;
     const latest = this.checkpointOf(run);
     this.deps.logger.info("the owner moves a waiting turn to this computer", { area: "continuity", runId, from: run.podId, epoch: run.epoch + 1 });

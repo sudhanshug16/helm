@@ -420,7 +420,7 @@ describe("Findings 21, 23, 26, 27: Skills plain language, narrow layout, unified
     } as Partial<HelmState>);
     fakeTransport({});
 
-    const activeView = await dom.mount(<AgentsView view="chat" />);
+    const activeView = await dom.mount(<AgentsView />);
     expect(activeView.container.querySelector<HTMLTextAreaElement>('textarea[placeholder="Message Helm…"]')).not.toBeNull();
     // Rare task pane actions are tucked into the ··· overflow menu.
     const moreBtn = activeView.container.querySelector<HTMLElement>("[data-task-more-trigger]")!;
@@ -434,7 +434,7 @@ describe("Findings 21, 23, 26, 27: Skills plain language, narrow layout, unified
     await activeView.unmount();
 
     useHelmStore.setState({ threadId: archived.id });
-    const archivedView = await dom.mount(<AgentsView view="chat" />);
+    const archivedView = await dom.mount(<AgentsView />);
     expect(archivedView.container.textContent).toContain("This chat is archived");
     expect(archivedView.container.querySelector('textarea[placeholder="Message Helm…"]')).toBeNull();
   });
@@ -463,15 +463,16 @@ describe("Findings 21, 23, 26, 27: Skills plain language, narrow layout, unified
       "skills.list": () => ({ skills: [] }),
     });
 
-    const pages: Array<[string, ReactElement]> = [
-      ["Chat", <AgentsView view="chat" />],
-      ["All chats", <AgentsView view="chats" />],
+    const pages: Array<[string, ReactElement, (() => void)?]> = [
+      ["Chat", <AgentsView />, () => useHelmStore.setState({ chatHistoryOpen: false })],
+      ["All chats", <AgentsView />, () => useHelmStore.setState({ chatHistoryOpen: true })],
       ["Work", <BoardView addFocus={0} />],
       ["Schedules", <SchedulesWorkspace />],
       ["Skills", <SkillsSettings />],
       ["Integrations", <IntegrationsSettings />],
     ];
-    for (const [name, element] of pages) {
+    for (const [name, element, setup] of pages) {
+      setup?.();
       const mounted = await dom.mount(element);
       const tabbables = [...mounted.container.querySelectorAll<HTMLElement>("button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])")]
         .filter((el) => el.tabIndex >= 0);

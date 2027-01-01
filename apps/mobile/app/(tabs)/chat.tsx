@@ -50,7 +50,7 @@ export default function Chat() {
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
-  const { pod, connection, refresh, badges, streamStore } = useHelm("agent");
+  const { pod, connection, refresh, streamStore } = useHelm("agent");
   const pauseFor = useRunPause();
   const activeRuns = useActiveRuns();
   const lastRuns = useLastRuns();

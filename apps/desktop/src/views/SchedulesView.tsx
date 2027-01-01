@@ -235,8 +235,8 @@ export function scheduleDisplayState(
 
 /* ------------------------------ list item ------------------------------ */
 
-function ScheduleListItem({ item, active, past, status, computerLabel, onSelect }: {
-  item: TriggerView; active: boolean; past: boolean; status: ScheduleDisplayState; computerLabel?: string; onSelect: () => void;
+function ScheduleListItem({ item, active, status, computerLabel, onSelect }: {
+  item: TriggerView; active: boolean; status: ScheduleDisplayState; computerLabel?: string; onSelect: () => void;
 }) {
   const tz = triggerTimezone(item.when);
   const nextLine = item.next ? formatScheduleTime(item.next, tz) : item.inWords;
@@ -811,7 +811,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
             : filtered.length ? <div className="flex flex-col gap-0.5">
                 {currentItems.map((item) => {
                   const meta = statusFor(item, false);
-                  return <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past={false}
+                  return <ScheduleListItem key={item.id} item={item} active={item.id === selectedId}
                     status={meta.status} computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />;
                 })}
                 {pastItems.length > 0 && <div className="mt-2 border-t border-line pt-2" data-past-schedules>
@@ -824,7 +824,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                   {(showPast || currentItems.length === 0) && <div className="mt-0.5 flex flex-col gap-0.5">
                     {pastItems.map((item) => {
                       const meta = statusFor(item, true);
-                      return <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past
+                      return <ScheduleListItem key={item.id} item={item} active={item.id === selectedId}
                         status={meta.status} computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />;
                     })}
                   </div>}

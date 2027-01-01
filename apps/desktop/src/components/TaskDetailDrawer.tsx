@@ -733,7 +733,7 @@ export function TaskTopPanel({
       <div
         data-task-top-scroll={!isRight ? "" : undefined}
         data-task-side-scroll={isRight ? "" : undefined}
-        style={!isRight ? { maxHeight: `min(${panelHeight.size}px, 38vh)` } : undefined}
+        style={!isRight ? { maxHeight: `${panelHeight.size}px` } : undefined}
         className={cx("overflow-y-auto overscroll-contain", isRight ? "min-h-0 flex-1" : "fade-bottom")}
       >
         {content}
