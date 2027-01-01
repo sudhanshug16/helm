@@ -227,7 +227,7 @@ export class HubLink {
       if (!rest.leaving) this.okAt = at;
       this.got = answer.got;
       this.answer = { ...answer, at: this.now };
-      this.told ||= !!checkpoints;
+      this.told = !!checkpoints;
       if (answer.others && !this.bound) {
         this.bind(true);
         // Said at once: until then nobody can go on with what runs here.
@@ -249,6 +249,7 @@ export class HubLink {
   slept(): void {
     this.okAt = Number.NEGATIVE_INFINITY;
     this.answeredAt = this.stamp();
+    this.told = false;
   }
 
   /** The Hub answered a beat that was sent after `at`. */

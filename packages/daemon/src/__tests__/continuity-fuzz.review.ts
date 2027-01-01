@@ -533,6 +533,8 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
   const checkedTakeoverSteps = new Set<string>();
   /** Ended, by the word of their computer, which fell asleep before it had sent the answer. Nobody does them again. */
   const hubHeardEnd = new Set<string>();
+  /** Runs the Hub refused to give away with `keeps: true` because their computer left the Hub (Rule 3). */
+  const hubKeptRuns = new Set<string>();
   /** Track Hub-side ground truth for Rule 1 independent verification */
   const hubSeenPod = new Map<string, { at: number; leaving: boolean; yields: boolean; bootCount: number }>();
   let hubStartedAt = clock.now;
@@ -628,6 +630,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
                 // Independent Rule 1 check BEFORE/AFTER claim
                 const resp = hub.keepers.claim(hub.userId, claimReq);
                 response = resp;
+                if (!resp.ok && resp.keeps) hubKeptRuns.add(claimReq.runId);
                 if (resp.ok && claimReq.from.podId !== claimReq.podId) {
                   const priorSteps = hubSucceededTools.get(`${claimReq.runId}:${claimReq.from.epoch}:${claimReq.from.podId}`)?.size ?? 0;
                   if (priorSteps > 0) {
@@ -1806,6 +1809,8 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
             return !!match && match[1]!.split(",").map((t) => t.trim()).includes(a.tag);
           });
           if (runA?.stays || initRunA?.stays || handedBackA) continue;
+          // Rule 3 + lid-open: a run the Hub refused to give away because its computer left the Hub does not hold up the chat.
+          if ((a.initialRunId && hubKeptRuns.has(a.initialRunId)) || (runA && hubKeptRuns.has(runA.id))) continue;
           if (ansA.msgId !== ansB.msgId && ansA.idx > ansB.idx) {
             fail(
               "WRONG_ANSWER_ORDER",

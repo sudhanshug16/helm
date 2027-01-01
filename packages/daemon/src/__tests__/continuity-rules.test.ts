@@ -798,6 +798,36 @@ describe("who goes on, and who does not", () => {
       expect([held(A), works(w, runId)]).toEqual([0, "A"]);
     }
   });
+
+  test("a waking computer that only sent a bare beat waits for checkpoints before letting a newer message jump ahead", async () => {
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    const run1 = await begin(w, A);
+    // Let A complete a full beat before sleeping so `HubLink.told` is already true.
+    await w.play(3 * SECOND);
+    // A sleeps with goodbye; B takes over run1, works on it, and sleeps with goodbye too.
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(5 * SECOND);
+    expect(at(B, run1)).toBe("B3 running");
+    void B.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    B.sleep();
+    // A wakes with typical WAN latency (100 ms each way): nudge fires while the bare beat is in flight,
+    // so after settle's bare beat + sync, A knows B is leaving and run1 moved to B3, with no checkpoints yet.
+    w.delay = () => 100;
+    A.wake();
+    A.helmd!.continuity.woke();
+    const run2 = A.say(run1);
+    await w.play(1500, () => at(A, run1) === "B3 running" && !A.helmd!.continuity.online().includes(B.id));
+    expect(at(A, run1)).toBe("B3 running");
+    expect(A.helmd!.continuity.online()).not.toContain(B.id);
+    expect(inside(A).theirs.get(run1)).toBeUndefined();
+    expect(A.helmd!.continuity.runBefore(A.core.runs.get(run2)!)?.id).toBe(run1);
+    // Once A's full beat fetches checkpoints, A takes over run1.
+    await w.play(5 * SECOND);
+    expect(at(A, run1)).toBe("A5 running");
+  });
 });
 
 describe("who waits for nobody", () => {
