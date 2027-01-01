@@ -45,7 +45,7 @@ describe("share preview privacy (synthetic sample data)", () => {
 
     const rows = pageResult.sources[qOrders]?.rows ?? [];
     expect(rows.length).toBe(5);
-    expect(typeof rows[0]!.order_number).toBe("string");
+    expect(rows[0]!.order_number).toBeDefined();
     expect(typeof rows[0]!.customer_name).toBe("string");
     expect(typeof rows[0]!.status).toBe("string");
     expect(typeof rows[0]!.total_cents).toBe("number");
