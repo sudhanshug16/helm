@@ -83,7 +83,9 @@ export function shownPlace(section: string, state: Shown): HelmPlace | undefined
   switch (section) {
     case "board": return { place: "board", ...(state.taskId && { id: state.taskId }) };
     // The first automation is always selected, so only an App names itself.
-    case "apps": return state.appsMode === "apps" ? { place: "apps", ...item } : { place: state.appsMode };
+    case "apps": return state.appsMode === "apps" ? { place: "apps", ...item }
+      : state.appsMode === "schedules" ? { place: "apps" }
+      : { place: state.appsMode };
     case "clips": return { place: "clips", ...item };
     case "settings": return { place: "settings", ...(state.settingsTab !== "general" && { tab: state.settingsTab }) };
     case "memory": return { place: "memory" };
@@ -137,16 +139,18 @@ export function useBrowserTab(target: PopoutTarget) {
           const before = shownPlace(section, state);
           last = before ? placeHash(before) : "";
           const want = parsePlaceHash(section, window.location.hash);
-          if (want) goTo(want);
+          if (section === "apps" && /^#?schedules(?:=|$)/.test(window.location.hash)) useHelmStore.getState().setAppsMode("schedules");
+          else if (want) goTo(want);
           // A join link must leave the address, even when the page was on that tab already.
           if (want?.place === "settings" && want.join) last = "";
         }
         const now = useHelmStore.getState(), shown = shownPlace(section, now);
         const detail = shown && "id" in shown && shown.id && section !== "board" ? now.viewDetail?.title : undefined;
-        name(detail || (shown?.place === "automations" ? "Automations" : popoutLabel(target)), shown?.place ?? "board");
+        const label = detail || (section === "apps" && now.appsMode === "schedules" ? "Schedules" : shown?.place === "automations" ? "Automations" : popoutLabel(target));
+        name(label, shown?.place ?? "board");
         if (!shown || now.mode !== "live") return;
         // Written only when the page moves by itself: an App or clip from the address takes a moment to open.
-        const hash = placeHash(shown);
+        const hash = section === "apps" && now.appsMode === "schedules" ? "schedules" : placeHash(shown);
         if (hash === last) return;
         last = hash;
         if (window.location.hash !== (hash && `#${hash}`)) window.history.replaceState(null, "", hash ? `#${hash}` : window.location.pathname + window.location.search);

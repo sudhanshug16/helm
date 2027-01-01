@@ -6,7 +6,7 @@ import { textLabel } from "../lib/presentation";
 import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 import { Pill, Spinner, useAction, type Tone } from "./ui";
 
-export const HEALTHY_DIAGNOSTICS_TEXT = "All checks passing — connectors, routing, secrets, and agents look healthy";
+export const HEALTHY_DIAGNOSTICS_TEXT = "All checks passing — connectors, secrets, and agents look healthy";
 
 const kindTone: Record<DiagnosticIssue["kind"], Tone> = {
   connector_unavailable: "bad", pending_event: "warn", failed_run: "bad", missing_secret: "warn", missing_default_agent: "warn", missing_catch_all: "info", memory_copy_failed: "bad",

@@ -189,8 +189,8 @@ describe("GithubIntegrationPanel DOM interactions", () => {
   });
 });
 
-describe("ConnectorForm GitHub webhook URL fix", () => {
-  test("displays /api/webhooks/github (not /api/events/github) and recommends a webhook on Helm Hub", () => {
+describe("ConnectorForm GitHub Hub webhook guidance", () => {
+  test("does not show removed direct /api/webhooks/github URL and points to Helm Hub webhooks", () => {
     renderState({ origin: "http://127.0.0.1:4242" });
     const connector = {
       id: newId("connector"),
@@ -204,7 +204,7 @@ describe("ConnectorForm GitHub webhook URL fix", () => {
     } as unknown as ConnectorConfig;
 
     const html = renderToStaticMarkup(<ConnectorEditor connector={connector} close={() => {}} />);
-    expect(html).toContain("http://127.0.0.1:4242/api/webhooks/github");
+    expect(html).not.toContain("/api/webhooks/github");
     expect(html).not.toContain("/api/events/github");
     expect(html).toContain("Settings › Integrations › Webhooks");
   });

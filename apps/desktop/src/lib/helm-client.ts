@@ -78,6 +78,17 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
 }
 export type HubAutomationsApi = ReturnType<typeof hubAutomationsApi>;
 
+/** Typed helpers for schedules, reminders and event triggers (`triggers.*`). */
+export function triggersApi(callSystem: CallSystemFn) {
+  return {
+    list: (signal?: AbortSignal) => callSystem("triggers.list", {}, signal),
+    save: (input: Params<"triggers.save">, signal?: AbortSignal) => callSystem("triggers.save", input, signal),
+    delete: (id: Params<"triggers.delete">["id"], signal?: AbortSignal) => callSystem("triggers.delete", { id }, signal),
+    runNow: (id: Params<"triggers.runNow">["id"], signal?: AbortSignal) => callSystem("triggers.runNow", { id }, signal),
+  };
+}
+export type TriggersApi = ReturnType<typeof triggersApi>;
+
 export class HelmRpcError extends Error {
   constructor(readonly code: RpcErrorCode, message: string, readonly data?: unknown) {
     super(message);

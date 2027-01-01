@@ -160,7 +160,7 @@ test("offline quick-add queues with dispatch and flushes create + board.dispatch
   await waitFor(() => pod.getQueued().length === 0);
   // Mesh discovery also runs once the pod comes online; it is best-effort and unrelated to the queue.
   expect(rpc.calls.map((call) => call.method).filter((method) => !method.startsWith("mesh."))).toEqual(["system.health", "tasks.create", "board.dispatch"]);
-  expect(rpc.calls.find((call) => call.method === "board.dispatch")!.params).toEqual({ taskId: task.id, requestId: task.id });
+  expect(rpc.calls.find((call) => call.method === "board.dispatch")!.params).toEqual({ taskId: task.id, requestId: task.id, from: "phone" });
 });
 
 test("a failed dispatch keeps the created task and retry only re-dispatches it", async () => {
@@ -290,6 +290,7 @@ test("stream subscribes to every topic and resumes with sinceSeq on reconnect", 
   socket.onmessage?.({ data: JSON.stringify({ kind: "hello", podId: health.podId, serverVersion: "1", streamId: "s1", protocolVersion: 1 }) });
   const subscribe = JSON.parse(socket.sent[0]!);
   expect(subscribe.topics).toEqual([...STREAM_TOPICS]);
+  expect(subscribe.topics).toContain("trigger");
   expect(subscribe.sinceSeq).toBeUndefined();
   socket.onmessage?.({ data: JSON.stringify({ kind: "event", seq: 7, at: new Date().toISOString(), event: { type: "heartbeat" } }) });
   expect(events).toEqual(["heartbeat"]);

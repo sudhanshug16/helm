@@ -84,11 +84,20 @@ export type QuickAddResult = RpcOutput<"tasks.create"> & {
   dispatchError?: string;
 };
 
-/** Every stream topic a mobile screen or store handles. `mesh` resyncs the chat list after a peer sync. */
+/** Every stream topic a mobile screen or store handles. `mesh` resyncs the chat list after a peer sync; `trigger` refreshes schedules. */
 export const STREAM_TOPICS = [
   "task", "breadcrumb", "memory", "thread", "message", "agent", "run", "project",
-  "secret_request", "skill", "mesh",
+  "secret_request", "skill", "mesh", "trigger",
 ] as const;
+
+/** The phone's local IANA time zone, when available. */
+export function localTimezone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {
   "dictation.transcribe": 65_000,
@@ -806,10 +815,12 @@ export class PodClient {
    * does not have it, the failure stands.
    */
   async sendMessage(input: RpcInput<"threads.send">): Promise<RpcOutput<"threads.send">["message"]> {
+    const timezone = input.timezone ?? localTimezone();
+    const payload: RpcInput<"threads.send"> = { ...input, from: "phone", ...(timezone && { timezone }) };
     try {
-      return (await this.rpc("threads.send", input)).message;
+      return (await this.rpc("threads.send", payload)).message;
     } catch (error) {
-      const { threadId, messageId } = input;
+      const { threadId, messageId } = payload;
       if (!messageId || error instanceof PodRpcError) throw error;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const found = await Promise.race([
@@ -826,7 +837,7 @@ export class PodClient {
    * and asking again after a lost reply cannot dispatch twice.
    */
   private async dispatchNew(taskId: TaskId, safe: boolean) {
-    const dispatch = () => this.callSystem("board.dispatch", { taskId, requestId: taskId });
+    const dispatch = () => this.callSystem("board.dispatch", { taskId, requestId: taskId, from: "phone" });
     try {
       return await dispatch();
     } catch (error) {

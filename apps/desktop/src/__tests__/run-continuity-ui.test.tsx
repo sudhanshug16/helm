@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import {
-  helmAgentTemplate, nowIso, RunPlacement, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type PodId, type PodNode, type RunId, type Thread, type ThreadId,
+  helmAgentTemplate, NOBODY, nowIso, RunPlacement, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type PodId, type PodNode, type RunId, type RunOn, type Thread, type ThreadId,
   type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
@@ -65,22 +65,33 @@ const items = (root: ParentNode) => [...root.querySelectorAll('[role="menuitemra
 inBothThemes("Run on", () => {
   const pane = (over: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={threadId} composerKey={threadId} role={role} body={<div />} send={async () => {}} {...over} />;
 
-  test("lists Auto and every computer, marks the ones that are off, and keeps the chat on the one chosen", async () => {
+  test("lists Auto and every computer, marks the ones that are off, toggles Only this computer, and keeps the chat on the one chosen", async () => {
     show({ placement: { order: [cloud, "here"], off: [] } });
-    const calls = fakeTransport({ "threads.setPod": ({ podId }: { podId: PodId | null }) => ({ thread: chat({ pinnedPodId: podId ?? undefined }) }) });
+    const calls = fakeTransport({
+      "threads.setPod": ({ podId, only = true }: { podId: PodId | null; only?: boolean }) => ({
+        thread: chat(podId ? (only ? { pinnedPodId: podId, firstPodId: undefined } : { pinnedPodId: undefined, firstPodId: podId }) : { pinnedPodId: undefined, firstPodId: undefined }),
+      }),
+    });
     const { container } = await dom.mount(pane());
     await click(button(container, "Run on: Auto"));
     expect(items(container)).toEqual(["Autonow cloud-pod ✓", "cloud-pod", "deskOffline", "This machine"]);
     expect(container.textContent).toContain("Another computer goes on when this one sleeps.");
 
     await click(container.querySelectorAll<HTMLElement>('[role="menuitemradio"]')[2]!);
-    expect(calls.filter((call) => call.method === "threads.setPod")).toEqual([{ method: "threads.setPod", params: { threadId, podId: desk } }]);
+    expect(calls.filter((call) => call.method === "threads.setPod")).toEqual([{ method: "threads.setPod", params: { threadId, podId: desk, only: true } }]);
     await click(button(container, "Run on: desk (offline)"));
     expect(items(container)[2]).toBe("deskOffline ✓");
     expect(text(container, '[role="menu"]')).toContain("This chat runs only on desk. When that computer sleeps, the chat waits for it.");
 
+    // Toggle "Only this computer" off: runs on desk first, then another computer.
+    const onlyToggle = container.querySelector<HTMLInputElement>('[role="menu"] input[type="checkbox"]')!;
+    expect(onlyToggle.checked).toBe(true);
+    await click(onlyToggle);
+    expect(calls.at(-1)!.params).toEqual({ threadId, podId: desk, only: false });
+    expect(text(container, '[role="menu"]')).toContain("This chat starts on desk when it is online. When it sleeps, another computer takes over.");
+
     await click(container.querySelector<HTMLElement>('[role="menuitemradio"]')!);
-    expect(calls.at(-1)!.params).toEqual({ threadId, podId: null });
+    expect(calls.at(-1)!.params).toEqual({ threadId, podId: null, only: true });
     button(container, "Run on: Auto");
   });
 
@@ -147,7 +158,7 @@ inBothThemes("Settings: the order of computers", () => {
     await click(button(container, "Run on: Auto"));
     expect(items(container)).toEqual(["Autonow this machine ✓", "deskOffline", "This machine"]);
     // One that is kept on it can see why nothing happens.
-    const kept = await dom.mount(<RunOnPicker value={cloud} onPick={() => {}} />);
+    const kept = await dom.mount(<RunOnPicker value={{ podId: cloud, only: true } as RunOn} onPick={() => {}} />);
     await click(button(kept.container, "Run on: cloud-pod"));
     expect(items(kept.container)).toContain("cloud-podRuns no agents ✓");
   });
@@ -208,6 +219,14 @@ inBothThemes("What the chat says about computers", () => {
     await receive({ type: "message.created", message: message(3, { podId: desk, content: "It is out." }) });
     expect(lines()).toHaveLength(2);
     expect(lines().at(-1)).toBe("Back on desk");
+  });
+
+  test("a turn held by NOBODY says it waits for a computer that can do this", async () => {
+    show({ runs: [run({ podId: NOBODY, status: "queued" })] });
+    const { container } = await dom.mount(<><ActiveRunBar threadId={threadId} docked /><LiveSessionRail threadId={threadId} /></>);
+    expect(text(container, "[data-run-pause=waiting]")).toBe("Waits for a computer that can do this");
+    expect(container.querySelector("[data-run-machine]")).toBeNull();
+    expect(text(container, `[data-session-run="${runId}"] [data-session-now]`)).toBe("Waits for a computer that can do this");
   });
 
   test("waiting for the Hub after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {

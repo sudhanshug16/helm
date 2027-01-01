@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowUp, Laptop, ListOrdered, TextCursorInput } from "lucide-react";
 import type { PodId, RunPlacement } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { cx, Panel, Toggle, useAction } from "../components/ui";
+import { cx, Panel, Pill, Toggle, useAction } from "../components/ui";
 import { computerName } from "../lib/pod-config";
 import { computerOrder, moveComputer, podAway } from "../lib/run-place";
 import { useHelmStore } from "../store/useHelmStore";
@@ -14,7 +14,8 @@ export function RunPlacementSettings() {
   const saving = useAction();
   if (computers.length < 2) return null;
 
-  const order = computerOrder(placement, computers.map((computer) => computer.podId));
+  const alwaysOn = computers.filter((computer) => computer.alwaysOn).map((computer) => computer.podId);
+  const order = computerOrder(placement, computers.map((computer) => computer.podId), alwaysOn);
   const shown = order.filter((item) => item === "here" || computers.some((computer) => computer.podId === item));
   // Until the real order is here, saving would replace it with the standard one.
   const loaded = !state.notLoaded.includes("placement");
@@ -50,6 +51,7 @@ export function RunPlacementSettings() {
         <span className="w-4 shrink-0 text-right text-xs text-fg-3 tnum">{index + 1}</span>
         <Icon size={14} className="shrink-0 text-fg-3" />
         <span className="min-w-0 flex-1 truncate text-sm font-medium">{label(item)}</span>
+        {item !== "here" && alwaysOn.includes(item) && <Pill tone="info">Always on</Pill>}
         {item !== "here" && podAway(state, item) && <span className="shrink-0 text-xs text-fg-3">Offline</span>}
         {item !== "here" && <Toggle checked={!placement.off.includes(item)} disabled={!loaded} onChange={(on) => runsAgents(item, on)}
           label={<span className="text-xs font-normal text-fg-3">Runs agents<span className="sr-only"> on {label(item)}</span></span>} />}

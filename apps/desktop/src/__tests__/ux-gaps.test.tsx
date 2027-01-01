@@ -87,7 +87,7 @@ describe("failed agent runs", () => {
       "runs.list": () => ({ items: [run({ id: runId, threadId, status: "queued" })] }),
     });
     await useHelmStore.getState().retryThread(threadId);
-    expect(calls[0]).toEqual({ method: "run.dispatch", params: { threadId } });
+    expect(calls[0]).toEqual({ method: "run.dispatch", params: { threadId, timezone: expect.any(String) } });
     await Bun.sleep(5);
     expect(useHelmStore.getState().runs.find((item) => item.id === runId)?.status).toBe("queued");
   });
@@ -327,9 +327,8 @@ describe("guided connector forms", () => {
     const slack = buildConnectorConfig({
       kind: "slack",
       base: { customKey: 42, appToken: "env:OLD" },
-      slack: { socketMode: true, appToken: "secret:slack_app_token", botToken: "secret:slack_bot_token", signingSecret: "", ownerUserId: "U123", botUserId: "" },
-      github: { webhookSecret: "", reviewerLogin: "" },
-      webhook: { secret: "" },
+      slack: { socketMode: true, appToken: "secret:slack_app_token", botToken: "secret:slack_bot_token", ownerUserId: "U123", botUserId: "" },
+      github: { reviewerLogin: "" },
     });
     expect(slack).toEqual({
       customKey: 42,
@@ -342,11 +341,10 @@ describe("guided connector forms", () => {
     const github = buildConnectorConfig({
       kind: "github",
       base: {},
-      slack: { socketMode: true, appToken: "", botToken: "", signingSecret: "", ownerUserId: "", botUserId: "" },
-      github: { webhookSecret: "secret:github_webhook_secret", reviewerLogin: "codex[bot]" },
-      webhook: { secret: "" },
+      slack: { socketMode: true, appToken: "", botToken: "", ownerUserId: "", botUserId: "" },
+      github: { reviewerLogin: "codex[bot]" },
     });
-    expect(github).toEqual({ webhookSecret: "secret:github_webhook_secret", reviewerLogin: "codex[bot]" });
+    expect(github).toEqual({ reviewerLogin: "codex[bot]" });
     expect(sanitizeSecretSlug("Team Slack!")).toBe("team_slack");
   });
 });

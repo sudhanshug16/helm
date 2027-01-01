@@ -3,17 +3,18 @@ import { KeyboardAvoidingView, Linking, Pressable, ScrollView, Text, TextInput, 
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams } from "expo-router";
 import {
-  PendingId, TASK_STATUS_TRANSITIONS, type AgentRole, type Breadcrumb, type BreadcrumbKind, type Project, type ProjectId, type RpcInput, type Task,
+  PendingId, runOnOf, TASK_STATUS_TRANSITIONS, type AgentRole, type Breadcrumb, type BreadcrumbKind, type Project, type ProjectId, type RpcInput, type RunOn, type Task,
   type TaskId, type TaskPriority, type TaskStatus, type Thread, type ThreadId,
 } from "@helm/protocol";
 import { MarkdownText, safeLinkUrl } from "../../src/components/MarkdownText";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, ModalSheet, SectionHeader, SegmentedControl, StatusDot, useUi,
 } from "../../src/components/ui";
-import { errorText, useHelm, useActiveRuns, useToday } from "../../src/lib/helm";
+import { errorText, useHelm, useActiveRuns, usePodNames, useToday } from "../../src/lib/helm";
+import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
 import { CiBadge, PRIORITY_TONE, ProjectPill, TASK_STATUS_LABEL, TaskStatusPill } from "../../src/components/TaskPrimitives";
-import { ThreadConversation } from "../../src/components/ThreadConversation";
+import { RunOnPickerSheet, ThreadConversation } from "../../src/components/ThreadConversation";
 
 const PRIORITIES: TaskPriority[] = ["urgent", "high", "normal", "low"];
 
@@ -44,7 +45,8 @@ export default function TaskDetail() {
   const taskId = String(params.id ?? "") as TaskId;
   const c = useThemeColors();
   const s = useUi();
-  const { pod, connection } = useHelm();
+  const { pod, connection, pods } = useHelm();
+  const podNamesById = usePodNames();
   useToday();
   const live = connection.state === "online";
   const activeRuns = useActiveRuns();
@@ -66,6 +68,8 @@ export default function TaskDetail() {
   const [editDescription, setEditDescription] = useState("");
   const [editProject, setEditProject] = useState<ProjectId | null>(null);
   const [editError, setEditError] = useState<string>();
+  const [runOnSheet, setRunOnSheet] = useState(false);
+  const [draftRunOn, setDraftRunOn] = useState<RunOn | null>();
 
   const load = useCallback(async () => {
     if (!live || !taskId) return;
@@ -109,6 +113,11 @@ export default function TaskDetail() {
     ?? threads.find((thread) => thread.kind === "task_thread" && thread.status === "active")?.id
     ?? threads[0]?.id;
   const thread = threads.find((entry) => entry.id === threadId);
+  const currentRunOn = draftRunOn !== undefined ? (draftRunOn ?? undefined) : (thread ? runOnOf(thread) : undefined);
+  const showRunOn = Object.keys(podNamesById).length > 1 || Boolean(currentRunOn);
+  const runOnLabel = currentRunOn
+    ? `${resolveMobilePodLabel(currentRunOn.podId, podNamesById, pods) ?? currentRunOn.podId}${currentRunOn.only ? "" : " (first)"}`
+    : "Auto";
   const roleName = roles.find((role) => role.id === (thread?.roleId ?? task?.ownerRoleId))?.name;
   const project = projects.find((entry) => entry.id === task?.projectId);
   const activeRun = Object.values(activeRuns).find((run) => run.taskId === taskId || (threadId !== undefined && run.threadId === threadId));
@@ -128,16 +137,31 @@ export default function TaskDetail() {
 
   const dispatch = () => act("dispatch", async () => {
     const requestId = pendingDispatch.for(taskId);
-    const result = await pod.callSystem("board.dispatch", { taskId, requestId });
+    const result = await pod.callSystem("board.dispatch", {
+      taskId, requestId, from: "phone", ...(draftRunOn !== undefined && { runOn: draftRunOn }),
+    });
     pendingDispatch.clear();
+    setDraftRunOn(undefined);
     setTask(result.task);
     if (result.threadId) {
       setSelectedThreadId(result.threadId);
       setTab("thread");
       void pod.rpc("threads.list", { taskId, limit: 10 }).then(({ items }) => setThreads(items)).catch(() => undefined);
     }
-    setFeedback({ text: result.runId ? "Dispatched — the agent is on it" : "Routed from the board" });
+    setFeedback({ text: result.runId ? "Dispatched — the agent is on it" : "Started from Work" });
   });
+
+  const pickTaskRunOn = (next: RunOn | null) => {
+    if (!threadId) {
+      setDraftRunOn(next);
+      return;
+    }
+    void act("runOn", async () => {
+      const { thread: updated } = await pod.rpc("threads.setPod", { threadId, podId: next?.podId ?? null, only: next?.only ?? true });
+      setThreads((current) => [updated, ...current.filter((entry) => entry.id !== updated.id)]);
+      setDraftRunOn(undefined);
+    });
+  };
 
   const startThread = () => act("thread", async () => {
     if (!roles.length) throw new Error("Set up Helm on desktop first");
@@ -239,6 +263,13 @@ export default function TaskDetail() {
             </View>
           </View>
         )}
+
+        {showRunOn ? (
+          <View style={s.spread}>
+            <Text style={s.label}>Run on</Text>
+            <Chip label={runOnLabel} disabled={!live || Boolean(busy)} onPress={() => setRunOnSheet(true)} />
+          </View>
+        ) : null}
 
         {activeRun ? (
           <View style={[s.row, { gap: 8 }]}>
@@ -374,6 +405,7 @@ export default function TaskDetail() {
         </View>
         <Feedback text={editError} error />
       </ModalSheet>
+      <RunOnPickerSheet visible={runOnSheet} value={currentRunOn} noun="task" onPick={pickTaskRunOn} onClose={() => setRunOnSheet(false)} />
     </SafeAreaView>
   );
 }
