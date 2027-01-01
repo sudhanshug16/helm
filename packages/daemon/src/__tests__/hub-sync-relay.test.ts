@@ -667,4 +667,23 @@ describe("what a message or a turn needs from another machine", () => {
     expect(target.hubSync.getStatus().lastError).toContain("This Helm Hub is older than Helm on this computer");
     expect(target.hubSync.turnNotice()).toContain("Update the Hub");
   });
+
+  test("unsentFiles reuses its result while the Cloud folder is unchanged and re-scans after edits or when fresh", async () => {
+    const { source } = await twoPods();
+    await source.hubSync.syncNow();
+    const first = await source.hubSync.unsentFiles();
+    expect(first).toEqual([]);
+    // Unchanged: returns the exact cached array when the watcher is active (no disk scan).
+    const second = await source.hubSync.unsentFiles();
+    expect(second).toEqual([]);
+    const watch = (source.hubSync as unknown as { cloudWatch?: { failed: boolean } }).cloudWatch;
+    if (watch && !watch.failed) expect(second).toBe(first);
+
+    // Writing a new file invalidates the watcher (or fresh scan sees it right away).
+    writeFileSync(join(source.hubSync.getCloudFolderPath(), "new-note.md"), "hello");
+    const fresh = await source.hubSync.unsentFiles({ fresh: true });
+    expect(fresh.map((f) => f.path)).toEqual(["new-note.md"]);
+    await source.hubSync.syncNow();
+    expect(await source.hubSync.unsentFiles()).toEqual([]);
+  });
 });

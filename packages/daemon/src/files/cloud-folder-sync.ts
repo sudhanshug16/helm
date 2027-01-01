@@ -15,7 +15,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { MAX_SYNC_FILE_BYTES, type HubSyncFileEntry, type HubSyncFileNamespace, type SyncProblem, type UnsentFile, type WorkspaceFileEntry } from "@helm/protocol";
@@ -174,6 +174,17 @@ function stampOf(path: string): FileStamp | null {
   }
 }
 
+async function stampOfAsync(path: string): Promise<FileStamp | null> {
+  try {
+    const st = await lstat(path);
+    return { sizeBytes: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
 function sameStamp(a: FileStamp | null, b: FileStamp | null): boolean {
   if (!a || !b) return a === b;
   return a.sizeBytes === b.sizeBytes && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino;
@@ -313,6 +324,9 @@ function reasonFor(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Number of files stat'd/hashed concurrently during an async directory scan so large folders neither stall the event loop nor exhaust FDs. */
+const SCAN_CONCURRENCY = 32;
+
 /**
  * Walk `rootDir` and hash each regular file, except where `known` still has the hash of an unchanged one. Everything that is there and not in
  * `files` is in `skipped`, but for what never syncs ({@link shouldIgnoreSyncPath}). Throws when `rootDir` itself cannot be read.
@@ -322,54 +336,70 @@ export async function scanLocalDirectory(
   opts: { maxBytes?: number; known?: HashCache; platform?: NodeJS.Platform; shouldHash?: (sizeBytes: number) => boolean } = {},
 ): Promise<LocalScan> {
   const maxBytes = opts.maxBytes ?? MAX_SYNC_FILE_BYTES;
+  const platform = opts.platform ?? process.platform;
   const scan: LocalScan = { files: new Map(), skipped: new Map(), hashes: byPath() };
+  const inspectFile = async (rel: string, abs: string): Promise<void> => {
+    try {
+      const st = await lstat(abs);
+      if (st.size > maxBytes) {
+        scan.skipped.set(rel, `Too large to sync (${sizeText(st.size)}, the most is ${sizeText(maxBytes)}).`);
+        return;
+      }
+      const stamp: FileStamp = { sizeBytes: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
+      const known = opts.known?.[rel];
+      let sha256 = "";
+      if (known && sameStamp(known, stamp)) {
+        sha256 = known.sha256;
+      } else if (opts.shouldHash?.(st.size) ?? true) {
+        sha256 = await hashFile(abs, st.size);
+        if (!sameStamp(await stampOfAsync(abs), stamp)) throw new FileChangedError();
+      }
+      if (sha256 && Date.now() - Math.max(stamp.mtimeMs, stamp.ctimeMs) > SETTLED_MS) scan.hashes[rel] = { ...stamp, sha256 };
+      scan.files.set(rel, {
+        relPath: rel,
+        absPath: abs,
+        sha256,
+        sizeBytes: stamp.sizeBytes,
+        mtimeMs: Math.round(stamp.mtimeMs),
+        executable: platform === "win32" ? undefined : (st.mode & 0o100) !== 0,
+        stamp,
+      });
+    } catch (err) {
+      scan.skipped.set(rel, reasonFor(err));
+    }
+  };
   const walk = async (dir: string, prefix: string): Promise<void> => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    const subdirs: { rel: string; abs: string }[] = [];
+    const regular: { rel: string; abs: string }[] = [];
+    for (const entry of entries) {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       const abs = join(dir, entry.name);
       if (TEMP_FILE_RE.test(entry.name)) {
         // A download that a stopped helmd left behind.
-        const st = statSync(abs, { throwIfNoEntry: false });
-        if (st && Date.now() - st.mtimeMs > LEFTOVER_MS && Date.now() - st.ctimeMs > LEFTOVER_MS) rmSync(abs, { force: true });
+        const st = await stat(abs).catch(() => null);
+        if (st && Date.now() - st.mtimeMs > LEFTOVER_MS && Date.now() - st.ctimeMs > LEFTOVER_MS) await rm(abs, { force: true }).catch(() => undefined);
         continue;
       }
       if (shouldIgnoreSyncPath(rel)) continue;
+      if (normalizeRelativePosixPath(rel) !== rel) {
+        scan.skipped.set(rel, "Its name can't be used on every device.");
+      } else if (entry.isSymbolicLink()) {
+        scan.skipped.set(rel, "It is a link. Links are not synced.");
+      } else if (entry.isDirectory()) {
+        subdirs.push({ rel, abs });
+      } else if (!entry.isFile()) {
+        scan.skipped.set(rel, "It is not a normal file.");
+      } else {
+        regular.push({ rel, abs });
+      }
+    }
+    for (let i = 0; i < regular.length; i += SCAN_CONCURRENCY) {
+      await Promise.all(regular.slice(i, i + SCAN_CONCURRENCY).map(({ rel, abs }) => inspectFile(rel, abs)));
+    }
+    for (const { rel, abs } of subdirs) {
       try {
-        if (normalizeRelativePosixPath(rel) !== rel) {
-          scan.skipped.set(rel, "Its name can't be used on every device.");
-        } else if (entry.isSymbolicLink()) {
-          scan.skipped.set(rel, "It is a link. Links are not synced.");
-        } else if (entry.isDirectory()) {
-          await walk(abs, rel);
-        } else if (!entry.isFile()) {
-          scan.skipped.set(rel, "It is not a normal file.");
-        } else {
-          const st = lstatSync(abs);
-          if (st.size > maxBytes) {
-            scan.skipped.set(rel, `Too large to sync (${sizeText(st.size)}, the most is ${sizeText(maxBytes)}).`);
-            continue;
-          }
-          const stamp = stampOf(abs);
-          const known = opts.known?.[rel];
-          let sha256 = "";
-          if (known && sameStamp(known, stamp)) {
-            sha256 = known.sha256;
-          } else if (opts.shouldHash?.(st.size) ?? true) {
-            sha256 = await hashFile(abs, st.size);
-            if (!sameStamp(stampOf(abs), stamp)) throw new FileChangedError();
-          }
-          if (!stamp) throw new FileChangedError();
-          if (sha256 && Date.now() - Math.max(stamp.mtimeMs, stamp.ctimeMs) > SETTLED_MS) scan.hashes[rel] = { ...stamp, sha256 };
-          scan.files.set(rel, {
-            relPath: rel,
-            absPath: abs,
-            sha256,
-            sizeBytes: stamp.sizeBytes,
-            mtimeMs: Math.round(stamp.mtimeMs),
-            executable: (opts.platform ?? process.platform) === "win32" ? undefined : (st.mode & 0o100) !== 0,
-            stamp,
-          });
-        }
+        await walk(abs, rel);
       } catch (err) {
         scan.skipped.set(rel, reasonFor(err));
       }
@@ -493,10 +523,32 @@ export function wasSyncedHere(stateFile: string, relPath: string): boolean {
   return loadState(stateFile).files[relPath] !== undefined;
 }
 
+async function loadStateAsync(stateFile: string): Promise<SyncState> {
+  const state: SyncState = { dir: "", folderId: null, hub: "", files: byPath(), hashes: byPath() };
+  try {
+    const parsed = JSON.parse(await readFile(stateFile, "utf8")) as Partial<SyncState> | null;
+    if (parsed && typeof parsed.dir === "string" && parsed.files && parsed.hashes) {
+      Object.assign(state, parsed, { files: byPath(parsed.files), hashes: byPath(parsed.hashes) });
+    }
+  } catch {
+    /* none yet, or unreadable */
+  }
+  return state;
+}
+
+async function readMarkerAsync(dir: string): Promise<string | null> {
+  try {
+    return (await readFile(join(dir, CLOUD_FOLDER_MARKER), "utf8")).split("\n", 1)[0]!.trim() || null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" || (err as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
 /** Files in the folder that are new or changed since the last sync with the Hub, the newest first. Changed ones over `hashUpTo` bytes are not read: they count. */
 export async function unsentFiles(dir: string, stateFile: string, hashUpTo: number): Promise<UnsentFile[]> {
-  const state = loadState(stateFile);
-  if (!state.hub || resolve(dir) !== state.dir || readMarker(dir) !== state.folderId) return [];
+  const state = await loadStateAsync(stateFile);
+  if (!state.hub || resolve(dir) !== state.dir || (await readMarkerAsync(dir)) !== state.folderId) return [];
   const { files } = await scanLocalDirectory(dir, { known: state.hashes, shouldHash: (bytes) => bytes <= hashUpTo });
   return [...files.values()].filter(({ relPath, sha256 }) => !sha256 || state.files[relPath]?.sha256 !== sha256)
     .sort((a, b) => b.mtimeMs - a.mtimeMs).map(({ relPath: path, sizeBytes, mtimeMs }) => ({ path, sizeBytes, mtimeMs }));

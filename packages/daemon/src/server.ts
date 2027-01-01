@@ -813,7 +813,7 @@ export class HelmDaemon {
       runHub: () => this.runHub(),
       toolProcesses: () => this.cli.processes(),
       files: {
-        unsent: () => this.hubSync.unsentFiles(),
+        unsent: (opts) => this.hubSync.unsentFiles(opts),
         sync: async () => (this.hubSync.active ? this.hubSync.syncNow() : undefined),
         has: (file) => this.hubSync.hasFile(file),
       },

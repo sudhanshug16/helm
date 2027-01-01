@@ -94,8 +94,8 @@ const FILES_WAIT_MS = 10_000;
 
 /** The synced Cloud folder of this pod. */
 export interface SyncedFiles {
-  /** What changed here and is not at the Hub yet. Empty when the folder does not sync. */
-  unsent(): Promise<UnsentFile[]>;
+  /** What changed here and is not at the Hub yet. Empty when the folder does not sync. `fresh`: always scan disk. */
+  unsent(opts?: { fresh?: boolean }): Promise<UnsentFile[]>;
   /** Sync now, with the secrets. Resolves when everything but large files is through. */
   sync(): Promise<unknown>;
   /** Whether the file is here as the other pod had it. */
@@ -262,7 +262,7 @@ export class RunContinuity {
     this.signals.end();
     if (looped && !opts.restarting && this.link.answers) {
       // Say goodbye first so a quick kill (like quitting the desktop app) does not leave other computers waiting 45 s.
-      await within(this.clock, this.look(), LOOK_MS);
+      await within(this.clock, this.look(true), LOOK_MS);
       const files = this.sendFiles(true);
       const told = this.unsent.length;
       await within(this.clock, Promise.all([this.link.beat({ now: true, timeoutMs: LAST_WORDS_MS }), this.syncOps()]), LAST_WORDS_MS);
@@ -540,7 +540,7 @@ export class RunContinuity {
     // All at once, for there may be no time left: the word itself says which runs ended, should it overtake the ops.
     const { asleep } = this;
     const word = async () => {
-      await within(this.clock, this.look(), LOOK_MS);
+      await within(this.clock, this.look(true), LOOK_MS);
       const files = this.sendFiles(true);
       await this.link.beat({ now: true, timeoutMs: LAST_WORDS_MS });
       // For as long as the computer is still awake. Then the others need not look for them.
@@ -552,9 +552,9 @@ export class RunContinuity {
 
   /* ---------------------------------- files ---------------------------------- */
 
-  /** What is only here. */
-  private async look(): Promise<void> {
-    this.unsent = (await this.deps.files.unsent()).slice(0, MAX_UNSENT_FILES);
+  /** What is only here. `fresh`: bypass any watcher cache and scan disk. */
+  private async look(fresh = false): Promise<void> {
+    this.unsent = (await this.deps.files.unsent(fresh ? { fresh: true } : undefined)).slice(0, MAX_UNSENT_FILES);
   }
 
   /** Send what turns wrote into the Cloud folder until now. `all`: also the secrets, and when no file is new. */
@@ -569,11 +569,11 @@ export class RunContinuity {
     }
     this.filesAt = this.now;
     return this.sending = (async () => {
-      await this.look();
+      await this.look(this.sendAll);
       if (!this.unsent.length && !this.sendAll) return;
       this.sendAll = false;
       await this.deps.files.sync();
-      await this.look();
+      await this.look(true);
     })().catch((e) => this.deps.logger.warn("could not send new files of the Cloud folder", { area: "continuity", error: errorMessage(e) }))
       .finally(() => { this.sending = undefined; });
   }

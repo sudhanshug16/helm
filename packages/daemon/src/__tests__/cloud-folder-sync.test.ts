@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HubSyncFileEntry } from "@helm/protocol";
 import { createHubServer, type HubServer } from "../../../hub/src/server";
-import { CLOUD_FOLDER_MARKER, CloudFolderUnavailableError, scanLocalDirectory, syncDirectoryWithHub } from "../files/cloud-folder-sync";
+import { CLOUD_FOLDER_MARKER, CloudFolderUnavailableError, scanLocalDirectory, syncDirectoryWithHub, unsentFiles } from "../files/cloud-folder-sync";
 import { HubSyncRelay, type HubSyncRelayDeps } from "../hub/sync-relay";
 import { makeMember } from "./hub-helper";
 
@@ -782,4 +782,17 @@ test.skipIf(caseMakesNoDifference)("where upper and lower case do make a differe
   expect(await b.sync()).toMatchObject({ conflicts: 0, problems: [] });
   expect(b.files()).toEqual(["NOTES.txt", "notes.txt", "other.txt"]);
   expect(b.contents()).toEqual(["o", "one", "two"]);
+});
+
+test("unsentFiles scans asynchronously without holding the event loop in one block", async () => {
+  const a = new Pod("a");
+  for (let i = 0; i < 400; i++) a.write(`sub${i % 10}/f${i}.txt`, `file ${i}`);
+  await a.sync();
+  a.write("sub0/fresh.txt", "brand new");
+  let ticks = 0;
+  const probe = setInterval(() => { ticks++; }, 0);
+  const found = await unsentFiles(a.dir, join(root, `${a.name}.json`), 1024 * 1024);
+  clearInterval(probe);
+  expect(found.map((f) => f.path)).toEqual(["sub0/fresh.txt"]);
+  expect(ticks).toBeGreaterThan(0);
 });
