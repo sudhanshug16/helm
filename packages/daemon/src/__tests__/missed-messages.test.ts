@@ -242,26 +242,26 @@ test.each(["acp", "codex-app-server"])("%s: an owner who steers after an event w
   expect(await runtime.waitForRun(one)).toMatchObject({ status: "completed" });
   expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
   const [forOne, forTwo] = prompts().slice(-2);
-  expect(order(forOne!, "OWNER", "EVENT-ONE")).toEqual(["EVENT-ONE", "OWNER"]);
-  expect(forOne).not.toContain("EVENT-TWO");
-  // The first run took the owner's message, so the second has only its own.
-  expect(forTwo).toContain("EVENT-TWO");
-  for (const text of ["OWNER", "EVENT-ONE"]) expect(forTwo).not.toContain(text);
+  // The first queued run answers only its own event; the owner's steering message joins the last queued run so it stays last.
+  expect(forOne).toContain("EVENT-ONE");
+  for (const text of ["OWNER", "EVENT-TWO"]) expect(forOne).not.toContain(text);
+  expect(order(forTwo!, "OWNER", "EVENT-TWO")).toEqual(["EVENT-TWO", "OWNER"]);
+  expect(forTwo).not.toContain("EVENT-ONE");
 }, 20_000);
 
-test("a steering message whose queued run is stopped reaches the next run, still as the newest", async () => {
+test("a steering message whose queued run is stopped reaches the next run in order", async () => {
   const { core, runtime } = t.daemon;
   core.upsertRole({ role: template(HARNESSES.acp!.config) });
   const chat = core.createThread({ title: "Steered, then stopped" });
   const busy = event(chat.id, "SLOWSTOP job");
   await streaming(busy);
   const one = event(chat.id, "EVENT-ONE");
-  const two = event(chat.id, "EVENT-TWO");
   const sent = await t.rpc("threads.send", { threadId: chat.id, content: "OWNER ignore events" });
   expect(sent.runId).toBe(one);
+  const two = event(chat.id, "EVENT-TWO");
   await t.rpc("runs.cancel", { runId: one });
   expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
-  expect(order(HARNESSES.acp!.prompts().at(-1)!, "OWNER", "EVENT-TWO")).toEqual(["EVENT-TWO", "OWNER"]);
+  expect(order(HARNESSES.acp!.prompts().at(-1)!, "OWNER", "EVENT-TWO")).toEqual(["OWNER", "EVENT-TWO"]);
 }, 20_000);
 
 test("a message steered into the running turn is not put after the event that waited behind that turn", async () => {
