@@ -321,6 +321,8 @@ void HelmWinTrayStart(void) {
     add_tray_icon();
     rebuild_menu_ui();
     apply_title_ui();
+    fprintf(stderr, "[helm-win] tray ready hwnd=0x%p added=%d\n", (void *)tray_hwnd, tray_added ? 1 : 0);
+    fflush(stderr);
 }
 
 void HelmWinTrayStop(void) {

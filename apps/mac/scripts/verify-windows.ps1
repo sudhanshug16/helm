@@ -130,11 +130,17 @@ function Wait-Until {
 function Dump-Logs {
     param([string]$Root)
     Write-Host "=== DIAGNOSTIC LOGS ($Root) ==="
-    foreach ($rel in @("app\logs\main.jsonl", "app\logs\errors.log", "helmd\logs\helmd-desktop.log", "helm.stdout.log", "helm.stderr.log")) {
+    if (Test-Path $Root) {
+        Write-Host "--- files under $Root ---"
+        Get-ChildItem -Path $Root -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host ("  {0} ({1} bytes)" -f $_.FullName.Substring($Root.Length), $(if ($_.PSIsContainer) { "dir" } else { $_.Length }))
+        }
+    }
+    foreach ($rel in @("app\logs\main.jsonl", "app\logs\errors.log", "app\menu.json", "helmd\logs\helmd-desktop.log")) {
         $p = Join-Path $Root $rel
         if (Test-Path $p) {
             Write-Host "--- $rel ---"
-            Get-Content -Path $p -Tail 60 | ForEach-Object { Write-Host $_ }
+            Get-Content -Path $p -Tail 80 | ForEach-Object { Write-Host $_ }
         }
     }
 }
@@ -190,6 +196,9 @@ try {
 
     # 1. Wait for Win32 tray window
     $hwnd = Wait-Until -Label "HelmTrayWindow" -TimeoutSec 20 -Check {
+        if ($helm1.HasExited) {
+            throw "helm.exe exited early with code $($helm1.ExitCode) before HelmTrayWindow appeared"
+        }
         $w = [HelmWinProbe]::FindWindowW("HelmTrayWindow", $null)
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm1.Id) { return $w }
         return $null
@@ -373,9 +382,19 @@ try {
     Write-Host ""
     Write-Host "ALL WINDOWS VERIFICATION CHECKS PASSED."
 } catch {
-    Write-Error $_
+    $ErrorActionPreference = "Continue"
+    Write-Host ("FAIL: {0}" -f $_.Exception.Message)
+    Write-Host ("  at: {0}" -f $_.InvocationInfo.PositionMessage)
+    if ($helm1) { Write-Host ("  helm1 pid={0} hasExited={1} exitCode={2}" -f $helm1.Id, $helm1.HasExited, $(if ($helm1.HasExited) { $helm1.ExitCode } else { "running" })) }
+    $probeHwnd = [HelmWinProbe]::FindWindowW("HelmTrayWindow", $null)
+    Write-Host ("  FindWindowW(HelmTrayWindow) = 0x{0:X} (pid={1})" -f $probeHwnd.ToInt64(), $(if ($probeHwnd -ne [IntPtr]::Zero) { [HelmWinProbe]::WindowPid($probeHwnd) } else { 0 }))
     Dump-Logs -Root $room1
     Dump-Logs -Root $room2
+    $helmdExe = Join-Path $ResourcesDir "bin\helmd.exe"
+    if (Test-Path $helmdExe) {
+        Write-Host "--- direct helmd.exe --version check ---"
+        & $helmdExe --version 2>&1 | ForEach-Object { Write-Host "  $_" }
+    }
     exit 1
 } finally {
     foreach ($p in @($helm1, $helm2, $preHelmd)) {
