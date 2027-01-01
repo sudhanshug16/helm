@@ -1689,8 +1689,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
         Start-Sleep -Milliseconds 400
         if ($relProc.HasExited) { throw "Released build obeyed external WM_COMMAND Quit!" }
     }
-    # Shut down cleanly via WM_ENDSESSION (matching installer shutdown path)
-    [HelmWinProbe]::PostMessageW($relHwnd, 0x0016 /* WM_ENDSESSION */, [IntPtr]::new(1), [IntPtr]::Zero) | Out-Null
+    # Shut down cleanly via WM_ENDSESSION (0x0016, matching installer shutdown path)
+    [HelmWinProbe]::PostMessageW($relHwnd, 0x0016, [IntPtr]::new(1), [IntPtr]::Zero) | Out-Null
     if (-not $relProc.WaitForExit(15000)) { try { $relProc.Kill() } catch {} }
     Write-Host "PASS: Release build rejected env-override spoofing, unauthenticated WM_COPYDATA, external WM_COMMAND, and WDA_EXCLUDEFROMCAPTURE lift."
 
