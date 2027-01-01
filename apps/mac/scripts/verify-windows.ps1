@@ -438,9 +438,9 @@ function Start-HelmProcess {
     $psi = [System.Diagnostics.ProcessStartInfo]::new($ExePath)
     $psi.UseShellExecute = $false
     if ($Arguments) { $psi.Arguments = $Arguments }
-    if ($BundleId) { $psi.Environment["HELM_BUNDLE_ID"] = $BundleId } else { $psi.Environment.Remove("HELM_BUNDLE_ID") }
-    if ($Version) { $psi.Environment["HELM_VERSION"] = $Version } else { $psi.Environment.Remove("HELM_VERSION") }
-    if ($ResDir) { $psi.Environment["HELM_RESOURCES_DIR"] = $ResDir } else { $psi.Environment.Remove("HELM_RESOURCES_DIR") }
+    if ($BundleId) { $psi.Environment["HELM_BUNDLE_ID"] = $BundleId } else { [void]$psi.Environment.Remove("HELM_BUNDLE_ID") }
+    if ($Version) { $psi.Environment["HELM_VERSION"] = $Version } else { [void]$psi.Environment.Remove("HELM_VERSION") }
+    if ($ResDir) { $psi.Environment["HELM_RESOURCES_DIR"] = $ResDir } else { [void]$psi.Environment.Remove("HELM_RESOURCES_DIR") }
     $psi.Environment["HELM_LOCAL_PORT"] = "$Port"
     $psi.Environment["HELM_DATA_DIR"] = (Join-Path $Room "helmd")
     $psi.Environment["HELM_APP_DIR"] = (Join-Path $Room "app")
