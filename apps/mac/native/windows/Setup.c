@@ -350,10 +350,9 @@ static void render_setup_from_json(const char *json, size_t len) {
     if (client_h < HelmWinScale(220, dpi)) client_h = HelmWinScale(220, dpi);
     RECT adj = { 0, 0, client_w, client_h };
     AdjustWindowRectEx(&adj, (DWORD)GetWindowLongPtrW(setup_hwnd, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(setup_hwnd, GWL_EXSTYLE));
-    SetWindowPos(setup_hwnd, NULL, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(setup_hwnd, NULL, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     ShowWindow(setup_hwnd, SW_SHOW);
-    InvalidateRect(setup_hwnd, NULL, TRUE);
-    UpdateWindow(setup_hwnd);
+    RedrawWindow(setup_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 typedef struct SetupArg { char *json; size_t len; } SetupArg;

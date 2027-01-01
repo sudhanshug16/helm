@@ -91,7 +91,7 @@ static LRESULT CALLBACK search_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (mis && mis->CtlID == IDC_SEARCH_LIST) {
                 int dpi = HelmWinDpiForHwnd(hwnd);
                 bool hdr = (mis->itemID < (UINT)row_count) && row_is_hdr[mis->itemID];
-                mis->itemHeight = (UINT)HelmWinScale(hdr ? 26 : 38, dpi);
+                mis->itemHeight = (UINT)HelmWinScale(hdr ? 26 : 44, dpi);
                 return TRUE;
             }
             break;
@@ -268,7 +268,7 @@ static void render_search_from_json(const char *json, size_t len) {
     if (sh < HelmWinScale(160, dpi)) sh = HelmWinScale(420, dpi);
 
     HelmWinStyleWindow(search_hwnd, cur_theme.dark, false, true);
-    SetWindowPos(search_hwnd, HWND_TOPMOST, x, y, sw, sh, SWP_NOACTIVATE);
+    SetWindowPos(search_hwnd, HWND_TOPMOST, x, y, sw, sh, SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
     SendMessageW(search_edit, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(0, dpi), TRUE);
     SendMessageW(search_note, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(3, dpi), TRUE);
@@ -298,12 +298,12 @@ static void render_search_from_json(const char *json, size_t len) {
             char gtitle[128] = "";
             HelmParseJsonString(ge, gel, "title", gtitle, sizeof(gtitle));
             if (gtitle[0] && row_count < MAX_SEARCH_ROWS) {
-                row_keys[row_count][0] = '\0';
-                row_is_hdr[row_count] = true;
-                HelmWinUtf8ToWide(gtitle, strlen(gtitle), row_title[row_count], 256);
-                row_sub[row_count][0] = L'\0';
-                SendMessageW(search_list, LB_ADDSTRING, 0, (LPARAM)row_title[row_count]);
-                row_count++;
+                int idx = row_count++;
+                row_keys[idx][0] = '\0';
+                row_is_hdr[idx] = true;
+                HelmWinUtf8ToWide(gtitle, strlen(gtitle), row_title[idx], 256);
+                row_sub[idx][0] = L'\0';
+                SendMessageW(search_list, LB_ADDSTRING, 0, (LPARAM)row_title[idx]);
             }
             const char *rs = NULL; size_t rl = 0;
             if (HelmParseJsonSlice(ge, gel, "rows", &rs, &rl) && rl >= 2 && *rs == '[') {
@@ -313,13 +313,13 @@ static void render_search_from_json(const char *json, size_t len) {
                     HelmParseJsonString(re, rel, "key", key, sizeof(key));
                     HelmParseJsonString(re, rel, "title", title, sizeof(title));
                     HelmParseJsonString(re, rel, "detail", sub, sizeof(sub));
-                    snprintf(row_keys[row_count], sizeof(row_keys[row_count]), "%s", key);
-                    row_is_hdr[row_count] = false;
-                    HelmWinUtf8ToWide(title, strlen(title), row_title[row_count], 256);
-                    HelmWinUtf8ToWide(sub, strlen(sub), row_sub[row_count], 256);
-                    SendMessageW(search_list, LB_ADDSTRING, 0, (LPARAM)row_title[row_count]);
-                    if (selected[0] && strcmp(key, selected) == 0) sel_index = row_count;
-                    row_count++;
+                    int idx = row_count++;
+                    snprintf(row_keys[idx], sizeof(row_keys[idx]), "%s", key);
+                    row_is_hdr[idx] = false;
+                    HelmWinUtf8ToWide(title, strlen(title), row_title[idx], 256);
+                    HelmWinUtf8ToWide(sub, strlen(sub), row_sub[idx], 256);
+                    SendMessageW(search_list, LB_ADDSTRING, 0, (LPARAM)row_title[idx]);
+                    if (selected[0] && strcmp(key, selected) == 0) sel_index = idx;
                 }
             }
         }
@@ -337,8 +337,7 @@ static void render_search_from_json(const char *json, size_t len) {
         SetForegroundWindow(search_hwnd);
         SetFocus(search_edit);
     }
-    InvalidateRect(search_hwnd, NULL, TRUE);
-    UpdateWindow(search_hwnd);
+    RedrawWindow(search_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 typedef struct SearchArg { char *json; size_t len; } SearchArg;
@@ -389,7 +388,7 @@ int64_t helm_search_area(const uint8_t *app, size_t app_len, uint8_t *out, size_
         if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
     }
     char json[256];
-    int n = snprintf(json, sizeof(json), "{\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld}",
+    int n = snprintf(json, sizeof(json), "{\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld}",
                      (long)work.left, (long)work.top,
                      (long)(work.right - work.left), (long)(work.bottom - work.top));
     return HelmGiveBytes(json, n > 0 ? (size_t)n : 0, out, room);

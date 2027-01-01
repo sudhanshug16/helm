@@ -1109,7 +1109,12 @@ try {
         return $null
     } | Out-Null
 
-    $helm5 = Start-HelmProcess -Room $room5 -Port 4350 -BundleId "dev.helm.windows.ci.ui" -ExtraEnv @{
+    # Extract the resource-patched shipping helm.exe (Helm icon + ComCtl32 v6 + PerMonitorV2 + /SUBSYSTEM:WINDOWS)
+    # from Phase 4's package so Phase 5 verifies and screenshots the exact shipping binary!
+    $phase5AppDir = Join-Path $room5 "bin"
+    Expand-Archive -Path (Join-Path $pkg1Dir "Helm_1.0.0_x64.zip") -DestinationPath $phase5AppDir -Force
+    $phase5Exe = Join-Path $phase5AppDir "helm.exe"
+    $helm5 = Start-HelmProcess -ExePath $phase5Exe -Room $room5 -Port 4350 -BundleId "dev.helm.windows.ci.ui" -ExtraEnv @{
         HELM_TEST_AUDIO_FILE = $wav5
         HELM_DICTATION_NO_SENDINPUT = "1"
         HELM_TEST_CLIP_SRC = "lavfi"
@@ -1185,7 +1190,10 @@ try {
 
     # 5.3 Quick Search overlay (HelmSearchWindow) via browser call frame + screenshots + Escape close
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $searchFrame = "{`"type`":`"call`",`"id`":`"s1`",`"key`":`"win-ci-key`",`"method`":`"search.open`",`"params`":{`"sent`":$nowMs,`"dark`":true,`"tabs`":[{`"id`":`"t1`",`"title`":`"Helm Docs`",`"url`":`"https://example.com`"},{`"id`":`"t2`",`"title`":`"Release Notes`",`"url`":`"https://github.com/example/helm`"}]}}"
+    $t1 = $nowMs - 1000
+    $t2 = $nowMs - 5000
+    $t3 = $nowMs - 12000
+    $searchFrame = "{`"type`":`"call`",`"id`":`"s1`",`"key`":`"win-ci-key`",`"method`":`"search.open`",`"params`":{`"sent`":$nowMs,`"dark`":true,`"tabs`":[{`"id`":`"t1`",`"title`":`"Helm Architecture Guide`",`"url`":`"https://docs.example.com/helm/architecture`",`"at`":$t1},{`"id`":`"t2`",`"title`":`"Release Notes v1.0`",`"url`":`"https://github.com/example/helm/releases`",`"at`":$t2},{`"id`":`"t3`",`"title`":`"Quarterly Roadmap`",`"url`":`"https://workspace.example.com/roadmap`",`"at`":$t3}]}}"
     if (-not [HelmWinProbe]::SendSay($hwnd5, "link", "frame", $searchFrame)) { throw "SendSay(search.open) failed" }
     $searchHwnd = Wait-Until -Label "HelmSearchWindow visible" -TimeoutSec 15 -Check {
         $w = [HelmWinProbe]::FindByClass("HelmSearchWindow")
@@ -1201,48 +1209,67 @@ try {
     Write-Host "PASS: HelmSearchWindow closed cleanly on Escape."
 
     # 5.4 Ask Helm Composer + Bounded UI Automation (live target + URL + hung window timeout) + Overlay
-    # Build tiny C# Win32 target window with a live URL edit + button AND a hung-window mode.
+    # Build tiny pure Win32 C target window with a live URL edit + button AND a hung-window mode.
     $uiaTargetExe = Join-Path $room5 "UiaTarget.exe"
-    $uiaCs = @"
-using System;
-using System.Drawing;
-using System.Threading;
-using System.Windows.Forms;
-public class UiaTarget : Form {
-    public UiaTarget(bool hang) {
-        Text = hang ? "Hung Test App" : "Live Browser Target";
-        StartPosition = FormStartPosition.Manual;
-        Bounds = new Rectangle(60, 60, 420, 220);
-        TopMost = true;
-        var url = new TextBox { Name = "AddressBar", Text = "https://docs.helm.test/guide", Left = 16, Top = 16, Width = 360 };
-        var btn = new Button { Text = "Inspect Me", Left = 40, Top = 70, Width = 180, Height = 56 };
-        Controls.Add(url);
-        Controls.Add(btn);
-        if (hang) {
-            Shown += (s, e) => { Thread.Sleep(30000); };
-        }
+    $uiaC = @"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <string.h>
+
+static LRESULT CALLBACK wp(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
+    (void)hp; (void)nshow;
+    int hang = (cmd && strstr(cmd, "hang") != NULL);
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = wp;
+    wc.hInstance = hi;
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"HelmUiaTargetClass";
+    RegisterClassW(&wc);
+
+    HWND hw = CreateWindowExW(
+        WS_EX_TOPMOST, L"HelmUiaTargetClass",
+        hang ? L"Hung Test App" : L"Live Browser Target",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        60, 60, 420, 220, NULL, NULL, hi, NULL);
+    CreateWindowExW(0, L"EDIT", L"https://docs.helm.test/guide",
+        WS_CHILD | WS_VISIBLE | WS_BORDER,
+        16, 16, 360, 26, hw, (HMENU)(UINT_PTR)101, hi, NULL);
+    CreateWindowExW(0, L"BUTTON", L"Inspect Me",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        40, 70, 180, 56, hw, (HMENU)(UINT_PTR)102, hi, NULL);
+    ShowWindow(hw, SW_SHOW);
+    UpdateWindow(hw);
+
+    if (hang) {
+        Sleep(30000);
+        return 0;
     }
-    [STAThread]
-    public static void Main(string[] args) {
-        bool hang = args.Length > 0 && args[0] == "hang";
-        Application.EnableVisualStyles();
-        Application.Run(new UiaTarget(hang));
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
+    return 0;
 }
 "@
-    $uiaCsPath = "$uiaTargetExe.cs"
-    Set-Content -Path $uiaCsPath -Encoding UTF8 -Value $uiaCs
-    $cscPath = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-    & $cscPath /nologo /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$uiaTargetExe" $uiaCsPath | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed compiling UiaTarget.exe" }
+    $uiaCPath = "$uiaTargetExe.c"
+    Set-Content -Path $uiaCPath -Encoding Ascii -Value $uiaC
+    & clang -O2 -o $uiaTargetExe $uiaCPath "-Wl,/SUBSYSTEM:WINDOWS" -luser32 -lgdi32
+    if ($LASTEXITCODE -ne 0) { throw "Failed compiling UiaTarget.exe with clang" }
 
     $liveTarget = Start-Process -FilePath $uiaTargetExe -PassThru
     $procs.Add($liveTarget)
-    Wait-Until -Label "Live Browser Target window visible" -TimeoutSec 10 -Check {
-        $w = [HelmWinProbe]::FindWindowW($null, "Live Browser Target")
+    $liveHwnd = Wait-Until -Label "Live Browser Target window visible" -TimeoutSec 10 -Check {
+        $w = [HelmWinProbe]::FindWindowW("HelmUiaTargetClass", "Live Browser Target")
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
         return $null
-    } | Out-Null
+    }
+    Write-Host ("PASS: Live Browser Target window opened (hwnd=0x{0:X})." -f $liveHwnd.ToInt64())
 
     if (-not [HelmWinProbe]::SendSay($hwnd5, "point", "start", "")) { throw "SendSay(point start) failed" }
     $ptHwnd = Wait-Until -Label "HelmPointComposer visible" -TimeoutSec 15 -Check {

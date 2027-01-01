@@ -621,14 +621,13 @@ static void apply_pt_show_json(const char *data, size_t data_len) {
         if (rw >= 420) fw = rw;
         if (rh >= 98) fh = rh;
     }
-    SetWindowPos(pt_hwnd, HWND_TOPMOST, fx, fy, HelmWinScale(fw, dpi), HelmWinScale(fh, dpi), SWP_NOACTIVATE);
+    SetWindowPos(pt_hwnd, HWND_TOPMOST, fx, fy, HelmWinScale(fw, dpi), HelmWinScale(fh, dpi), SWP_NOACTIVATE | SWP_FRAMECHANGED);
     if (!IsWindowVisible(pt_hwnd)) {
         ShowWindow(pt_hwnd, SW_SHOW);
         SetForegroundWindow(pt_hwnd);
         SetFocus(pt_edit);
     }
-    InvalidateRect(pt_hwnd, NULL, TRUE);
-    UpdateWindow(pt_hwnd);
+    RedrawWindow(pt_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 typedef struct PointArg { char *what; char *data; size_t data_len; } PointArg;

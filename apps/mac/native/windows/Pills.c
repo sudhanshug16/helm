@@ -50,7 +50,7 @@ static void layout_dp(int dpi) {
     HelmWinPrimaryMonitorWork(NULL, &work);
     int x = work.left + ((work.right - work.left) - w) / 2;
     int y = work.bottom - h - HelmWinScale(24, dpi);
-    SetWindowPos(dp_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    SetWindowPos(dp_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
     if (dp_mic) {
         MoveWindow(dp_mic, w - HelmWinScale(68, dpi), HelmWinScale(10, dpi), HelmWinScale(56, dpi), HelmWinScale(28, dpi), TRUE);
         SendMessageW(dp_mic, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(3, dpi), TRUE);
@@ -157,14 +157,14 @@ static void ensure_dp_window(void) {
         RegisterClassExW(&wc);
         dp_class_reg = true;
     }
-    HelmWinGetTheme(&dp_theme, true);
+    HelmWinGetTheme(&dp_theme, false);
     dp_hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         DP_CLASS, L"Helm Dictation",
         WS_POPUP,
         100, 100, 360, 48, NULL, NULL, inst, NULL);
     if (!dp_hwnd) return;
-    HelmWinStyleWindow(dp_hwnd, true, true, true);
+    HelmWinStyleWindow(dp_hwnd, dp_theme.dark, true, true);
     HelmWinSetAccessibleName(dp_hwnd, L"Helm Dictation status");
     dp_mic = CreateWindowExW(0, L"BUTTON", L"Mic", WS_CHILD | BS_OWNERDRAW,
                              0, 0, 10, 10, dp_hwnd, (HMENU)(UINT_PTR)IDC_DP_MIC, inst, NULL);
@@ -182,7 +182,8 @@ static void render_dp_ui(void *raw) {
     }
     ensure_dp_window();
     if (dp_hwnd) {
-        HelmWinGetTheme(&dp_theme, true);
+        HelmWinGetTheme(&dp_theme, false);
+        HelmWinStyleWindow(dp_hwnd, dp_theme.dark, true, true);
         char mic[128] = "";
         dp_phase[0] = dp_label[0] = dp_time[0] = '\0';
         HelmParseJsonString(a->buf, a->len, "phase", dp_phase, sizeof(dp_phase));
@@ -195,8 +196,7 @@ static void render_dp_ui(void *raw) {
         layout_dp(HelmWinDpiForHwnd(dp_hwnd));
         ShowWindow(dp_mic, dp_has_mic ? SW_SHOW : SW_HIDE);
         ShowWindow(dp_hwnd, SW_SHOWNOACTIVATE);
-        InvalidateRect(dp_hwnd, NULL, TRUE);
-        UpdateWindow(dp_hwnd);
+        RedrawWindow(dp_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
     free(a->buf); free(a);
 }
@@ -477,10 +477,9 @@ static void render_cp_from_json(const char *json, size_t len) {
 
     RECT adj = { 0, 0, HelmWinScale(424, dpi), HelmWinScale(y + 62, dpi) };
     AdjustWindowRectEx(&adj, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_EXSTYLE));
-    SetWindowPos(cp_hwnd, NULL, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(cp_hwnd, NULL, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     ShowWindow(cp_hwnd, SW_SHOW);
-    InvalidateRect(cp_hwnd, NULL, TRUE);
-    UpdateWindow(cp_hwnd);
+    RedrawWindow(cp_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static void render_cp_ui(void *raw) {
@@ -539,11 +538,17 @@ static void layout_clp(int dpi) {
     HelmWinPrimaryMonitorWork(NULL, &work);
     int x = work.left + ((work.right - work.left) - w) / 2;
     int y = work.bottom - h - HelmWinScale(24, dpi);
-    SetWindowPos(clp_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    SetWindowPos(clp_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    HFONT fb = HelmWinUiFontDpi(3, dpi);
+    HFONT fp = HelmWinUiFontDpi(1, dpi);
     MoveWindow(clp_pause,   HelmWinScale(176, dpi), HelmWinScale(9, dpi), HelmWinScale(66, dpi), HelmWinScale(30, dpi), TRUE);
     MoveWindow(clp_restart, HelmWinScale(246, dpi), HelmWinScale(9, dpi), HelmWinScale(66, dpi), HelmWinScale(30, dpi), TRUE);
     MoveWindow(clp_discard, HelmWinScale(316, dpi), HelmWinScale(9, dpi), HelmWinScale(66, dpi), HelmWinScale(30, dpi), TRUE);
     MoveWindow(clp_stop,    HelmWinScale(386, dpi), HelmWinScale(9, dpi), HelmWinScale(58, dpi), HelmWinScale(30, dpi), TRUE);
+    SendMessageW(clp_pause,   WM_SETFONT, (WPARAM)fb, TRUE);
+    SendMessageW(clp_restart, WM_SETFONT, (WPARAM)fb, TRUE);
+    SendMessageW(clp_discard, WM_SETFONT, (WPARAM)fb, TRUE);
+    SendMessageW(clp_stop,    WM_SETFONT, (WPARAM)fp, TRUE);
 }
 
 static LRESULT CALLBACK clp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -623,14 +628,14 @@ static void ensure_clp_window(void) {
         RegisterClassExW(&wc);
         clp_class_reg = true;
     }
-    HelmWinGetTheme(&clp_theme, true);
+    HelmWinGetTheme(&clp_theme, false);
     clp_hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         CLP_CLASS, L"Helm Recording",
         WS_POPUP,
         100, 100, 456, 48, NULL, NULL, inst, NULL);
     if (!clp_hwnd) return;
-    HelmWinStyleWindow(clp_hwnd, true, true, true);
+    HelmWinStyleWindow(clp_hwnd, clp_theme.dark, true, true);
     HelmWinSetAccessibleName(clp_hwnd, L"Helm Recording controls");
 
     clp_pause   = CreateWindowExW(0, L"BUTTON", L"Pause",   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_PAUS, inst, NULL);
@@ -654,7 +659,8 @@ static void render_clp_ui(void *raw) {
     }
     ensure_clp_window();
     if (clp_hwnd) {
-        HelmWinGetTheme(&clp_theme, true);
+        HelmWinGetTheme(&clp_theme, false);
+        HelmWinStyleWindow(clp_hwnd, clp_theme.dark, true, true);
         clp_counting = false; clp_paused = false;
         snprintf(clp_label, sizeof(clp_label), "Recording");
         clp_time[0] = '\0';
@@ -669,8 +675,7 @@ static void render_clp_ui(void *raw) {
         ShowWindow(clp_stop, clp_counting ? SW_HIDE : SW_SHOW);
         layout_clp(HelmWinDpiForHwnd(clp_hwnd));
         ShowWindow(clp_hwnd, SW_SHOWNOACTIVATE);
-        InvalidateRect(clp_hwnd, NULL, TRUE);
-        UpdateWindow(clp_hwnd);
+        RedrawWindow(clp_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
     free(a->buf); free(a);
 }
@@ -685,16 +690,16 @@ void HelmWinPillsRefreshTheme(void) {
         render_cp_from_json(cp_last_json, cp_last_len);
     }
     if (dp_hwnd && IsWindow(dp_hwnd) && IsWindowVisible(dp_hwnd)) {
-        HelmWinGetTheme(&dp_theme, true);
+        HelmWinGetTheme(&dp_theme, false);
+        HelmWinStyleWindow(dp_hwnd, dp_theme.dark, true, true);
         layout_dp(HelmWinDpiForHwnd(dp_hwnd));
-        InvalidateRect(dp_hwnd, NULL, TRUE);
-        UpdateWindow(dp_hwnd);
+        RedrawWindow(dp_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
     if (clp_hwnd && IsWindow(clp_hwnd) && IsWindowVisible(clp_hwnd)) {
-        HelmWinGetTheme(&clp_theme, true);
+        HelmWinGetTheme(&clp_theme, false);
+        HelmWinStyleWindow(clp_hwnd, clp_theme.dark, true, true);
         layout_clp(HelmWinDpiForHwnd(clp_hwnd));
-        InvalidateRect(clp_hwnd, NULL, TRUE);
-        UpdateWindow(clp_hwnd);
+        RedrawWindow(clp_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 }
 

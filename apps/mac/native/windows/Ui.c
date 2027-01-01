@@ -452,8 +452,31 @@ bool HelmWinWritePngBgra(const char *path_utf8, const uint8_t *bgra, int width, 
     return ok;
 }
 
+typedef HRESULT (WINAPI *fn_DwmFlush)(void);
+
+static void flush_dwm_and_paint(HWND hwnd) {
+    if (hwnd && IsWindow(hwnd)) {
+        RedrawWindow(hwnd, NULL, NULL,
+                     RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+    MSG m;
+    for (int i = 0; i < 64 && PeekMessageW(&m, NULL, WM_PAINT, WM_PAINT, PM_REMOVE); i++) {
+        DispatchMessageW(&m);
+    }
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm) {
+        fn_DwmFlush p_flush = (fn_DwmFlush)(void *)GetProcAddress(dwm, "DwmFlush");
+        if (p_flush) { p_flush(); p_flush(); }
+        FreeLibrary(dwm);
+    }
+}
+
 bool HelmWinCaptureHwndPng(HWND hwnd, const char *path_utf8) {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+    flush_dwm_and_paint(hwnd);
+    Sleep(80);
+    flush_dwm_and_paint(hwnd);
+
     RECT rc;
     if (!GetWindowRect(hwnd, &rc)) return false;
     int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
@@ -474,7 +497,6 @@ bool HelmWinCaptureHwndPng(HWND hwnd, const char *path_utf8) {
     bool ok = false;
     if (dib && bits) {
         HGDIOBJ old = SelectObject(mem, dib);
-        UpdateWindow(hwnd);
         if (!PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT)) {
             PrintWindow(hwnd, mem, 0);
         }
