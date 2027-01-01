@@ -146,13 +146,14 @@ function buildLaundryOrdersDoc(opts: {
     ],
   };
 
-  const baseCols: { id: `itm_${string}`; field: string; label: string; format?: "number" }[] = [
+  const allBaseCols: { id: `itm_${string}`; field: string; label: string; format?: "number" }[] = [
     { id: "itm_colcode1", field: "order_number", label: "Order" },
     { id: "itm_coladdr1", field: "address", label: "Address" },
     { id: "itm_colzone1", field: "zone", label: "Zone" },
     { id: "itm_colstat1", field: "status", label: "Status" },
-    { id: "itm_coltot01", field: "total_cents", label: "Total", format: "number" as const },
-  ].filter((c) => c.id !== opts.dropColumnId);
+    { id: "itm_coltot01", field: "total_cents", label: "Total", format: "number" },
+  ];
+  const baseCols = allBaseCols.filter((c) => c.id !== opts.dropColumnId);
 
   for (const extra of opts.extraColumns ?? []) {
     if (!baseCols.some((c) => c.id === extra.id)) {
@@ -240,7 +241,7 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
       opts: { hubKey?: string; registerLaundry?: boolean } = {},
     ): Promise<TestDaemon> => {
       const pod = await startDaemon({
-        podName: name,
+        config: { podName: name },
         ...(opts.hubKey ? { env: { HUB_URL: hubUrl, HUB_KEY: opts.hubKey } } : {}),
       });
       cleanups.push(() => pod.stop());
@@ -474,6 +475,7 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
       { threadId: "thr_maya_build" as never, requester: { type: "owner", id: "owner", name: "Maya" } },
     );
     expect(makeRes.status).toBe("ok");
+    if (makeRes.status !== "ok") throw new Error(JSON.stringify(makeRes));
     const driverAppId = (makeRes.output as { appId: AppId }).appId;
 
     // Maya shares Driver Check-In with the company -> goes to Waiting (approval queue) because Maya is a `person`
