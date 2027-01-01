@@ -29,14 +29,14 @@ CREATE INDEX IF NOT EXISTS threads_newest ON threads(status, updated_at, id);
 CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_newest ON messages(thread_id, created_at, id);
 CREATE INDEX IF NOT EXISTS messages_age ON messages(created_at);
-CREATE TABLE IF NOT EXISTS runs (thread_id TEXT PRIMARY KEY, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS runs_thread ON runs(thread_id, id);
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL);
 `;
 /** Older messages leave the phone. Opening their chat online downloads them again. */
 const KEEP_DAYS = 60;
 /** Messages an open chat shows before the pod answers. */
 const SHOWN = 100;
-const LAST_RUN = "SELECT json FROM runs WHERE thread_id = ?";
 
 /** One page of `threads.changes`, or the same rows from live events. */
 export interface ChatRows {
@@ -70,8 +70,13 @@ export class ChatStore {
   constructor(private readonly file: Sql = NO_SQL, now = Date.now()) {
     this.sql = { chats: file, unsent: file };
     try {
+      const runCols = file.all<{ name: string }>("PRAGMA table_info(runs)");
+      if (runCols.length && !runCols.some((col) => col.name === "id")) file.exec("DROP TABLE runs");
       file.exec(SCHEMA);
-      file.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
+      const oldest = new Date(now - KEEP_DAYS * 86_400_000).toISOString();
+      file.run("DELETE FROM messages WHERE created_at < ?", [oldest]);
+      // A chat keeps its newest run, whatever its age.
+      file.run("DELETE FROM runs WHERE COALESCE(json_extract(json, '$.finishedAt'), json_extract(json, '$.startedAt'), '') < ? AND id NOT IN (SELECT MAX(id) FROM runs GROUP BY thread_id)", [oldest]);
       file.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
     } catch (error) {
       // Damaged, or the phone is full.
@@ -174,10 +179,7 @@ export class ChatStore {
           [message.id, message.threadId, message.createdAt, JSON.stringify(kept)]);
       }
       for (const run of rows.runs ?? []) {
-        const known = sql.all<{ json: string }>(LAST_RUN, [run.threadId])[0];
-        if (isLastRun(known && JSON.parse(known.json) as AgentRun, run)) {
-          sql.run("INSERT OR REPLACE INTO runs (thread_id, json) VALUES (?, ?)", [run.threadId, JSON.stringify(run)]);
-        }
+        sql.run("INSERT OR REPLACE INTO runs (id, thread_id, json) VALUES (?, ?, ?)", [run.id, run.threadId, JSON.stringify(run)]);
       }
       if (cursor) setMeta(sql, "cursor", cursor);
       if (ahead) setMeta(sql, "ahead", ahead);
@@ -199,6 +201,18 @@ export class ChatStore {
     }
   }
 
+  /** Stores runs for a chat. False when there is no room: the chat still shows them in memory. */
+  saveRuns(runs: readonly AgentRun[]): boolean {
+    if (!runs.length) return true;
+    try {
+      this.save({ runs });
+      return true;
+    } catch (error) {
+      console.warn("Helm could not keep runs on this phone:", reason(error));
+      return false;
+    }
+  }
+
   /** Newest first, like `threads.list`. */
   threads(status: ThreadStatus, limit: number): Thread[] {
     return this.read<Thread>("SELECT json FROM threads WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?", [status, limit]);
@@ -213,12 +227,25 @@ export class ChatStore {
     return this.read<ThreadMessage>("SELECT json FROM messages WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", [threadId, limit]);
   }
 
+  /** Newest first, like `runs.list`. */
+  threadRuns(threadId: string, limit = SHOWN): AgentRun[] {
+    return this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ? ORDER BY id DESC LIMIT ?", [threadId, limit]);
+  }
+
   run(threadId: string): AgentRun | undefined {
-    return this.read<AgentRun>(LAST_RUN, [threadId])[0];
+    let last: AgentRun | undefined;
+    for (const run of this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ?", [threadId])) {
+      if (isLastRun(last, run)) last = run;
+    }
+    return last;
   }
 
   runs(): AgentRun[] {
-    return this.read<AgentRun>("SELECT json FROM runs");
+    const byThread = new Map<string, AgentRun>();
+    for (const run of this.read<AgentRun>("SELECT json FROM runs")) {
+      if (isLastRun(byThread.get(run.threadId), run)) byThread.set(run.threadId, run);
+    }
+    return [...byThread.values()];
   }
 
   /** Active chats whose messages are not here yet: every unread one, then the `recent` newest. */

@@ -2,7 +2,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { openScreen } from "./helpers/screen";
 import { createElement } from "react";
-import { newId, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { newId, RUN_INTERRUPTED_SUMMARY, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import type { HelmCore } from "../../../../packages/core/src/index";
 import { TOOL_BUDGET_CHARS } from "../lib/tool-preview";
 
@@ -242,16 +242,61 @@ test("an interrupted reply names what was stopped; a waiting message stands belo
   const text = screen.text();
   expect(text).toContain("Stopped before it was finished. Stopped with it: Download model.");
   expect(text).toContain("Waits while commands run");
+  expect(text).toContain("Your message waits for: Download model, Install runtime");
   // Newest first on this screen.
   expect(text.indexOf("how long will it take?")).toBeLessThan(text.indexOf("All started."));
   expect(text.indexOf("Waits while commands run")).toBeLessThan(text.indexOf("All started."));
   expect(text.indexOf("All started.")).toBeLessThan(text.indexOf("and how big?"));
   expect(text.indexOf("and how big?")).toBeLessThan(text.indexOf("go on"));
+  expect(screen.labelled("Stop and send now")).toHaveLength(1);
   screen.labelled("Stop and send now")[0]!.press!();
   await waitFor(() => sentOf("runs.cancel").length === 1, "the run to be stopped");
   expect(sentOf("runs.cancel")[0]!.params).toEqual({ runId: going.id });
   // The pod does not know this run. Its answer has to arrive before the screen closes.
   await shows("run not found");
+});
+
+test("no waits-for row when a background command does not hold the message up; Claude's receipt is replaced by the command", async () => {
+  const { core } = daemon.daemon;
+  const threadId = core.createThread({ title: "Chat" }).id as ThreadId;
+  const say = (authorType: "owner" | "system", content: string) => core.replyToThread(threadId, { content, authorType, authorId: authorType });
+  say("owner", "download it");
+  await Bun.sleep(2);
+  const ownerWaits = say("owner", "how much is left?");
+  await Bun.sleep(2);
+  const systemWaits = say("system", "background note");
+  const base = { agentId: newId("agent"), threadId, podId: newId("pod"), model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 };
+  const going: AgentRun = { ...base, id: newId("run"), status: "running", startedAt: new Date().toISOString() };
+  const queued: AgentRun = { ...base, id: newId("run"), status: "queued", waiting: [ownerWaits.id] };
+  const claudeBg: ToolCall = {
+    id: "toolu_bg", tool: "acp.execute", status: "running", background: true,
+    input: { title: "Bash", input: { command: "fetch-model big", description: "Download model", run_in_background: true } },
+    output: "Command running in background with ID: b1. Output is being written to: /tmp/b1.output",
+  };
+  screen = await openScreen(createElement(ThreadConversation, { threadId }));
+  await shows("how much is left?");
+  const messageId = newId("message");
+  streamStore.handle({ type: "run.started", run: going });
+  streamStore.handle({ type: "run.started", run: queued });
+  streamStore.handle({ type: "message.delta", threadId, runId: going.id, messageId, delta: "Downloading." });
+  streamStore.handle({ type: "message.tool_call", threadId, runId: going.id, messageId, toolCall: claudeBg });
+  await shows("1 command running");
+  // Claude's background receipt is not shown; the command itself is, and `background: true` holds nothing up.
+  expect(screen.text()).toContain("fetch-model big");
+  expect(screen.text()).not.toContain("Command running in background");
+  expect(screen.text()).not.toContain("Your message waits for:");
+  // Once the command holds the message up (e.g. another agent was chosen: `background: false`), the row appears.
+  streamStore.handle({ type: "message.tool_call", threadId, runId: going.id, messageId, toolCall: { ...claudeBg, background: false } });
+  await shows("Your message waits for: Download model");
+  expect(screen.text()).toContain("fetch-model big");
+  expect(screen.text()).not.toContain("Command running in background");
+  // A system message waiting, or a finished call, shows no waits-for row.
+  streamStore.handle({ type: "run.updated", run: { ...queued, waiting: [systemWaits.id] } });
+  await waitFor(() => !screen.text().includes("Your message waits for:"), "system-only wait to hide row");
+  streamStore.handle({ type: "run.updated", run: { ...queued, waiting: [ownerWaits.id] } });
+  await shows("Your message waits for: Download model");
+  streamStore.handle({ type: "message.tool_call", threadId, runId: going.id, messageId, toolCall: { ...claudeBg, background: false, status: "succeeded" } });
+  await waitFor(() => !screen.text().includes("Your message waits for:"), "finished call to hide row");
 });
 
 test("a reply in two parts, with a question between them, says only under the last part that it was stopped", async () => {
@@ -267,4 +312,38 @@ test("a reply in two parts, with a question between them, says only under the la
   streamStore.handle({ type: "run.finished", run });
   await shows("Stopped before it was finished.");
   expect(screen.text().split("Stopped before it was finished.")).toHaveLength(2);
+});
+
+test("an older reply cut short by the owner's next message says so, even after later runs finished", async () => {
+  const { core } = daemon.daemon;
+  const agentId = core.getDefaultRoleId()!;
+  const threadId = core.createThread({ title: "Chat" }).id as ThreadId;
+  const command = (id: string, toolSummary: string, status: ToolCall["status"]): ToolCall => ({
+    id, tool: "acp.execute", status, input: { title: `/opt/bin/${id} --all`, input: { CommandLine: `/opt/bin/${id} --all`, toolSummary } },
+  });
+  core.replyToThread(threadId, { content: "set it up", authorType: "owner", authorId: "owner" });
+  await Bun.sleep(2);
+  const interrupted = core.startRun({ agentId, threadId, status: "running" });
+  core.replyToThread(threadId, {
+    content: "Downloading.", authorType: "agent", authorId: agentId, runId: interrupted.id,
+    toolCalls: [command("fetch", "Download model", "stopped")],
+  });
+  core.updateRunStatus(interrupted.id, "cancelled", { summary: RUN_INTERRUPTED_SUMMARY });
+  await Bun.sleep(2);
+  core.replyToThread(threadId, { content: "how big is it?", authorType: "owner", authorId: "owner" });
+  await Bun.sleep(2);
+  const textOnly = core.startRun({ agentId, threadId, status: "running" });
+  core.replyToThread(threadId, { content: "Let me check.", authorType: "agent", authorId: agentId, runId: textOnly.id });
+  core.updateRunStatus(textOnly.id, "cancelled", { summary: RUN_INTERRUPTED_SUMMARY });
+  await Bun.sleep(2);
+  core.replyToThread(threadId, { content: "just the size", authorType: "owner", authorId: "owner" });
+  await Bun.sleep(2);
+  const latest = core.startRun({ agentId, threadId, status: "running" });
+  core.replyToThread(threadId, { content: "It is 7 GB.", authorType: "agent", authorId: agentId, runId: latest.id });
+  core.updateRunStatus(latest.id, "completed");
+
+  screen = await openScreen(createElement(ThreadConversation, { threadId }));
+  await shows("Interrupted by your next message. Stopped with it: Download model.");
+  expect(screen.text()).toContain("Interrupted by your next message.");
+  expect(screen.text()).not.toContain("Stopped before it was finished.");
 });

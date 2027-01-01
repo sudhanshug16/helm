@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import { cutShortText, runningCommands, waitingMessages, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { callsInTheWay, cutShortNotes, runningCommands, toolCallName, waitingMessages, whoWaits, type AgentRun, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { AttachSheet, RunOnSheet, type Machine } from "./ComposerSheets";
 import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
@@ -11,9 +11,9 @@ import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, us
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
-import { mergeMessages, messageDetails, messagePage } from "../lib/tool-preview";
+import { mergeMessages, mergeRuns, messageDetails, messagePage, runPage } from "../lib/tool-preview";
 
-type Row = { kind: "unsent"; key: string; entry: OutboxEntry } | { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage; note?: string; waits?: boolean };
+type Row = { kind: "unsent"; key: string; entry: OutboxEntry } | { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage; note?: string };
 
 /** What the button of an unsent message does now. Offline, a waiting one can only wait. */
 function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
@@ -46,6 +46,8 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const entries = useOutbox();
   const [messages, setMessages] = useState<ThreadMessage[]>(() => chats.messages(threadId));
   const [cursor, setCursor] = useState<string>();
+  const [runs, setRuns] = useState<AgentRun[]>(() => chats.threadRuns(threadId));
+  const [runsCursor, setRunsCursor] = useState<string>();
   /** The pod answered: before that, older messages may exist that the phone does not have. */
   const [loaded, setLoaded] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -58,6 +60,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
   const pagedOlder = useRef(false);
+  const pagedOlderRuns = useRef(false);
   /** What Send takes. A second tap can land before the emptied field is on screen. */
   const latest = useRef({ draft, files });
   latest.current = { draft, files };
@@ -66,8 +69,11 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   useEffect(() => {
     setMessages(chats.messages(threadId));
     setCursor(undefined);
+    setRuns(chats.threadRuns(threadId));
+    setRunsCursor(undefined);
     setLoaded(false);
     pagedOlder.current = false;
+    pagedOlderRuns.current = false;
     setDraft("");
     setFiles([]);
     setMachine(undefined);
@@ -84,6 +90,12 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
       if (!pagedOlder.current) setCursor(page.nextCursor);
       setLoaded(true);
     }).catch((failure) => { if (active) setError(errorText(failure)); });
+    void pod.rpc("runs.list", runPage(threadId)).then((page) => {
+      chats.saveRuns(page.items);
+      if (!active) return;
+      setRuns((current) => mergeRuns(current, page.items));
+      if (!pagedOlderRuns.current) setRunsCursor(page.nextCursor);
+    }).catch(() => undefined);
     return () => { active = false; };
   }, [connection.revision, connection.streaming, live, pod, threadId]);
 
@@ -91,6 +103,16 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     const here = arrived.filter((message) => message.threadId === threadId);
     if (here.length) setMessages((current) => mergeMessages(current, here));
   }), [threadId]);
+
+  useEffect(() => pod.onEvent((event) => {
+    if ((event.type === "run.started" || event.type === "run.updated" || event.type === "run.finished") && event.run.threadId === threadId) {
+      setRuns((current) => {
+        const prev = current.find((run) => run.id === event.run.id);
+        if (prev && prev.status === event.run.status && prev.summary === event.run.summary) return current;
+        return mergeRuns(current, [event.run]);
+      });
+    }
+  }), [pod, threadId]);
 
   const newestId = messages[0]?.id;
   useEffect(() => {
@@ -103,16 +125,25 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     if (!cursor || loadingOlder || !live) return;
     setLoadingOlder(true);
     try {
-      const page = await pod.rpc("threads.messages", messagePage(threadId, cursor));
+      const [page, olderRuns] = await Promise.all([
+        pod.rpc("threads.messages", messagePage(threadId, cursor)),
+        runsCursor ? pod.rpc("runs.list", runPage(threadId, runsCursor)).catch(() => undefined) : Promise.resolve(undefined),
+      ]);
       pagedOlder.current = true;
       setMessages((current) => mergeMessages(current, page.items));
       setCursor(page.nextCursor);
+      if (olderRuns) {
+        chats.saveRuns(olderRuns.items);
+        pagedOlderRuns.current = true;
+        setRuns((current) => mergeRuns(current, olderRuns.items));
+        setRunsCursor(olderRuns.nextCursor);
+      }
     } catch (failure) {
       setError(errorText(failure));
     } finally {
       setLoadingOlder(false);
     }
-  }, [cursor, live, loadingOlder, pod, threadId]);
+  }, [cursor, live, loadingOlder, pod, runsCursor, threadId]);
 
   /** Loads the tool values the page left out of one message. Rows opened meanwhile share the request. */
   const loadDetails = useCallback((messageId: MessageId) => {
@@ -156,21 +187,27 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
 
   const { live: liveStream, activeRun, queuedRuns, lastRun } = threadLive;
   const commands = runningCommands(liveStream?.toolCalls ?? []).length > 0;
+  const waits = useMemo(() => {
+    if (activeRun?.status !== "running" || !queuedRuns?.length || !liveStream || liveStream.runId !== activeRun.id) return undefined;
+    const who = whoWaits(queuedRuns, threadId, messages);
+    const what = who && callsInTheWay(liveStream.toolCalls).map(toolCallName).join(", ");
+    return who && what ? { who, what } : undefined;
+  }, [activeRun, liveStream, messages, queuedRuns, threadId]);
+  const knownRuns = useMemo(
+    () => mergeRuns(runs, [lastRun, activeRun, ...(queuedRuns ?? [])].filter((run): run is AgentRun => Boolean(run))),
+    [activeRun, lastRun, queuedRuns, runs],
+  );
   const rows = useMemo<Row[]>(() => {
     const later = waitingMessages(activeRun && queuedRuns || [], threadId);
-    // A reply can be in several parts, with messages between them: the note is under the last.
-    const noted = new Set<string>();
-    const rows = messages.map((message, index): Row & { kind: "message" } => {
-      const ends = message.authorType === "agent" && !(message.runId && noted.has(message.runId));
-      if (message.runId) noted.add(message.runId);
-      const note = ends ? cutShortText(message.toolCalls, lastRun?.id === message.runId ? lastRun : undefined, messages[index - 1]?.authorType === "owner") : undefined;
+    const cutShort = cutShortNotes([...messages].reverse(), knownRuns);
+    const rows = messages.map((message): Row & { kind: "message" } => {
+      const note = cutShort.get(message.id);
       return { kind: "message", key: message.id, message, ...(note && { note }) };
     });
     // Newest first: what waits for a later run stands below the reply that goes on.
     const waiting = rows.filter(({ message }) => later.has(message.id));
     if (waiting[0]) {
       waiting[0].note = commands ? "Waits while commands run" : "Waits until Helm is done";
-      waiting[0].waits = waiting.some(({ message }) => message.authorType === "owner");
     }
     const list: Row[] = [...waiting, ...rows.filter(({ message }) => !later.has(message.id))];
     if (liveStream && !messages.some((message) => message.id === liveStream.messageId)) {
@@ -180,7 +217,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
       if (entry.threadId === threadId && !messages.some((message) => message.id === entry.id)) list.unshift({ kind: "unsent", key: entry.id, entry });
     }
     return list;
-  }, [activeRun, commands, entries, lastRun, liveStream, messages, queuedRuns, threadId]);
+  }, [activeRun, commands, entries, knownRuns, liveStream, messages, queuedRuns, threadId]);
 
   const failedRun = !activeRun && lastRun?.status === "failed" && lastRun.id !== dismissedRunId ? lastRun : undefined;
 
@@ -232,14 +269,14 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
           : <View>
               <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined}
                 machineLabel={machineLabelFor(item.message.podId)} onLoadDetails={loadDetails} />
-              {item.note ? <MessageNote text={item.note} mine={item.message.authorType !== "agent"} onSendNow={item.waits ? () => void cancelRun() : undefined} busy={cancelling} /> : null}
+              {item.note ? <MessageNote text={item.note} mine={item.message.authorType !== "agent"} /> : null}
             </View>}
         initialNumToRender={16}
         windowSize={11}
       />
       <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
-          <ActiveRunBar run={activeRun} doing={threadLive.doing} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
+          <ActiveRunBar run={activeRun} doing={threadLive.doing} machineLabel={machineLabelFor(activeRun.podId)} waits={waits} cancelling={cancelling} onCancel={() => void cancelRun()} />
         )}
         {failedRun && (
           <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />

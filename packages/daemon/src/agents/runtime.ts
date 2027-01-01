@@ -38,6 +38,7 @@ import {
   workEnded,
   workGoing,
   type RunWork,
+  HANDOFF_RESULT_AUTHOR_ID,
   RUN_INTERRUPTED_SUMMARY,
   RUN_TAKEN_UP_SUMMARY,
 } from "@helm/protocol";
@@ -175,9 +176,6 @@ export interface SystemPrompt {
 }
 
 export const joinSystemPrompt = (p: SystemPrompt): string => [p.stable, p.volatile].filter((x) => x.trim()).join("\n\n");
-
-/** Author id of the system event that brings a background chat's report back to its parent. */
-export const HANDOFF_RESULT_AUTHOR_ID = "helm-handoff";
 
 /** A turn whose whole reply is this word posts nothing (chatter that needs no answer). */
 export const NO_REPLY = "NO_REPLY";
