@@ -648,6 +648,10 @@ export function UiPart({
                 hideTitle
                 busy={actionBusy || refreshBusy}
                 draftKeyPrefix={`chat.ui.${ui.id}`}
+                draftOwner={ui.payload.app ? {
+                  appId: ui.payload.app.appId,
+                  ...(ui.payload.app.appId.startsWith("app_h") ? { company: "company" } : {}),
+                } : undefined}
                 onAction={(action, payload) => { void runActionWithConfirm(action, payload ?? {}).catch(() => undefined); }}
                 onParamsChange={() => undefined}
               />

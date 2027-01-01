@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { newId, type MessageId, type TaskId } from "@helm/protocol";
 
 /**
@@ -10,6 +10,7 @@ import { newId, type MessageId, type TaskId } from "@helm/protocol";
  */
 
 export const DRAFT_STORAGE_PREFIX = "helm.draft.";
+export const DRAFT_OWNER_STORAGE_PREFIX = "helm.draft.owner.";
 /** Least recently edited drafts beyond this are dropped (never one that is on screen). */
 export const MAX_DRAFTS = 200;
 /** Longer drafts stay in memory only, so a huge paste can't exhaust the storage quota. */
@@ -18,8 +19,81 @@ export const MAX_STORED_DRAFT_LENGTH = 64 * 1024;
 /** The Chats rail's search box; the store clears it when something asks for the full list. */
 export const CHAT_SEARCH_DRAFT = "chats.search";
 
+export interface DraftOwner {
+  /** App id this draft belongs to, when typed inside an app or its share sheet. */
+  appId?: string;
+  /**
+   * Company identifier (normalized Hub URL, hub id, or `"company"` when the app comes from
+   * a company or uses company tools). Leaving that company clears all drafts tagged with it.
+   */
+  company?: string;
+}
+
+/** Normalize a company/Hub identifier for consistent matching across drafts and leave events. */
+export function normalizeCompanyId(company: string | null | undefined): string | undefined {
+  if (typeof company !== "string") return undefined;
+  const trimmed = company.trim().replace(/\/+$/, "").toLowerCase();
+  return trimmed || undefined;
+}
+
+/**
+ * Determine which company (if any) an app's drafts belong to:
+ * - Installed or shared company apps (`origin.hubUrl` / `origin.hubAppId` / `isCompanyApp` / `app_h*`), AND
+ * - The person's own apps made from or using company tools (any connection candidate with `fromCompany: true`).
+ */
+export function resolveAppDraftCompany(opts: {
+  appId?: string;
+  origin?: { hubUrl?: string; hubAppId?: string } | null;
+  isCompanyApp?: boolean;
+  connections?: readonly {
+    state?: string;
+    boundConnectionId?: string;
+    candidates?: readonly { id?: string; fromCompany?: boolean }[];
+  }[];
+  company?: string | null;
+}): string | undefined {
+  const fromOrigin = normalizeCompanyId(opts.origin?.hubUrl);
+  if (fromOrigin) return fromOrigin;
+  const usesCompanyTool = (opts.connections ?? []).some((conn) => {
+    if (!conn.candidates?.length) return false;
+    if (conn.boundConnectionId) {
+      const bound = conn.candidates.find((cand) => cand.id === conn.boundConnectionId);
+      if (bound?.fromCompany) return true;
+    }
+    return conn.candidates.some((cand) => cand.fromCompany);
+  });
+  if (opts.origin?.hubAppId || opts.isCompanyApp || usesCompanyTool || opts.appId?.startsWith("app_h")) {
+    return normalizeCompanyId(opts.company) ?? "company";
+  }
+  return undefined;
+}
+
+function cleanOwner(owner: DraftOwner | undefined): DraftOwner | undefined {
+  if (!owner) return undefined;
+  const appId = owner.appId?.trim() || undefined;
+  const company = normalizeCompanyId(owner.company);
+  if (!appId && !company) return undefined;
+  return { ...(appId ? { appId } : {}), ...(company ? { company } : {}) };
+}
+
+function parseOwnerJson(raw: string | null | undefined): DraftOwner | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const rec = parsed as Record<string, unknown>;
+    return cleanOwner({
+      ...(typeof rec.appId === "string" ? { appId: rec.appId } : {}),
+      ...(typeof rec.company === "string" ? { company: rec.company } : {}),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 /** In least- to most-recently edited order. */
 const drafts = new Map<string, string>();
+const draftOwners = new Map<string, DraftOwner>();
 const listeners = new Map<string, Set<() => void>>();
 let restored = false;
 
@@ -41,6 +115,12 @@ function restore() {
     for (let i = 0; i < store.length; i++) {
       const name = store.key(i);
       if (!name?.startsWith(DRAFT_STORAGE_PREFIX)) continue;
+      if (name.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
+        const key = name.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+        const owner = parseOwnerJson(store.getItem(name));
+        if (owner && !draftOwners.has(key)) draftOwners.set(key, owner);
+        continue;
+      }
       const key = name.slice(DRAFT_STORAGE_PREFIX.length);
       const value = store.getItem(name);
       if (value !== null && !drafts.has(key)) drafts.set(key, value);
@@ -55,6 +135,23 @@ function mirror(key: string, value: string | undefined) {
   } catch { /* Quota or disabled storage: the draft still lives in memory. */ }
 }
 
+function mirrorOwner(key: string, owner: DraftOwner | undefined) {
+  try {
+    if (!owner) storage()?.removeItem(DRAFT_OWNER_STORAGE_PREFIX + key);
+    else storage()?.setItem(DRAFT_OWNER_STORAGE_PREFIX + key, JSON.stringify(owner));
+  } catch { /* Quota or disabled storage: ownership still lives in memory. */ }
+}
+
+function mergeOwner(existing: DraftOwner | undefined, incoming: DraftOwner | undefined): DraftOwner | undefined {
+  const next = cleanOwner(incoming);
+  if (!next) return existing;
+  if (!existing) return next;
+  return cleanOwner({
+    appId: next.appId ?? existing.appId,
+    company: next.company ?? existing.company,
+  });
+}
+
 function emit(key: string) {
   for (const listener of [...(listeners.get(key) ?? [])]) listener();
 }
@@ -64,14 +161,21 @@ const SEND_ID = "#send-id";
 
 function remove(key: string) {
   if (!key.endsWith(SEND_ID)) remove(key + SEND_ID);
+  const hadOwner = draftOwners.delete(key);
+  if (hadOwner) mirrorOwner(key, undefined);
   if (!drafts.delete(key)) return;
   mirror(key, undefined);
   emit(key);
 }
 
 /** Keep `value` as the draft, `""` included: over a non-empty saved value, an emptied field is an edit too. */
-function store(key: string, value: string) {
+function store(key: string, value: string, owner?: DraftOwner) {
   restore();
+  const merged = mergeOwner(draftOwners.get(key), owner);
+  if (merged) {
+    draftOwners.set(key, merged);
+    mirrorOwner(key, merged);
+  }
   const changed = drafts.get(key) !== value;
   drafts.delete(key);
   drafts.set(key, value);
@@ -89,10 +193,46 @@ export function getDraft(key: string): string | undefined {
   return drafts.get(key);
 }
 
+/** Read the recorded app/company owner of a draft, if any. */
+export function getDraftOwner(key: string): DraftOwner | undefined {
+  restore();
+  return draftOwners.get(key);
+}
+
+/** Attach or update app/company ownership on an existing draft (survives reload). */
+export function setDraftOwner(key: string, owner: DraftOwner | undefined): void {
+  restore();
+  if (!drafts.has(key)) return;
+  const merged = mergeOwner(draftOwners.get(key), owner);
+  if (!merged) return;
+  draftOwners.set(key, merged);
+  mirrorOwner(key, merged);
+}
+
+/**
+ * Mark all existing drafts for `appId` as belonging to `company` (e.g. after an app is shared
+ * with the company or once its connections reveal a company tool).
+ */
+export function tagAppDraftsCompany(appId: string, company?: string): void {
+  restore();
+  const norm = normalizeCompanyId(company) ?? "company";
+  for (const key of drafts.keys()) {
+    const existing = draftOwners.get(key);
+    const keyAppId = COMPANY_APP_DRAFT_RE.exec(key)?.[1];
+    if (existing?.appId === appId || keyAppId === appId) {
+      const merged = mergeOwner(existing, { appId, company: norm });
+      if (merged) {
+        draftOwners.set(key, merged);
+        mirrorOwner(key, merged);
+      }
+    }
+  }
+}
+
 /** Save a draft; an empty one is removed. */
-export function setDraft(key: string, value: string): void {
+export function setDraft(key: string, value: string, owner?: DraftOwner): void {
   if (value === "") clearDraft(key);
-  else store(key, value);
+  else store(key, value, owner);
 }
 
 /** Append text suggested by an inline view below what the person already typed, never replacing it. */
@@ -120,10 +260,11 @@ export function clearSentDraft(key: string, sent: string): void {
 export function moveDraft(from: string, to: string): void {
   const value = getDraft(from);
   if (from === to || getDraft(to) !== undefined) return;
+  const owner = draftOwners.get(from);
   // Also without text: a message can be just files or quotes.
   const sendId = getDraft(from + SEND_ID);
   if (sendId !== undefined) store(to + SEND_ID, sendId);
-  if (value !== undefined) store(to, value);
+  if (value !== undefined) store(to, value, owner);
   clearDraft(from);
 }
 
@@ -155,27 +296,45 @@ export const isSending = (key: string): boolean => getDraft(key + SEND_ID) !== u
 export function clearAllDrafts(): void {
   restore();
   for (const key of [...drafts.keys()]) remove(key);
+  for (const key of [...draftOwners.keys()]) {
+    draftOwners.delete(key);
+    mirrorOwner(key, undefined);
+  }
 }
 
 const COMPANY_APP_DRAFT_RE = /^app\.(?:form|comment|share)\.([^.]+)/;
 
 /**
- * Clear saved form, comment, and share drafts belonging to company apps (in memory and sessionStorage).
- * Company-installed apps have deterministic `app_h...` ids; pass `companyAppIds` to include others,
- * or `includeAllAppDrafts: true` when disconnecting from a pod completely.
+ * Clear saved drafts belonging to a company (in memory and sessionStorage):
+ * - Any draft tagged with that `company` (including user-created apps shared with the company
+ *   and personal apps made from or using company tools),
+ * - Any draft matching `companyAppIds` or installed company app prefix `app_h*`,
+ * - Any share-to-company draft (`app.share.*`),
+ * - Or every app/chat-view/issue draft when `includeAllAppDrafts: true` (pod disconnect).
  */
 export function clearCompanyAppDrafts(opts: {
+  company?: string;
   companyAppIds?: Iterable<string>;
   includeAllAppDrafts?: boolean;
 } = {}): void {
   restore();
+  const targetCompany = normalizeCompanyId(opts.company);
   const extra = new Set(opts.companyAppIds ?? []);
-  const shouldClear = (key: string): boolean => {
+  const shouldClear = (key: string, ownerOverride?: DraftOwner): boolean => {
+    const owner = ownerOverride ?? draftOwners.get(key);
     const m = COMPANY_APP_DRAFT_RE.exec(key);
-    if (!m) return false;
-    if (opts.includeAllAppDrafts) return true;
-    const appId = m[1]!;
-    return appId.startsWith("app_h") || extra.has(appId);
+    const appId = owner?.appId ?? m?.[1];
+    const ownerCompany = normalizeCompanyId(owner?.company);
+    if (opts.includeAllAppDrafts) {
+      return Boolean(appId || ownerCompany || m || key.startsWith("chat.ui.") || key.startsWith("issue."));
+    }
+    if (ownerCompany !== undefined) {
+      if (targetCompany) return ownerCompany === targetCompany || ownerCompany === "company";
+      return true;
+    }
+    if (key.startsWith("app.share.")) return true;
+    if (appId && (appId.startsWith("app_h") || extra.has(appId))) return true;
+    return false;
   };
   for (const key of [...drafts.keys()]) {
     if (shouldClear(key)) remove(key);
@@ -186,11 +345,21 @@ export function clearCompanyAppDrafts(opts: {
       const toRemove: string[] = [];
       for (let i = 0; i < store.length; i++) {
         const name = store.key(i);
-        if (name?.startsWith(DRAFT_STORAGE_PREFIX) && shouldClear(name.slice(DRAFT_STORAGE_PREFIX.length))) {
+        if (!name?.startsWith(DRAFT_STORAGE_PREFIX)) continue;
+        if (name.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
+          const key = name.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+          const storedOwner = parseOwnerJson(store.getItem(name));
+          if (shouldClear(key, storedOwner)) toRemove.push(name);
+          continue;
+        }
+        const key = name.slice(DRAFT_STORAGE_PREFIX.length);
+        const storedOwner = parseOwnerJson(store.getItem(DRAFT_OWNER_STORAGE_PREFIX + key));
+        if (shouldClear(key, storedOwner)) {
           toRemove.push(name);
+          toRemove.push(DRAFT_OWNER_STORAGE_PREFIX + key);
         }
       }
-      for (const name of toRemove) store.removeItem(name);
+      for (const name of new Set(toRemove)) store.removeItem(name);
     } catch {
       // Best-effort
     }
@@ -220,14 +389,23 @@ export type SetDraft<T> = (next: T | ((prev: T) => T)) => void;
  * being edited, live). Typing back to `initial` drops the draft. The setter stays bound to its key, so a late
  * update (dictation, a finished send) reaches the draft it belongs to. Without a `key` it is plain local state.
  */
-export function useDraft(key: string | undefined, initial = ""): [string, SetDraft<string>, () => void] {
+export function useDraft(key: string | undefined, initial = "", owner?: DraftOwner): [string, SetDraft<string>, () => void] {
   const [local, setLocal] = useState(initial);
   const stored = useStoredDraft(key);
+  const ownerAppId = owner?.appId;
+  const ownerCompany = owner?.company;
+  const ownerRef = useRef<DraftOwner | undefined>(owner);
+  ownerRef.current = owner;
+  useEffect(() => {
+    if (key !== undefined && (ownerAppId || ownerCompany)) {
+      setDraftOwner(key, { ...(ownerAppId ? { appId: ownerAppId } : {}), ...(ownerCompany ? { company: ownerCompany } : {}) });
+    }
+  }, [key, ownerAppId, ownerCompany]);
   const set = useCallback<SetDraft<string>>((next) => {
     if (key === undefined) { setLocal(next); return; }
     const value = typeof next === "function" ? next(getDraft(key) ?? initial) : next;
     if (value === initial) clearDraft(key);
-    else store(key, value);
+    else store(key, value, ownerRef.current);
   }, [key, initial]);
   const clear = useCallback(() => {
     if (key === undefined) setLocal(initial);
@@ -257,17 +435,26 @@ function parseFormDraft<T>(raw: string | undefined, base: string): T | undefined
  * {@link useDraft} for a whole form (a JSON value). The draft belongs to the saved value it was started from:
  * once `initial` changes underneath (saved here, or by an agent), it no longer applies and `initial` shows.
  */
-export function useFormDraft<T>(key: string, initial: T): [T, SetDraft<T>, () => void] {
+export function useFormDraft<T>(key: string, initial: T, owner?: DraftOwner): [T, SetDraft<T>, () => void] {
   const saved = JSON.stringify(initial);
   const base = useMemo(() => fingerprint(saved), [saved]);
   const raw = useStoredDraft(key);
+  const ownerAppId = owner?.appId;
+  const ownerCompany = owner?.company;
+  const ownerRef = useRef<DraftOwner | undefined>(owner);
+  ownerRef.current = owner;
+  useEffect(() => {
+    if (ownerAppId || ownerCompany) {
+      setDraftOwner(key, { ...(ownerAppId ? { appId: ownerAppId } : {}), ...(ownerCompany ? { company: ownerCompany } : {}) });
+    }
+  }, [key, ownerAppId, ownerCompany]);
   // `saved` stands in for `initial`, which callers may rebuild on every render.
   const value = useMemo(() => parseFormDraft<T>(raw, base) ?? initial, [raw, base, saved]); // eslint-disable-line react-hooks/exhaustive-deps
   const set = useCallback<SetDraft<T>>((next) => {
     const previous = parseFormDraft<T>(getDraft(key), base) ?? JSON.parse(saved) as T;
     const value = typeof next === "function" ? (next as (prev: T) => T)(previous) : next;
     if (JSON.stringify(value) === saved) clearDraft(key);
-    else store(key, JSON.stringify({ base, value }));
+    else store(key, JSON.stringify({ base, value }), ownerRef.current);
   }, [key, base, saved]);
   const clear = useCallback(() => clearDraft(key), [key]);
   return [value, set, clear];
@@ -354,9 +541,18 @@ export interface FieldFormDraftResult {
 export function useFieldFormDraft(
   key: string | undefined,
   savedValues: Record<string, unknown>,
-  opts: { savedReady?: boolean } = {},
+  opts: { savedReady?: boolean; owner?: DraftOwner } = {},
 ): FieldFormDraftResult {
   const savedReady = opts.savedReady !== false;
+  const ownerAppId = opts.owner?.appId;
+  const ownerCompany = opts.owner?.company;
+  const ownerRef = useRef<DraftOwner | undefined>(opts.owner);
+  ownerRef.current = opts.owner;
+  useEffect(() => {
+    if (key !== undefined && (ownerAppId || ownerCompany)) {
+      setDraftOwner(key, { ...(ownerAppId ? { appId: ownerAppId } : {}), ...(ownerCompany ? { company: ownerCompany } : {}) });
+    }
+  }, [key, ownerAppId, ownerCompany]);
   const [localMap, setLocalMap] = useState<FieldDraftMap>({});
   const rawStored = useStoredDraft(key);
   const draftMap = useMemo(
@@ -397,7 +593,7 @@ export function useFieldFormDraft(
       const prev = parseFieldDraftMap(getDraft(key));
       const next = updater(prev);
       if (Object.keys(next).length === 0) clearDraft(key);
-      else store(key, JSON.stringify(next));
+      else store(key, JSON.stringify(next), ownerRef.current);
     },
     [key],
   );

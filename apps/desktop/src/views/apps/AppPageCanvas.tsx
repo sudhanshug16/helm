@@ -66,7 +66,9 @@ export interface AppPageCanvasProps {
     row?: Record<string, unknown>;
     rowIds?: string[];
     args?: Record<string, unknown>;
+    params?: Record<string, unknown>;
     confirmed?: boolean;
+    shownConnectionName?: string;
     requestId: string;
   }): Promise<AppsActionResult>;
   onAskHelmFix?(detail: string, componentId?: ComponentId): void;
@@ -266,7 +268,9 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
             ...(input.row ? { row: input.row } : {}),
             ...(input.rowIds ? { rowIds: input.rowIds } : {}),
             ...(input.args ? { args: input.args } : {}),
+            ...(input.params ? { params: input.params } : {}),
             ...(input.confirmed !== undefined ? { confirmed: input.confirmed } : {}),
+            ...(input.shownConnectionName ? { shownConnectionName: input.shownConnectionName } : {}),
             requestId: input.requestId,
           });
         }

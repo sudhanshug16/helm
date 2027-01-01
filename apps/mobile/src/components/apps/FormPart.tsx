@@ -187,10 +187,14 @@ export function FormPart({
     return entries.length ? JSON.stringify(entries) : "";
   }, [host.params]);
   const draftKey = `app.form.${host.appId}.${host.entry.pageId}.${cid}${paramsKey ? `.${paramsKey}` : ""}`;
+  const draftOwner = useMemo(
+    () => ({ appId: host.appId, ...(host.company ? { company: host.company } : {}) }),
+    [host.appId, host.company],
+  );
   const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(
     draftKey,
     savedValues,
-    { savedReady: !component.record || Boolean(recordRow) },
+    { savedReady: !component.record || Boolean(recordRow), owner: draftOwner },
   );
 
   const [recordLabels, setRecordLabels] = useState<Record<string, string>>({});

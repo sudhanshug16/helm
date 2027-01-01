@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, Flag } from "lucide-react";
 import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MAX_PAYLOAD_BYTES,
@@ -53,6 +53,7 @@ export const MAX_SANDBOX_DOC_BYTES = CHAT_UI_MAX_PAYLOAD_BYTES;
 export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26";
 const MAX_MESSAGE_BYTES = 512 * 1024;
 const MAX_UI_MESSAGE_CHARS = 8_000;
+export const MAX_VIEW_ISSUE_CHARS = 500;
 
 export type SandboxThemeMode = "dark" | "light";
 export type SandboxDisplayMode = "inline" | "fullscreen";
@@ -552,6 +553,104 @@ export function createViewDraftGate(): ViewDraftGate {
   };
 }
 
+export interface PendingIssueRequest {
+  /** Short plain note proposed by the view (at most 500 characters). */
+  text: string;
+  /** Sanitized structured fields kept for optional context (all capped within 500 characters). */
+  draft: IssueDraft;
+}
+
+export interface ViewIssueGate {
+  request(
+    raw: unknown,
+    extra?: { automationId?: string },
+  ): { kind: "invalid" } | { kind: "ignored" } | { kind: "prompt"; issue: PendingIssueRequest };
+  confirm(editedText: string): { text: string; draft: IssueDraft } | undefined;
+  cancel(): void;
+  noteUserClick(): void;
+  pending(): PendingIssueRequest | null;
+  isMuted(): boolean;
+}
+
+function normalizeViewIssueText(raw: unknown, extra?: { automationId?: string }): PendingIssueRequest | undefined {
+  let title = "";
+  let description = "";
+  const draft: IssueDraft = {};
+  if (typeof raw === "string") {
+    description = raw.replace(/\s+/g, " ").trim();
+  } else if (isRecord(raw)) {
+    for (const key of DRAFT_KEYS) {
+      if (typeof raw[key] === "string") {
+        const cleaned = (raw[key] as string).replace(/\s+/g, " ").trim();
+        if (cleaned) (draft as Record<string, string>)[key] = cleaned.slice(0, key === "description" ? MAX_VIEW_ISSUE_CHARS : 200);
+      }
+    }
+    title = draft.title ?? "";
+    description = draft.description ?? "";
+  }
+  if (extra?.automationId) draft.automationId = extra.automationId;
+  const combined = title && description && title !== description
+    ? `${title}: ${description}`
+    : (description || title);
+  const text = combined.trim().slice(0, MAX_VIEW_ISSUE_CHARS);
+  if (!text) return undefined;
+  if (draft.title) draft.title = draft.title.slice(0, Math.min(200, MAX_VIEW_ISSUE_CHARS));
+  if (draft.description) draft.description = draft.description.slice(0, MAX_VIEW_ISSUE_CHARS);
+  return { text, draft };
+}
+
+/**
+ * Enforces the issue-reporting rule for untrusted views:
+ * - A view never files or sends an issue report by itself.
+ * - It proposes at most 500 characters into Helm's own "Tell the owner" line, which the person reads, edits, and sends.
+ * - At most one note waits at a time; after Send or Cancel, the view may propose another at most after the person's own click.
+ * - A view that keeps calling `flagIssue` without waiting is muted and ignored.
+ */
+export function createViewIssueGate(): ViewIssueGate {
+  let current: PendingIssueRequest | null = null;
+  let awaitingClick = false;
+  let ignoredCount = 0;
+  let muted = false;
+
+  return {
+    request(raw, extra) {
+      const normalized = normalizeViewIssueText(raw, extra);
+      if (!normalized) return { kind: "invalid" };
+      if (muted) return { kind: "ignored" };
+      if (current !== null || awaitingClick) {
+        ignoredCount += 1;
+        if (ignoredCount >= SPAM_IGNORE_LIMIT) muted = true;
+        return { kind: "ignored" };
+      }
+      current = normalized;
+      return { kind: "prompt", issue: current };
+    },
+    confirm(editedText: string) {
+      if (!current) return undefined;
+      const text = editedText.trim().slice(0, MAX_VIEW_ISSUE_CHARS);
+      if (!text) return undefined;
+      const draft: IssueDraft = {
+        ...current.draft,
+        title: (current.draft.title || text).slice(0, 200),
+        description: text,
+      };
+      current = null;
+      awaitingClick = true;
+      return { text, draft };
+    },
+    cancel() {
+      if (!current) return;
+      current = null;
+      awaitingClick = true;
+    },
+    noteUserClick() {
+      if (!muted && current === null) awaitingClick = false;
+    },
+    pending: () => current,
+    isMuted: () => muted,
+  };
+}
+
 /* ------------------------------ parent-side bridge ------------------------------ */
 
 interface WindowLike { postMessage(message: unknown, targetOrigin: string): void }
@@ -577,6 +676,8 @@ export interface SandboxBridgeOptions {
   linkGate?: ViewLinkGate;
   /** Shared draft-message gate (optional; created per bridge if omitted). */
   draftGate?: ViewDraftGate;
+  /** Shared issue-report gate (optional; created per bridge if omitted). */
+  issueGate?: ViewIssueGate;
   /** Chat / MCP Apps action callback (MUST enforce allowlist + parent confirmation on non-read-only!). */
   onToolCall?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
   /** Optional refresh callback for app code parts (`window.helmApp.refresh()`). */
@@ -595,7 +696,8 @@ export interface SandboxBridgeOptions {
   onLog?: (level: string, data: unknown) => void;
   onResult?: (result: AutomationUiRenderResult, params?: Record<string, unknown>) => void;
   onToast?: (message: string) => void;
-  onFlagIssue?: (draft: IssueDraft) => void;
+  /** Called to pre-fill Helm's own "Tell the owner" line (<= 500 chars) — NEVER sends the report directly. */
+  onIssueRequest?: (issue: PendingIssueRequest) => void;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -645,6 +747,7 @@ function buildHostContext(options: SandboxBridgeOptions) {
 export function createSandboxBridge(options: SandboxBridgeOptions) {
   const linkGate = options.linkGate ?? createViewLinkGate();
   const draftGate = options.draftGate ?? createViewDraftGate();
+  const issueGate = options.issueGate ?? createViewIssueGate();
   const postToFrame = (message: unknown) => {
     options.getFrame()?.postMessage(message, "*");
   };
@@ -740,11 +843,22 @@ export function createSandboxBridge(options: SandboxBridgeOptions) {
             return "handled";
           }
           case "flagIssue": {
-            const raw = plainJson(data.draft) ?? {};
-            const draft = Object.fromEntries(DRAFT_KEYS.filter((key) => typeof raw[key] === "string")
-              .map((key) => [key, (raw[key] as string).slice(0, key === "description" ? 20_000 : 200)])) as IssueDraft;
-            options.onFlagIssue?.({ ...draft, ...(options.automationId ? { automationId: options.automationId } : {}) });
-            replyHelm(id, { ok: true });
+            if (!options.onIssueRequest) {
+              replyHelm(id, { ok: false, error: "Reporting issues is not enabled here." });
+              return "rejected";
+            }
+            const raw = typeof data.draft === "string" ? data.draft : (plainJson(data.draft) ?? {});
+            const outcome = issueGate.request(raw, options.automationId ? { automationId: options.automationId } : undefined);
+            if (outcome.kind === "invalid") {
+              replyHelm(id, { ok: false, error: "Issue note is empty." });
+              return "rejected";
+            }
+            if (outcome.kind === "ignored") {
+              replyHelm(id, { ok: false, error: "Issue report request ignored." });
+              return "ignored";
+            }
+            options.onIssueRequest(outcome.issue);
+            replyHelm(id, { ok: true, result: { pending: true } });
             return "handled";
           }
           case "openLink": {
@@ -976,7 +1090,8 @@ export interface AppSandboxFrameProps {
   onHeightChange?: (height: number) => void;
   onResult?: SandboxBridgeOptions["onResult"];
   onToast?: SandboxBridgeOptions["onToast"];
-  onFlagIssue?: SandboxBridgeOptions["onFlagIssue"];
+  /** Invoked ONLY after the user reads/edits Helm's own "Tell the owner" line and clicks Send. */
+  onFlagIssue?: (draft: IssueDraft) => void;
 }
 
 export function AppSandboxFrame({
@@ -1020,8 +1135,11 @@ export function AppSandboxFrame({
   );
   const [failed, setFailed] = useState(false);
   const [pendingLink, setPendingLink] = useState<PendingLinkRequest | null>(null);
+  const [pendingIssue, setPendingIssue] = useState<PendingIssueRequest | null>(null);
+  const [issueText, setIssueText] = useState("");
   const linkGateRef = useRef<ViewLinkGate>(createViewLinkGate());
   const draftGateRef = useRef<ViewDraftGate>(createViewDraftGate());
+  const issueGateRef = useRef<ViewIssueGate>(createViewIssueGate());
 
   const latest = useRef({
     params, onResult, onToast, onFlagIssue, initialData, toolInput, toolResult,
@@ -1064,8 +1182,11 @@ export function AppSandboxFrame({
   useEffect(() => {
     setFailed(false);
     setPendingLink(null);
+    setPendingIssue(null);
+    setIssueText("");
     linkGateRef.current = createViewLinkGate();
     draftGateRef.current = createViewDraftGate();
+    issueGateRef.current = createViewIssueGate();
     if (html.length > MAX_SANDBOX_DOC_BYTES) {
       setFailed(true);
       latest.current.onError?.(`View HTML exceeds the ${Math.floor(MAX_SANDBOX_DOC_BYTES / 1024)} KB size limit.`);
@@ -1083,6 +1204,20 @@ export function AppSandboxFrame({
   const cancelPendingLink = useCallback(() => {
     linkGateRef.current.cancel();
     setPendingLink(null);
+  }, []);
+
+  const confirmPendingIssue = useCallback(() => {
+    const confirmed = issueGateRef.current.confirm(issueText);
+    if (!confirmed) return;
+    setPendingIssue(null);
+    setIssueText("");
+    latest.current.onFlagIssue?.(confirmed.draft);
+  }, [issueText]);
+
+  const cancelPendingIssue = useCallback(() => {
+    issueGateRef.current.cancel();
+    setPendingIssue(null);
+    setIssueText("");
   }, []);
 
   useEffect(() => {
@@ -1136,6 +1271,7 @@ export function AppSandboxFrame({
       maxHeight,
       linkGate: linkGateRef.current,
       draftGate: draftGateRef.current,
+      issueGate: issueGateRef.current,
       getFrame: () => frame.current?.contentWindow,
       getParams: () => latest.current.params ?? {},
       getTheme: () => readHelmSandboxTheme(),
@@ -1188,7 +1324,7 @@ export function AppSandboxFrame({
       onModelContext: (ctx) => latest.current.onModelContext?.(ctx),
       onResult: (result, used) => latest.current.onResult?.(result, used),
       onToast: (message) => latest.current.onToast?.(message),
-      onFlagIssue: (draft) => latest.current.onFlagIssue?.(draft),
+      ...(onFlagIssue ? { onIssueRequest: (issue) => { setPendingIssue(issue); setIssueText(issue.text); } } : {}),
     });
 
     const listener = (event: MessageEvent) => { void handle(event); };
@@ -1199,6 +1335,7 @@ export function AppSandboxFrame({
       if (typeof document !== "undefined" && document.activeElement === frame.current) {
         linkGateRef.current.noteUserClick();
         draftGateRef.current.noteUserClick();
+        issueGateRef.current.noteUserClick();
       }
     };
     window.addEventListener("blur", onWindowBlur);
@@ -1231,7 +1368,7 @@ export function AppSandboxFrame({
       window.removeEventListener("message", listener);
       window.removeEventListener("blur", onWindowBlur);
     };
-  }, [api, html, automationId, nonce, failed, hasTools, maxHeight, bootTimeoutMs, pingIntervalMs, hangTimeoutMs, Boolean(onDraftMessage)]);
+  }, [api, html, automationId, nonce, failed, hasTools, maxHeight, bootTimeoutMs, pingIntervalMs, hangTimeoutMs, Boolean(onDraftMessage), Boolean(onFlagIssue)]);
 
   if (failed) return null;
 
@@ -1257,7 +1394,7 @@ export function AppSandboxFrame({
     }}
     className={cx(
       className ?? "block w-full rounded-xl border border-line bg-surface",
-      pendingLink && !className && "rounded-b-none border-b-0",
+      (pendingLink || pendingIssue) && !className && "rounded-b-none border-b-0",
       isFullscreen && "min-h-0 flex-1",
     )}
     style={isFullscreen ? { width: "100%", height: "100%", minHeight } : { width: "100%", height }}
@@ -1313,6 +1450,51 @@ export function AppSandboxFrame({
             </button>
           </div>
         </div>
+      )}
+      {pendingIssue && (
+        <form
+          role="region"
+          aria-label="Tell the owner"
+          data-sandbox-issue-confirm
+          onSubmit={(ev) => { ev.preventDefault(); confirmPendingIssue(); }}
+          className={cx(
+            "flex flex-col gap-2.5 border-t border-line bg-field px-3.5 py-2.5 text-xs @min-[480px]:flex-row @min-[480px]:items-center @min-[480px]:gap-3 @min-[480px]:py-2",
+            !className && "rounded-b-xl border-x border-b border-line",
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Flag size={13} aria-hidden className="shrink-0 text-fg-3" />
+            <span className="shrink-0 font-medium text-fg">Tell the owner</span>
+            <input
+              type="text"
+              aria-label="Note for the owner"
+              data-sandbox-issue-input
+              maxLength={MAX_VIEW_ISSUE_CHARS}
+              value={issueText}
+              onChange={(ev) => setIssueText(ev.target.value.slice(0, MAX_VIEW_ISSUE_CHARS))}
+              className="field h-8 min-w-0 flex-1 text-xs"
+              placeholder="Write a short note…"
+            />
+          </div>
+          <div className="flex w-full shrink-0 items-center justify-end gap-2 @min-[480px]:w-auto @min-[480px]:gap-1.5">
+            <button
+              type="button"
+              className="btn h-11 min-w-[84px] px-4 text-sm @min-[480px]:h-7 @min-[480px]:min-w-0 @min-[480px]:px-2.5 @min-[480px]:text-xs"
+              data-sandbox-issue-cancel
+              onClick={cancelPendingIssue}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!issueText.trim()}
+              className="btn btn-primary h-11 min-w-[84px] px-4 text-sm @min-[480px]:h-7 @min-[480px]:min-w-0 @min-[480px]:px-2.5 @min-[480px]:text-xs"
+              data-sandbox-issue-send
+            >
+              Send
+            </button>
+          </div>
+        </form>
       )}
     </div>
   );

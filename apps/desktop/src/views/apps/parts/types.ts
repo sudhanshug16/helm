@@ -232,6 +232,8 @@ export interface AppPageContext {
   isCompanyApp: boolean;
   /** True when the surrounding AppShell header already shows the page-level snapshot stamp + "Make it live". */
   shellShowsSnapshotBanner?: boolean;
+  /** Company identifier when this app comes from a company or uses company tools. */
+  company?: string;
   origin?: AppOrigin | null;
   params: AppPageParams;
   filters: Record<string, Record<string, unknown>>;
@@ -280,6 +282,8 @@ export interface AppPageContext {
     };
     /** True for actions triggered by a `code` part: always confirm non-read-only tools even if undoable. */
     fromCodePart?: boolean;
+    /** Exact bound connection name shown on a native comment Send button (verified by daemon). */
+    shownConnectionName?: string;
     /** Explicit element to return focus to when confirmation closes. */
     triggerEl?: HTMLElement | null;
   }): Promise<AppsActionResult | undefined>;

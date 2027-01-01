@@ -121,6 +121,13 @@ export function RecordHistoryPart({
   );
 }
 
+function boundConnectionNameForSlot(host: MobileAppHost, slot: string): string | undefined {
+  const match = host.pageData?.connections?.find((c) => c.slot === slot);
+  if (!match || match.state !== "matched" || !match.boundConnectionId) return undefined;
+  const bound = match.candidates.find((c) => c.id === match.boundConnectionId);
+  return bound?.name?.trim() || match.boundConnectionId;
+}
+
 /** Comments thread on one record (`apps.recordComments` read + confirmed `apps.action` write). */
 export function RecordCommentsPart({
   host,
@@ -138,11 +145,13 @@ export function RecordCommentsPart({
   const [draft, setDraft, clearCommentDraft] = useDraft(
     recordId ? `app.comment.${host.appId}.${component.resource}.${recordId}` : undefined,
     "",
+    { appId: host.appId, ...(host.company ? { company: host.company } : {}) },
   );
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
-  const connectionName = host.doc.connections?.[component.connection]?.name ?? component.connection;
+  // Always display the person's own bound connection name, never the app author's slot label.
+  const boundConnectionName = boundConnectionNameForSlot(host, component.connection);
 
   const load = useCallback(async () => {
     if (!recordId || host.offline) return;
@@ -176,13 +185,14 @@ export function RecordCommentsPart({
         componentId: cid,
         recordId,
         text,
+        ...(boundConnectionName ? { shownConnectionName: boundConnectionName } : {}),
       });
       if (res.status === "uncertain") {
         setError(res.message ?? "We don't know whether your comment was posted. Refresh to check before trying again.");
         return;
       }
       if (!res.ok || res.status !== "done") {
-        setError(res.message ?? "Couldn't post comment.");
+        if (res.message) setError(res.message);
         return;
       }
       clearCommentDraft();
@@ -245,7 +255,7 @@ export function RecordCommentsPart({
             <Button
               size="sm"
               tone="primary"
-              label={`Send comment to ${connectionName}`}
+              label={boundConnectionName ? `Send comment to ${boundConnectionName}` : "Send comment"}
               loading={sending}
               disabled={host.offline || !draft.trim()}
               onPress={() => void postComment()}

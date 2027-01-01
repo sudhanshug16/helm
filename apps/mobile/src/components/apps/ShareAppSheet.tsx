@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { formatFrozenShareWarning, type AppDoc, type AppOrigin } from "@helm/protocol";
-import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
+import { formatRemoteFieldValue, resolveAppDraftCompany, tagAppDraftsCompany, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Feedback, ModalSheet, SegmentedControl, useUi } from "../ui";
 import { humanizeValue } from "./types";
@@ -46,7 +46,13 @@ export function ShareAppSheet({
     }),
     [doc.description, doc.name],
   );
-  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(`app.share.${doc.id}`, savedValues);
+  const shareCompany = resolveAppDraftCompany({ appId: doc.id, origin, isCompanyApp: true }) ?? "company";
+  const shareOwner = useMemo(() => ({ appId: doc.id, company: shareCompany }), [doc.id, shareCompany]);
+  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(
+    `app.share.${doc.id}`,
+    savedValues,
+    { owner: shareOwner },
+  );
   const name = String(values.name ?? "");
   const about = String(values.about ?? "");
   const audience = values.audience === "everybody" ? "everybody" : "opt_in";
@@ -100,6 +106,7 @@ export function ShareAppSheet({
         ...(frozenParts ? { frozenParts } : {}),
       });
       clearForm();
+      tagAppDraftsCompany(doc.id, shareCompany);
       setResult({
         text: res.state === "waiting"
           ? `Sent to an admin for approval. ${res.message}`
