@@ -35,13 +35,17 @@ afterEach(() => {
 const reachesHub = (w: World, pod: Computer) => !pod.asleep && !!pod.helmd && pod.usesHub && !w.hub.asleep && w.open(pod.id, "hub") && w.open("hub", pod.id);
 
 /**
- * No run has two workers, at no moment, but for the ones in the answer: their owner was taken off a Hub that could not
- * hear it, or told to go on. And none that the Hub knows has ended is given away.
+ * No run has two workers, at no moment, but for the ones in the answer: their owner was told to go on, or taken off the
+ * Hub, which has not heard so. And none that the Hub knows has ended is given away.
  */
 function checkWork(w: World): Set<string> {
   const own = new Set<string>();
   w.watch = () => {
     if (w.wrong.length) throw new Error(w.wrong.join("; "));
+    for (const pod of w.pods) {
+      if (pod.usesHub || !w.hub.store.raw.query("SELECT 1 FROM hub_run_pods WHERE pod_id = ?").get(pod.id)) continue;
+      for (const { core } of w.pods) for (const run of core.listActiveRuns()) if (run.podId === pod.id) own.add(run.id);
+    }
     for (const runId of new Set(w.pods.flatMap((p) => p.core.listActiveRuns().map((r) => r.id as string)))) {
       const at = w.workers(runId);
       if (at.length > 1 && !own.has(runId)) throw new Error(`${at.map((p) => p.name).join(" and ")} work on ${runId.slice(-4)}`);
@@ -62,7 +66,7 @@ function closeLid(w: World, pod: Computer): void {
 }
 
 /** Something breaks, or comes back later. */
-function trouble(w: World, own: Set<string>): void {
+function trouble(w: World): void {
   const some = <T>(list: T[]): T => list[Math.floor(w.random() * list.length)]!;
   const pod = some(w.pods);
   const later = (ms: number, fn: () => void) => w.after(ms, fn);
@@ -75,10 +79,6 @@ function trouble(w: World, own: Set<string>): void {
   }
   if (w.opts.moody && w.random() < 0.08) {
     w.note(`${pod.name} is taken off the Hub${reachesHub(w, pod) ? "" : ", which does not hear so"}`);
-    const lose = () => { for (const run of pod.core.listActiveRuns()) if (run.podId === pod.id) own.add(run.id); };
-    if (!reachesHub(w, pod)) lose();
-    // The word that it leaves may still get lost.
-    later(5 * SECOND, () => { if (!reachesHub(w, pod)) lose(); });
     pod.usesHub = false;
     later(w.between(SECOND, 200 * SECOND), () => { w.note(`${pod.name} is on the Hub again`); pod.usesHub = true; });
     return;
@@ -130,7 +130,7 @@ const inside = (pod: Computer) => pod.helmd!.continuity as unknown as { theirs: 
 async function playSeed(seed: number, name: string, options: WorldOptions): Promise<void> {
   const w = world = new World(seed, options);
   try {
-    const own = checkWork(w);
+    checkWork(w);
     await w.play(20 * SECOND);
     if (w.random() < 0.4) {
       const first = w.pods[Math.floor(w.random() * w.pods.length)]!;
@@ -144,7 +144,7 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
       if (pod.helmd && !pod.asleep && other) w.note(`${pod.name} gets ${pod.say(other.id).slice(-4)} after ${other.id.slice(-4)}`);
       for (let j = 0; j < 5; j++) {
         await w.play(w.between(SECOND, 20 * SECOND));
-        trouble(w, own);
+        trouble(w);
       }
     }
     await w.play(210 * SECOND);
@@ -639,6 +639,27 @@ describe("who waits for nobody", () => {
     openLid(w, A, true);
     await w.play(MINUTE);
     expect(at(A, runId)).toBe(at(B, runId));
+  });
+
+  test("a computer whose turn was given away does not count itself alone because the Hub has forgotten the other one", async () => {
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    const runId = await begin(w, A);
+    // B hears the yes, and nothing of B comes through after that.
+    let claimed = false;
+    w.delay = (from, _to, what) => (from === B.id && (claimed ||= what === "claim") && what !== "claim" ? 20 * SECOND : 0);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(20 * SECOND, () => at(B, runId).startsWith("B3"));
+    B.sleep();
+    w.hub.restart();
+    await w.play(2 * MINUTE);
+    w.delay = (_from, _to, what) => (what === "claim" ? 2 * SECOND : 0);
+    openLid(w, A, true);
+    await w.play(4_500);
+    expect([works(w, runId), held(A)]).toEqual(["", 1]);
+    await w.play(10 * SECOND);
+    expect(at(A, runId)).toBe("A5 running");
   });
 
   test("a Hub that never answered holds nobody up", async () => {

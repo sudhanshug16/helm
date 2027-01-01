@@ -34,7 +34,8 @@ import { SecretRequest } from "./secret-requests";
  * - Programs of a computer that wakes up may run for a moment before helmd has stopped them.
  * - What an owner did after its last beat arrived is in no checkpoint, and whoever goes on may do it again (`goOnNote`
  *   tells the agent so). If it was the end of the run, the chat has two endings.
- * - The owner of Helm says "go on here", or takes a computer off a Hub that does not answer, in the middle of a turn.
+ * - The owner of Helm says "go on here", or takes a computer off a Hub that does not answer. Until the Hub hears of that,
+ *   it may still give that computer's turns away.
  * - A started run whose steps nobody else was told waits for its own computer: no other one can know how far it got.
  */
 

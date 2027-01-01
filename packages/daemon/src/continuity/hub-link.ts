@@ -211,7 +211,8 @@ export class HubLink {
       this.got = answer.got;
       this.answer = { ...answer, at: this.now };
       if (answer.others && !this.bound) this.bind(true);
-      else if (!answer.others && this.bound && !yields && sentAt > this.yieldedAt) this.bind(false);
+      // Not while a run of this pod is given away already: then it still has to hear what becomes of that.
+      else if (!answer.others && !answer.lost.length && this.bound && !yields && sentAt > this.yieldedAt) this.bind(false);
       this.deps.heard(answer, at);
       return answer;
     }
