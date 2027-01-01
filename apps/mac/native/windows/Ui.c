@@ -267,7 +267,7 @@ void HelmWinDrawFluentButton(const DRAWITEMSTRUCT *dis, const HelmWinTheme *th, 
     SetTextColor(hdc, ink);
     RECT trc = rc;
     int hpad = HelmWinScale(10, dpi);
-    if (trc.right - trc.left > hpad * 2 + 8) {
+    if (trc.right - trc.left >= HelmWinScale(48, dpi)) {
         trc.left += hpad;
         trc.right -= hpad;
     }
