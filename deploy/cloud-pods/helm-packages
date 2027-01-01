@@ -17,18 +17,23 @@ install() { apt-get install -y -o Dpkg::Options::=--force-confold "$@"; }
 case "${1:-}" in
   start)
     mkdir -p $STORE/archives/partial $STORE/lists/partial
-    if [ ! -e $DONE ]; then HELM_RESTORING=1 "$0" restore < /dev/null > $STORE/restore.log 2>&1 & fi
+    if [ ! -e $DONE ]; then "$0" restore < /dev/null > $STORE/restore.log 2>&1 & fi
     ;;
   save)
-    # Not while this installs them: what it has not got to yet would be forgotten.
-    [ -z "${HELM_RESTORING:-}" ] || exit 0
-    tar -C / -cf $STORE/sources.tar $SOURCES
-    touch $STORE/missing
-    { apt-mark showmanual; cat $STORE/missing; } | sort -u | comm -23 - $IMAGE > $STORE/packages.new
+    exec 9> $STORE/lock
+    flock 9
+    # Whole or not at all: the container can end at any moment.
+    tar -C / -cf $STORE/sources.new $SOURCES
+    mv $STORE/sources.new $STORE/sources.tar
+    touch $STORE/missing $STORE/packages
+    # While they are being put back, those that are still to come count too.
+    { apt-mark showmanual; cat $STORE/missing; [ -e $DONE ] || cat $STORE/packages; } | sort -u | comm -23 - $IMAGE > $STORE/packages.new
     mv $STORE/packages.new $STORE/packages
     ;;
   restore)
     if [ -e $STORE/sources.tar ]; then tar -C / --skip-old-files -xf $STORE/sources.tar; fi
+    # A restart can have cut this off, in the middle of a package. apt installs nothing before that one is done.
+    dpkg --force-confold --configure -a || install --fix-broken || true
     touch $STORE/packages
     packages=$(cat $STORE/packages)
     : > $STORE/missing
@@ -38,6 +43,7 @@ case "${1:-}" in
     fi
     apt-get autoclean
     touch $DONE
+    "$0" save
     ;;
   *) echo "usage: helm-packages start|save" >&2; exit 2 ;;
 esac

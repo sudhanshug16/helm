@@ -122,6 +122,83 @@ test("whoever follows the commands gets a helmd that knows its version", () => {
   }
 });
 
+test("a machine that is set up again without a version keeps the one it has", () => {
+  const dir = tempDir(), settings = join(dir, "helm-cloud.env"), setup = read("deploy/cloud-pods/setup-host.sh");
+  writeFileSync(settings, 'HELM_CLOUD_VERSION="v0.2.18"\n');
+  const lines = [/^saved\(\).*$/m, /^VERSION="\$\{VERSION:-.*$/m].map((line) => setup.match(line)![0]);
+  const versionOf = (given: string) => Bun.spawnSync(["bash", "-euo", "pipefail", "-c", `SETTINGS=${settings}; VERSION="${given}"; ${lines.join("\n")}\necho "$VERSION"`], { cwd: dir }).stdout.toString().trim();
+  expect([versionOf(""), versionOf("v0.3.0")]).toEqual(["v0.2.18", "v0.3.0"]);
+  // Only what was built and started is in use.
+  expect(setup.indexOf('save HELM_CLOUD_VERSION "$VERSION"')).toBeGreaterThan(setup.indexOf("systemctl restart helm-cloud-agent.service"));
+});
+
+/** helm-packages in a folder of its own, with an apt that only keeps a list. */
+function packages() {
+  const dir = tempDir(), bin = join(dir, "bin"), store = join(dir, "data"), system = join(dir, "system");
+  for (const folder of [bin, store, system]) mkdirSync(folder);
+  const script = join(bin, "helm-packages");
+  writeFileSync(script, read("deploy/cloud-pods/helm-packages").replace("STORE=/data/apt", `STORE=${store}`)
+    .replace("IMAGE=/usr/local/share/helm/packages", `IMAGE=${dir}/image`).replace("DONE=/var/lib/helm-packages-restored", `DONE=${system}/done`));
+  const tools = {
+    // `hold` keeps it waiting, like a large package does.
+    "apt-get": `echo "apt-get $*" >> ${dir}/calls
+[ "$1" = install ] || exit 0; shift
+for package; do case "$package" in -*|Dpkg*) ;; *) while [ -e ${dir}/hold ]; do sleep 0.02; done; [ "$package" != gone ] || exit 100; echo "$package" >> ${system}/installed; esac; done
+helm-packages save`,
+    "apt-mark": `cat ${dir}/image; touch ${system}/installed; cat ${system}/installed`,
+    dpkg: `echo "dpkg $*" >> ${dir}/calls`,
+    tar: `while [ $# -gt 1 ] && [ "$1" != -cf ]; do shift; done; [ "$1" != -cf ] || touch "$2"`,
+    // macOS has none.
+    flock: `exec perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!' "$1"`,
+  };
+  for (const [name, body] of Object.entries(tools)) writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+  for (const name of readdirSync(bin)) chmodSync(join(bin, name), 0o755);
+  writeFileSync(join(dir, "image"), "bash\ncurl\n");
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const run = async (...command: string[]) => {
+    const proc = Bun.spawn(command, { env, stderr: "pipe" });
+    expect([await new Response(proc.stderr).text(), await proc.exited]).toEqual(["", 0]);
+  };
+  const lines = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : []);
+  return {
+    run, hold: join(dir, "hold"), calls: () => lines(join(dir, "calls")), kept: () => lines(join(store, "packages")), missing: () => lines(join(store, "missing")),
+    installed: () => lines(join(system, "installed")).sort(), done: () => existsSync(join(system, "done")),
+    newContainer: () => { rmSync(system, { recursive: true }); mkdirSync(system); },
+  };
+}
+
+test("what was installed with apt is not forgotten, whatever happens while it is put back", async () => {
+  const p = packages();
+  const start = () => p.run("helm-packages", "start");
+  await start();
+  await until(p.done);
+  await p.run("apt-get", "install", "jq", "tree", "gone-later");
+  expect(p.kept()).toEqual(["gone-later", "jq", "tree"]);
+
+  // Somebody installs another one meanwhile, and the container ends before the old ones are back.
+  p.newContainer();
+  writeFileSync(p.hold, "");
+  await start();
+  await until(() => p.calls().some((call) => call.includes("--no-download")));
+  await Bun.write(join(p.hold, "../system/installed"), "bc\n");
+  await p.run("helm-packages", "save");
+  expect(p.kept()).toEqual(["bc", "gone-later", "jq", "tree"]);
+  rmSync(p.hold);
+  await until(p.done);
+  await until(() => p.installed().length > 3);
+  expect(p.kept()).toEqual(["bc", "gone-later", "jq", "tree"]);
+  // A package that a restart cut off is finished first: until then apt installs nothing.
+  const calls = p.calls();
+  const last = calls.findLastIndex((call) => call.startsWith("dpkg"));
+  expect(calls[last]).toContain("--configure -a");
+  expect(calls[last + 1]).toContain("--no-download");
+
+  // What is removed when all are back stays away.
+  await Bun.write(join(p.hold, "../system/installed"), "bc\njq\n");
+  await p.run("helm-packages", "save");
+  expect(p.kept()).toEqual(["bc", "jq"]);
+});
+
 test("a host has the firewall before any pod, and it knows the pods' networks", async () => {
   const setup = read("deploy/cloud-pods/setup-host.sh");
   const [rules, start] = ["nft -f /etc/helm-pods.nft\n", "systemctl restart helm-cloud-agent.service"].map((command) => setup.indexOf(command));

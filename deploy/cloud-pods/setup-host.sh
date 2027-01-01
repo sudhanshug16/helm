@@ -12,7 +12,7 @@
 #   --dns "IP IP"      DNS servers for pods, 1.1.1.1 and 9.9.9.9 by default. For a network that only lets its own through.
 #   --workspaces DIR   Where the pods' /workspace folders are, on the pods' disk by default. Mount a network disk first.
 #   --domain NAME      Have Caddy answer https://NAME for the Hub. Not needed over Tailscale.
-#   --version X        The version the pods say they are. By default what git says.
+#   --version X        The version the pods say they are. By default what git says, and without git the one that is in use.
 set -euo pipefail
 umask 022
 
@@ -66,7 +66,7 @@ IP='([0-9]{1,3}\.){3}[0-9]{1,3}'
 [[ $WORKSPACES =~ ^/[A-Za-z0-9/_.-]+$ && $WORKSPACES != "$ROOT" && $WORKSPACES != "$ROOT/pods" ]] || fail "--workspaces is a full path, and not $ROOT or $ROOT/pods."
 # In the wrong place the pods would all start with an empty folder.
 if findmnt --fstab "$WORKSPACES" >/dev/null && ! mountpoint -q "$WORKSPACES"; then fail "$WORKSPACES is not mounted."; fi
-VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || true)}"
+VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || saved HELM_CLOUD_VERSION)}"
 [[ -n $VERSION ]] || fail "Say which version of Helm this is, for example --version 0.2.18."
 
 step "Installing what this needs"
@@ -257,6 +257,7 @@ UNIT
 systemctl daemon-reload
 systemctl enable -q helm-cloud-agent.service
 systemctl restart helm-cloud-agent.service
+save HELM_CLOUD_VERSION "$VERSION"
 
 step "Done. Running pods move to this version within five minutes, each when no agent is working in it."
 echo "The Hub asks for this machine's token when you register it under Cloud Pods: sudo cat /var/lib/helm-cloud-agent/agent-token.txt"

@@ -38,12 +38,12 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) is a service of the machine
 | --- | --- | --- |
 | Most memory one pod can use, without swap | 4 GB, its public browser 1 GB | `HELM_CLOUD_POD_MEMORY` |
 | What a pod counts as when new ones are placed, browser included | 2.5 GB | `HELM_CLOUD_POD_ROOM` (`2560m`) |
-| Pods on the machine | as many as that makes: 5 on 16 GB, 10 on 32 GB, 23 on 64 GB | `HELM_CLOUD_MAX_PODS` |
+| Pods on the machine | as many as that makes of the memory all pods can use together (below), which Linux counts a little smaller than the shop: 5 on 16 GB, 10 on 32 GB, 23 on 64 GB | `HELM_CLOUD_MAX_PODS` |
 | Processors one pod can use | 2 | `HELM_CLOUD_POD_CPUS` |
 | A person's files: `/data`, and `/workspace` where it is on the same disk | 50 GB together, 5 million files | `HELM_CLOUD_POD_DISK` |
 | What is installed or written elsewhere in the pod, until its next update | 20 GB | `HELM_CLOUD_POD_SYSTEM_DISK` |
 
-After a change run `sudo systemctl restart helm-cloud-agent`. Each pod gets it once nothing is at work in it.
+Sizes are like `4g`, `1.5g` or `2560m`. After a change run `sudo systemctl restart helm-cloud-agent`. Each pod gets it once nothing is at work in it.
 
 - **One pod is out of memory:** Linux kills the process that takes most, in that pod only. Everything else goes on.
 - **Many work at once:** an idle pod needs about 50 MB, so the limits together are more than the machine has. All pods together can use the machine's memory less an eighth (at least 1 GB, at most 4), which is for the machine itself, the agent and what you run there. When they reach that, Linux kills in the pods, and nowhere else: the largest process of all, whoever's it is, and then the next, until there is room. The pods stay, and the work that was killed fails with exit code 137. If that happens, `journalctl -k | grep -i 'killed process'` shows it: take a larger machine or a smaller `HELM_CLOUD_POD_MEMORY`.
@@ -53,7 +53,7 @@ After a change run `sudo systemctl restart helm-cloud-agent`. Each pod gets it o
 
 ## When a disk is full
 
-- **Somebody's own 50 GB:** their pod goes on, but nothing in it can write. They delete files in Helm, or ask an agent to. Should the pod start anew meanwhile, it gets 64 MB more for that, because helmd doesn't start without writing. It gets them again at each start as long as it is full, 16 times at most. After that, or to give somebody more: a larger `HELM_CLOUD_POD_DISK` (it counts for everybody), and `sudo systemctl restart helm-cloud-agent`. As the administrator you can also delete files yourself, in `/srv/helm/pods/<userId>/data` and `/srv/helm/workspaces/<userId>/workspace`.
+- **Somebody's own 50 GB:** their pod goes on, and so do the agents at work in it, but nothing can be written: no file, and no message in a chat either, so what an agent says meanwhile can be lost. helmd says it in its log (`sudo podman logs helm-pod-<user>`). They delete files in Helm. Should the pod start anew meanwhile, it gets 64 MB more for that, because helmd doesn't start without writing. It gets them again at each start as long as it is full, 16 times at most. After that, or to give somebody more: a larger `HELM_CLOUD_POD_DISK` (it counts for everybody), and `sudo systemctl restart helm-cloud-agent`. As the administrator you can also delete files yourself, in `/srv/helm/pods/<userId>/data` and `/srv/helm/workspaces/<userId>/workspace`.
 - **The disk all pods share, `/srv/helm`:** the agent keeps a twentieth of it back (at most 4 GB, in `/srv/helm/pods/.reserve`), and uses that when the rest is taken. So pods can still be stopped, started and deleted, and signing out a device still ends what runs in the pod. But nobody in a pod can write more than they delete, and the Hub says so under Cloud Pods. Have people delete files, delete accounts that nobody needs, or enlarge the disk. Within five minutes after twice that much is free, all is as before.
 - **The machine's own disk** has none of this on it. `journalctl --disk-usage` and `/var/log` are where to look.
 
@@ -118,7 +118,7 @@ On your computer, in a checkout of Helm:
 git fetch --tags && git checkout <tag of the release>
 ```
 
-Then run the command from [Setting a machine up](#setting-a-machine-up). It may leave out `--region` and the other options: the machine remembers them. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `sudo podman exec helm-pod-<user> helmd --version` on the machine says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
+Then run the command from [Setting a machine up](#setting-a-machine-up). It may leave out `--region` and the other options: the machine remembers them. To set it up again with the version it has, run `sudo /opt/helm/deploy/cloud-pods/setup-host.sh` there. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `sudo podman exec helm-pod-<user> helmd --version` on the machine says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
 
 Everything is built anew each time, so that it has Debian's security updates of today. It takes some minutes, and the pods go on until it is done.
 
