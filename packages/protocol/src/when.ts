@@ -108,7 +108,7 @@ export function matchesEvent(when: When, event: { topic: string; about: string }
 
 /**
  * Glob over dotted/slash-delimited topics (`/` and `.` are equivalent so URL-style
- * `noscrubs/scrubber.deactivated` matches `noscrubs.scrubber.deactivated`):
+ * `acme/courier.deactivated` matches `acme.courier.deactivated`):
  * `*` matches one segment (or part of one, e.g. `pull_*`), `**` matches zero or more segments.
  */
 export function topicMatches(pattern: string, topic: string): boolean {

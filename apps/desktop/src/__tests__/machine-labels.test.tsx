@@ -59,7 +59,7 @@ describe("podMachineLabel", () => {
     const state = {
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://hub.example.com/pods/me")],
       podNames: { [podHistorical]: "debian-vm" },
       podConfig: { pods: [{ baseUrl: "http://127.0.0.1:4242", podId: podMac, name: "studio.local", isLocal: true }] },
     };
@@ -81,7 +81,7 @@ describe("podMachineLabel", () => {
     });
 
     // When connected to a remote pod from this Mac, the Mac is still 'this machine' and the remote pod keeps its name.
-    const remoteConnected = { ...state, origin: "https://helm.noscrubs.dev/pods/me", connectedPodId: podCloud };
+    const remoteConnected = { ...state, origin: "https://hub.example.com/pods/me", connectedPodId: podCloud };
     expect(podMachineLabel(podMac, remoteConnected)?.label).toBe("this machine");
     expect(podMachineLabel(podCloud, remoteConnected)?.label).toBe("cloud-pod");
 
@@ -106,7 +106,7 @@ describe("Machine labels across chat UI", () => {
     renderState({
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://hub.example.com/pods/me")],
       podNames: { [podHistorical]: "debian-vm" },
       threads: [{ id: threadId, kind: "side_chat", roleId: "agt_00000000000000000000000001", title: "Chat", status: "active", unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as never],
       messages: { [threadId]: [ownerLocal, agentRemote, agentLegacy, ownerHistorical] },
@@ -143,7 +143,7 @@ describe("Machine labels across chat UI", () => {
     renderState({
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://hub.example.com/pods/me")],
       runs: [failed, active],
     });
 
