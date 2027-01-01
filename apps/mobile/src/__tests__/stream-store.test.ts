@@ -592,7 +592,7 @@ test("summary refresh learns pod names from mesh.pods.list and resolves machine 
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [] }),
     "mesh.pods.list": () => ({
-      pods: [{ id: "pod_01MAC", name: "sudhanshu-mba.local" }],
+      pods: [{ id: "pod_01MAC", name: "studio.local" }],
       podNames: { pod_01CLOUD: "cloud-pod" },
       computers: [{ podId: "pod_01MAC", online: false }, { podId: "pod_01CLOUD", online: true }],
     }),
@@ -601,15 +601,15 @@ test("summary refresh learns pod names from mesh.pods.list and resolves machine 
   store.start();
   await waitFor(() => Boolean(store.getSnapshot().summaryAt));
   const names = store.getSnapshot().podNamesById;
-  expect(names).toEqual({ pod_01MAC: "sudhanshu-mba.local", pod_01CLOUD: "cloud-pod" });
-  expect(resolveMobilePodLabel("pod_01MAC", names)).toBe("sudhanshu-mba.local");
+  expect(names).toEqual({ pod_01MAC: "studio.local", pod_01CLOUD: "cloud-pod" });
+  expect(resolveMobilePodLabel("pod_01MAC", names)).toBe("studio.local");
   expect(resolveMobilePodLabel("pod_01CLOUD", names)).toBe("cloud-pod");
   expect(resolveMobilePodLabel("pod_01SAVED", names, [{ podId: "pod_01SAVED", name: "debian-vm" }])).toBe("debian-vm");
   expect(resolveMobilePodLabel("pod_01UNKNOWN999999999", names)).toBe("pod_01UNKNOW…");
   expect(resolveMobilePodLabel(undefined, names)).toBeUndefined();
   // A run on a computer that is away waits for it, until the pod says that it is back.
   const pauseFor = (podId: string, id = "run_01TEST" as RunId) => runPause({ id, podId: podId as PodId }, store.getSnapshot());
-  expect(pauseFor("pod_01MAC")).toEqual({ checking: false, text: "Waiting for sudhanshu-mba.local" });
+  expect(pauseFor("pod_01MAC")).toEqual({ checking: false, text: "Waiting for studio.local" });
   expect(pauseFor("pod_01CLOUD")).toBeUndefined();
   store.handle({ type: "run.computers", computers: [{ podId: "pod_01MAC" as PodId, online: true }] });
   expect(pauseFor("pod_01MAC")).toBeUndefined();

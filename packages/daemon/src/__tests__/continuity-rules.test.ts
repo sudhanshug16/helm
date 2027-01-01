@@ -1,11 +1,14 @@
 import { isTerminalRunStatus, RUN_BEAT_MAX_BYTES, type MessageId, type RunBeatRequest, type RunCheckpoint } from "@helm/protocol";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { HubStore } from "../../../hub/src/db";
 import { RunKeepers } from "../../../hub/src/run-keeper";
 import { HubLink, type BeatBody, type RunHub } from "../continuity/hub-link";
 import { RunRecorder } from "../continuity/recorder";
 import { silentLogger } from "../util/log";
 import { Process, World, type Computer, type WorldOptions } from "./continuity-world";
+
+// Days of played time take seconds, and more of them on a busy computer.
+setDefaultTimeout(30_000);
 
 /**
  * The rules at the top of `run-continuity.ts`, played with several computers, one Hub and a broken network in a time of

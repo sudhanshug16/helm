@@ -128,16 +128,16 @@ describe("message origin pod tracking & pod name replication", () => {
     b.upsertRole({ role: helmAgentTemplate() });
     const caps = { os: "macos" as const, arch: "arm64" as const, browsers: [], hasAndroidControl: false, hasT3: false, labels: [] };
 
-    a.registerPod({ id: podA, name: "sudhanshu-mba.local", baseUrl: "http://127.0.0.1:4242", capabilities: caps });
+    a.registerPod({ id: podA, name: "studio.local", baseUrl: "http://127.0.0.1:4242", capabilities: caps });
     const opsAfterFirst = a.oplog.count();
     // Repeated heartbeat registrations with the same name must not emit duplicate settings ops.
-    a.registerPod({ id: podA, name: "sudhanshu-mba.local", baseUrl: "http://127.0.0.1:4242", capabilities: caps });
+    a.registerPod({ id: podA, name: "studio.local", baseUrl: "http://127.0.0.1:4242", capabilities: caps });
     expect(a.oplog.count()).toBe(opsAfterFirst);
 
     // Pod B syncs ops without ever directly registering Pod A in its local `pods` table.
     expect(b.applyRemoteOps(a.exportOpsSince({})).rejected).toEqual([]);
-    expect(b.podName(podA)).toBe("sudhanshu-mba.local");
-    expect(b.listPods().podNames[podA]).toBe("sudhanshu-mba.local");
+    expect(b.podName(podA)).toBe("studio.local");
+    expect(b.listPods().podNames[podA]).toBe("studio.local");
   });
 
   test("a pod that left before names were synced keeps the name stored with its shared tabs", () => {
