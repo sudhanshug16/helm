@@ -70,6 +70,13 @@ pub struct Want {
 }
 /// This app's file, as `desktopFiles` in packages/daemon/src/updates/release-client.ts has it. `Helm_…` is the Electron app.
 pub fn asset(version: str) -> str { "Helm-Small_${version}_aarch64.dmg" }
+pub fn asset_for(version: str, arch: str) -> str {
+    if std.os.target() is .Linux {
+        if arch == "arm64" { "Helm_${version}_aarch64.AppImage" } else { "Helm_${version}_amd64.AppImage" }
+    } else {
+        asset(version)
+    }
+}
 pub const SUMS: str = "SHA256SUMS.txt"
 
 /// Everything of an update that is on its way. Made anew each time.
@@ -177,7 +184,7 @@ pub fn download_within(c: helm.Config, want: Want, limits: Limits) needs { helm.
     try { checked(c, want, limits)? } catch { Failed { why } => { tidy(c); fail Failed { why } } }
 }
 priv fn checked(c: helm.Config, want: Want, limits: Limits) needs { helm.install.Needs } fails { Failed } {
-    let name = asset(want.version)
+    let name = asset_for(want.version, c.arch)
     part(c, want, SUMS, Limits { most_ms: std.num.min(limits.most_ms, 30_000), ..limits.clone() })?
     let sums = std.sys.Fs.read_text("${stage(c)}/$SUMS") catch { _ => fail Failed { why: "The release's checksums can't be read." } }
     let right = checksum(sums, name)?
@@ -190,7 +197,9 @@ pub fn tidy(c: helm.Config) needs { helm.install.Needs } {
     let dir = stage(c)
     if !(std.sys.Fs.exists(dir) ?? false) { return }
     // A disk image that is still open can't be deleted, nor what is in it.
-    if (std.sys.Fs.list("$dir/mount") ?? []).len() > 0 { let _ = Tools.run("/usr/bin/hdiutil", ["detach", "-force", "$dir/mount"], [], 60) }
+    if !(std.os.target() is .Linux) && (std.sys.Fs.list("$dir/mount") ?? []).len() > 0 {
+        let _ = Tools.run("/usr/bin/hdiutil", ["detach", "-force", "$dir/mount"], [], 60)
+    }
     let _: Option<()> = try std.sys.Fs.remove_tree(dir)
 }
 
@@ -214,9 +223,45 @@ priv fn words(err: str) -> str {
 /// The downloaded app in the place of the old one. A version that is there by then and isn't older stays: helmd may have been
 /// quicker.
 pub fn put_in(c: helm.Config, want: Want) needs { helm.install.Needs } fails { Failed } {
-    let mount = "${stage(c)}/mount"
     defer tidy(c)
+    if std.os.target() is .Linux {
+        put_in_linux(c, want)?
+        return
+    }
+    let mount = "${stage(c)}/mount"
     mounted(c, want, mount)?
+}
+
+/// Atomically swaps a downloaded Linux AppImage over `want.target` while holding the shared update lock.
+priv fn put_in_linux(c: helm.Config, want: Want) needs { helm.install.Needs } fails { Failed } {
+    let file = "${stage(c)}/${asset_for(want.version, c.arch)}"
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, 4, mut head)?
+    } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't read the download: ${std.text.show(kind)}." } }
+    let is_elf = head.len() >= 4 && head.byte(0) == 127 && head.byte(1) == 69 && head.byte(2) == 76 && head.byte(3) == 70
+    let is_script = c.bundle != helm.RELEASED && head.len() >= 2 && head.byte(0) == 35 && head.byte(1) == 33
+    if !is_elf && !is_script { fail Failed { why: "The download isn't a Linux executable." } }
+
+    let lock = helm.lock.take(want.target)?
+    defer helm.lock.release(lock, want.target)
+    let default_target = "${c.home}/.local/bin/Helm.AppImage"
+    let at_default = !c.home.is_empty() && want.target == default_target
+    let marker = "${c.home}/.helm/desktop-version"
+    if at_default {
+        let current = (std.sys.Fs.read_text(marker) ?? "").trim().clone()
+        if !current.is_empty() && helm.updates.is_at_least(current, want.version) { return }
+    }
+    let staged = "${lock.dir}/Helm.AppImage"
+    try { let _ = std.sys.Fs.copy_file(file, staged)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't stage the update: ${std.text.show(kind)}." } }
+    let _ = must("/bin/chmod", ["0755", staged.clone()], 30)?
+    try { std.sys.Fs.rename(staged, want.target)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't be replaced: ${std.text.show(kind)}." } }
+    if at_default {
+        let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/.helm")
+        let _: Option<()> = try std.sys.Fs.write_atomic(marker, "${want.version}\n")
+    }
 }
 priv fn mounted(c: helm.Config, want: Want, mount: str) needs { helm.install.Needs } fails { Failed } {
     try { std.sys.Fs.make_dir_all(mount)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't open the download: ${std.text.show(kind)}." } }

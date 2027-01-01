@@ -1,0 +1,68 @@
+name: Linux app
+
+# The Linux app without Electron (apps/mac with native/linux). Packaged under the normal Helm_<version>_amd64 names,
+# ready to take the place of Electron in release.yml once complete. Not part of CI yet: holds nothing up.
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "**.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: linux-app-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.3"
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+jobs:
+  linux-app:
+    name: Test and build (x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      HELM_BUILD_VERSION: 0.0.0-ci
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install Linux build and D-Bus dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            clang lld libdbus-1-dev libcurl4-openssl-dev dbus squashfs-tools dpkg-dev binutils
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          blood test
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
+
+      - name: Compile helmd and build its pages
+        run: apps/mac/scripts/prepare-linux.sh --arch amd64
+
+      - name: Build AppImage and .deb
+        run: apps/mac/scripts/build-linux.sh --release --version "$HELM_BUILD_VERSION" --arch amd64 --appimage --deb
+
+      - name: Run private D-Bus integration tests
+        run: bun apps/mac/scripts/try-linux.ts
+
+      - name: Verify packages and v0.2.25 Electron handover
+        run: |
+          apps/mac/scripts/verify-linux.sh "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.AppImage" "$HELM_BUILD_VERSION" amd64
+          apps/mac/scripts/verify-linux.sh "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.deb" "$HELM_BUILD_VERSION" amd64
+          bun apps/mac/scripts/try-handover-linux.ts "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.AppImage" "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.deb" "$HELM_BUILD_VERSION"

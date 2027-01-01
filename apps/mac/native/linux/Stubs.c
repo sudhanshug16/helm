@@ -1,20 +1,18 @@
-// Minimal Linux stubs for GUI/capture/platform modules not yet ported in this trial.
-// Allows all 10,500 lines of apps/mac/src/*.blood to compile and run unmodified on Linux.
+// Stubs ONLY for features belonging to Steps 4 & 5 (Linux GTK4 windows, GlobalShortcuts portal,
+// PipeWire dictation/clip capture). Every user-facing path in Blood tells the person plainly that
+// these are not on Linux yet rather than failing silently.
 #define _GNU_SOURCE
 #include "HelmLinux.h"
 
 #include <fcntl.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/random.h>
-#include <sys/utsname.h>
 #include <unistd.h>
 
-// --- setup --------------------------------------------------------------------------------------------------------------
+// --- setup (Step 4: GTK4 setup window; find/web are real in Links.c) ----------------------------------------------------
 void helm_setup_show(const uint8_t *view, size_t len) { (void)view; (void)len; }
 void helm_setup_front(void) {}
 void helm_setup_close(void) {}
-int32_t helm_setup_find(const uint8_t *app, size_t len) { (void)app; (void)len; return 0; }
 void helm_setup_random(uint8_t *out, size_t len) {
     if (!out || len == 0) return;
     ssize_t got = getrandom(out, len, 0);
@@ -23,9 +21,8 @@ void helm_setup_random(uint8_t *out, size_t len) {
         if (fd >= 0) { ssize_t _r = read(fd, out, len); (void)_r; close(fd); }
     }
 }
-void helm_setup_web(const uint8_t *url, size_t len) { (void)url; (void)len; }
 
-// --- permissions --------------------------------------------------------------------------------------------------------
+// --- permissions (Linux has no pre-use TCC prompts; portals ask at use time) --------------------------------------------
 int32_t helm_permissions_media(const uint8_t *kind, size_t len) { (void)kind; (void)len; return 4; }
 int32_t helm_permissions_screen(void) { return 0; }
 int32_t helm_permissions_accessibility(void) { return 0; }
@@ -37,20 +34,13 @@ void helm_permissions_ask(const uint8_t *kind, size_t len) {
 }
 int32_t helm_permissions_open(const uint8_t *url, size_t len) { (void)url; (void)len; return 0; }
 
-// --- links --------------------------------------------------------------------------------------------------------------
-void helm_links_register(void) {}
-int32_t helm_links_folder(const uint8_t *path, size_t len) { (void)path; (void)len; return 0; }
-
-// --- power --------------------------------------------------------------------------------------------------------------
-void helm_power_told(void) {}
-
-// --- hotkeys ------------------------------------------------------------------------------------------------------------
-int32_t helm_hotkeys_on(uint32_t id, uint32_t code, uint32_t mods) { (void)id; (void)code; (void)mods; return -1; }
+// --- hotkeys (Step 5: GlobalShortcuts portal / XGrabKey; -2 & 3 signal unsupported on Linux) ----------------------------
+int32_t helm_hotkeys_on(uint32_t id, uint32_t code, uint32_t mods) { (void)id; (void)code; (void)mods; return -2; }
 void helm_hotkeys_off(uint32_t id) { (void)id; }
-int32_t helm_hotkeys_listen(uint32_t code) { (void)code; return 1; }
+int32_t helm_hotkeys_listen(uint32_t code) { (void)code; return 3; }
 void helm_hotkeys_deaf(void) {}
 
-// --- dictation ----------------------------------------------------------------------------------------------------------
+// --- dictation (Step 4 & 5: PipeWire mic + GTK4 pill + Wayland/X11 paste) -----------------------------------------------
 int64_t helm_dictation_mics(uint8_t *out, size_t room) { const char *s = "{\"all\":[]}"; return HelmLinuxGive(s, strlen(s), out, room); }
 int32_t helm_dictation_may(void) { return 4; }
 void helm_dictation_listen(uint64_t n, const uint8_t *id, size_t len) { (void)n; (void)id; (void)len; }
@@ -65,12 +55,12 @@ int32_t helm_dictation_pack(const uint8_t *from, size_t from_len, const uint8_t 
     (void)from; (void)from_len; (void)to; (void)to_len; (void)head; return 0;
 }
 
-// --- point --------------------------------------------------------------------------------------------------------------
+// --- point / Ask Helm (Step 4 & 5) --------------------------------------------------------------------------------------
 void helm_point_do(const uint8_t *what, size_t what_len, const uint8_t *data, size_t data_len) {
     (void)what; (void)what_len; (void)data; (void)data_len;
 }
 
-// --- clips --------------------------------------------------------------------------------------------------------------
+// --- clips / Screen recording (Step 4 & 5: ScreenCast portal + PipeWire) ------------------------------------------------
 void helm_clips_panel(const uint8_t *json, size_t len) { (void)json; (void)len; }
 void helm_clips_front(void) {}
 void helm_clips_look(void) {}
@@ -89,26 +79,6 @@ int32_t helm_clips_remake(const uint8_t *from, size_t from_len, const uint8_t *t
     (void)from; (void)from_len; (void)to; (void)to_len; (void)start_ms; (void)end_ms; return 0;
 }
 
-// --- search -------------------------------------------------------------------------------------------------------------
+// --- search (Step 4: GTK4 layer-shell search panel) ---------------------------------------------------------------------
 void helm_search_show(const uint8_t *json, size_t len) { (void)json; (void)len; }
 int64_t helm_search_area(const uint8_t *frame, size_t len, uint8_t *out, size_t room) { (void)frame; (void)len; (void)out; (void)room; return 0; }
-
-// --- updates / install --------------------------------------------------------------------------------------------------
-int64_t helm_updates_fetch(const uint8_t *ask, size_t len, uint8_t *out, size_t room) { (void)ask; (void)len; (void)out; (void)room; return 0; }
-int64_t helm_updates_sha256(const uint8_t *path, size_t len, uint8_t *out, size_t room) { (void)path; (void)len; (void)out; (void)room; return 0; }
-
-// --- report -------------------------------------------------------------------------------------------------------------
-void helm_report_watch(const uint8_t *path, size_t len) { (void)path; (void)len; }
-int64_t helm_report_facts(uint8_t *out, size_t room) {
-    struct utsname u;
-    char buf[256];
-    if (uname(&u) == 0) {
-        int n = snprintf(buf, sizeof(buf), "{\"kernel\":\"%s\",\"system\":\"%s\"}", u.release, u.sysname);
-        return HelmLinuxGive(buf, n > 0 ? (size_t)n : 0, out, room);
-    }
-    const char *s = "{}";
-    return HelmLinuxGive(s, 2, out, room);
-}
-int32_t helm_report_send(const uint8_t *url, size_t url_len, const uint8_t *auth, size_t auth_len, const uint8_t *body, size_t body_len) {
-    (void)url; (void)url_len; (void)auth; (void)auth_len; (void)body; (void)body_len; return 0;
-}

@@ -35,7 +35,11 @@ test("a release has it only after its own tests passed", () => {
 
 test("the compiler is the version that the app names, with a checksum for it", () => {
   const version = /toolchain: "([\d.]+)"/.exec(text("apps/mac/package.blood"))![1]!;
-  expect(text("apps/mac/blood.sha256")).toMatch(new RegExp(`^[0-9a-f]{64}  blood-${version.replaceAll(".", "\\.")}-macos-arm64\\.tar\\.gz\n$`));
+  const sums = text("apps/mac/blood.sha256");
+  const ver = version.replaceAll(".", "\\.");
+  for (const target of ["macos-arm64", "linux-x86_64", "linux-arm64"]) {
+    expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  blood-${ver}-${target}\\.tar\\.gz$`, "m"));
+  }
 });
 
 /** GitHub says these about the job, one after the other, and the last one from then on. */
