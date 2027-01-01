@@ -207,6 +207,7 @@ export class RunKeeper {
     if (top && !sameHold(top, asked) && !sameHold(top, from) && top.epoch >= from.epoch) return no();
     if (!outranks(asked, from) || (run?.ended && (run.ended === "cancelled" || !outranks(owner, run.holder)))) return no();
     if (from.podId !== asked.podId) {
+      // `NOBODY` works on nothing without the Hub.
       if (from.podId !== NOBODY && !memory.yields(from.podId)) return no(owner, true);
       const word = this.pods.get(from.podId);
       // What the database says of a goodbye is only as new as the last write that a crash left in it.

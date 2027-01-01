@@ -102,6 +102,19 @@ describe("turns of one trigger that waited for each other", () => {
     expect(at.slice(-6).map((i) => i - from)).toEqual([50, 101, 152, 203, 254, 265]);
   }, 30_000);
 
+  test("a turn that goes on after a restart takes up none", async () => {
+    const core = await start();
+    const daily = trigger(core, DAILY);
+    let began = false;
+    t.daemon.tools.register({ name: "wait_here", title: "Wait", description: "Waits.", input: z.object({}), run: async () => { began = true; await new Promise(() => undefined); return {}; } });
+    const first = due(core, daily, ago(20));
+    await until(() => began);
+    const second = due(core, daily, ago(10));
+    core.moveRun(first.id, { podId: core.podId, epoch: 2 });
+    await until(() => [first, second].every((r) => core.runs.require(r.id).finishedAt));
+    expect([first, second].map((r) => core.runs.require(r.id)).map((r) => [r.status, r.waiting!.length])).toEqual([["completed", 1], ["completed", 1]]);
+  });
+
   test("a turn that somebody asked for, or that has no trigger, stays one of its own", async () => {
     const core = await start();
     const daily = trigger(core, DAILY);

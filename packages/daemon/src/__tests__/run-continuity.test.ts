@@ -981,6 +981,35 @@ describe("computers that only the Hub connects", () => {
     await until(() => laptop.daemon.core.settings.get<{ harnesses: string[] }>(`run_pod.${podId(cloud)}`, { harnesses: [] }).harnesses.includes(`command:${process.execPath}`));
   }, 20_000);
 
+  test("two messages from the phone that no computer could answer: two computers come at once, and each message is answered once, in order", async () => {
+    const hub = await newHub();
+    const box = await onHub(hub, "box");
+    // The phone is connected to this one, which runs no agents.
+    box.daemon.core.setRunPlacement({ order: ["here"], off: [podId(box)] });
+    const { id: threadId } = box.daemon.core.createThread({ title: "Chat" });
+    const send = async (content: string): Promise<string> => (await box.rpc("threads.send", { threadId, content, from: "phone" })).runId;
+    const runs = [await send("FIRST"), await send("SECOND")];
+    expect(runs.map((id) => runOn(box, id)!.podId)).toEqual([NOBODY, NOBODY]);
+    const others = await Promise.all(["laptop", "cloud"].map((name) => onHub(hub, name, { script: (_req, i) => ({ text: `${name} ${i}` }) })));
+    await until(() => runs.every((id) => runOn(box, id)?.status === "completed"), 15_000);
+    const [first, second] = runs.map((id) => runOn(box, id)!);
+    expect(plain(box, threadId).map((m) => (m.by === "owner" ? m.text : m.pod))).toEqual(["FIRST", first!.podId, "SECOND", second!.podId]);
+    expect(others.map((t) => t.llm.callCount).reduce((a, b) => a + b)).toBe(2);
+  }, 30_000);
+
+  test("the next turn of a chat is told that the last one ran on another computer", async () => {
+    const [laptop, cloud] = await pair();
+    const { threadId, runId } = await say(laptop, "Hello");
+    await until(() => runOn(cloud, runId)?.status === "completed");
+    const line = 'The last turn of this chat ran on \\"laptop\\"; you are on \\"cloud\\" now.';
+    for (const moved of [true, false]) {
+      const next = await laptop.rpc("threads.send", { threadId, content: "And now?", targetPodId: podId(cloud) });
+      await until(() => runOn(cloud, next.runId)?.status === "completed");
+      expect(JSON.stringify(cloud.llm.requests.at(-1)!.messages).includes(line)).toBe(moved);
+    }
+    expect(JSON.stringify(laptop.llm.requests)).not.toContain("The last turn of this chat");
+  }, 20_000);
+
   test("a chat kept on the first computer of the owner's order runs there", async () => {
     const hub = await newHub();
     const phone = await onHub(hub, "phone");

@@ -1216,7 +1216,8 @@ export class AgentRuntime {
         run = ready();
         if (!run) return;
         // In this order: after a long turn the newest of the waiting times counts, and the older ones leave no line each.
-        run = core.joinQueued(run);
+        // One that began before goes on with its own messages only.
+        if (!run.startedAt) run = core.joinQueued(run);
         if (this.deps.continuity().tooLate(run)) return this.miss(run);
         const latest = this.turnHistory(run).history;
         const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
@@ -1229,7 +1230,7 @@ export class AgentRuntime {
         for (const m of latest) this.unread.delete(m.id);
         const note = goOnNote(core, run, latest, { synced: !!this.deps.cloudWorkspace?.promptSection(), behind: this.deps.continuity().filesBehind(run.id) });
         if (role.modelConfig.provider === "acp") {
-          await this.executeAcp(run, role, thread, latest, [about, notice].filter(Boolean).join("\n\n"), note);
+          await this.executeAcp(run, role, thread, latest, [notice, about].filter(Boolean).join("\n\n"), note);
           return;
         }
         core.updateRunStatus(run.id, "running", { epoch: run.epoch });

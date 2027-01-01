@@ -570,7 +570,8 @@ class Runtime {
       if (this.turns.get(runId) === turn) this.turns.delete(runId);
       return;
     }
-    run = turn.run = core.joinQueued(core.runs.get(runId)!);
+    run = turn.run = core.runs.get(runId)!;
+    if (!run.startedAt) run = turn.run = core.joinQueued(run);
     if (this.helmd.continuity.tooLate(run)) return core.skipRun(runId, { error: "Missed" });
     core.updateRunStatus(runId, "running", { epoch: run.epoch });
     world.note(`${computer.name} starts ${runId.slice(-4)} at epoch ${run.epoch}`);
