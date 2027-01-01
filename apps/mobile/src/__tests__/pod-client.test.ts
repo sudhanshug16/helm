@@ -367,10 +367,6 @@ test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore
         podNode({ id: loopId, name: "loopback-only", baseUrl: "http://127.0.0.1:5252" }),
       ],
     }),
-    "mesh.join_info": () => ({
-      podId: selfId, podName: "cloud-box", advertiseUrl: "https://cloud-box.example", reachable: true,
-      meshToken, joinCode: "helm-mesh:abc", peers: [],
-    }),
   });
   restoreFetch = rpc.restore;
   const pod = client();
@@ -385,9 +381,9 @@ test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore
   expect(mba).toEqual({ url: "http://100.64.0.20:4242", podId: mbaId, name: "studio", discoveredViaMesh: true });
   expect(linux).toEqual({ url: "http://100.64.0.30:4242", podId: linuxId, name: "linux-box", discoveredViaMesh: true });
   expect(pod.getPods().some((entry) => entry.url.includes("127.0.0.1"))).toBe(false);
-  expect(secure.get(podTokenKey("http://100.64.0.20:4242"))).toBe(meshToken);
-  expect(secure.get(podTokenKey("http://100.64.0.30:4242"))).toBe(meshToken);
-  // The active pod keeps its own owner token.
+  expect(secure.get(podTokenKey("http://100.64.0.20:4242"))).toBe("owner-token");
+  expect(secure.get(podTokenKey("http://100.64.0.30:4242"))).toBe("owner-token");
+  // The active pod keeps its own token.
   expect(secure.get(podTokenKey("https://cloud-box.example"))).toBe("owner-token");
   noTokenInStorage(meshToken);
   noTokenInStorage("owner-token");

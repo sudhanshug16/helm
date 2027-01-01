@@ -140,6 +140,13 @@ describe("Settings › Computers (Finding 17 & 6)", () => {
             tabs: [],
           };
         }
+        if (method === "mesh.devices.list") {
+          return {
+            devices: [
+              { id: "dev_pixel9", name: "Pixel 9", kind: "phone", createdAt: new Date().toISOString(), lastUsedAt: new Date().toISOString() },
+            ],
+          };
+        }
         if (method === "hub.status") return { connected: false };
         return {};
       }) as never,
@@ -165,6 +172,9 @@ describe("Settings › Computers (Finding 17 & 6)", () => {
     expect(text).toContain("1 computer");
     expect(text).toContain("Add phone");
     expect(text).toContain("Add a computer");
+    // Paired phone appears with Remove action.
+    expect(text).toContain("Pixel 9");
+    expect(container.querySelector('[aria-label="Remove Pixel 9"]')).not.toBeNull();
 
     // Zero old jargon in normal view.
     expect(text).not.toContain("Pods & Mesh");
@@ -180,30 +190,68 @@ describe("Settings › Computers (Finding 17 & 6)", () => {
     expect(details?.textContent).toContain("127.0.0.1:4242");
   });
 
-  test("AddPhoneModal shows a scannable QR code and pairing link with zero terminal commands", async () => {
+  test("AddPhoneModal creates a one-time ticket (10 min), cancels on close, and shows '<Device> is connected' when used", async () => {
+    const cancelled: string[] = [];
+    let statusResponse: Record<string, unknown> = {
+      ticketId: "tkt_phone_1",
+      kind: "phone",
+      status: "pending",
+      expiresAt: "2027-01-02T12:10:00.000Z",
+    };
     useHelmStore.setState({
-      callSystem: (async (method: string) => {
-        if (method === "mesh.join_info") {
+      callSystem: (async (method: string, params: Record<string, unknown>) => {
+        if (method === "mesh.ticket.create") {
           return {
+            ticketId: "tkt_phone_1",
+            kind: "phone",
             podId: POD_LOCAL,
             podName: "MacBook Pro",
             advertiseUrl: "http://100.64.0.10:4242",
             reachable: true,
-            meshToken: "tok_secret_12345678",
-            joinCode: "helm-mesh:abc",
-            peers: [],
+            code: "helm-pair:eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuMTA6NDI0MiIsInRpY2tldCI6InB0X29uZXRpbWVfdGlja2V0XzEyMzQ1NiIsInBvZE5hbWUiOiJNYWNCb29rIFBybyJ9",
+            uri: "helm://pair?code=helm-pair%3AeyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuMTA6NDI0MiIsInRpY2tldCI6InB0X29uZXRpbWVfdGlja2V0XzEyMzQ1NiIsInBvZE5hbWUiOiJNYWNCb29rIFBybyJ9",
+            expiresAt: "2027-01-02T12:10:00.000Z",
           };
+        }
+        if (method === "mesh.ticket.status") return statusResponse;
+        if (method === "mesh.ticket.cancel") {
+          cancelled.push(String(params.ticketId));
+          return { ok: true, cancelled: true };
         }
         return {};
       }) as never,
     });
-    const { container } = await dom.mount(<AddPhoneModal close={() => {}} />);
+    let closed = false;
+    const { container } = await dom.mount(<AddPhoneModal close={() => { closed = true; }} />);
     await settle();
 
     expect(container.querySelector('svg[aria-label="QR code"]')).not.toBeNull();
-    expect(container.textContent).toContain("helm://pair?code=");
+    expect(container.textContent).toContain("helm://pair?code=helm-pair");
+    expect(container.textContent).toContain("Works once, for 10 minutes");
+    expect(container.textContent).not.toContain("helm-mesh:");
     expect(container.textContent).not.toContain("--print-token");
     expect(container.textContent).not.toContain("helmd");
+
+    // Closing an unused dialog cancels the ticket.
+    await click(button(container, "Done"));
+    await settle();
+    expect(closed).toBe(true);
+    expect(cancelled).toEqual(["tkt_phone_1"]);
+
+    // When a phone redeems the ticket, the dialog announces "<Device> is connected".
+    await dom.cleanup();
+    statusResponse = {
+      ticketId: "tkt_phone_1",
+      kind: "phone",
+      status: "used",
+      deviceId: "dev_pixel9",
+      deviceName: "Pixel 9",
+      usedAt: "2027-01-02T12:01:00.000Z",
+      expiresAt: "2027-01-02T12:10:00.000Z",
+    };
+    const connectedView = await dom.mount(<AddPhoneModal close={() => {}} />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 1150)); });
+    expect(connectedView.container.textContent).toContain("Pixel 9 is connected");
   });
 
   test("AddPodModal offers company invite link when connected to a company, and plain code steps when solo", async () => {
@@ -226,28 +274,62 @@ describe("Settings › Computers (Finding 17 & 6)", () => {
 });
 
 describe("Company server down & stale tab names (Findings 9 & 10)", () => {
-  test("CompanySettings never shows Connected when company server is not answering and hides raw JSON behind Details", () => {
+  test("CompanySettings on 503 stays joined (no Join panel), shows saved name/role/items with greyed actions, and says 'not answering' once", () => {
     const localTs = new Date(2027, 0, 2, 12, 4, 0).toISOString();
     const downStatus: CompanySetupStatus = {
       connected: true,
       reachable: false,
       lastContactAt: localTs,
+      companyName: "Acme Corp",
       error: 'hub GET /api/me failed (503): {"error":"Service temporarily unavailable"}',
       role: "admin",
       release: 3,
       latestRelease: 3,
       syncedAt: localTs,
-      items: [],
+      items: [
+        { id: "setup_1", kind: "app", itemId: "daily", label: "Daily Standup", state: "on", release: 2, must: false, canGoBack: true, conflicts: [] },
+      ],
       firstSteps: [],
       news: [],
     };
+    const downHub: HubStatus = {
+      configured: true,
+      connected: false,
+      url: "http://127.0.0.1:51750",
+      identity: null,
+      lastSyncAt: localTs,
+      lastEventPollAt: null,
+      queuedEventsProcessed: 0,
+      error: 'hub GET /api/me failed (503): {"error":"Service temporarily unavailable"}',
+      config: {
+        url: "http://127.0.0.1:51750",
+        apiKeyRef: "secret:hub_api_key",
+        enabled: true,
+        agentMode: "own_first",
+        proxyDictation: false,
+        syncIntervalSec: 30,
+        eventPollIntervalSec: 10,
+        maxEventsPerBatch: 10,
+        maxEventsPerMinute: 30,
+      },
+    };
     const html = renderToStaticMarkup(
-      <CompanySettings initial={{ status: downStatus, hideServerSettings: true }} />,
+      <CompanySettings initial={{ status: downStatus, hubStatus: downHub }} />,
     );
-    expect(html).toContain("Not answering");
+    expect(html).toContain("Acme Corp");
+    expect(html).toContain("Admin");
+    expect(html).toContain("Daily Standup");
     expect(html).toContain("Your company&#x27;s server isn&#x27;t answering. Your own work goes on. Last contact 12:04.");
+    expect(html).not.toContain("Join your company");
     expect(html).not.toContain(">Connected<");
     expect(html).toContain("<details");
+    // Visible page (outside collapsed Advanced details) says "not answering" / "isn't answering" exactly once.
+    const visibleHtml = html.split("data-company-advanced")[0]!;
+    const answeringMatches = visibleHtml.match(/(?:not|isn&#x27;t|isn't) answering/gi) ?? [];
+    expect(answeringMatches).toHaveLength(1);
+    // Server-dependent actions are disabled while down.
+    expect(html).toMatch(/disabled[^>]*>[^<]*Go back|Go back[^<]*<\/button>/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*title="Needs your company&#x27;s server"[^>]*>[^<]*<svg[^>]*>[\s\S]*?<\/svg> Add a device<\/button>/);
   });
 
   test("HubSettings renders plain company-server-down wording on 503 with raw JSON tucked under Details", () => {
@@ -373,7 +455,8 @@ describe("Settings › Updates unified list (Finding 18)", () => {
     expect(html).toContain("Linux Server");
     expect(html).toContain("Pixel 9");
     expect(html).toContain("Get update");
-    expect(html).toContain("Update all");
+    // Only 1 updatable computer here -> "Update all" is hidden until 2+ have updates.
+    expect(html).not.toContain("Update all");
 
     // Zero banned jargon outside Details.
     const beforeDetails = html.split("<details")[0]!;
@@ -383,9 +466,73 @@ describe("Settings › Updates unified list (Finding 18)", () => {
     expect(beforeDetails).not.toContain(">Pod<");
     expect(beforeDetails).not.toContain(">Daemon<");
     expect(beforeDetails).not.toContain("Background service");
+    expect(beforeDetails).not.toContain("Unchecked");
 
     // Background service appears ONLY under Details.
     const detailsPart = html.split("<details")[1] ?? "";
     expect(detailsPart).toContain("Background service");
+  });
+
+  test("shows 'Not checked yet' (never 'Unchecked'), auto-checks on open, and shows 'Update all' only when 2+ devices have updates", async () => {
+    let checked = 0;
+    const idleStatus: MeshUpdateStatus = {
+      repo: "owner/helm",
+      autoUpdate: false,
+      pods: [{
+        podId: POD_LOCAL,
+        podName: "MacBook Pro",
+        baseUrl: "http://127.0.0.1:4242",
+        daemonVersion: "0.1.0",
+        desktopInstalled: false,
+        updateAvailable: false,
+        phase: "idle",
+      }],
+      clients: [],
+    };
+    const twoUpdatable: MeshUpdateStatus = {
+      repo: "owner/helm",
+      latestVersion: "0.2.25",
+      releaseTag: "0.2.25",
+      releaseUrl: "https://github.com/owner/helm/releases/tag/v0.2.25",
+      checkedAt: new Date().toISOString(),
+      autoUpdate: false,
+      pods: [
+        {
+          podId: POD_LOCAL, podName: "MacBook Pro", baseUrl: "http://127.0.0.1:4242",
+          daemonVersion: "0.1.0", desktopInstalled: false, latestVersion: "0.2.25", updateAvailable: true, phase: "available",
+        },
+        {
+          podId: POD_STUDIO, podName: "Studio Mac", baseUrl: "http://100.64.0.12:4242",
+          daemonVersion: "0.1.0", desktopInstalled: false, latestVersion: "0.2.25", updateAvailable: true, phase: "available",
+        },
+      ],
+      clients: [],
+    };
+    // Mounting while idle shows "Not checked yet" (never "Unchecked"), triggers automatic check,
+    // and shows "Update all" once 2+ computers have updates.
+    let resolveCheck!: (v: MeshUpdateStatus) => void;
+    useHelmStore.setState({
+      pods: [],
+      updateStatus: idleStatus,
+      streamOnline: true,
+      callSystem: (async (method: string) => {
+        if (method === "system.update_check") {
+          checked += 1;
+          return new Promise<MeshUpdateStatus>((resolve) => { resolveCheck = resolve; });
+        }
+        return {};
+      }) as never,
+    });
+    const { container } = await dom.mount(<SystemUpdates />);
+    expect(container.textContent).toContain("Not checked yet");
+    expect(container.textContent).not.toContain("Unchecked");
+    expect(checked).toBe(1);
+    expect(container.textContent).not.toContain("Update all");
+
+    await act(async () => {
+      resolveCheck(twoUpdatable);
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(container.textContent).toContain("Update all");
   });
 });

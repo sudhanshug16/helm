@@ -353,13 +353,15 @@ describe("Unwritable cache/journal, future cache timestamps, Hub outage copy, an
       expect(setupDown.error.message).not.toMatch(/ECONNREFUSED|Unable to connect|fetch/i);
     }
 
-    // company.setup.status reports reachable: false instead of pretending to be connected cleanly
+    // periodicSync while Hub is down triggers recordErrorOnce("apps:catalogue", ...) — errors must NEVER appear in What's new
+    await alicePod.apps.sync.periodicSync({ jitter: false });
     const statusDown = await rpc(alicePod, "company.setup.status", {});
     expect(statusDown.ok).toBe(true);
     if (statusDown.ok) {
-      const status = statusDown.result as { connected: boolean; reachable?: boolean };
+      const status = statusDown.result as { connected: boolean; reachable?: boolean; news: { words: string }[]; role?: string | null };
       expect(status.connected).toBe(true);
       expect(status.reachable).toBe(false);
+      expect(status.news.some((e) => /unreadable apps catalogue|isn't answering|could not/i.test(e.words))).toBe(false);
     }
 
     // Alice edits locally while Hub is down

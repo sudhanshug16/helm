@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { LogIn } from "lucide-react";
-import type { DaemonSystemOutput, HubAgentMode, HubMasterTemplate, HubStatus, HubTemplateChecklistItem, HubTemplateCommand } from "@helm/protocol";
+import { toPlainError, type DaemonSystemOutput, type HubAgentMode, type HubMasterTemplate, type HubStatus, type HubTemplateChecklistItem, type HubTemplateCommand } from "@helm/protocol";
 import { encode } from "uqr";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -50,8 +50,14 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
     }
   }
 
-  // Also for a computer that was signed out, which joins again with a new link.
-  if (!opened && (!status || status.connected)) return null;
+  // Show when not joined yet, disabled, or explicitly signed out — never when already joined and the server merely isn't answering.
+  const temporarilyAway = Boolean(
+    status?.configured &&
+    status.config.enabled &&
+    !status.connected &&
+    (!status.error || ["server_away", "too_slow"].includes(toPlainError(status.error, { isHub: true }).kind)),
+  );
+  if (!opened && (!status || status.connected || temporarilyAway)) return null;
   const leaves = invite?.leaves;
   return <Panel title="Join your company" icon={LogIn}>
     <div className="flex flex-col gap-3 p-4">

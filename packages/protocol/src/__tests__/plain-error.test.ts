@@ -41,11 +41,12 @@ describe("shared plain-English error wording", () => {
     expect(formatCompanyServerDown(null)).toBe("Your company's server isn't answering. Your own work goes on.");
   });
 
-  test("encodes and parses phone QR pairing links and raw codes", () => {
-    const uri = encodePhonePairUri({ url: "http://100.64.0.10:4242", meshToken: "tok_secret1234", podName: "Work Mac" });
+  test("encodes and parses one-time phone QR pairing links and raw codes, rejecting old helm-mesh: codes", () => {
+    const uri = encodePhonePairUri({ url: "http://100.64.0.10:4242", ticket: "pt_one_time_ticket_1234", podName: "Work Mac" });
     expect(uri.startsWith("helm://pair?code=")).toBe(true);
-    expect(parsePhonePairInput(uri)).toEqual({ url: "http://100.64.0.10:4242", meshToken: "tok_secret1234", podName: "Work Mac" });
+    expect(parsePhonePairInput(uri)).toEqual({ url: "http://100.64.0.10:4242", ticket: "pt_one_time_ticket_1234", podName: "Work Mac" });
     expect(parsePhonePairInput("https://hub.example.com/join#abc")).toBeUndefined();
+    expect(parsePhonePairInput("helm-mesh:eyJ1cmwiOiJodHRwOi8vMTI3LjAuMC4xOjQyNDIifQ")).toBeUndefined();
   });
 
   test("translates disk full and filesystem errors into plain words", () => {

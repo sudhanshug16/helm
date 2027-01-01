@@ -25,7 +25,7 @@ import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
 import {
-  createRpcHandlers, HELM_CORE_VERSION, HelmCore,
+  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError,
   type HelmCoreOptions, type RpcContext,
 } from "@helm/core";
 import {
@@ -36,9 +36,15 @@ import {
   ClientUpdateRegistration,
   PeerUpdateRequest,
   UpdateRelayPath,
-  encodeMeshJoinCode,
+  encodePairCode,
+  encodePhonePairUri,
   normalizePodUrl,
-  parseMeshJoinCode,
+  PairExchangeInput,
+  PairExchangeResult,
+  parsePairCode,
+  parsePhonePairInput,
+  type PairedDevice,
+  type PairTicketKind,
   type PodNode,
   HelmClientFrame,
   MAX_CLIP_UPLOAD_BYTES,
@@ -75,7 +81,7 @@ import { registerCoreTools } from "./agents/tools";
 import { OldMemoryKeeper } from "./memory/old-memory";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
-import { authenticateMesh, authenticateOwner, isAllowedOrigin, isLoopbackAddress, isLoopbackHost } from "./auth";
+import { authenticateMesh, authenticateOwner, authenticateOwnerInfo, isAllowedOrigin, isLoopbackAddress, isLoopbackHost } from "./auth";
 import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
@@ -92,6 +98,7 @@ import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
 import { createMeshAwareMcpFetch, handleMeshMcpProxy, MESH_MCP_PROXY_PATH, MeshMcpProxyRejected } from "./mesh/mcp-proxy";
 import { MeshPeerStore } from "./mesh/peer-store";
+import { PairingRateLimiter, PairingStore, type PairingRateLimitOptions } from "./mesh/pairing";
 import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
   HeartbeatBody,
@@ -191,6 +198,10 @@ export interface HelmDaemonOptions {
   runTiming?: Partial<RunTiming>;
   /** Test-only: allow loopback `advertiseUrl`s in Hub automatic mesh discovery. */
   allowLoopbackHubMesh?: boolean;
+  /** Override one-time pairing ticket TTL in ms (default 10 minutes; tests shorten this). */
+  pairingTicketTtlMs?: number;
+  /** Override wrong-guess rate limit / slowdown settings on `/api/pair/exchange` (tests). */
+  pairingRateLimit?: PairingRateLimitOptions;
 }
 
 /** One bound `Bun.serve` listener. */
@@ -204,7 +215,7 @@ export interface DaemonListener {
 
 type WsData =
   /** `local`: from this computer. */
-  | { kind: "events"; local: boolean; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
+  | { kind: "events"; local: boolean; deviceId?: string; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "ardia" }
   /** Helm's former Chrome extension. */
   | { kind: "retired" }
@@ -291,6 +302,9 @@ export class HelmDaemon {
   readonly mesh: SyncManager;
   readonly updates: UpdateManager;
   readonly meshPeers: MeshPeerStore;
+  readonly pairingStore: PairingStore;
+  readonly pairingRateLimiter: PairingRateLimiter;
+  private readonly deviceSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
   readonly sharedPods: SharedPodConfigStore;
   readonly ardiaHub: ArdiaHub;
@@ -515,6 +529,15 @@ export class HelmDaemon {
       logger: this.logger,
     });
     this.meshPeers = MeshPeerStore.forDataDir(this.config.dataDir);
+    this.pairingStore = new PairingStore({
+      dataDir: this.config.dataDir,
+      now: () => this.core.clock().getTime(),
+      replicatedSettings: this.core.settings,
+    });
+    this.pairingRateLimiter = new PairingRateLimiter({
+      now: () => this.core.clock().getTime(),
+      ...opts.pairingRateLimit,
+    });
     this.sharedPods = SharedPodConfigStore.forDataDir(this.config.dataDir);
     this.mesh = new SyncManager({
       core: this.core,
@@ -1263,48 +1286,85 @@ export class HelmDaemon {
     return `This pod advertises ${advertiseUrl}, which other machines cannot reach. Unset HELM_HOST and run Tailscale, or set HELM_ADVERTISE_URL to an address peers can reach.`;
   }
 
-  /** `mesh.join_info`: everything another pod needs to join this pod's mesh. */
-  meshJoinInfo() {
+  /** `mesh.ticket.create`: create a one-time pairing ticket (valid 10 minutes, single use). */
+  createPairingTicket(kind: PairTicketKind = "computer") {
     const advertiseUrl = this.advertisedUrl;
     const reachable = !isLoopbackUrl(advertiseUrl);
     const auto = isAutoHost(this.config.host);
     const warning = reachable ? undefined : this.unreachableHint(advertiseUrl, auto);
+    const created = this.pairingStore.createTicket(kind, { ttlMs: this.opts.pairingTicketTtlMs });
+    const payload = { url: advertiseUrl, ticket: created.ticket, podName: this.config.podName };
     return {
+      ticketId: created.ticketId,
+      kind,
       podId: this.core.podId,
       podName: this.config.podName,
       advertiseUrl,
       reachable,
       ...(warning ? { warning } : {}),
-      meshToken: this.config.meshToken,
-      joinCode: encodeMeshJoinCode({ url: advertiseUrl, meshToken: this.config.meshToken, podName: this.config.podName }),
-      peers: this.mesh.peerStates(),
+      code: encodePairCode(payload),
+      uri: encodePhonePairUri(payload),
+      expiresAt: created.expiresAt,
     };
   }
 
+  /** `mesh.ticket.status`: check whether a one-time pairing ticket is pending, used, cancelled, or expired. */
+  getPairingTicketStatus(ticketId: string) {
+    const status = this.pairingStore.getTicketStatus(ticketId);
+    if (!status) throw new HelmError("not_found", "Pairing ticket not found.");
+    return status;
+  }
+
+  /** `mesh.ticket.cancel`: cancel an unused pairing ticket when the dialog closes. */
+  cancelPairingTicket(ticketId: string) {
+    return { ok: true as const, cancelled: this.pairingStore.cancelTicket(ticketId) };
+  }
+
+  /** `mesh.devices.list`: list paired phones and devices with their own revocable access tokens. */
+  listPairedDevices(): PairedDevice[] {
+    return this.pairingStore.listDevices();
+  }
+
+  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it. */
+  removePairedDevice(id: string) {
+    const removed = this.pairingStore.removeDevice(id);
+    const sockets = this.deviceSockets.get(id);
+    if (sockets) {
+      this.deviceSockets.delete(id);
+      for (const ws of sockets) {
+        try { ws.close(4001, "Device removed"); } catch { /* closing */ }
+      }
+    }
+    return { ok: true as const, removed, devices: this.pairingStore.listDevices() };
+  }
+
   /**
-   * `mesh.add_peer`: pair with another pod without restarting. Adopts the
-   * peer's mesh token when it differs, heartbeats, and starts the chunked
-   * backfill both ways; returns when the backfill finishes or after
-   * `addPeerWaitMs` (then `syncing: true`, progress keeps streaming), and only
-   * then persists the peer (mesh-peers.json) and token (credentials.json).
-   * A failed handshake, or a backfill failing within the wait, rolls the token
-   * and peer list back.
+   * `mesh.add_peer`: pair with another pod without restarting. When given a
+   * one-time pairing code (`helm-pair:...` or `helm://pair?...`), exchanges it
+   * at `POST /api/pair/exchange` for mesh access first, then heartbeats and
+   * starts the chunked backfill both ways; returns when the backfill finishes
+   * or after `addPeerWaitMs` (then `syncing: true`, progress keeps streaming),
+   * and only then persists the peer (mesh-peers.json) and token
+   * (credentials.json). A failed handshake, or a backfill failing within the
+   * wait, rolls the token and peer list back.
    */
-  addMeshPeer(input: { joinCode?: string; url?: string; meshToken?: string }) {
+  addMeshPeer(input: { pairCode?: string; url?: string; ticket?: string; meshToken?: string }) {
     const run = this.pairing.then(() => this.addMeshPeerNow(input));
     this.pairing = run.catch(() => undefined);
     return run;
   }
 
-  private async addMeshPeerNow(input: { joinCode?: string; url?: string; meshToken?: string }) {
-    let join: ReturnType<typeof parseMeshJoinCode> | undefined;
+  private async addMeshPeerNow(input: { pairCode?: string; url?: string; ticket?: string; meshToken?: string }) {
+    let pair: ReturnType<typeof parsePairCode> | undefined;
     try {
-      join = input.joinCode ? parseMeshJoinCode(input.joinCode) : undefined;
+      if (input.pairCode) {
+        pair = parsePhonePairInput(input.pairCode) ?? parsePairCode(input.pairCode);
+      }
     } catch (e) {
       throw new MeshPeerError(errorMessage(e), "protocol");
     }
-    const rawUrl = input.url ?? join?.url;
-    if (!rawUrl) throw new MeshPeerError("Provide a join code or a pod URL.", "protocol");
+    const rawUrl = input.url ?? pair?.url;
+    if (!rawUrl) throw new MeshPeerError("Provide a pairing code or a computer address.", "protocol");
     let peerUrl: string;
     try {
       peerUrl = normalizePodUrl(rawUrl);
@@ -1312,13 +1372,44 @@ export class HelmDaemon {
       throw new MeshPeerError(errorMessage(e), "protocol");
     }
     if (peerUrl === this.advertisedUrl || peerUrl === this.url) throw new MeshPeerError(`${peerUrl} is this pod. Pair with a different pod.`, "self");
-    const token = input.meshToken ?? join?.meshToken;
+
+    let token = input.meshToken;
+    const ticket = input.ticket ?? pair?.ticket;
+    if (ticket) {
+      const doFetch = this.opts.fetch ?? globalThis.fetch.bind(globalThis);
+      let res: Response;
+      try {
+        res = await doFetch(`${peerUrl}/api/pair/exchange`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ticket, deviceName: this.config.podName, kind: "computer" }),
+          signal: AbortSignal.timeout(15_000),
+        });
+      } catch (e) {
+        throw new MeshPeerError(`Could not reach ${peerUrl}: ${errorMessage(e)}`, "unreachable");
+      }
+      const body = (await res.json().catch(() => undefined)) as { error?: string } | undefined;
+      if (!res.ok) {
+        throw new MeshPeerError(body?.error || `The other computer refused this pairing code (HTTP ${res.status}).`, "unauthorized");
+      }
+      let exchanged: PairExchangeResult;
+      try {
+        exchanged = PairExchangeResult.parse(body);
+      } catch {
+        throw new MeshPeerError("The other computer sent an invalid pairing response.", "protocol");
+      }
+      if (!exchanged.meshToken) {
+        throw new MeshPeerError("This pairing code is for a phone, not a computer.", "unauthorized");
+      }
+      token = exchanged.meshToken;
+    }
+
     if (token !== undefined && token.length < 8) throw new MeshPeerError("That mesh token is too short.", "protocol");
 
     const previousToken = this.config.meshToken;
     const meshTokenChanged = !!token && token !== previousToken;
     const hadPeer = this.mesh.hasPeer(peerUrl);
-    if (meshTokenChanged) this.config.meshToken = token;
+    if (token && meshTokenChanged) this.config.meshToken = token;
     this.mesh.addPeer(peerUrl, "manual");
     const rollback = (e: unknown): never => {
       if (meshTokenChanged) this.config.meshToken = previousToken;
@@ -1685,6 +1776,7 @@ export class HelmDaemon {
     await Promise.all([this.cdpBrowser.stop(), this.publicBrowser?.stop(), this.appLook.close()]);
     for (const { server } of this.servers.splice(0)) server.stop(true);
     this.server = undefined;
+    this.pairingStore.close();
     if (this.config.dbPath === ":memory:") this.attachments.destroy();
     if (this.ownsCore) this.core.close();
   }
@@ -1696,14 +1788,18 @@ export class HelmDaemon {
     const ip = server.requestIP(req)?.address;
     if (url.pathname === "/ws" || url.pathname === "/ws/events") {
       if (!isAllowedOrigin(req.headers.get("origin"), this.config)) return new Response("Forbidden origin", { status: 403 });
-      if (!authenticateOwner(req, ip, this.config, { allowQueryToken: true })) return new Response("Unauthorized", { status: 401 });
+      const auth = authenticateOwnerInfo(req, ip, this.config, {
+        allowQueryToken: true,
+        verifyDeviceToken: (token) => this.pairingStore.verifyDeviceToken(token),
+      });
+      if (!auth.ok) return new Response("Unauthorized", { status: 401 });
       const q = url.searchParams;
       const metadata = ClientUpdateRegistration.safeParse({
         clientId: q.get("clientId"), clientKind: q.get("clientKind"), version: q.get("clientVersion"),
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
-      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), client: metadata.success ? metadata.data : undefined } })) return undefined;
+      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -1784,6 +1880,14 @@ export class HelmDaemon {
       this.appLink.open(ws as unknown as LinkSocket);
       return;
     }
+    if (ws.data.kind === "events" && ws.data.deviceId) {
+      let set = this.deviceSockets.get(ws.data.deviceId);
+      if (!set) {
+        set = new Set();
+        this.deviceSockets.set(ws.data.deviceId, set);
+      }
+      set.add(ws);
+    }
     this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId, seq: this.hub.lastSeq });
   }
 
@@ -1858,6 +1962,11 @@ export class HelmDaemon {
       data.unsub?.();
       this.appLink.plugin(ws, false);
       data.backlog = undefined;
+      if (data.deviceId) {
+        const set = this.deviceSockets.get(data.deviceId);
+        set?.delete(ws);
+        if (set && set.size === 0) this.deviceSockets.delete(data.deviceId);
+      }
       if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
     }
   }
@@ -1902,8 +2011,59 @@ export class HelmDaemon {
       : path === "/api/files/content" ? MAX_SYNC_FILE_BYTES
       : DEFAULT_MAX_BODY_BYTES));
 
-    const owner = (c: Context<Env>, opts: { requireBearer?: boolean } = {}) => authenticateOwner(c.req.raw, c.env?.ip, cfg, opts);
+    const verifyDeviceToken = (token: string) => this.pairingStore.verifyDeviceToken(token);
+    const owner = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}) =>
+      authenticateOwner(c.req.raw, c.env?.ip, cfg, { ...opts, verifyDeviceToken });
     const unauthorized = (c: Context<Env>) => c.json({ error: "unauthorized" }, 401);
+
+    /* ---------------------- One-time pairing exchange --------------------- */
+    app.post("/api/pair/exchange", async (c) => {
+      c.header("Cache-Control", "no-store");
+      const ip = c.env?.ip || "unknown";
+      const pre = this.pairingRateLimiter.checkBlocked(ip);
+      if (pre.blocked) {
+        c.header("Retry-After", String(pre.retryAfterSec));
+        return c.json({ error: "Too many wrong pairing attempts. Wait a moment and try again." }, 429);
+      }
+      const raw = await readJson(c.req.raw).catch(() => undefined);
+      const parsed = PairExchangeInput.safeParse(raw);
+      if (!parsed.success) {
+        return c.json({ error: "Invalid pairing request." }, 400);
+      }
+      const outcome = this.pairingStore.exchangeTicket(parsed.data.ticket, parsed.data.deviceName, parsed.data.kind);
+      if (!outcome.ok) {
+        const rl = this.pairingRateLimiter.recordFailure(ip);
+        if (rl.delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, rl.delayMs));
+        }
+        if (rl.blocked) {
+          c.header("Retry-After", String(rl.retryAfterSec));
+          return c.json({ error: "Too many wrong pairing attempts. Wait a moment and try again." }, 429);
+        }
+        return c.json({ error: outcome.error }, outcome.status);
+      }
+      this.pairingRateLimiter.recordSuccess(ip);
+      this.hub.publish({
+        type: "mesh.ticket.used",
+        ticketId: outcome.ticketId,
+        deviceId: outcome.deviceId,
+        deviceName: outcome.deviceName,
+        kind: outcome.kind,
+      });
+      return c.json(
+        {
+          podId: this.core.podId,
+          podName: this.config.podName,
+          advertiseUrl: this.advertisedUrl,
+          deviceId: outcome.deviceId,
+          deviceName: outcome.deviceName,
+          kind: outcome.kind,
+          token: outcome.token,
+          ...(outcome.kind === "computer" ? { meshToken: this.config.meshToken } : {}),
+        } satisfies PairExchangeResult,
+        201,
+      );
+    });
 
     /* ------------------------------- health ------------------------------- */
     const health = (c: Context<Env>) => {
@@ -1988,7 +2148,7 @@ export class HelmDaemon {
 
     // `<img>` tags cannot send headers, so remote pods accept `?token=` here.
     app.get("/api/attachments/:id", async (c) => {
-      if (!authenticateOwner(c.req.raw, c.env?.ip, cfg, { allowQueryToken: true })) return unauthorized(c);
+      if (!owner(c, { allowQueryToken: true })) return unauthorized(c);
       const id = c.req.param("id");
       let file = this.attachments.get(id);
       if (!file) {
@@ -2015,7 +2175,7 @@ export class HelmDaemon {
     });
 
     app.get("/api/files/content", async (c) => {
-      if (!authenticateOwner(c.req.raw, c.env?.ip, cfg, { allowQueryToken: true })) return unauthorized(c);
+      if (!owner(c, { allowQueryToken: true })) return unauthorized(c);
       const rawPath = c.req.query("path");
       const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
       if (!clean) return c.json({ error: "invalid file path" }, 400);

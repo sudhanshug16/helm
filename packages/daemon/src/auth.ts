@@ -49,34 +49,66 @@ export function isOwnerToken(token: string, config: Pick<DaemonConfig, "ownerTok
   return owner || mesh;
 }
 
+export interface DeviceTokenMatch {
+  id: string;
+  name: string;
+  kind: "phone" | "computer";
+}
+
+export interface OwnerAuthOptions {
+  allowQueryToken?: boolean;
+  requireBearer?: boolean;
+  verifyDeviceToken?: (token: string) => DeviceTokenMatch | null;
+}
+
+export interface OwnerAuthResult {
+  ok: boolean;
+  device?: DeviceTokenMatch;
+}
+
 /**
- * Owner authentication:
- * - `Authorization: Bearer <ownerToken | meshToken>` (mobile, remote desktop, MCP clients);
+ * Owner authentication with optional matched per-device metadata:
+ * - `Authorization: Bearer <ownerToken | meshToken | pairedDeviceToken>` (mobile, remote desktop, MCP clients);
  * - `?token=` on WebSocket upgrades (browsers cannot set headers);
  * - unauthenticated loopback requests from a local Host/Origin (the desktop
  *   app on the same machine), unless `allowLoopbackNoAuth` is off or
  *   `requireBearer` is set (device routes).
  */
+export function authenticateOwnerInfo(
+  req: Request,
+  ip: string | undefined,
+  config: DaemonConfig,
+  opts: OwnerAuthOptions = {},
+): OwnerAuthResult {
+  const checkToken = (token: string): OwnerAuthResult => {
+    if (isOwnerToken(token, config)) return { ok: true };
+    const device = opts.verifyDeviceToken?.(token) ?? null;
+    if (device) return { ok: true, device };
+    return { ok: false };
+  };
+  const bearer = bearerOf(req);
+  if (bearer) return checkToken(bearer);
+  if (opts.allowQueryToken) {
+    const t = new URL(req.url).searchParams.get("token");
+    if (t) return checkToken(t);
+  }
+  if (opts.requireBearer) return { ok: false };
+  const origin = req.headers.get("origin");
+  const ok =
+    config.allowLoopbackNoAuth &&
+    isLoopbackAddress(ip) &&
+    isLoopbackHost(req.headers.get("host")) &&
+    (!origin || LOCAL_ORIGIN.test(origin));
+  return { ok };
+}
+
 export function authenticateOwner(
   req: Request,
   ip: string | undefined,
   config: DaemonConfig,
-  opts: { allowQueryToken?: boolean; requireBearer?: boolean } = {},
+  opts: OwnerAuthOptions = {},
 ): boolean {
-  const bearer = bearerOf(req);
-  if (bearer) return isOwnerToken(bearer, config);
-  if (opts.allowQueryToken) {
-    const t = new URL(req.url).searchParams.get("token");
-    if (t) return isOwnerToken(t, config);
-  }
-  if (opts.requireBearer) return false;
-  const origin = req.headers.get("origin");
-  return (
-    config.allowLoopbackNoAuth &&
-    isLoopbackAddress(ip) &&
-    isLoopbackHost(req.headers.get("host")) &&
-    (!origin || LOCAL_ORIGIN.test(origin))
-  );
+  return authenticateOwnerInfo(req, ip, config, opts).ok;
 }
 
 /** Mesh peers present the shared mesh token (owner token also accepted). */

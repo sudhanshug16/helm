@@ -3,20 +3,20 @@ import { ScrollView, Text } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import Constants from "expo-constants";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { parsePhonePairInput, type HubInvite, type MeshJoinPayload } from "@helm/protocol";
+import { PairExchangeResult, parsePhonePairInput, type HubInvite, type PairCodePayload } from "@helm/protocol";
 import { BackHeader, Button, Feedback, Field, Panel, useUi } from "../src/components/ui";
 import { changePod, errorText, usePods } from "../src/lib/helm";
 import { HubJoin } from "../src/lib/hub-join";
 
 type PendingTarget =
   | { kind: "company"; join: HubJoin; invite: HubInvite }
-  | { kind: "computer"; payload: MeshJoinPayload };
+  | { kind: "computer"; payload: PairCodePayload };
 
 /**
  * Connect this phone by scanning a QR code or pasting a link:
  * - Company invite link (`https://<hub>/join#…` or `helm://join?link=…`)
- * - Direct computer pairing link or code (`helm://pair?code=…` or `helm-mesh:…`)
- * Always asks the person to confirm before connecting.
+ * - Direct one-time computer pairing link or code (`helm://pair?code=…` or `helm-pair:…`)
+ * Always asks the person to confirm before exchanging the one-time ticket for this phone's own access token.
  */
 export default function JoinScreen() {
   const s = useUi();
@@ -56,8 +56,24 @@ export default function JoinScreen() {
   const confirm = () => run(async () => {
     if (!asked) return;
     if (asked.kind === "computer") {
-      const { url, meshToken, podName } = asked.payload;
-      await changePod(() => pod.addPod(url, meshToken, podName, true));
+      const { url, ticket, podName } = asked.payload;
+      const deviceName = Constants.deviceName?.trim() || "Phone";
+      let res: Response;
+      try {
+        res = await fetch(`${url}/api/pair/exchange`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ticket, deviceName, kind: "phone" }),
+        });
+      } catch {
+        throw new Error("Could not reach your computer. Make sure both are on the same network or VPN.");
+      }
+      const body = (await res.json().catch(() => undefined)) as { error?: string } | undefined;
+      if (!res.ok) {
+        throw new Error(body?.error || "Could not connect with this pairing code. Make a new one on your computer.");
+      }
+      const exchanged = PairExchangeResult.parse(body);
+      await changePod(() => pod.addPod(url, exchanged.token, exchanged.podName || podName, true));
       router.replace("/chat");
       return;
     }

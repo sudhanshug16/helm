@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, AppWindow, ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, QrCode, RefreshCw, Repeat, Settings2, SlidersHorizontal, Smartphone, Square, Workflow, X,
+  Activity, AppWindow, ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, QrCode, RefreshCw, Repeat, Settings2, SlidersHorizontal, Smartphone, Square, Workflow, X,
   type LucideIcon,
 } from "lucide-react";
-import { isSyncActive, isTerminalRunStatus, isUpdateActive, NOBODY, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodHarness, type PodId, type PodNode, type RunPlacement } from "@helm/protocol";
+import { isSyncActive, isTerminalRunStatus, isUpdateActive, NOBODY, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PairedDevice, type PeerSyncProgress, type PodHarness, type PodId, type PodNode, type RunPlacement } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AddPhoneModal, AddPodModal } from "../components/AddPodModal";
 import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
-import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
+import { cx, Dot, EmptyState, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { openBrowserSettings, useHelmApp, useHelmAppLink } from "../lib/helm-app";
@@ -40,7 +40,6 @@ function Kpi({ label, value, detail, tone }: { label: string; value: string; det
 }
 
 type MeshStatus = DaemonSystemOutput<"mesh.status">;
-type JoinInfo = DaemonSystemOutput<"mesh.join_info">;
 
 const browserLabel = { chrome_extension: "Ardia", managed_playwright: "Built-in browser" } as const;
 const aiLabel: Record<PodHarness["preset"], string> = {
@@ -153,16 +152,6 @@ export function PeerSyncLine({ progress, now }: { progress: PeerSyncProgress; no
   return null;
 }
 
-function JoinCodeModal({ info, close }: { info: JoinInfo; close: () => void }) {
-  return <Modal title="Join code" description="Clipboard access was blocked. Copy this code and paste it under Add a computer on your other computer." onClose={close} width={500}>
-    <div className="flex flex-col gap-3">
-      <textarea className="field min-h-[84px] font-mono text-xs break-all" readOnly value={info.joinCode} onFocus={(e) => e.currentTarget.select()} autoFocus />
-      <p className="text-xs text-fg-3">Address: <span className="font-mono text-fg-2">{info.advertiseUrl}</span></p>
-      {info.warning && <p className="text-xs text-warn">{info.warning}</p>}
-    </div>
-  </Modal>;
-}
-
 type BrowserStatus = DaemonSystemOutput<"browser.status">;
 
 /** Browser routing status for this computer, polled while the Computers page is open. */
@@ -224,14 +213,13 @@ export function PodsPanel() {
   })));
   const [now, setNow] = useState(() => Date.now());
   const [mesh, setMesh] = useState<{ session: number; status: MeshStatus }>();
+  const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
   const [companyConnected, setCompanyConnected] = useState(false);
   const [adding, setAdding] = useState(false);
   const [addingPhone, setAddingPhone] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [manualCode, setManualCode] = useState<JoinInfo>();
   const [busyRow, setBusyRow] = useState<string>();
   const [confirming, setConfirming] = useState<string>();
-  const copy = useAction();
+  const [confirmingDevice, setConfirmingDevice] = useState<string>();
   const savingOrder = useAction();
   const updating = useAction();
   const status = mesh?.session === session ? mesh.status : undefined;
@@ -243,15 +231,26 @@ export function PodsPanel() {
     } catch { /* older computers without mesh.status: fall back to the store's pods */ }
   }, [callSystem, session]);
 
+  const loadDevices = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const next = await callSystem("mesh.devices.list", {}, signal);
+      if (!signal?.aborted && Array.isArray(next?.devices)) setPairedDevices(next.devices);
+    } catch { /* best-effort */ }
+  }, [callSystem]);
+
   useEffect(() => {
     const controller = new AbortController();
     void loadMesh(controller.signal);
+    void loadDevices(controller.signal);
     void callSystem("hub.status", {}, controller.signal)
       .then((hub) => { if (!controller.signal.aborted) setCompanyConnected(Boolean(hub.connected)); })
       .catch(() => {});
-    const timer = setInterval(() => void loadMesh(controller.signal), 10_000);
+    const timer = setInterval(() => {
+      void loadMesh(controller.signal);
+      void loadDevices(controller.signal);
+    }, 10_000);
     return () => { controller.abort(); clearInterval(timer); };
-  }, [callSystem, loadMesh]);
+  }, [callSystem, loadDevices, loadMesh]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 5000);
@@ -292,17 +291,18 @@ export function PodsPanel() {
     changePlacement({ ...placement, off: [...placement.off.filter((off) => off !== podId), ...(on ? [] : [podId])] });
   };
 
-  async function copyJoinCode() {
-    const info = await callSystem("mesh.join_info", {});
+  async function removeDevice(device: PairedDevice) {
+    setConfirmingDevice(undefined);
+    setBusyRow(`device:${device.id}`);
     try {
-      await navigator.clipboard.writeText(info.joinCode);
-    } catch {
-      setManualCode(info);
-      return;
+      const res = await callSystem("mesh.devices.remove", { id: device.id });
+      setPairedDevices(res.devices);
+      notify(`Removed ${device.name}`);
+    } catch (error) {
+      notify(errorText(error));
+    } finally {
+      setBusyRow(undefined);
     }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
-    notify("Join code copied");
   }
 
   async function checkRow(row: PodRow) {
@@ -505,6 +505,38 @@ export function PodsPanel() {
       </div>
     )}
 
+    {pairedDevices.length > 0 && (
+      <div className="border-t border-line" data-paired-devices>
+        <div className="bg-field/40 px-4 py-2 text-2xs font-semibold tracking-wide text-fg-3 uppercase">
+          Paired phones &amp; devices
+        </div>
+        <ul className="divide-y divide-line">
+          {pairedDevices.map((device) => {
+            const lastSeen = device.lastUsedAt ? formatRelativeTime(device.lastUsedAt, now) : "";
+            return <li key={device.id} data-paired-device={device.id} className="group flex flex-wrap items-center gap-3 px-4 py-3">
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
+                {device.kind === "phone" ? <Smartphone size={14} /> : <Laptop size={14} />}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="truncate text-sm font-medium text-fg">{device.name}</span>
+                  <Pill tone="quiet">{device.kind === "phone" ? "Phone" : "Computer"}</Pill>
+                </div>
+                <p className="mt-0.5 text-2xs text-fg-3">
+                  {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Paired"}
+                </p>
+              </div>
+              {confirmingDevice === device.id
+                ? <button type="button" className="btn btn-danger h-7 px-2.5 text-xs" autoFocus disabled={!!busyRow} onBlur={() => setConfirmingDevice(undefined)}
+                    title="Immediately stops this device from accessing Helm" onClick={() => void removeDevice(device)}>Remove?</button>
+                : <button type="button" className="btn h-7 px-2.5 text-xs" aria-label={`Remove ${device.name}`}
+                    disabled={!!busyRow} onClick={() => setConfirmingDevice(device.id)}>Remove</button>}
+            </li>;
+          })}
+        </ul>
+      </div>
+    )}
+
     <details className="border-t border-line bg-field/20 px-4 py-2.5 text-xs">
       <summary className="cursor-pointer font-medium text-fg-3 hover:text-fg-2">Details</summary>
       <div className="mt-3 flex flex-col gap-3 pb-1">
@@ -513,10 +545,6 @@ export function PodsPanel() {
             <span className="text-2xs font-medium tracking-wide text-fg-3 uppercase">Addresses &amp; sync</span>
             <div className="flex flex-wrap items-center gap-2">
               {status && <span className="font-mono text-2xs text-fg-3" title="This computer's address">{urlHost(status.advertiseUrl)}</span>}
-              <button type="button" className="btn h-6 px-2 text-2xs" disabled={copy.busy} onClick={() => void copy.run(copyJoinCode)}>
-                {copied ? <Check size={11} className="text-ok" /> : copy.busy ? <Spinner size={11} /> : <Copy size={11} />}
-                {copied ? "Copied" : "Copy join code"}
-              </button>
             </div>
           </div>
           <ul className="divide-y divide-line rounded-lg border border-line bg-surface">
@@ -597,14 +625,13 @@ export function PodsPanel() {
       </div>
     </details>
 
-    {adding && <AddPodModal companyConnected={companyConnected} close={() => setAdding(false)} onPaired={(result) => {
+    {adding && <AddPodModal companyConnected={companyConnected} close={() => setAdding(false)} onConnected={() => { void Promise.all([loadDevices(), loadMesh(), refreshLive()]); }} onPaired={(result) => {
       notify(result.syncing
         ? `Connected to ${result.podName ?? result.peerUrl} · syncing in the background`
         : `Connected to ${result.podName ?? result.peerUrl}`);
-      void Promise.all([loadMesh(), refreshLive()]);
+      void Promise.all([loadMesh(), loadDevices(), refreshLive()]);
     }} />}
-    {addingPhone && <AddPhoneModal companyConnected={companyConnected} close={() => setAddingPhone(false)} />}
-    {manualCode && <JoinCodeModal info={manualCode} close={() => setManualCode(undefined)} />}
+    {addingPhone && <AddPhoneModal companyConnected={companyConnected} close={() => setAddingPhone(false)} onConnected={() => { void loadDevices(); }} />}
   </Panel>;
 }
 

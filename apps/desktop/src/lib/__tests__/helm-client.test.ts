@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { encodeMeshJoinCode, newId, nowIso, parseMeshJoinCode, PROTOCOL_VERSION, type HelmClientFrame } from "@helm/protocol";
+import { encodePairCode, newId, nowIso, parsePairCode, PROTOCOL_VERSION, type HelmClientFrame } from "@helm/protocol";
 import {
   HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError,
 } from "../helm-client";
@@ -206,42 +206,43 @@ describe("mesh pairing RPC", () => {
     id: peerId, name: "cloud-box", baseUrl: "http://100.64.0.9:4242", tailscaleIp: "100.64.0.9", status: "online",
     lastHeartbeatAt: nowIso(), version: "0.1.0", capabilities: { browsers: ["chrome_extension"], os: "linux", arch: "x64" },
   };
-  const joinCode = encodeMeshJoinCode({ url: "http://100.64.0.9:4242", meshToken: "mesh-secret-123456", podName: "cloud-box" });
+  const pairCode = encodePairCode({ url: "http://100.64.0.9:4242", ticket: "pt_one_time_ticket_123456", podName: "cloud-box" });
 
-  test("join codes are one line and round-trip", () => {
-    expect(joinCode.startsWith("helm-mesh:")).toBe(true);
-    expect(joinCode).not.toMatch(/[\s+/=]/);
-    expect(parseMeshJoinCode(`  ${joinCode.slice(0, 20)}\n${joinCode.slice(20)}  `)).toEqual({ url: "http://100.64.0.9:4242", meshToken: "mesh-secret-123456", podName: "cloud-box" });
-    expect(() => parseMeshJoinCode("http://100.64.0.9:4242")).toThrow("helm-mesh:");
-    expect(() => parseMeshJoinCode("helm-mesh:not-json")).toThrow("damaged");
+  test("one-time pairing codes are one line, carry no mesh token, and reject old helm-mesh: codes", () => {
+    expect(pairCode.startsWith("helm-pair:")).toBe(true);
+    expect(pairCode).not.toMatch(/[\s+/=]/);
+    expect(parsePairCode(`  ${pairCode.slice(0, 20)}\n${pairCode.slice(20)}  `)).toEqual({ url: "http://100.64.0.9:4242", ticket: "pt_one_time_ticket_123456", podName: "cloud-box" });
+    expect(() => parsePairCode("http://100.64.0.9:4242")).toThrow("helm-pair:");
+    expect(() => parsePairCode("helm-mesh:abc")).toThrow("helm-pair:");
+    expect(() => parsePairCode("helm-pair:not-json")).toThrow("damaged");
   });
 
-  test("mesh.join_info, mesh.add_peer and mesh.remove_peer use the daemon envelope and validate results", async () => {
+  test("mesh.ticket.create, mesh.add_peer and mesh.remove_peer use the daemon envelope and validate results", async () => {
     const seen: { method: string; params: unknown }[] = [];
     const client = new HelmClient("http://127.0.0.1:4242", async (_url, init) => {
       const { id, method, params } = JSON.parse(String(init?.body));
       seen.push({ method, params });
-      const result = method === "mesh.join_info"
-        ? { podId, podName: "mac", advertiseUrl: "http://100.64.0.2:4242", reachable: true, meshToken: "mesh-secret-123456", joinCode, peers: [] }
+      const result = method === "mesh.ticket.create"
+        ? { ticketId: "tkt_1", kind: "computer", podId, podName: "mac", advertiseUrl: "http://100.64.0.2:4242", reachable: true, code: pairCode, uri: `helm://pair?code=${encodeURIComponent(pairCode)}`, expiresAt: nowIso() }
         : method === "mesh.add_peer"
           ? { ok: true, peerUrl: peerPod.baseUrl, podId: peerId, podName: "cloud-box", meshTokenChanged: true, syncedOps: { pulled: 42, pushed: 7 }, pods: [peerPod] }
           : { ok: true, removed: [peerPod.baseUrl], peers: [], pods: [] };
       return Response.json({ id, ok: true, result });
     });
 
-    const info = await client.callSystem("mesh.join_info", {});
-    expect(info.joinCode).toBe(joinCode);
-    const added = await client.callSystem("mesh.add_peer", { joinCode });
+    const created = await client.callSystem("mesh.ticket.create", { kind: "computer" });
+    expect(created.code).toBe(pairCode);
+    const added = await client.callSystem("mesh.add_peer", { pairCode });
     expect(added).toMatchObject({ ok: true, podName: "cloud-box", syncedOps: { pulled: 42, pushed: 7 } });
     expect(added.pods[0]?.name).toBe("cloud-box");
     await client.callSystem("mesh.add_peer", { url: "http://100.64.0.9:4242", meshToken: "mesh-secret-123456" });
     const removed = await client.callSystem("mesh.remove_peer", { podId: peerId });
     expect(removed.removed).toEqual([peerPod.baseUrl]);
-    expect(seen.map((item) => item.method)).toEqual(["mesh.join_info", "mesh.add_peer", "mesh.add_peer", "mesh.remove_peer"]);
-    expect(seen[1]?.params).toEqual({ joinCode });
+    expect(seen.map((item) => item.method)).toEqual(["mesh.ticket.create", "mesh.add_peer", "mesh.add_peer", "mesh.remove_peer"]);
+    expect(seen[1]?.params).toEqual({ pairCode });
 
     // Input validation happens before the request leaves the app.
-    await expect(client.callSystem("mesh.add_peer", {})).rejects.toThrow("join code or a pod URL");
+    await expect(client.callSystem("mesh.add_peer", {})).rejects.toThrow("pairing code or a computer address");
     await expect(client.callSystem("mesh.remove_peer", {})).rejects.toThrow("url or podId");
     expect(seen).toHaveLength(4);
   });

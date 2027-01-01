@@ -34,10 +34,10 @@ describe("Mobile pairing and offline UX (Findings 5, 6, 9, 28)", () => {
     const pairSrc = readFileSync(join(appDir, "pair.tsx"), "utf8");
     expect(pairSrc).toContain("JoinScreen");
 
-    const uri = encodePhonePairUri({ url: "http://100.64.0.10:4242", meshToken: "tok_phone_123456", podName: "Work Mac" });
+    const uri = encodePhonePairUri({ url: "http://100.64.0.10:4242", ticket: "pt_phone_ticket_123456", podName: "Work Mac" });
     expect(parsePhonePairInput(uri)).toEqual({
       url: "http://100.64.0.10:4242",
-      meshToken: "tok_phone_123456",
+      ticket: "pt_phone_ticket_123456",
       podName: "Work Mac",
     });
   });

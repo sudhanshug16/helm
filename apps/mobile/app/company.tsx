@@ -334,9 +334,20 @@ export default function CompanySettingsScreen() {
                 <>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                     <View style={s.row}>
+                      {status.companyIcon?.startsWith("data:image/") ? (
+                        <Image
+                          source={{ uri: status.companyIcon }}
+                          style={{ width: 28, height: 28, borderRadius: 8 }}
+                        />
+                      ) : status.companyIcon ? (
+                        <Text style={{ fontSize: 18 }}>{status.companyIcon}</Text>
+                      ) : null}
                       <StatusDot tone="gold" />
-                      <Text style={s.label}>Company server isn&apos;t answering</Text>
+                      <Text style={s.label}>
+                        {status.companyName ? `${status.companyName} · ${roleLabel(status.role)}` : roleLabel(status.role)}
+                      </Text>
                     </View>
+                    <Chip label="Offline" tone="gold" selected />
                   </View>
                   <Text style={s.muted}>
                     {toPlainError(status.error || "503", { isHub: true, lastContactAt: status.lastContactAt ?? status.syncedAt }).message}
@@ -428,7 +439,7 @@ export default function CompanySettingsScreen() {
                   <QuestionsCard
                     key={item.id}
                     conflicts={item.conflicts}
-                    offline={!online}
+                    offline={!online || status.reachable === false}
                     onAnswer={(ans) => answerItemConflict(item, ans)}
                   />
                 ))}
@@ -493,20 +504,20 @@ export default function CompanySettingsScreen() {
                           tone="primary"
                           label="Approve & make live"
                           loading={busyKey === `apr-${item.id}`}
-                          disabled={!online || Boolean(busyKey)}
+                          disabled={!online || status.reachable === false || Boolean(busyKey)}
                           onPress={() => void decideApproval(item, true)}
                         />
                         <Button
                           size="sm"
                           label="Approve & trust"
-                          disabled={!online || Boolean(busyKey)}
+                          disabled={!online || status.reachable === false || Boolean(busyKey)}
                           onPress={() => void decideApproval(item, true, true)}
                         />
                         <Button
                           size="sm"
                           tone="danger"
                           label="Decline"
-                          disabled={!online || Boolean(busyKey)}
+                          disabled={!online || status.reachable === false || Boolean(busyKey)}
                           onPress={() => void decideApproval(item, false)}
                         />
                       </View>
@@ -563,7 +574,7 @@ export default function CompanySettingsScreen() {
                               size="sm"
                               label="Go back"
                               loading={busyKey === `back-${item.id}`}
-                              disabled={!online || Boolean(busyKey)}
+                              disabled={!online || status.reachable === false || Boolean(busyKey)}
                               onPress={() => void goBackItem(item)}
                               style={{ flexShrink: 0 }}
                             />

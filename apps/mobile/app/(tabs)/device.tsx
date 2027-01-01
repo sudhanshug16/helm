@@ -104,16 +104,9 @@ export default function Device() {
     const raw = pairLink.trim();
     if (!raw) return;
     const direct = parsePhonePairInput(raw);
+    setPairLink("");
     if (direct) {
-      await bridge.pauseForwarding();
-      try {
-        await pod.addPod(direct.url, direct.meshToken, direct.podName, true);
-      } finally {
-        await bridge.syncForwarding();
-        bridge.setForeground(AppState.currentState === "active");
-      }
-      setPairLink("");
-      await pod.refreshHealth();
+      router.push({ pathname: "/join", params: { code: raw } } as Href);
       return;
     }
     router.push({ pathname: "/join", params: { link: raw } } as Href);

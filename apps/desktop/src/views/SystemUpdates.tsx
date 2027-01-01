@@ -11,7 +11,7 @@ import { age } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 
 const phases: Record<UpdatePhase, { label: string; tone: Tone }> = {
-  idle: { label: "Unchecked", tone: "quiet" },
+  idle: { label: "Not checked yet", tone: "quiet" },
   checking: { label: "Checking", tone: "info" },
   available: { label: "Update available", tone: "info" },
   downloading: { label: "Downloading", tone: "info" },
@@ -26,8 +26,13 @@ function Version({ value }: { value: string | undefined }) {
   return <span className="font-mono text-xs text-fg-2 tnum">{value ? `v${value.replace(/^v/, "")}` : "Unknown"}</span>;
 }
 
-function ComputerStatus({ pod }: { pod: PodUpdateState }) {
-  const { label, tone } = phases[pod.phase];
+function ComputerStatus({ pod, latestVersion, checkedAt }: { pod: PodUpdateState; latestVersion?: string; checkedAt?: string }) {
+  const latest = pod.latestVersion ?? latestVersion;
+  const checkedIdle = pod.phase === "idle" && Boolean(checkedAt || latest);
+  const behind = checkedIdle && Boolean(latest && isNewerVersion(latest, pod.daemonVersion));
+  const { label, tone } = checkedIdle
+    ? (behind ? { label: "Update available", tone: "warn" as Tone } : { label: "Up to date", tone: "ok" as Tone })
+    : phases[pod.phase];
   const plainErr = pod.error ? toPlainError(pod.error).message : undefined;
   return <div className="flex flex-col items-start gap-1.5">
     <Pill tone={tone}>{label}</Pill>
@@ -99,8 +104,11 @@ export function SystemUpdates() {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const quietChecked = useRef(false);
   useEffect(() => {
-    if (quietChecked.current || !status) return;
-    if (!isUpdateStale(status.checkedAt) || status.pods.some((pod) => pod.phase === "checking" || isUpdateActive(pod.phase))) return;
+    if (quietChecked.current) return;
+    if (status) {
+      const needsCheck = !status.checkedAt || isUpdateStale(status.checkedAt);
+      if (!needsCheck || status.pods.some((pod) => pod.phase === "checking" || isUpdateActive(pod.phase))) return;
+    }
     quietChecked.current = true;
     void call("system.update_check", {}).then(
       (updateStatus) => { if (mounted.current) useHelmStore.setState({ updateStatus }); },
@@ -111,10 +119,10 @@ export function SystemUpdates() {
   const computers = status ? mergedComputerRows(status.pods, storePods, status.latestVersion) : [];
   const connected = status?.pods[0];
   const running = status?.pods.some((pod) => isUpdateActive(pod.phase)) ?? false;
-  const hasAnyUpdate = Boolean(status && (
-    status.pods.some((pod) => pod.updateAvailable) ||
-    status.clients.some((item) => canUpdateClient(status, item))
-  ));
+  const updatableCount = status
+    ? status.pods.filter((pod) => pod.updateAvailable).length + status.clients.filter((item) => canUpdateClient(status, item)).length
+    : 0;
+  const hasMultipleUpdates = updatableCount > 1;
   const canUpdateThisClient = Boolean(client && status && canUpdateClient(status, client));
   const apply = (input: UpdateApplyInput) => void action.run(async () => {
     const result = await call("system.update_apply", input);
@@ -154,7 +162,7 @@ export function SystemUpdates() {
       <div className="flex flex-wrap items-center gap-2">
         {(canUpdateThisClient || !!clientUpdating) && <button type="button" className="btn" disabled={action.busy || !!clientUpdating || !streamOnline}
           onClick={() => apply({ scope: "client" })}><Laptop size={13} /> {clientUpdating ? `Updating to ${clientUpdating}…` : "Update this app"}</button>}
-        {hasAnyUpdate && <button type="button" className="btn btn-primary" disabled={action.busy || running}
+        {hasMultipleUpdates && <button type="button" className="btn btn-primary" disabled={action.busy || running}
           onClick={() => apply({ scope: "mesh" })}><ArrowDownToLine size={14} /> Update all</button>}
       </div>
     </div>
@@ -172,7 +180,9 @@ export function SystemUpdates() {
         <tbody>
           {computers.map((pod) => {
             const isSelf = pod.podId === connected?.podId;
-            const displayVersion = pod.desktopInstalled && pod.desktopVersion ? pod.desktopVersion : pod.daemonVersion;
+            const displayVersion = pod.desktopInstalled && pod.desktopVersion
+              ? (isNewerVersion(pod.desktopVersion, pod.daemonVersion) ? pod.daemonVersion : pod.desktopVersion)
+              : pod.daemonVersion;
             const active = isUpdateActive(pod.phase);
             return <tr key={`computer:${pod.podId}`} data-update-row={pod.podId} className="border-b border-line last:border-0">
               <th scope="row" className="min-w-40 px-4 py-2.5 font-medium text-fg">
@@ -186,7 +196,7 @@ export function SystemUpdates() {
               </th>
               <td className="px-4 py-2.5"><Version value={displayVersion} /></td>
               <td className="px-4 py-2.5">
-                {pod.offlineOnly ? <Pill tone="quiet">Offline</Pill> : <ComputerStatus pod={pod} />}
+                {pod.offlineOnly ? <Pill tone="quiet">Offline</Pill> : <ComputerStatus pod={pod} latestVersion={status.latestVersion} checkedAt={status.checkedAt} />}
               </td>
               <td className="px-4 py-2.5 text-right">
                 {pod.updateAvailable ? (
@@ -194,6 +204,10 @@ export function SystemUpdates() {
                     aria-label={`Update ${pod.podName}`}
                     onClick={() => apply({ scope: "pod", podIds: [pod.podId] })}>
                     {active ? "Updating…" : "Update"}
+                  </button>
+                ) : !pod.offlineOnly && pod.phase === "idle" && status.latestVersion && isNewerVersion(status.latestVersion, pod.daemonVersion) && status.releaseUrl ? (
+                  <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void action.run(() => openInHelm(status.releaseUrl!))}>
+                    Get update
                   </button>
                 ) : null}
               </td>
@@ -221,7 +235,7 @@ export function SystemUpdates() {
               <td className="px-4 py-2.5">
                 <div className="flex flex-col items-start gap-1.5">
                   <Pill tone={updating || available ? "info" : outdated ? "warn" : status.latestVersion ? "ok" : "quiet"}>
-                    {activePhase ? activePhase.label : outdated ? "Update available" : status.latestVersion ? "Up to date" : "Unchecked"}
+                    {activePhase ? activePhase.label : outdated ? "Update available" : status.latestVersion ? "Up to date" : "Not checked yet"}
                   </Pill>
                   {updating && <div className="w-32 max-w-full">
                     <ProgressBar percent={clientProgress?.progressPercent} label={clientProgress?.detail ?? activePhase?.label ?? "Updating"} />

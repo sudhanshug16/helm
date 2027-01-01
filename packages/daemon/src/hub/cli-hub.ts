@@ -125,7 +125,7 @@ export const HELM_HELP = `helm ${HELMD_VERSION} — Helm CLI & local-first daemo
 Usage:
   helm d [daemon flags]                 Start the Helm daemon (alias: helm daemon, helmd)
   helm hub <subcommand> [options]       Connect to Helm Hub, manage providers/OAuth & local CLIs
-  helm join <helm-mesh:...|url>         Pair this pod with another pod's mesh
+  helm join <helm-pair:...|url>         Pair this computer using a one-time pairing code
   helm update [options]                 Update helm / helmd from GitHub Releases (--check, --version)
 
 Hub subcommands:
@@ -148,7 +148,7 @@ export const DAEMON_HELP = `helmd ${HELMD_VERSION} — Helm's local-first daemon
 
 Usage: helm d [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL] [--print-token] [--version]
        helmd [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL] [--print-token] [--version]
-       helm join <helm-mesh:...|http://host:4242> [--token MESH_TOKEN]   pair with another pod's mesh
+       helm join <helm-pair:...|http://host:4242> [--token MESH_TOKEN]   pair using a one-time pairing code
        helm update [--check] [--version vX.Y.Z] [--force]                self-update helm / helmd binary
 
 Environment:

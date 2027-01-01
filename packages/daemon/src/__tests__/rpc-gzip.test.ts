@@ -43,7 +43,7 @@ test("acceptsGzip reads the header clients really send, and honours q=0", () => 
 
 test("replies that carry credentials or connection settings are never compressed", () => {
   for (const method of [
-    "mesh.join_info", "browser.pairing", "mcp.oauth.start", "mcp.servers.list", "connectors.list", "hub.status", "secrets.list",
+    "mesh.ticket.create", "browser.pairing", "mcp.oauth.start", "mcp.servers.list", "connectors.list", "hub.status", "secrets.list",
     "secrets.requests.list", "debug.inspectChat", "debug.publishChat", "system.diagnostics_bundle", "tools.call", "cli.list",
     "automations.get", "slack.session.status", undefined, "constructor",
   ]) expect(isCompressible(method)).toBe(false);
@@ -153,7 +153,7 @@ describe("POST /api/rpc", () => {
     const gz = { ...proxied, "accept-encoding": "gzip" };
     const small = await raw("projects.list", {}, gz);
     expect(small.body.length).toBeLessThan(MIN_GZIP_BYTES);
-    for (const res of [small, await raw("mesh.join_info", {}, gz), await raw("tools.list", {}, gz), await raw("threads.messages", { threadId: "nope" }, gz),
+    for (const res of [small, await raw("mesh.ticket.create", { kind: "computer" }, gz), await raw("tools.list", {}, gz), await raw("threads.messages", { threadId: "nope" }, gz),
       await raw(...messages(), { ...gz, authorization: "Bearer wrong" })]) {
       expect(res.headers["content-encoding"]).toBeUndefined();
       expect(() => JSON.parse(res.body.toString())).not.toThrow();
