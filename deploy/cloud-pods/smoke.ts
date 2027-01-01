@@ -60,8 +60,9 @@ const settingsFile = "/etc/helm-cloud.env";
 async function main(): Promise<void> {
   // Written by hand, so without quotes: setup-host.sh has to find its own in there too.
   await $`echo ${`HELM_CLOUD_REGION=smoke\nHELM_CLOUD_POD_DISK=${DISK}g\nHELM_CLOUD_POD_SYSTEM_DISK=${SYSTEM_DISK}g`} | sudo tee -a ${settingsFile}`.quiet();
-  const unmounted = await $`sudo ./deploy/cloud-pods/setup-host.sh --workspaces /mnt/helm-efs --version ${VERSION}`.nothrow().quiet();
-  check("a network disk that is not mounted is noticed before anything else", unmounted.exitCode === 1 && unmounted.stderr.includes("/mnt/helm-efs is on the system's disk"), unmounted.stderr.toString());
+  // Directly under `/`, so it is on the system's disk even on CI runners where `/mnt` is a separate disk.
+  const unmounted = await $`sudo ./deploy/cloud-pods/setup-host.sh --workspaces /helm-smoke-unmounted --version ${VERSION}`.nothrow().quiet();
+  check("a network disk that is not mounted is noticed before anything else", unmounted.exitCode === 1 && unmounted.stderr.includes("/helm-smoke-unmounted is on the system's disk"), unmounted.stderr.toString());
   await $`sudo ./deploy/cloud-pods/setup-host.sh --hub ${own[0]}:4343 --version ${VERSION}`;
   check("the machine remembers its version", (await $`grep HELM_CLOUD_VERSION ${settingsFile}`.text()).trim() === `HELM_CLOUD_VERSION="${VERSION}"`);
   await $`sudo podman tag ${IMAGE} helm-cloud-pod:built`;
