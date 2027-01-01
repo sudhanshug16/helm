@@ -56,7 +56,8 @@ async function main(): Promise<void> {
   await $`sudo sh deploy/cloud-pods/firewall.sh`;
   await $`docker ${compose} up -d --build`.env(composeEnv);
   await until("the Hub answers", async () => (await fetch(`${hub}/healthz`)).ok);
-  await until("the agent answers", async () => (await fetch("http://127.0.0.1:4444/agent/health")).status === 401);
+  const agentAnswers = () => until("the agent answers", async () => (await fetch("http://127.0.0.1:4444/agent/health")).status === 401);
+  await agentAnswers();
 
   await api(adminKey, "POST", "/api/admin/cloud/hosts", { region: "us-east-1", label: "Smoke", endpointUrl: "http://127.0.0.1:4444", agentToken });
   for (const type of ["claude", "codex"]) await api(adminKey, "POST", "/api/admin/providers", { slug: `smoke-${type}`, type });
@@ -163,6 +164,7 @@ async function main(): Promise<void> {
   await kept("a new image");
   // The agent does this after it has looked at every pod: every five minutes, and when it starts.
   await $`docker ${compose} restart cloud-agent`.env(composeEnv).quiet();
+  await agentAnswers();
   await until("the old image is removed", async () => (await $`docker image inspect ${oldImage}`.nothrow().quiet()).exitCode !== 0);
   check("the old image is removed, and no other", (await $`docker image inspect ${IMAGE} helm-cloud-pod:built ${BROWSER_IMAGE}`.nothrow().quiet()).exitCode === 0);
   const synced = await syncPod();
