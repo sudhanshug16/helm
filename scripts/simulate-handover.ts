@@ -511,10 +511,10 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
     play: async (world) => {
       const turn = await begin(world.laptop, {});
       await world.laptop.kill();
+      await until("the agent is killed with helmd", () => !world.laptop.leftovers(), 3_000);
       await world.laptop.start();
       const outcome = await finishedOnce(world, turn);
       check(outcome.by === `${world.laptop.name}, epoch 3`, `the turn went to ${outcome.by}`);
-      check(!world.laptop.leftovers(), "the old agent still runs");
       return outcome;
     },
   },
@@ -691,7 +691,8 @@ async function setUp(dir: string, flags: Flags): Promise<World> {
     for (const peer of all) for (const pod of all) if (pod !== peer) await rpc(pod, "mesh.add_peer", { url: peer.peerUrl, meshToken });
   }
   const made = await post(`${hub.url}/api/admin/users`, { email: `sim-${crypto.randomUUID().slice(0, 8)}@example.com` }, hub.adminKey);
-  const key = made.apiKey?.key;
+  const { apiKey } = await post(`${hub.url}/api/invites/accept`, { token: made.invite?.url.split("#")[1], deviceName: "Simulation" });
+  const key = apiKey?.key;
   if (!key) throw new Error("the Hub made no user");
   await Promise.all(all.map(async (pod) => {
     await rpc(pod, "secrets.set", { name: "sim_hub_key", value: key });
