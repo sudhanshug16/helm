@@ -131,6 +131,9 @@ describe("agent MCP access", () => {
     expect(prompt).toContain("- noscrubs (NoScrubs, http): auth sign-in required [disconnected]; agent access not in allowedMcpServers — ask owner to enable in Edit Agent → MCP servers");
     expect(prompt).toContain("- crm (CRM, http): auth static auth; agent access allowed");
     expect(appsAndAutomationsPromptSection()).toContain("None enabled");
+    // What starts by itself is a schedule, never an automation.
+    expect(appsAndAutomationsPromptSection({ hubConnected: true })).toContain("helm_schedule_save with an `event` topic");
+    expect(prompt).not.toMatch(/cron|trigger/i);
   });
 
   test("denied MCP servers fail with an actionable agent-access message (run, render, and ctx.mcp.call)", async () => {
