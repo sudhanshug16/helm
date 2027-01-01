@@ -7,6 +7,8 @@
  */
 export * from "./common";
 export * from "./tool-format";
+export * from "./chat-ui";
+export * from "./chat-view";
 export * from "./ids";
 export * from "./pending-id";
 export * from "./projects";

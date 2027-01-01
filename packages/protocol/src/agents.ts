@@ -161,6 +161,20 @@ export const runOnOf = ({ pinnedPodId, firstPodId }: Pick<Thread, "pinnedPodId" 
 export const MessageDelivery = z.enum(["steer", "followup"]);
 export type MessageDelivery = z.infer<typeof MessageDelivery>;
 
+/**
+ * Interleaved order of text slices and tool calls within a `ThreadMessage`:
+ * `{ text: n }` is the next `n` UTF-16 characters of `content`; `{ tool: id }` is the call with that id in `toolCalls`.
+ * Leftover characters are text at the end; unmentioned calls come first (matching older messages without `order`).
+ */
+export const MessageOrderEntry = z.union([
+  z.object({ text: z.number().int().nonnegative() }),
+  z.object({ tool: z.string().min(1) }),
+]);
+export type MessageOrderEntry = z.infer<typeof MessageOrderEntry>;
+
+export const MessageOrder = z.array(MessageOrderEntry);
+export type MessageOrder = z.infer<typeof MessageOrder>;
+
 export const ThreadMessage = z.object({
   id: MessageId,
   threadId: ThreadId,
@@ -170,6 +184,8 @@ export const ThreadMessage = z.object({
   content: z.string(),
   attachments: z.array(Attachment).default([]),
   toolCalls: z.array(ToolCall).default([]),
+  /** Interleaved order of `content` and `toolCalls`, as streamed. Absent on messages written before schema v22. */
+  order: MessageOrder.optional(),
   /** Run that produced this message, for agent-authored messages. */
   runId: RunId.optional(),
   /** Pod on which this message originated (owner send or agent reply). */
