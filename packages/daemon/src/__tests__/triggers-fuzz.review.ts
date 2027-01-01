@@ -32,6 +32,7 @@ import { z } from "zod";
 import { HubStore } from "../../../hub/src/db";
 import { toQueuedEvent } from "../../../hub/src/routes/events";
 import { RunKeepers } from "../../../hub/src/run-keeper";
+import { HarnessLoginError } from "../acp/access";
 import { AgentRuntime } from "../agents/runtime";
 import { ToolRegistry } from "../agents/tool-registry";
 import type { Clock } from "../continuity/clock";
@@ -534,6 +535,8 @@ export type Action =
   | { kind: "net_mode"; podIdx: number; mode: NetMode }
   | { kind: "direct_sync"; fromIdx: number; toIdx: number }
   | { kind: "set_pod_off"; podIdx: number; targetPodIdx: number; off: boolean }
+  | { kind: "set_login"; podIdx: number; signedIn: boolean; loginLost?: boolean }
+  | { kind: "set_harnesses_ready"; podIdx: number; ready: boolean }
   | { kind: "check_waits"; podIdx: number; trigKey: string; expectWaits: boolean };
 
 export interface Scenario {
@@ -548,6 +551,12 @@ export interface Scenario {
   offPods: number[];
   /** Pod indices that lack a Hub API key (only know `integration.hub` via sync!) */
   noHubKeyPods: number[];
+  /** Pod indices that start without tool sign-in (`signedIn: false`) */
+  unsignedPods?: number[];
+  /** Pod indices that look signed in at claim time but lose sign-in when a turn starts (`HarnessLoginError`) */
+  loginLostPods?: number[];
+  /** Pod indices whose startup harness check has not finished yet (`harnessesReady: false`) */
+  unreadyPods?: number[];
   placementOrder: ("here" | number)[];
   ownerTimezone: string;
   lateMs: number;
@@ -573,6 +582,9 @@ interface SimPod {
   name: string;
   alwaysOn: boolean;
   hasHubKey: boolean;
+  signedIn: boolean;
+  loginLost: boolean;
+  harnessesReady: boolean;
   dbPath: string;
   runsDir: string;
   signals: FakeSignals;
@@ -1132,6 +1144,11 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
 
         checkConcurrentWork(pod, run.id, run.epoch, "llm_start");
 
+        // New-computer case: computer looked signed in when it claimed the turn, then sign-in is missing before any work began!
+        if (pod.loginLost) {
+          throw new HarnessLoginError("claude-acp", "Not signed in");
+        }
+
         // Is this the VERY FIRST execution of this runId across the entire cluster?
         const isFirstForRun = !everStartedRuns.has(run.id);
         if (isFirstForRun) {
@@ -1607,7 +1624,8 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
     pod.tools = new ToolRegistry(pod.core);
     pod.computers = new Computers({
       core: pod.core,
-      canRun: (cfg) => cfg.provider === "anthropic",
+      canRun: (cfg) => cfg.provider === "anthropic" && pod.signedIn && pod.harnessesReady,
+      canPublish: (cfg) => cfg.provider === "anthropic" && pod.signedIn && pod.harnessesReady,
       cloudFolder: () => undefined,
       alwaysOn: pod.alwaysOn,
     });
@@ -1873,6 +1891,12 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
         setForeign: () => {},
         receive: () => {},
       },
+      harnessesReady: () => pod.harnessesReady,
+      onHarnessUnavailable: async () => {
+        pod.signedIn = false;
+        pod.loginLost = false;
+        pod.computers.publish();
+      },
       timing: TIMING,
       clock: clock.forPod(pod.podId),
       signals: pod.signals,
@@ -1944,6 +1968,9 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
       name: scenario.alwaysOnPods.includes(i) ? `Cloud-${i}` : `Mac-${i}`,
       alwaysOn: scenario.alwaysOnPods.includes(i),
       hasHubKey: !scenario.noHubKeyPods.includes(i),
+      signedIn: !(scenario.unsignedPods?.includes(i) ?? false),
+      loginLost: scenario.loginLostPods?.includes(i) ?? false,
+      harnessesReady: !(scenario.unreadyPods?.includes(i) ?? false),
       dbPath: join(podDir, "core.db"),
       runsDir: join(podDir, "runs"),
       signals: new FakeSignals(),
@@ -2670,6 +2697,31 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
           await clock.flushMicrotasks();
           break;
         }
+        case "set_login": {
+          const pod = pods[act.podIdx]!;
+          pod.signedIn = act.signedIn;
+          pod.loginLost = act.loginLost ?? false;
+          if (pod.up && !pod.cpuFrozen) {
+            podContext.run(pod.podId, () => {
+              pod.computers.publish();
+              pod.continuity.news();
+            });
+          }
+          await clock.flushMicrotasks();
+          break;
+        }
+        case "set_harnesses_ready": {
+          const pod = pods[act.podIdx]!;
+          pod.harnessesReady = act.ready;
+          if (pod.up && !pod.cpuFrozen) {
+            podContext.run(pod.podId, () => {
+              pod.computers.publish();
+              pod.continuity.news();
+            });
+          }
+          await clock.flushMicrotasks();
+          break;
+        }
         case "check_waits": {
           const pod = pods[act.podIdx]!;
           if (!pod.up || pod.cpuFrozen) break;
@@ -2808,12 +2860,28 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
     const awakeIds = new Set(awakePods.map((p) => p.podId));
     const ableAwakeIds = new Set(
       awakePods
-        .filter((p) => !p.core.getRunPlacement().off.includes(p.podId) && (!hub || p.hasHubKey))
+        .filter((p) => !p.core.getRunPlacement().off.includes(p.podId) && p.signedIn && !p.loginLost && p.harnessesReady && (!hub || p.hasHubKey))
         .map((p) => p.podId),
     );
     const refPod = awakePods[0]!;
     const allRuns = refPod.core.listRuns({ limit: 2000 }).items;
     const allTriggers = refPod.core.listTriggers();
+
+    // 0. Missing-login handoffs must never ping-pong: no run is handed off by the same pod twice.
+    for (const trig of allTriggers) {
+      const notes = refPod.core.threads.recentTranscript(trig.threadId, 500)
+        .filter((m) => m.authorType === "system" && m.authorId === "helm-continuity" && m.runId && m.podId);
+      const byRun = new Map<string, Set<string>>();
+      for (const n of notes) {
+        const set = byRun.get(n.runId!) ?? new Set<string>();
+        if (set.has(n.podId!)) {
+          fail("LOGIN_HANDOFF_PING_PONG", `Run ${n.runId} was handed off for missing login twice by ${n.podId}`);
+          return failure;
+        }
+        set.add(n.podId!);
+        byRun.set(n.runId!, set);
+      }
+    }
 
     // 1. No leaked / stopped processes on awake pods
     for (const pod of awakePods) {
@@ -3228,7 +3296,7 @@ const TIMEZONES = ["UTC", "Europe/Berlin", "Asia/Kolkata", "America/New_York"] a
 
 export function generateScenario(seed: number): Scenario {
   const rng = new Rng(seed);
-  const profile = Math.abs(seed) % 10;
+  const profile = Math.abs(seed) % 11;
 
   // Base time: aligned to a clean minute boundary, or right before Berlin DST for Profile 3!
   let baseTimeMs = Date.parse("2027-01-04T08:55:00.000Z"); // Monday 08:55 UTC
@@ -3247,7 +3315,7 @@ export function generateScenario(seed: number): Scenario {
   const podCount =
     profile === 1
       ? rng.int(1, 3)
-      : profile === 8
+      : profile === 8 || profile === 10
         ? 3
         : profile === 6
           ? rng.int(2, 3)
@@ -3256,10 +3324,15 @@ export function generateScenario(seed: number): Scenario {
   const alwaysOnPods = podCount >= 2 && rng.chance(0.6) ? [podCount - 1] : [];
   const offPods = profile === 6 && podCount >= 2 ? [0] : [];
   const noHubKeyPods = hubMode === "hub" && podCount >= 3 && profile === 0 && rng.chance(0.25) ? [1] : [];
+  let unsignedPods: number[] = [];
+  let loginLostPods: number[] = [];
+  let unreadyPods: number[] = [];
 
-  const placementOrder: ("here" | number)[] = rng.chance(0.5)
-    ? ["here"]
-    : [rng.int(0, podCount - 1), "here"];
+  const placementOrder: ("here" | number)[] = profile === 10
+    ? [0, 1, "here"]
+    : rng.chance(0.5)
+      ? ["here"]
+      : [rng.int(0, podCount - 1), "here"];
 
   const ownerTimezone = profile === 3 ? "Asia/Kolkata" : rng.pick(TIMEZONES);
   const lateMs = LATE_MS; // Real 2 hours!
@@ -3818,7 +3891,7 @@ export function generateScenario(seed: number): Scenario {
       actions.push({ kind: "net_mode", podIdx: 1, mode: "normal" });
       actions.push({ kind: "wait", ms: 2 * 60_000 });
     }
-  } else {
+  } else if (profile !== 10) {
     // Profiles 0 & 9: Full Random Chaos!
     const tRep = nextTrig();
     const tOnce = nextTrig();
@@ -3917,6 +3990,54 @@ export function generateScenario(seed: number): Scenario {
       actions.push({ kind: "wait", ms: waitMs });
     }
     if (podCount >= 2 && rng.chance(0.15)) leaveAsleepAtEnd = rng.int(0, podCount - 1);
+  } else if (profile === 10) {
+    // Profile 10: New computer & missing/lost sign-in with schedules!
+    // Computers with and without sign-in, unready startup probe, and sign-in lost mid-flight.
+    const tSched = nextTrig();
+    initialTriggers.push({
+      podIdx: 0,
+      spec: {
+        trigKey: tSched,
+        name: "Signed-In Schedule",
+        when: { kind: "repeat", cron: "*/5 * * * *", timezone: "UTC" },
+        say: `SAY:${tSched}`,
+        chatMode: "own",
+      },
+    });
+    const variant = rng.int(0, 2);
+    if (variant === 0) {
+      // Pod 0 is unready (or unsigned-in) despite being first in placement; pod 1 is signed in; pod 2 may be unsigned.
+      if (rng.chance(0.5)) unreadyPods = [0];
+      else unsignedPods = [0];
+      if (rng.chance(0.5)) unsignedPods = [...new Set([...unsignedPods, 2])];
+      actions.push({ kind: "wait", ms: 6 * 60_000 });
+      if (unreadyPods.includes(0)) {
+        // Pod 0 finishes probing and discovers it is not signed in (or is now signed in).
+        actions.push({ kind: "set_login", podIdx: 0, signedIn: rng.chance(0.3) });
+        actions.push({ kind: "set_harnesses_ready", podIdx: 0, ready: true });
+      }
+      actions.push({ kind: "wait", ms: 6 * 60_000 });
+    } else if (variant === 1) {
+      // Pod 0 thinks it is signed in but fails login as the turn begins -> hands off once to pod 1 (signed in).
+      loginLostPods = [0];
+      if (rng.chance(0.4)) unsignedPods = [2];
+      actions.push({ kind: "wait", ms: 6 * 60_000 });
+      // Optionally pod 1 also loses sign-in before the next due time while pod 2 is signed in!
+      if (!unsignedPods.includes(2) && rng.chance(0.5)) {
+        actions.push({ kind: "set_login", podIdx: 1, signedIn: true, loginLost: true });
+      }
+      actions.push({ kind: "wait", ms: 6 * 60_000 });
+    } else {
+      // Both pod 0 and pod 1 lose sign-in; pod 2 is unsigned -> moves once (0 -> 1), then fails cleanly without bouncing back!
+      loginLostPods = [0, 1];
+      unsignedPods = [2];
+      actions.push({ kind: "wait", ms: 7 * 60_000 });
+      // Later pod 2 signs in and handles the next due time cleanly.
+      if (rng.chance(0.5)) {
+        actions.push({ kind: "set_login", podIdx: 2, signedIn: true, loginLost: false });
+        actions.push({ kind: "wait", ms: 6 * 60_000 });
+      }
+    }
   }
 
   return {
@@ -3928,6 +4049,9 @@ export function generateScenario(seed: number): Scenario {
     alwaysOnPods,
     offPods,
     noHubKeyPods,
+    ...(unsignedPods.length ? { unsignedPods } : {}),
+    ...(loginLostPods.length ? { loginLostPods } : {}),
+    ...(unreadyPods.length ? { unreadyPods } : {}),
     placementOrder,
     ownerTimezone,
     lateMs,
