@@ -393,14 +393,20 @@ class PageDriver {
     throw new Error(`Timed out waiting for "${needle}". Page text: ${body}`);
   }
 
-  async clickSelector(selector: string): Promise<void> {
-    const ok = await this.eval<boolean>(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return false;
-      el.scrollIntoView({ block: "center" });
-      el.click();
-      return true;
-    })()`);
+  async clickSelector(selector: string, timeoutMs = 3_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    let ok = false;
+    while (Date.now() < deadline) {
+      ok = await this.eval<boolean>(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        el.scrollIntoView({ block: "center" });
+        el.click();
+        return true;
+      })()`);
+      if (ok) break;
+      await Bun.sleep(100);
+    }
     if (!ok) throw new Error(`Could not click selector: ${selector}`);
     await Bun.sleep(350);
   }
@@ -1037,8 +1043,8 @@ async function main() {
     });
 
     await step("Chrome [Desktop]: Click order row -> auto Record Detail page loads real order", async () => {
-      await page.eval(`(() => { const r = document.querySelector("tbody tr"); if (r) r.click(); })()`);
-      await page.waitForText("OVERVIEW", 5_000);
+      await page.clickSelector("tbody tr", 5_000);
+      await page.waitForText("Back to", 5_000);
       const body = await page.bodyText();
       assert(/LD-\d+/i.test(body), "Record detail did not render order number");
       const dShot = await page.screenshot("all-app-detail.png");
