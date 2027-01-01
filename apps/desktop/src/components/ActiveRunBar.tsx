@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId } from "@helm/protocol";
+import { isTerminalRunStatus, isToolCallGoing, workGoing, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
@@ -26,6 +26,13 @@ export function selectLiveRun(threadId: ThreadId) {
     }
     return live;
   };
+}
+
+/** What the running run has going while the owner's next message is queued behind it. Interrupting the run would end it. */
+export function selectMessageWaitsFor(threadId: ThreadId) {
+  return (state: HelmState): ToolCall[] => state.runs.some((run) => run.threadId === threadId && run.status === "queued")
+    ? Object.values(state.streaming).filter((stream) => stream.threadId === threadId).flatMap((stream) => Object.values(stream.toolCalls).filter(isToolCallGoing))
+    : [];
 }
 
 /** Running / waiting-for-input T3 Code watches for a thread. */
@@ -66,6 +73,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
   const run = useHelmStore(selectLiveRun(threadId));
   const machine = useHelmStore(useShallow((state) => podMachineLabel(run?.podId, state)));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
+  const waitsFor = workGoing(useHelmStore(useShallow(selectMessageWaitsFor(threadId)))).map((work) => work.label ?? work.title).join(", ");
   // A Helm run can finish while T3 Code keeps working: show those too (in Developer Mode), stacked under Helm's bar.
   const rawT3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
   const t3 = developerMode ? rawT3 : EMPTY_WATCHES;
@@ -110,6 +118,14 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
         <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
           className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
           onClick={stopRun}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
+      </div>}
+      {run?.status === "running" && waitsFor && <div role="status" data-message-waits
+        className="flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-field/45 pr-2 pl-3.5 animate-fade-in">
+        <Dot tone="quiet" />
+        <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={waitsFor}>Your message waits for: {waitsFor}</span>
+        <button type="button" disabled={stop.busy} title="Stops what is running and sends your message"
+          className="inline-flex h-6 shrink-0 items-center rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
+          onClick={stopRun}>Stop and send now</button>
       </div>}
       {t3.map((watch) => <DockedT3RunStrip key={watch.id} watch={watch} now={now} />)}
     </div>;

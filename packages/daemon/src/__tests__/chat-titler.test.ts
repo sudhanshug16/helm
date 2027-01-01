@@ -114,6 +114,30 @@ describe("ChatTitler in the daemon", () => {
     } finally { await t.stop(); }
   });
 
+  test("the model is told what the owner pointed at, and that the app around it is not the topic", async () => {
+    const t = await startDaemon();
+    try {
+      const th = await create(t, "Ask · Lighthouse");
+      await t.rpc("threads.send", { threadId: th.id, content: [
+        "can you help set this up on the old laptop", "", "<helm_point_context>",
+        'Pointed at: Lighthouse · "Which links are in the description?"',
+        'Source: Lighthouse (com.example.lighthouse) · window "I built my own photo server - VideoTube"',
+        "Element: group", "Bounds: x=10 y=20 300×200 (screen points)", "Screenshot: attached (600×400 PNG)",
+        "Context:", "Which links are in the description?", "He shows how to install Photoprism at home.", "</helm_point_context>",
+      ].join("\n") });
+      await t.daemon.chatTitler.waitForIdle();
+      const { system, messages } = t.internal.titleCalls[0]!;
+      const prompt = messages.flatMap((m) => m.content.map((b) => (b.type === "text" ? b.text : ""))).join("\n");
+      expect(prompt).toBe([
+        "Owner's first message:", "<message>", "can you help set this up on the old laptop", "</message>", "",
+        "What the owner was pointing at:", "<pointed_at>", "I built my own photo server - VideoTube", "Which links are in the description?",
+        "He shows how to install Photoprism at home.", "</pointed_at>", "", "App it was shown in: Lighthouse",
+      ].join("\n"));
+      expect(system).toContain("The owner's own words decide the topic.");
+      expect(system).toContain("Never make it the topic unless their words are about that app itself.");
+    } finally { await t.stop(); }
+  });
+
   test("draft chats are summarized; custom titles and wake:false sends are not", async () => {
     const t = await startDaemon();
     try {
