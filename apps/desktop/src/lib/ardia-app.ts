@@ -14,6 +14,7 @@ import {
 } from "./mic-profiles";
 import { getLastPointAskRegistration, syncPointAsk } from "./point-ask";
 import { usePointAskPref } from "./point-context";
+import { chatOnScreen } from "./waiting-notices";
 import { setAppWindowShown } from "./on-screen";
 import type { RecorderDevices } from "./recorder-state";
 import { searchHelmd, searchItems } from "./search-source";
@@ -154,6 +155,7 @@ export async function answerAppCall(method: string, params: unknown): Promise<un
       usePointAskPref.getState().setConfig(config);
       return { config, registration: (await syncPointAsk(config)) ?? null };
     });
+    case "chat.onScreen": { const { threadId, on } = params as { threadId: string; on: boolean }; chatOnScreen(threadId, on); return null; }
     /** For the app's search panel, never for a page. */
     case "search.items": return searchItems(useHelmStore.getState());
     case "search.find": return searchHelmd(useHelmStore.getState(), (params as { typed: string }).typed);

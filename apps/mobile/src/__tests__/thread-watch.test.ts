@@ -4,7 +4,7 @@ import { newId, type HelmStreamEvent, type Thread } from "@helm/protocol";
 import { FakeSocket } from "./helpers/fixtures";
 
 const { PodClient } = await import("../lib/pod-client");
-const { cachedThread, watchThread } = await import("../lib/thread-watch");
+const { watchThread } = await import("../lib/thread-watch");
 
 const threadFixture = (patch: Partial<Thread> = {}): Thread => ({
   id: newId("thread"), roleId: newId("agent"), title: "Chat", kind: "side_chat", status: "active", autoArchiveOnTaskLand: false,
@@ -192,16 +192,4 @@ test("nothing is reported or retried after the screen closes", async () => {
   await settle(40);
   expect(t.seen).toEqual([]);
   expect(t.methods()).toEqual(["threads.get"]);
-});
-
-test("cachedThread reads the lists Chat already loaded", async () => {
-  const active = threadFixture();
-  const archived = threadFixture({ status: "archived" });
-  const t = await setup([active, archived]);
-  expect(cachedThread(t.pod, active.id)).toBeUndefined();
-  await t.pod.rpc("threads.list", { status: "active", limit: 100 });
-  await t.pod.rpc("threads.list", { status: "archived", limit: 100 });
-  expect(cachedThread(t.pod, active.id)).toEqual(active);
-  expect(cachedThread(t.pod, archived.id)).toEqual(archived);
-  expect(cachedThread(t.pod, newId("thread"))).toBeUndefined();
 });

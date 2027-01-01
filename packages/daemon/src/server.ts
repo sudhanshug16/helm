@@ -5,11 +5,11 @@ import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
 import {
-  DEFAULT_MAX_SYNC_FILE_BYTES,
+  claimNewFile,
   listWorkspaceDirectory,
   normalizeRelativePosixPath,
   resolveSafeLocalPath,
-  writeFileAtomicSafe,
+  saveFile,
 } from "./files/cloud-folder-sync";
 import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
 import { AutomationCronRunner } from "./automations/cron";
@@ -38,6 +38,7 @@ import {
   type PodNode,
   HelmClientFrame,
   MAX_CLIP_UPLOAD_BYTES,
+  MAX_SYNC_FILE_BYTES,
   APP_KEY_HEADER,
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
@@ -721,7 +722,9 @@ export class HelmDaemon {
       cloudWorkspace: {
         prepareForTurn: () => this.hubSync.prepareForAgentTurn(),
         flushAfterTurn: () => this.hubSync.flushAfterAgentTurn(),
+        fetchAttachments: (messages) => this.hubSync.fetchAttachments(messages),
         promptSection: () => this.hubSync.promptSection(),
+        turnNotice: () => this.hubSync.turnNotice(),
       },
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       clis: () => ({ missing: this.cli.missingKnown() }),
@@ -1245,7 +1248,7 @@ export class HelmDaemon {
       hostname,
       port,
       idleTimeout: HTTP_IDLE_SEC,
-      // For clips, which are streamed to disk. `limitBody` holds every other route to its own, much lower limit;
+      // For clips and Cloud folder files, which are streamed to disk. `limitBody` holds every other route to its own, much lower limit;
       // the margin lets the clip route answer with a message, where Bun would send a bare 413.
       maxRequestBodySize: 2 * MAX_CLIP_UPLOAD_BYTES,
       fetch(req, server) {
@@ -1729,7 +1732,7 @@ export class HelmDaemon {
     // Before every route, so none can read a body without a limit.
     app.use("*", limitBody((path) =>
       path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own
-      : path === "/api/files/content" ? DEFAULT_MAX_SYNC_FILE_BYTES
+      : path === "/api/files/content" ? MAX_SYNC_FILE_BYTES
       : path.startsWith("/api/webhooks/") ? MAX_WEBHOOK_BODY_BYTES
       : DEFAULT_MAX_BODY_BYTES));
 
@@ -1835,6 +1838,7 @@ export class HelmDaemon {
       const dir = c.req.query("path") ?? "";
       const root = this.hubSync.getCloudFolderPath();
       try {
+        this.hubSync.requireCloudFolder();
         const entries = listWorkspaceDirectory(root, dir);
         return c.json({ dir: dir.replace(/^\/+|\/+$/g, ""), folderPath: root, entries });
       } catch (e) {
@@ -1855,8 +1859,10 @@ export class HelmDaemon {
       } catch {
         ready = false;
       }
-      if (!ready) {
-        await this.hubSync.ensureWorkspaceFileReady(clean);
+      try {
+        if (!ready) await this.hubSync.ensureWorkspaceFileReady(clean);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 409);
       }
       try {
         const st = statSync(abs);
@@ -1872,6 +1878,7 @@ export class HelmDaemon {
       }
     });
 
+    // Only for new files: a phone's list of the folder can be old, and what it replaced would be gone on every machine.
     app.put("/api/files/content", async (c) => {
       if (!owner(c)) return unauthorized(c);
       const rawPath = c.req.query("path");
@@ -1879,13 +1886,32 @@ export class HelmDaemon {
       if (!clean) return c.json({ error: "invalid file path" }, 400);
       const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
       if (!abs) return c.json({ error: "invalid file path" }, 400);
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      if (buf.byteLength > DEFAULT_MAX_SYNC_FILE_BYTES) {
-        return c.json({ error: `File exceeds ${Math.round(DEFAULT_MAX_SYNC_FILE_BYTES / (1024 * 1024))} MiB limit` }, 413);
+      const bodyArriving = c.env?.bodyArriving;
+      const body = c.req.raw.body;
+      const chunks = async function* () {
+        for await (const chunk of body ?? []) {
+          bodyArriving?.();
+          yield chunk;
+        }
+      };
+      let claimed = false;
+      let taken = false;
+      try {
+        this.hubSync.requireCloudFolder();
+        const sizeBytes = await saveFile(abs, chunks(), {
+          beforeReplace: () => {
+            this.hubSync.requireCloudFolder();
+            claimed ||= claimNewFile(abs); // once: this runs again when Windows has the file locked
+            taken = !claimed;
+            if (taken) throw new Error(`${clean} already exists`);
+          },
+        });
+        void this.hubSync.syncNow().catch(() => undefined);
+        return c.json({ ok: true, path: clean, sizeBytes }, 201);
+      } catch (e) {
+        if (claimed) rmSync(abs, { force: true });
+        return c.json({ error: errorMessage(e), exists: taken || undefined }, 409);
       }
-      await writeFileAtomicSafe(abs, buf, Date.now());
-      void this.hubSync.syncNow().catch(() => undefined);
-      return c.json({ ok: true, path: clean, sizeBytes: buf.byteLength }, 201);
     });
 
     app.post("/api/files/mkdir", async (c) => {
@@ -1900,7 +1926,12 @@ export class HelmDaemon {
       if (!clean) return c.json({ error: "invalid folder path" }, 400);
       const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
       if (!abs) return c.json({ error: "invalid folder path" }, 400);
-      mkdirSync(abs, { recursive: true });
+      try {
+        this.hubSync.requireCloudFolder();
+        mkdirSync(abs, { recursive: true });
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 409);
+      }
       return c.json({ ok: true, path: clean }, 201);
     });
 
@@ -1909,9 +1940,11 @@ export class HelmDaemon {
       const rawPath = c.req.query("path");
       const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
       if (!clean) return c.json({ error: "invalid path" }, 400);
-      const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
-      if (!abs) return c.json({ error: "invalid path" }, 400);
-      rmSync(abs, { recursive: true, force: true });
+      try {
+        this.hubSync.deleteCloudEntry(clean);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 409);
+      }
       void this.hubSync.syncNow().catch(() => undefined);
       return c.json({ ok: true, path: clean });
     });

@@ -3,7 +3,7 @@ import {
   projectThreadId, type AutomationSummary, type ClipRecord, type Matter, type Project, type StudioAppSummary, type Task, type Thread, type ThreadSearchHit,
 } from "@helm/protocol";
 import type { useHelmStore } from "../store/useHelmStore";
-import { chatLabel } from "./chat-list";
+import { chatLabel, withoutTaskKey } from "./chat-list";
 import { activeProjects } from "./presentation";
 import type { HelmPlace } from "./places-url";
 import { placeKey, type SearchItem } from "./search-list";
@@ -51,7 +51,8 @@ export function helmItems({ threads, tasks, projects, matters }: Lists, { apps, 
     ...COMMANDS,
     ...threads.filter((thread) => !thread.handoff && thread.kind !== "system_internal" && !taken.has(thread.id)).map((thread): SearchItem => {
       const task = thread.taskId ? taskById.get(thread.taskId) : undefined, archived = thread.status === "archived";
-      return { key: `chat:${thread.id}`, group: "Chats", title: chatLabel(thread, undefined, task).title, detail: archived ? "Archived" : task?.key, ...(task && { words: [task.title] }),
+      const { title, key } = withoutTaskKey(chatLabel(thread, undefined, task).title, thread, task), number = task?.key ?? key;
+      return { key: `chat:${thread.id}`, group: "Chats", title, detail: [number, archived && "Archived"].filter(Boolean).join(" · ") || undefined, ...(task && { words: [task.title] }),
         at: ms(thread.updatedAt), ...(archived && { lift: -6 }), target: { place: { place: "chat", id: thread.id } } };
     }),
     ...tasks.map((task) => taskItem(task, own.get(task.id))),
@@ -64,8 +65,11 @@ export function helmItems({ threads, tasks, projects, matters }: Lists, { apps, 
   ];
 }
 
-const hitItem = (hit: ThreadSearchHit, typed: string): SearchItem => ({ key: `chat:${hit.threadId}`, group: "Chats", title: hit.title || "Untitled chat", detail: line(hit.snippet), at: ms(hit.updatedAt), found: typed,
-  target: { place: { place: "chat", id: hit.threadId, ...(hit.messageId && { messageId: hit.messageId }) } } });
+const hitItem = (hit: ThreadSearchHit, typed: string, task?: Task): SearchItem => {
+  const { title, key } = withoutTaskKey(hit.title, hit, task);
+  return { key: `chat:${hit.threadId}`, group: "Chats", title: title || "Untitled chat", detail: [task?.key ?? key, line(hit.snippet)].filter(Boolean).join(" · ") || undefined, ...(key && { words: [key] }), at: ms(hit.updatedAt), found: typed,
+    target: { place: { place: "chat", id: hit.threadId, ...(hit.messageId && { messageId: hit.messageId }) } } };
+};
 
 type Store = Pick<ReturnType<typeof useHelmStore.getState>, "threads" | "tasks" | "projects" | "matters" | "call" | "callSystem">;
 let made: Made = { apps: [], automations: [], clips: [] };
@@ -82,10 +86,10 @@ export async function searchItems(store: Store): Promise<SearchItem[]> {
 }
 
 /** What only helmd can find: words inside chats, finished tasks, older memory. */
-export async function searchHelmd({ call, threads }: Pick<Store, "call" | "threads">, typed: string): Promise<SearchItem[]> {
+export async function searchHelmd({ call, threads, tasks: known }: Pick<Store, "call" | "threads" | "tasks">, typed: string): Promise<SearchItem[]> {
   const hidden = new Set(threads.filter((thread) => thread.handoff || thread.kind === "system_internal").map((thread) => thread.id));
   const [chats, tasks, matters] = await Promise.all([
-    call("threads.search", { query: typed, limit: 12 }).then(({ items }) => items.filter((hit) => !hidden.has(hit.threadId)).map((hit) => hitItem(hit, typed)), () => []),
+    call("threads.search", { query: typed, limit: 12 }).then(({ items }) => items.filter((hit) => !hidden.has(hit.threadId)).map((hit) => hitItem(hit, typed, known.find((task) => task.id === hit.taskId))), () => []),
     call("tasks.list", { query: typed, limit: 12 }).then(({ items }) => items.map((task) => ({ ...taskItem(task, task.threadId ? [task.threadId] : []), found: typed })), () => []),
     call("memory.matters.search", { query: typed, limit: 8 }).then((found) => found.matters.map((matter) => ({ ...matterItem(matter), found: typed })), () => []),
   ]);

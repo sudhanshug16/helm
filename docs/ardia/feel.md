@@ -93,6 +93,9 @@ That button takes the mark's place under the pointer, so nothing moves. All mark
 
 - Unread and waiting are for the person: a filled mark, and a heavier title in full ink, except on the chosen row,
   where the person already is. Running is a thin ring, and its title stays as it is. Shape tells the three apart as well as colour.
+- A task's chat has the task's title without its key ("T-554: "): in its row, its page title and so Ardia's history and Ctrl+Tab, in
+  notifications and the menu. Helm stores it with the key, and ⌘P finds it by that. Only a key Helm added goes, never one in a
+  name someone typed. A tab asleep since before a new name shows it in the row at once, elsewhere in Ardia once it is loaded.
 - A row with a mark is still Ardia's own row, only shorter (`ended.tsx`), so its menu, drags, name field and selection stay. Ardia has
   no setting for a heavier title: the plugin lays the same title over it twice more, a little to the right.
 - Only one mark shows. Ardia's own ring while a page loads, and the number it reads from a title like "3 new messages", are cut

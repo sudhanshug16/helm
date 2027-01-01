@@ -34,6 +34,7 @@ Ask Helm (Cmd+J) makes a chat  --app-->  helmd  --desktop.show event-->  plugin 
 | `telemetry.get`, `.set`, `diagnostics.get` | Crash reporting, and the report a person copies |
 | `logs.open`, `cloudFolder.open` | Show the log folder, or Helm's Cloud folder |
 | `browserSettings.open` | Opens Ardia's own settings window: always `ardia://settings` |
+| `chat.onScreen` | The chat this page shows waits for the person, or no longer does. It only spares a notification |
 | `search.open`, `.more` | From the plugin: opens or closes the search panel, and gives it the browser's tabs and bookmarks. The answer says only whether it is open ([helm-app.md](helm-app.md#search-p)) |
 
 The list is `DESKTOP_CALLS` in `packages/protocol/src/desktop-link.ts`.
@@ -90,6 +91,11 @@ The app sends Helm's notifications, as a plugin's own can't be clicked (Ardia 0.
   the tab of an unread chat, which reads it.
 - **None for a reply that is being read.** A chat on screen marks its reply as read at once, so the hidden page waits 1.5 seconds.
   On a Mac Ardia must also be the app in front. A failed run is always said.
+- **When an agent waits for the person:** "Waiting for you · " and the chat's name, never what is asked for. The sidebar's mark, the
+  menu, its number and this all follow one rule (`questions` in `src/lib/attention.ts`, `waitingChats` in the plugin), and work
+  that a chat handed out asks in that chat. Said once for each question, also over a restart, one per chat, and gone once it is
+  answered anywhere. A question without a chat leads to Settings › Secrets. What is still open when Quiet Time ends is said then.
+  None when a page has the chat on screen, which it tells with `chat.onScreen`, unless on a Mac another app is in front.
 - **The app holds on to them** (`electron/notices.ts`), the last 40. Electron loses the click on one that nothing holds.
 
 `run/app` clicks them for real, for an open, a sleeping and a closed tab.

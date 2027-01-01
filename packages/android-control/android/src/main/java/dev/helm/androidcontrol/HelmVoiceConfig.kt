@@ -7,7 +7,6 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.URI
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -61,31 +60,9 @@ internal object HelmVoiceConfig {
     }
   }
 
-  /** Normalizes `https://pod.example`, `https://pod.example/` and `https://pod.example/api/rpc` to an origin. */
-  fun normalizeOrigin(value: String): String? {
-    val url = runCatching { URI(value.trim()) }.getOrNull() ?: return null
-    val host = url.host?.lowercase() ?: return null
-    if (url.rawUserInfo != null || url.rawQuery != null || url.rawFragment != null) return null
-    val path = url.rawPath.orEmpty().trimEnd('/')
-    if (path.isNotEmpty() && path != "/api/rpc") return null
-    val secure = url.scheme == "https"
-    if (!secure && !(url.scheme == "http" && privateHost(host))) return null
-    val port = if (url.port == -1) "" else ":${url.port}"
-    return "${url.scheme}://$host$port"
-  }
-
-  private fun privateHost(host: String): Boolean {
-    if (host == "localhost" || host == "[::1]") return true
-    val parts = host.split('.').map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } ?: return false }
-    if (parts.size != 4) return false
-    val (first, second) = parts
-    return first == 10 || first == 127 || (first == 192 && second == 168) ||
-      (first == 172 && second in 16..31) || (first == 100 && second in 64..127)
-  }
-
   private fun parse(settings: Map<String, Any?>): VoiceConfig {
     val rawOrigin = settings["podOrigin"] as? String ?: error("Pod origin is required")
-    val origin = normalizeOrigin(rawOrigin) ?: error("Use an HTTPS or private-IP pod origin for Helm Voice")
+    val origin = PodAddress.normalize(rawOrigin) ?: error("Use an HTTPS or private-IP pod origin for Helm Voice")
     val token = settings["token"] as? String ?: error("Pod token is required")
     require(token.isNotBlank() && token.none { it.isWhitespace() }) { "Pod token is invalid" }
     val mode = (settings["mode"] as? String) ?: MODE_DICTATE

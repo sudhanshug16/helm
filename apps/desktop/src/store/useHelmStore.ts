@@ -15,7 +15,7 @@ import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type Desktop
 import { DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, type HelmTransport } from "../lib/helm-client";
 import { isLoopbackUrl, loadPodConfig, mergePodsIntoConfig, readCachedPodConfig, savePodConfig, tokenForPod, type SharedPodConfig } from "../lib/pod-config";
 import { popoutTargetFromSearch, type PopoutTarget } from "../lib/popout";
-import { waitingThreadFor } from "../lib/attention";
+import { shortTitle, waitingThreadFor } from "../lib/attention";
 import { DeltaBuffer } from "../lib/delta-buffer";
 import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
 import {
@@ -653,7 +653,7 @@ function completionNotice(state: HelmState, thread: Thread, run: AgentRun): Noti
   const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
   if (request?.authorType !== "owner" || run.triggerEventId) return;
   try { if (isQuietTime(state.quiet)) return; } catch { return; }
-  return { text: thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${thread.title || "Chat"}`, at: chatPlace(thread), reply: true };
+  return { text: thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${shortTitle(thread, state.tasks)}`, at: chatPlace(thread), reply: true };
 }
 
 /** The background handoff whose answer `message` is, when it is news to the chat that started it. */

@@ -6,8 +6,11 @@ import { afterEach, expect, test } from "bun:test";
 import { resetNative } from "./helpers/native-mocks";
 import type { HelmStreamEvent, Thread } from "@helm/protocol";
 import { HelmCore } from "../../../../packages/core/src/index";
+import { ChatStore } from "../lib/chat-store";
 import { HelmStreamStore } from "../lib/stream-store";
+import { openSql } from "./helpers/sql";
 
+const { ChatSync } = await import("../lib/chat-sync");
 const { PodClient } = await import("../lib/pod-client");
 
 interface TestDaemon {
@@ -56,7 +59,8 @@ function random(seed: number) {
   return { int, pick: <T,>(items: readonly T[]) => items[int(items.length)]! };
 }
 
-async function phone(seed: number, counts: { active: number; archived: number }) {
+/** `disk`: the lists come from the phone's own store, kept current by `threads.changes`, as in the app. */
+async function phone(seed: number, counts: { active: number; archived: number }, disk = false) {
   resetNative();
   const rng = random(seed);
   // Often the same millisecond twice, so rows tie on `updatedAt` and the id decides.
@@ -76,8 +80,8 @@ async function phone(seed: number, counts: { active: number; archived: number })
   globalThis.fetch = (async (input: string, init?: RequestInit) => {
     const response = await real.fetch(input, init);
     const { method, params } = JSON.parse(String(init?.body)) as { method: string; params: { status?: string } };
-    if (method === "threads.list") {
-      listed.push(params.status!);
+    if (method === "threads.list" || method === "threads.changes") {
+      if (params.status) listed.push(params.status);
       await sleep(rng.int(12));
     }
     return response;
@@ -88,7 +92,12 @@ async function phone(seed: number, counts: { active: number; archived: number })
   }, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }) as unknown as typeof WebSocket;
 
   const pod = new PodClient();
-  const store = new HelmStreamStore(pod, 4);
+  const sync = new ChatSync(pod, new ChatStore(openSql()));
+  if (disk) {
+    sync.start();
+    cleanup.push(() => sync.stop());
+  }
+  const store = new HelmStreamStore(disk ? sync : pod, 4);
   store.start();
   pod.start();
   cleanup.push(() => { store.stop(); pod.stop(); });
@@ -120,14 +129,16 @@ async function phone(seed: number, counts: { active: number; archived: number })
   return { rng, daemon, core, pod, store, listed, settle, verify, clock };
 }
 
-for (const [seed, counts] of [
-  [1, { active: 140, archived: 120 }],
-  [2, { active: 99, archived: 101 }],
-  [3, { active: 100, archived: 4 }],
-  [4, { active: 20, archived: 99 }],
+for (const [seed, counts, disk] of [
+  [1, { active: 140, archived: 120 }, false],
+  [2, { active: 99, archived: 101 }, false],
+  [3, { active: 100, archived: 4 }, false],
+  [4, { active: 20, archived: 99 }, false],
+  [7, { active: 140, archived: 120 }, true],
+  [8, { active: 100, archived: 101 }, true],
 ] as const) {
-  test(`chat lists equal a fresh threads.list after random changes (seed ${seed})`, async () => {
-    const { rng, daemon, core, pod, settle, verify, clock } = await phone(seed, counts);
+  test(`chat lists equal a fresh threads.list after random changes (seed ${seed}${disk ? ", from the phone's disk" : ""})`, async () => {
+    const { rng, daemon, core, pod, settle, verify, clock } = await phone(seed, counts, disk);
     const peer = new HelmCore({ clock });
     cleanup.push(() => peer.close());
     const pull = () => { while (peer.pullFrom(core).applied > 0); };

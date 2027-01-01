@@ -735,7 +735,7 @@ export function helmSystemPrompt(system: string): string {
 
 /** stdin prompt: the whole thread on a fresh session, else only what the Claude session has not taken in (see `promptTurn`). */
 export function buildClaudePrompt(
-  input: Pick<AcpTurnInput, "history" | "role" | "thread">,
+  input: Pick<AcpTurnInput, "history" | "role" | "thread" | "notice">,
   cursor: SessionCursor,
   core: PromptCore,
   resolveAttachment?: AttachmentResolver,

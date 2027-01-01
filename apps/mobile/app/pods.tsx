@@ -219,7 +219,7 @@ export default function PodsScreen() {
             <View style={[s.spread, s.divider]}>
               <View style={{ flex: 1, gap: 2 }}>
                 <Text style={s.label}>Auto-failover across mesh</Text>
-                <Text style={s.muted}>Automatically switch to another online pod in your mesh if the active pod goes offline.</Text>
+                <Text style={s.muted}>While the pod you chose is offline, use the reachable one with the newest data. Helm goes back when yours returns.</Text>
               </View>
               <Switch
                 accessibilityLabel="Auto-failover across mesh" value={autoFailover}

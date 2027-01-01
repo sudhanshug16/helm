@@ -43,6 +43,20 @@ test("the key that opened it, still held down, does not close it; a second press
   }
 });
 
+test("closing hides the panel before the key is let go, so the next press can say it repeats: Esc and a later Ctrl+P still close", async () => {
+  const view = await panel(false);
+  await view.key("Escape", { repeat: true }); expect(view.did).toEqual(["close"]);
+  const real = Date.now; Date.now = () => real() + 1000;
+  try { await view.key("p", { ctrlKey: true, repeat: true }); } finally { Date.now = real; }
+  expect(view.did).toEqual(["close", "close"]);
+});
+
+test("a press beside the field leaves the keyboard in it", async () => {
+  const view = await panel(false);
+  for (const place of ["h2", ".row", "label svg"]) { const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true }); view.container.querySelector(place)!.dispatchEvent(press); expect(press.defaultPrevented).toBe(true); }
+  const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true }); view.container.querySelector("input")!.dispatchEvent(press); expect(press.defaultPrevented).toBe(false);
+});
+
 test("on a Mac Ctrl+N and Ctrl+P are down and up", async () => {
   const view = await panel(true);
   await view.key("n", { ctrlKey: true }); expect(view.chosen()).toBe("Second page");

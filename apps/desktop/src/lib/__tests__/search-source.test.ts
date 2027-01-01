@@ -61,7 +61,7 @@ test("words inside chats are asked of helmd; background work stays out, and one 
     if (method === "tasks.list") return { items: [task("9", "Sailing", { status: "shipped" })] };
     throw new Error("no memory");
   }) as never;
-  const found = await searchHelmd({ call, threads: [thread("b", "Quiet", { handoff: {} })] }, "harbour");
+  const found = await searchHelmd({ call, tasks: [], threads: [thread("b", "Quiet", { handoff: {} })] }, "harbour");
   expect(found.map((item) => [item.key, item.found])).toEqual([["task:9", "harbour"], ["chat:a", "harbour"]]);
   expect(found[1]).toMatchObject({ detail: "the harbour is nice", target: { place: { place: "chat", id: "a", messageId: "m1" } } });
 });

@@ -19,6 +19,8 @@ export const SEARCH_WINDOW = { width: CARD.width + 2 * EDGE, height: CARD.height
 
 /** The plugin gives up then and prints (`ANSWER_MS` in its `search.ts`): a panel must not come over that after all. */
 const LATE_MS = 1400;
+/** How long it stays at most once something was chosen. */
+const GOING_MS = 400;
 
 export interface SearchPanelHost {
   createWindow: () => BrowserWindow;
@@ -34,6 +36,10 @@ export class SearchPanel {
   private win?: BrowserWindow;
   private ready?: Promise<void>;
   private shown = false;
+  /** Counts the openings, so that a choice only ever closes its own. */
+  private opening = 0;
+  /** Something was chosen: a second press must not go twice. */
+  private going = false;
   constructor(private readonly host: SearchPanelHost) {}
 
   /** Makes the window and fills Helm's lists ahead of the first key press. */
@@ -57,6 +63,8 @@ export class SearchPanel {
     if (late()) return { open: false };
     if (this.shown) { this.close(); return { open: false }; }
     this.shown = true;
+    this.going = false;
+    this.opening++;
     await this.warm();
     const win = this.win;
     if (!win || win.isDestroyed()) throw new Error("The search panel is not there.");
@@ -97,9 +105,15 @@ export class SearchPanel {
     ipc.on(IPC.searchClose, (event) => { if (mine(event)) this.close(); });
     ipc.on(IPC.searchChoose, (event, target: SearchTarget) => {
       if (!mine(event) || !this.shown) return;
-      // First, so the keyboard is back in the browser when it goes to the tab.
-      this.close();
-      void this.host.choose(target).catch((error: unknown) => diag.warn("app", "search could not go there", { error: error instanceof Error ? error.message : String(error) }));
+      // Gone at once: another window of the app comes in its place.
+      if ("action" in target) this.close();
+      // Otherwise it goes there first. Hidden before that, the system gives the keyboard back to the window it was called from,
+      // and that can come after the chosen one was brought forward.
+      else if (this.going) return;
+      this.going = true;
+      const opening = this.opening, done = () => { if (this.opening === opening) this.close(); };
+      setTimeout(done, GOING_MS);
+      void this.host.choose(target).finally(done).catch((error: unknown) => diag.warn("app", "search could not go there", { error: error instanceof Error ? error.message : String(error) }));
     });
   }
 }

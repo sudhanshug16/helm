@@ -25,6 +25,19 @@ export interface RpcContext {
 const mapToolCalls = (message: ThreadMessage, change: (call: ToolCall) => ToolCall): ThreadMessage =>
   ({ ...message, toolCalls: message.toolCalls.map(change) });
 
+/** What a client asked to leave out of tool values, which are most of a chat's bytes. `messages`: newest first, as the budget goes to the newest. */
+function trimToolCalls(
+  messages: ThreadMessage[],
+  { toolPreviewChars: chars, toolBudgetChars: budget, toolRowBudgetChars: rowBudget }: { toolPreviewChars?: number; toolBudgetChars?: number; toolRowBudgetChars?: number },
+): ThreadMessage[] {
+  if (chars === undefined && budget === undefined && rowBudget === undefined) return messages;
+  const fit = rowBudget !== undefined ? toolRowBudget(rowBudget) : budget !== undefined ? toolValueBudget(budget) : undefined;
+  return messages.map((m) => mapToolCalls(m, (call) => {
+    const short = chars === undefined ? call : previewToolCall(call, chars);
+    return fit ? fit(short) : short;
+  }));
+}
+
 /**
  * The protocol's `RpcHandlers` implemented over `HelmCore`. Transports (HTTP,
  * WebSocket, MCP / agent tools) dispatch through `dispatchRpc`, so the UI and
@@ -77,14 +90,11 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "threads.create": async (p) => ({ thread: core.createThread(p) }),
     "threads.messages": async (p) => {
       const page = core.listThreadMessages(p.threadId, { limit: p.limit, cursor: p.cursor });
-      const { toolPreviewChars: chars, toolBudgetChars: budget, toolRowBudgetChars: rowBudget } = p;
-      if (chars === undefined && budget === undefined && rowBudget === undefined) return page;
-      const fit = rowBudget !== undefined ? toolRowBudget(rowBudget) : budget !== undefined ? toolValueBudget(budget) : undefined;
-      const trim = (call: ToolCall) => {
-        const short = chars === undefined ? call : previewToolCall(call, chars);
-        return fit ? fit(short) : short;
-      };
-      return { ...page, items: page.items.map((m) => mapToolCalls(m, trim)) };
+      return { ...page, items: trimToolCalls(page.items, p) };
+    },
+    "threads.changes": async (p) => {
+      const page = core.threadChanges(p);
+      return { ...page, messages: trimToolCalls(page.messages.reverse(), p) };
     },
     "threads.message": async (p) => {
       const found = core.threads.getMessage(p.messageId, p);
@@ -184,6 +194,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     },
 
     "mesh.pods.list": async () => core.listPods(),
+    "mesh.cursor": async () => ({ cursor: core.getSyncCursor() }),
   };
 }
 

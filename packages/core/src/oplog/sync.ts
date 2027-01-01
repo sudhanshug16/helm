@@ -14,6 +14,7 @@ import {
   type HlcParts,
   type OpKind,
   type PodId,
+  type SyncCursor,
 } from "@helm/protocol";
 import type { HelmDatabase } from "../db/database";
 import { canonicalJson, sha256Hex } from "../util/canonical";
@@ -181,8 +182,7 @@ export interface OpPayload {
   fields: Record<string, FieldValue>;
 }
 
-/** Per-pod high-water mark: `{ [podId]: last pod_seq seen }`. */
-export type SyncCursor = Record<string, number>;
+export type { SyncCursor };
 
 export interface ApplyResult {
   applied: number;
@@ -387,6 +387,31 @@ export class OpLogEngine {
       if (row && (first === undefined || row.seq < first)) first = row.seq;
     }
     return first;
+  }
+
+  /**
+   * Walks the ops `cursor` is missing in local arrival order, up to `limit`, giving `visit` the entity each one touched.
+   * `visit` returns false to leave that op, and all after it, for the next page. `cursor` covers what was walked.
+   */
+  walkSince(cursor: SyncCursor, limit: number, visit: (entityId: string) => boolean): { cursor: SyncCursor; more: boolean } {
+    const walked = { ...cursor };
+    const from = this.firstMissingRow(cursor);
+    if (from === undefined) return { cursor: walked, more: false };
+    const { filter, params } = cursorFilter(cursor);
+    let count = 0;
+    let more = false;
+    this.db.scan<{ pod_id: string; pod_seq: number; entity_id: string }>(
+      `SELECT pod_id, pod_seq, entity_id FROM op_log WHERE seq >= ? ${filter ? `AND ${filter}` : ""} ORDER BY seq LIMIT ?`,
+      [from, ...params, limit + 1],
+      (row) => {
+        more = count === limit || !visit(row.entity_id);
+        if (more) return false;
+        walked[row.pod_id] = row.pod_seq;
+        count++;
+        return true;
+      },
+    );
+    return { cursor: walked, more };
   }
 
   /**

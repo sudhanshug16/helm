@@ -32,7 +32,7 @@ export interface PageCallDeps {
 }
 
 export type PageCall = "hotkeys.pause" | "recordings.list" | "recordings.retry" | "recordings.delete" | "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget"
-  | "recorder.open" | "clips.export" | "telemetry.get" | "telemetry.set" | "diagnostics.get" | "cloudFolder.open" | "browserSettings.open" | "search.open" | "search.more";
+  | "recorder.open" | "clips.export" | "telemetry.get" | "telemetry.set" | "diagnostics.get" | "cloudFolder.open" | "browserSettings.open" | "search.open" | "search.more" | "chat.onScreen";
 
 export function pageCalls(deps: PageCallDeps): Pick<AppCallHandlers, PageCall> {
   const ask = (method: PageCall) => (params: unknown) => deps.askShell(method, params);
@@ -50,6 +50,7 @@ export function pageCalls(deps: PageCallDeps): Pick<AppCallHandlers, PageCall> {
     "telemetry.get": () => deps.telemetry.status(),
     "telemetry.set": ({ enabled }: { enabled: boolean }) => deps.telemetry.setEnabled(enabled),
     "diagnostics.get": () => deps.diagnostics(),
+    "chat.onScreen": ask("chat.onScreen"),
     "search.open": (opening: SearchOpening) => deps.search.toggle(opening),
     "search.more": (more: SearchMore) => { deps.search.more(more); return { ok: true }; },
     "browserSettings.open": async () => {

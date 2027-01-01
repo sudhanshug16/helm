@@ -4,7 +4,8 @@ import { composerDraftKey } from "../components/ChatPane";
 import { errorText, useHelmStore, type HelmState, type SettingsTab } from "../store/useHelmStore";
 import { isBrowserTab, parseChatHash, tabIsNewChat } from "./browser-tab-flag";
 import { chatIconSvg, preferredChatIcon } from "./chat-icons";
-import { chatLabel } from "./chat-list";
+import { tellQuestionOnScreen } from "./question-on-screen";
+import { chatLabel, withoutTaskKey } from "./chat-list";
 import { clearSendId, getDraft, sendIdFor, setDraft } from "./drafts";
 import { parsePlaceHash, placeHash, type HelmPlace } from "./places-url";
 import { popoutLabel, type PopoutTarget } from "./popout";
@@ -175,9 +176,10 @@ export function useBrowserTab(target: PopoutTarget) {
       if (!thread) return;
       const hash = `#thread=${thread.id}`;
       if (window.location.hash !== hash) window.history.replaceState(null, "", hash);
-      const { title } = chatLabel(thread, undefined, state.tasks.find((task) => task.id === thread.taskId));
+      const task = state.tasks.find((item) => item.id === thread.taskId), label = chatLabel(thread, undefined, task).title;
+      const { title } = withoutTaskKey(label, thread, task);
       if (document.title !== title) document.title = title;
-      setFavicon(iconHref(thread.id, title));
+      setFavicon(iconHref(thread.id, label));
     };
     const moved = () => { opened = -1; sync(); };
     sync();
@@ -185,6 +187,7 @@ export function useBrowserTab(target: PopoutTarget) {
     const theme = new MutationObserver(sync);
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("hashchange", moved);
-    return () => { theme.disconnect(); off(); window.removeEventListener("hashchange", moved); };
+    const quiet = chat ? tellQuestionOnScreen() : undefined;
+    return () => { quiet?.(); theme.disconnect(); off(); window.removeEventListener("hashchange", moved); };
   }, [target]);
 }

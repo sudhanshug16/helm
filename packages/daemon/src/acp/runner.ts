@@ -71,6 +71,8 @@ export interface AcpTurnInput {
   volatile?: string;
   /** `HelmCore.memoryRev` when this turn's `volatile` was built. */
   memoryRev?: number;
+  /** See {@link PromptInput}. */
+  notice?: string;
   requester: ToolContext["requester"];
   /** What the run did before it moved here or was started again (`goOnNote`); the last thing the harness reads. */
   goOn?: string;

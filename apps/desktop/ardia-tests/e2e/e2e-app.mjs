@@ -169,6 +169,26 @@ await suite([
     await says("Waiting for You", "Email triage", "New", ...[9, 8, 7, 6, 5, 4, 3].map((i) => `Job ${i}`), "Show All Chats", "Mark All as Read"); assert.equal(menu().tip, "Helm: 10 new");
     press("Show All Chats"); await until("all chats", async () => /#history$/.test((await app.active()).url)); press("Mark All as Read"); await says("Waiting for You", "Email triage");
   }],
+  ["an agent that waits for an answer: one notification, a click goes there, none where the person already is, and it goes once answered", async () => {
+    const away = async () => { await app.call("activate_tab", { tab: (await app.tabs()).find((tab) => tab.pinned).id }); await sleep(800); }, asked = async () => (await rpc("secrets.requests.list", { status: ["pending"] })).items.filter((item) => item.threadId === ids.login);
+    const answerAll = async () => { for (const { id } of await asked()) await rpc("secrets.requests.cancel", { id }); }, said = (count) => notes().slice(count).filter((note) => note.body);
+    await away(); let count = notes().length; await seed({ op: "wait", id: ids.login });
+    const first = await until("a notification", () => said(count)[0]); assert.equal(first.body, "Waiting for you · Fix the login bug"); assert.ok(!gone(first));
+    app.shot(`${app.dir}/f-waiting.png`); writeFileSync(`${runDir}/notify.log.click`, `${first.id}`); await until("its chat", async () => (await app.chat(ids.login))[0]?.active);
+    const tab = (await app.chat(ids.login))[0].id; await until("the question", () => page(app, tab, "document.body.innerText.includes('Staging API key')")); await answerAll(); await sleep(1500);
+    // On screen, one more says nothing by itself.
+    count = notes().length; await seed({ op: "wait", id: ids.login }); await sleep(4000); assert.deepEqual(said(count), []); await answerAll(); await away();
+    // Answered elsewhere.
+    count = notes().length; await seed({ op: "wait", id: ids.login }); const second = await until("another", () => said(count)[0]); await answerAll(); await until("gone", () => gone(second));
+    // Quiet Time holds it back, and its end lets it through.
+    const hour = new Date().getUTCHours(), quiet = (enabled) => rpc("quietTime.set", { config: { enabled, timezone: "UTC", startHour: hour, endHour: (hour + 3) % 24 } });
+    await quiet(true); count = notes().length; await seed({ op: "wait", id: ids.login }); await sleep(4000); assert.deepEqual(said(count), []);
+    await quiet(false); await until("said at its end", () => said(count).length === 1, 40000); assert.equal(said(count)[0].body, "Waiting for you · Fix the login bug");
+    // Still open when the app starts again: not said again. (The log of notifications starts anew.)
+    await sleep(1500); run("app-scratch", ["crash"]); await seed({ op: "wait", id: ids.budget }); run("app-scratch", ["start", app.name]);
+    const now = await until("the new one", () => said(0).length && said(0), 20000); await sleep(3000); assert.deepEqual(said(0).map((note) => note.body), ["Waiting for you · Quarterly budget"], String(now.length));
+    await answerAll();
+  }],
   ["with Ardia deleted, only the setup window opens", async () => {
     run("app-scratch", ["stop"]); run("app-scratch", ["start", app.name], { NO_ARDIA: "1" });
     await until("window", async () => (await windows()).includes("setup.html"), 20000); assert.deepEqual((await windows()).sort(), ["background.html", "setup.html"]);

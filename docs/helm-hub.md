@@ -135,6 +135,17 @@ In **Hub Dashboard → Usage** (and `GET /api/admin/usage/overview` / `GET /api/
 
 ---
 
+## Bringing back a synced file
+
+The Hub keeps what was replaced or deleted in the synced Cloud folder for 30 days: the newest 20 versions of a file, and all of them together up to the user's storage quota. There is no screen for it yet; use your Hub API key:
+
+```bash
+curl -H "Authorization: Bearer $KEY" "https://<hub>/api/sync/files/versions?namespace=workspace"                                  # all, or add &path=notes/plan.md
+curl -X POST -H "Authorization: Bearer $KEY" "https://<hub>/api/sync/files/restore?namespace=workspace&path=notes/plan.md&version=3"  # every device gets it at its next sync
+```
+
+---
+
 ## Self-hosting Helm Hub
 
 See [deploy/hub/README.md](../deploy/hub/README.md) to run Helm Hub with Docker Compose behind TLS (Caddy/nginx).

@@ -4,11 +4,12 @@ import { Platform } from "react-native";
 import {
   DaemonSystemMethods, HelmClientFrame, HelmServerFrame, LARGE_BODY_BYTES, PROTOCOL_VERSION, RpcMethods, RpcResponse,
   newId, parseRpcParams, uploadLimitMs, uploadRequest, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
-  type RpcInput, type RpcMethod, type RpcOutput, type TaskId,
+  type RpcInput, type RpcMethod, type RpcOutput, type SyncCursor, type TaskId,
 } from "@helm/protocol";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
+import { covers, freshest } from "./pod-choice";
 
-/** Active pod origin (non-secret). */
+/** Origin of the pod the owner chose (non-secret). Another one can stand in for it while it is unreachable. */
 const ORIGIN_KEY = "helm.pod.origin";
 /** Non-secret saved pod metadata (`SavedPod[]` JSON). Tokens never live here. */
 export const PODS_LIST_KEY = "helm.pods.list";
@@ -21,6 +22,8 @@ const PROBE_TIMEOUT_MS = 5_000;
 const FAILOVER_PROBE_TIMEOUT_MS = 4_000;
 /** Minimum gap between automatic failover sweeps, so a flapping network never thrashes pods. */
 const FAILOVER_COOLDOWN_MS = 15_000;
+/** A chosen pod that answers but keeps lacking data the phone has is used again after this long. */
+const RETURN_ANYWAY_MS = 2 * 60_000;
 /** Minimum gap between automatic mesh peer discoveries for one pod. */
 const MESH_SYNC_THROTTLE_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
@@ -212,6 +215,14 @@ export class PodClient {
   private autoFailover = true;
   private failoverPending = false;
   private lastFailoverAt = 0;
+  /** The pod the owner chose. `settings` differs from it only while another pod stands in. */
+  private chosenUrl?: string;
+  /** Since when the chosen pod answers again while another one stands in for it. */
+  private chosenBackAt?: number;
+  /** Requests to the active pod that have no answer yet. */
+  private inFlight = 0;
+  /** What the phone holds, to tell whether a pod has newer or older data. */
+  known: () => Promise<SyncCursor | undefined> = async () => undefined;
   private meshSync?: Promise<number>;
   private lastMeshSyncAt = new Map<string, number>();
   private lastSeq?: number;
@@ -254,7 +265,8 @@ export class PodClient {
     this.queueListeners.forEach((listener) => listener());
   }
 
-  private emit(event: HelmStreamEvent) {
+  /** Tells every listener about a change this phone made, as if the pod had announced it. */
+  emit(event: HelmStreamEvent) {
     this.events.forEach((listener) => listener(event));
   }
 
@@ -296,6 +308,7 @@ export class PodClient {
     const token = await readSecure(podTokenKey(active.url));
     if (signal.aborted || !token) return;
     try {
+      this.chosenUrl = active.url;
       this.use(podSettings(active.url, token));
       if (origin !== active.url) await AsyncStorage.setItem(ORIGIN_KEY, active.url);
     } catch {
@@ -314,21 +327,29 @@ export class PodClient {
     await writeSecure(podTokenKey(settings.url), settings.token);
     await this.persistPods(existing ? this.pods.map((entry) => entry.url === pod.url ? pod : entry) : [...this.pods, pod]);
     if (activate) {
-      await AsyncStorage.setItem(ORIGIN_KEY, settings.url);
+      await this.choose(settings.url);
       this.use(settings);
     }
     return pod;
   }
 
+  /** Makes a pod the owner's choice. */
   async selectPod(url: string) {
-    const pod = this.pods.find((entry) => entry.url === url);
-    if (!pod) throw new Error("That pod is not saved on this device");
-    if (this.settings?.url === url) return;
+    if (this.settings?.url !== url) this.use(await this.savedSettings(url));
+    await this.choose(url);
+  }
+
+  private async savedSettings(url: string): Promise<PodSettings> {
+    if (!this.pods.some((entry) => entry.url === url)) throw new Error("That pod is not saved on this device");
     const token = await readSecure(podTokenKey(url));
     if (!token) throw new Error("Re-enter this pod's access token");
-    const settings = podSettings(url, token);
-    await AsyncStorage.setItem(ORIGIN_KEY, settings.url);
-    this.use(settings);
+    return podSettings(url, token);
+  }
+
+  private async choose(url: string) {
+    this.chosenUrl = url;
+    this.chosenBackAt = undefined;
+    await AsyncStorage.setItem(ORIGIN_KEY, url);
   }
 
   async removePod(url: string) {
@@ -336,19 +357,20 @@ export class PodClient {
     const remaining = this.pods.filter((pod) => pod.url !== url);
     await this.persistPods(remaining);
     if (this.queue.some((entry) => entry.podUrl === url)) this.setQueue(this.queue.filter((entry) => entry.podUrl !== url));
-    if (this.settings?.url !== url) return;
+    if (this.settings?.url !== url) {
+      // The pod that stood in for it stays.
+      if (this.chosenUrl === url && this.settings) await this.choose(this.settings.url);
+      return;
+    }
     for (const next of remaining) {
-      const token = await readSecure(podTokenKey(next.url));
-      if (!token) continue;
       try {
-        const settings = podSettings(next.url, token);
-        await AsyncStorage.setItem(ORIGIN_KEY, settings.url);
-        this.use(settings);
+        await this.selectPod(next.url);
         return;
       } catch {
-        // Skip pods whose stored origin no longer validates.
+        // Skip pods without a token, or whose stored origin no longer validates.
       }
     }
+    this.chosenUrl = undefined;
     await AsyncStorage.removeItem(ORIGIN_KEY);
     this.use(undefined);
   }
@@ -390,7 +412,7 @@ export class PodClient {
   /* Mesh discovery + automatic failover                                    */
   /* ---------------------------------------------------------------------- */
 
-  /** Turns automatic failover to the fastest reachable saved pod on or off (persisted, defaults to on). */
+  /** Turns automatic failover to the freshest reachable saved pod on or off (persisted, defaults to on). */
   async setAutoFailover(enabled: boolean) {
     this.autoFailover = enabled;
     this.podListeners.forEach((listener) => listener());
@@ -470,8 +492,8 @@ export class PodClient {
   }
 
   /**
-   * When the active pod is offline, probes the other saved pods in parallel and switches to the fastest healthy
-   * one. Cooled down and single-flight so a flaky network never thrashes between pods.
+   * When the active pod is offline, probes the other saved pods in parallel and lets the one with the newest data (then
+   * the fastest) stand in for it. Cooled down and single-flight so a flaky network never thrashes between pods.
    */
   private async failover() {
     const from = this.settings?.url;
@@ -489,12 +511,47 @@ export class PodClient {
       await this.mergeProbes(results);
       // The owner may have switched, or the active pod recovered, while we probed.
       if (!this.autoFailover || !this.enabled || this.settings?.url !== from || this.snapshot.state !== "offline") return;
-      const fastest = results
-        .filter((pod) => !pod.lastError && pod.lastLatencyMs !== undefined && this.pods.some((saved) => saved.url === pod.url))
-        .sort((a, b) => a.lastLatencyMs! - b.lastLatencyMs!)[0];
-      if (fastest) await this.selectPod(fastest.url);
+      const reachable = results.filter((pod) => !pod.lastError && this.pods.some((saved) => saved.url === pod.url));
+      const candidates = await Promise.all(reachable.map(async (pod) => ({
+        url: pod.url, latencyMs: pod.lastLatencyMs ?? 0, cursor: await this.podCursor(pod.url).catch(() => undefined),
+      })));
+      const best = freshest(candidates);
+      const settings = best && await this.savedSettings(best.url);
+      if (!settings || !this.enabled || this.settings?.url !== from || this.snapshot.state !== "offline") return;
+      this.chosenBackAt = undefined;
+      this.use(settings);
     } catch {
       // Best effort: stay on the current pod and retry after the cooldown.
+    } finally {
+      this.failoverPending = false;
+    }
+  }
+
+  private async podCursor(url: string): Promise<SyncCursor> {
+    const result = await this.postRpc(await this.savedSettings(url), "mesh.cursor", {}, FAILOVER_PROBE_TIMEOUT_MS);
+    return RpcMethods["mesh.cursor"].output.parse(result).cursor;
+  }
+
+  /**
+   * While another pod stands in for the chosen one: goes back once the chosen pod answers and has everything the phone
+   * has, or keeps answering for `RETURN_ANYWAY_MS`. Never while a request is under way, whose answer would be lost.
+   */
+  private async returnToChosen() {
+    const { chosenUrl, settings } = this;
+    if (!this.autoFailover || !chosenUrl || !settings || settings.url === chosenUrl || this.failoverPending) return;
+    this.failoverPending = true;
+    try {
+      const chosen = await this.savedSettings(chosenUrl);
+      const cursor = await this.podCursor(chosenUrl).catch(() => undefined);
+      if (this.settings !== settings || this.chosenUrl !== chosenUrl) return;
+      this.chosenBackAt = cursor && (this.chosenBackAt ?? Date.now());
+      if (!cursor) return;
+      const known = await this.known() ?? {};
+      if (this.settings !== settings || this.chosenUrl !== chosenUrl || this.inFlight) return;
+      if (!covers(cursor, known) && Date.now() - this.chosenBackAt! < RETURN_ANYWAY_MS) return;
+      this.use(chosen);
+    } catch {
+      // Its token is gone, or its address no longer validates: the other pod stays.
     } finally {
       this.failoverPending = false;
     }
@@ -578,6 +635,7 @@ export class PodClient {
       this.update({ state: "online", health, error: undefined });
       this.connectStream();
       void this.flushQueue();
+      void this.returnToChosen();
       if (recovered && this.settings) this.scheduleMeshSync(this.settings.url);
     } catch (error) {
       if (session.aborted) return;
@@ -700,10 +758,13 @@ export class PodClient {
     const active = settings === this.settings;
     const session = this.session.signal;
     const id = `mobile-${Date.now()}-${++this.nextId}`;
-    const response = await this.fetchPod(settings, podRoutes.rpc, {
-      method: "POST", body: JSON.stringify({ id, method, params }), signal,
-    }, timeoutMs, active ? session : undefined);
-    const payload: unknown = await response.json().catch(() => undefined);
+    const post = async () => {
+      const response = await this.fetchPod(settings, podRoutes.rpc, {
+        method: "POST", body: JSON.stringify({ id, method, params }), signal,
+      }, timeoutMs, active ? session : undefined);
+      return { response, payload: await response.json().catch(() => undefined) as unknown };
+    };
+    const { response, payload } = await (active ? this.track(post()) : post());
     if (active && session.aborted) throw new Error("Pod connection changed");
     if (response.status === 401) throw new Error("The pod rejected this access token");
     const envelope = RpcResponse.safeParse(payload);
@@ -711,6 +772,17 @@ export class PodClient {
     if (!envelope.data.ok) throw new PodRpcError(envelope.data.error.code, envelope.data.error.message);
     if (!response.ok) throw new Error(`Pod RPC failed (HTTP ${response.status})`);
     return envelope.data.result;
+  }
+
+  private track<T>(request: Promise<T>): Promise<T> {
+    this.inFlight++;
+    return request.finally(() => { this.inFlight--; });
+  }
+
+  /** Runs a file transfer with the active pod, for which another one never takes over meanwhile. */
+  async transfer<T>(task: (settings: PodSettings) => Promise<T>): Promise<T> {
+    if (!this.settings) throw new Error("Pair a pod on the Device tab");
+    return this.track(task(this.settings));
   }
 
   async rpc<M extends RpcMethod>(method: M, input: RpcInput<M>): Promise<RpcOutput<M>> {

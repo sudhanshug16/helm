@@ -129,7 +129,7 @@ async function sync() {
     if (missing.length && windowId) {
       await restoreLayout({ windowId, tabs: missing.map((thread) => {
         const title = model.title(thread);
-        return { url: chatUrl(base, thread.id), title, favicon: chatIcon(thread.id, title) };
+        return { url: chatUrl(base, thread.id), title, favicon: chatIcon(thread.id, model.label(thread)) };
       }) });
       for (const tab of list()) track(tab);
     }

@@ -333,8 +333,12 @@ export class AgentRuntime {
       /** Pre-turn handoff sync barrier, prompt workspace context, and post-turn flush for Hub Cloud Workspace. */
       cloudWorkspace?: {
         prepareForTurn: () => Promise<unknown>;
+        /** Brings the files attached to these messages here. */
+        fetchAttachments: (messages: readonly PromptMessage[]) => Promise<unknown>;
         flushAfterTurn: () => void;
         promptSection: () => string | undefined;
+        /** What the agent should know about the synced folder in this turn, such as files that are still on their way. */
+        turnNotice: () => string | undefined;
       };
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment">;
       /** Says whether a run is still this pod's, after sleep and restarts. */
@@ -1051,19 +1055,25 @@ export class AgentRuntime {
       // A follow-up queued behind an active run on this thread starts only once it finished, with what arrived meanwhile.
       const release = await this.lockThread(thread.id);
       try {
-        if (!(await this.mine(run)) || !ready()) return;
-        // The lock is this pod's own: another pod may work on an earlier turn of this chat.
-        const elsewhere = this.deps.continuity().podAtWork(thread.id, run);
-        if (elsewhere && elsewhere !== core.podId) {
+        const stays = async (): Promise<boolean> => {
+          if (!(await this.mine(run)) || !ready()) return false;
+          // The lock is this pod's own: another pod may work on an earlier turn of this chat.
+          const elsewhere = this.deps.continuity().podAtWork(thread.id, run);
+          if (!elsewhere || elsewhere === core.podId) return true;
           core.moveRun(run.id, { podId: elsewhere, epoch: run.epoch + 1 });
-          return;
-        }
+          return false;
+        };
+        if (!(await stays())) return;
+        await this.deps.cloudWorkspace?.fetchAttachments(this.turnHistory(run).history).catch(() => undefined);
+        // That can take a while: the computer may have slept, or another one taken the chat.
+        if (!(await stays())) return;
         startedAt = Date.now();
         const latest = this.turnHistory(run).history;
+        const notice = this.deps.cloudWorkspace?.turnNotice();
         for (const m of latest) this.unread.delete(m.id);
         const note = goOnNote(core, run, latest);
         if (role.modelConfig.provider === "acp") {
-          await this.executeAcp(run, role, thread, latest, note);
+          await this.executeAcp(run, role, thread, latest, notice, note);
           return;
         }
         core.updateRunStatus(run.id, "running", { epoch: run.epoch });
@@ -1072,7 +1082,7 @@ export class AgentRuntime {
           role,
           thread,
           requester: requesterOf(latest),
-          system: joinSystemPrompt(this.systemPrompt(role, thread)),
+          system: [joinSystemPrompt(this.systemPrompt(role, thread)), notice].filter(Boolean).join("\n\n"),
           tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
           messages: toLlmHistory(latest, role, thread, core, this.deps.resolveAttachment),
           toolCalls: [],
@@ -1101,7 +1111,7 @@ export class AgentRuntime {
   }
 
   /** One ACP turn: the harness owns the tool loop; Helm streams, grants permission requests, and records the reply. */
-  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[], goOn?: string): Promise<void> {
+  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[], notice?: string, goOn?: string): Promise<void> {
     const { core } = this.deps;
     if (!this.acp) throw new Error("ACP agents are not enabled on this daemon");
     // A run that goes on starts a fresh session: one from before may know less, or something that did not count.
@@ -1115,6 +1125,7 @@ export class AgentRuntime {
       system: prompt.stable,
       volatile: prompt.volatile,
       memoryRev: core.memoryRev,
+      notice,
       requester: requesterOf(history),
       ...(goOn && { goOn }),
     });

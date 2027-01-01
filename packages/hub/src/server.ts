@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
+import { MAX_SYNC_FILE_BYTES } from "@helm/protocol";
 import { Hono } from "hono";
 import { HubAuth, resolveAdminKey, type HubEnv } from "./auth";
 import { resolveBlobStore, type HubBlobStore } from "./blob-store";
@@ -22,7 +23,7 @@ import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { providerRoutes } from "./routes/providers";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
-import { DEFAULT_MAX_SYNC_FILE_BYTES, syncRoutes } from "./routes/sync";
+import { syncRoutes } from "./routes/sync";
 import { telemetryRoutes } from "./routes/telemetry";
 import { templateRoutes } from "./routes/template";
 import { webhookRoutes } from "./routes/webhooks";
@@ -58,7 +59,7 @@ export interface HubServerOptions {
   maxWebhookBytes?: number;
   /** Max clip video upload in bytes (default 1 GiB, or `HELM_HUB_MAX_CLIP_BYTES`). */
   maxClipBytes?: number;
-  /** Max synced file upload in bytes (default 50 MiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
+  /** Max synced file upload in bytes (default 2 GiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
   maxSyncFileBytes?: number;
   /** Override blob storage backend (defaults to S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
   blobStore?: HubBlobStore;
@@ -112,7 +113,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     orgRepoWritable: opts.orgRepoWritable ?? true,
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
     maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),
-    maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : DEFAULT_MAX_SYNC_FILE_BYTES),
+    maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : MAX_SYNC_FILE_BYTES),
     blobStore: opts.blobStore ?? resolveBlobStore(dataDir, env),
     activeTransfers: new Map(),
     runWitnesses: new RunWitnesses(store),
@@ -172,12 +173,12 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     adminKeyGenerated: admin.generated,
     adminKeyPath: admin.path,
     listen(port = 4343, hostname = "127.0.0.1") {
-      // Clip uploads are large multipart bodies; allow them (plus thumbnail/meta headroom) past Bun's 128 MiB default.
+      // Clips and synced files are large; allow them (plus thumbnail/meta headroom) past Bun's 128 MiB default.
       server = Bun.serve<ProxyWsData>({
         port,
         hostname,
         idleTimeout: 255,
-        maxRequestBodySize: ctx.maxClipBytes + 16 * 1024 * 1024,
+        maxRequestBodySize: Math.max(ctx.maxClipBytes, ctx.maxSyncFileBytes ?? 0) + 16 * 1024 * 1024,
         async fetch(req, srv) {
           if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
             const reqUrl = new URL(req.url);

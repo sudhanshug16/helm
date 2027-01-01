@@ -48,6 +48,12 @@ await suite([
     await search("abc"); ctrlP(); await closed(); await sleep(200); assert.deepEqual(await field(), ["TEXTAREA", "helxlo", 4]);
     ctrlP(); await opened(); assert.equal(await typed(), ""); app.keys("click", 700, 730); await closed();
   }],
+  ["Esc and Ctrl+P close it every time, also after a press on a heading", async () => {
+    for (let i = 0; i < 6; i++) { ctrlP(); await opened(); app.keys("Escape"); await closed(); await sleep(150); }
+    for (let i = 0; i < 3; i++) { ctrlP(); await opened(); await sleep(800); ctrlP(); await closed(); await sleep(150); }
+    ctrlP(); await opened(); await until("a heading", () => panel("!!document.querySelector('h2')")); const [x, y] = await panel("(() => { const at = document.querySelector('h2').getBoundingClientRect(); return [screenX + at.x + 60, screenY + at.y + 12]; })()");
+    app.keys("click", Math.round(x), Math.round(y)); app.keys("type", "budget"); await until("typed", async () => (await typed()) === "budget"); app.keys("Escape"); await closed();
+  }],
   ["from a web page, a frame in it, the New Tab and the address bar", async () => {
     await web("field.html"); await listen();
     ctrlP(); app.keys("type", "budget"); await opened(); await until("all letters", async () => (await typed()) === "budget");

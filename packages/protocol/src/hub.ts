@@ -1025,6 +1025,9 @@ export type HubWebhookWithSecret = z.infer<typeof HubWebhookWithSecretSchema>;
 
 export const DEFAULT_USER_STORAGE_QUOTA_BYTES = 20 * 1024 * 1024 * 1024; // 20 GiB per user
 
+/** The largest file that syncs. It is streamed everywhere, so this bounds disk and time, not memory. */
+export const MAX_SYNC_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+
 export const HubSyncFileNamespaceSchema = z.enum(["workspace", "attachments"]);
 export type HubSyncFileNamespace = z.infer<typeof HubSyncFileNamespaceSchema>;
 
@@ -1065,6 +1068,9 @@ export const HubSyncFileEntrySchema = z.object({
   sha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
   sizeBytes: z.number().int().nonnegative(),
   mtimeMs: z.number().nonnegative(),
+  /** Whether it can be run as a program (the owner's execute permission). */
+  executable: z.boolean(),
+  /** Counts every change to this path, deletes included. A write names the version it replaces. */
   version: z.number().int().positive(),
   deleted: z.boolean(),
   updatedByPodId: z.string().nullable().optional(),
@@ -1072,7 +1078,16 @@ export const HubSyncFileEntrySchema = z.object({
 });
 export type HubSyncFileEntry = z.infer<typeof HubSyncFileEntrySchema>;
 
+/** Content that was replaced or deleted, which the Hub still keeps for a while. */
+export const HubSyncFileVersionSchema = HubSyncFileEntrySchema.pick({ path: true, sizeBytes: true, mtimeMs: true, executable: true, version: true }).extend({
+  sha256: z.string(),
+  replacedAt: z.string(),
+});
+export type HubSyncFileVersion = z.infer<typeof HubSyncFileVersionSchema>;
+
 export const HubSyncManifestSchema = z.object({
+  /** Whose files these are. A pod starts afresh when it is not the account it synced with before. */
+  userId: z.string().min(1),
   namespace: HubSyncFileNamespaceSchema,
   files: z.array(HubSyncFileEntrySchema),
   activeTransfers: z.array(HubActiveTransferSchema).optional(),
@@ -1095,6 +1110,10 @@ export const WorkspaceFileEntrySchema = z.object({
 });
 export type WorkspaceFileEntry = z.infer<typeof WorkspaceFileEntrySchema>;
 
+/** A file or folder that is not synced right now, and why. */
+export const SyncProblemSchema = z.object({ path: z.string(), message: z.string() });
+export type SyncProblem = z.infer<typeof SyncProblemSchema>;
+
 export const HubCloudFolderStatusSchema = z.object({
   enabled: z.boolean(),
   configured: z.boolean(),
@@ -1110,6 +1129,14 @@ export const HubCloudFolderStatusSchema = z.object({
   lastOpSyncAt: z.string().nullable(),
   lastSecretsSyncAt: z.string().nullable(),
   lastError: z.string().nullable(),
+  /** The first of the files that are not synced; `problemCount` counts them all. */
+  problems: z.array(SyncProblemSchema),
+  problemCount: z.number().int().nonnegative(),
+  /**
+   * What waits for the owner: `deletes`, when so many files are gone from this folder that they are not deleted elsewhere unasked, or
+   * `folder`, when the folder itself is missing or another one. `hub.files.syncNow` takes the answer.
+   */
+  decision: z.object({ kind: z.enum(["deletes", "folder"]), count: z.number().int().nonnegative() }).nullable(),
 });
 export type HubCloudFolderStatus = z.infer<typeof HubCloudFolderStatusSchema>;
 

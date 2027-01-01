@@ -4,8 +4,8 @@ export type Thread = {
   id: string; title: string; kind: string; status: string; unreadCount: number; updatedAt: string; createdAt: string;
   taskId?: string; firstQuestion?: string; handoff?: unknown; parentThreadId?: string;
 };
-export type Run = { id: string; threadId?: string; status: string };
-export type Ask = { id: string; threadId?: string; taskId?: string; status: string };
+export type Run = { id: string; threadId?: string; taskId?: string; status: string; startedAt?: string };
+export type Ask = { id: string; threadId?: string; taskId?: string; runId?: string; status: string };
 export type Task = { id: string; key: string; title: string; status?: string; threadId?: string };
 export type Mark = "waiting" | "running" | "unread" | null;
 /** A chat whose tab the person closed: it stays away until something new happens in it. */
@@ -37,8 +37,11 @@ export class Model {
     } else if (event.request?.id && /^secret_request\./.test(event.type)) {
       if (event.request.status === "pending") this.asks.set(event.request.id, event.request);
       else this.asks.delete(event.request.id);
-    } else if (event.task?.id && /^task\./.test(event.type)) this.tasks.set(event.task.id, event.task);
-    else return false;
+    } else if (event.task?.id && /^task\./.test(event.type)) {
+      // Helm's pages know no finished ones either, and both have to call a chat the same.
+      if (LANDED.has(event.task.status)) this.tasks.delete(event.task.id);
+      else this.tasks.set(event.task.id, event.task);
+    } else return false;
     return true;
   }
 
@@ -46,8 +49,16 @@ export class Model {
     return thread.status === "active" && !thread.handoff && thread.kind !== "system_internal";
   }
 
-  /** Helm's `chatLabel` (apps/desktop/src/lib/chat-list.ts). */
+  /** The name of a chat's tab: `label` without the task key Helm put before it. Helm's `withoutTaskKey`. */
   title(thread: Thread): string {
+    const label = this.label(thread), [, lead = "", key, rest = ""] = /^((?:Branch · )*)(T-[1-9]\d*): (.+)$/s.exec(label) ?? [];
+    if (!key || !thread.taskId) return label;
+    const task = this.tasks.get(thread.taskId), branch = !!lead || rest.endsWith(" (branch)");
+    return !task || (key === task.key && (rest === task.title || branch)) ? lead + rest : label;
+  }
+
+  /** Helm's `chatLabel` (apps/desktop/src/lib/chat-list.ts). The chat's icon goes by it too. */
+  label(thread: Thread): string {
     const task = thread.taskId ? this.tasks.get(thread.taskId) : undefined;
     const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];
     const generic = !!source || !thread.title || thread.title === "Main";
@@ -57,15 +68,22 @@ export class Model {
     return (generic && thread.firstQuestion) || source || thread.title || "Untitled chat";
   }
 
-  waiting(thread: Thread): boolean {
-    for (const ask of this.asks.values()) {
-      if (ask.threadId === thread.id || (ask.taskId && ask.taskId === thread.taskId)) return true;
-      // A chat it handed work to has no row of its own. One only started from here has.
-      const from = ask.threadId ? this.threads.get(ask.threadId) : undefined;
-      if (from?.handoff && from.parentThreadId === thread.id) return true;
+  /** The chats that wait for the person: Helm's `questions` (apps/desktop/src/lib/attention.ts), so menu, number and marks agree. */
+  waitingChats(): Set<string> {
+    const asks = [...this.asks.values()], here = new Set(asks.map((ask) => ask.runId)), chats = new Set<string>();
+    for (const { threadId, taskId } of [...asks, ...[...this.runs.values()].filter((run) => run.status === "waiting_input" && !here.has(run.id) && !(run.startedAt && Date.now() - Date.parse(run.startedAt) > 86_400_000))]) {
+      let chat = threadId ? this.threads.get(threadId) : undefined;
+      // A tab can show the work a chat handed out. It has a mark too.
+      for (let up = 0; chat?.handoff && chat.parentThreadId && up < 10; up++) { chats.add(chat.id); chat = this.threads.get(chat.parentThreadId); }
+      if ((!chat || !this.listed(chat)) && taskId) {
+        const own = (thread: Thread) => thread.kind === "task_thread" ? 0 : 1;
+        chat = [...this.threads.values()].filter((thread) => thread.taskId === taskId && this.listed(thread)).sort((a, b) => own(a) - own(b) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0];
+      }
+      if (chat && this.listed(chat)) chats.add(chat.id);
     }
-    return false;
+    return chats;
   }
+  waiting(thread: Thread): boolean { return this.waitingChats().has(thread.id); }
 
   /** What Work counts as "Waiting": tasks on it with something to answer (`selectWaitingTaskIds` in Helm). */
   waitingTasks(): number {

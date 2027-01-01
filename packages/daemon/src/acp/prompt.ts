@@ -134,6 +134,8 @@ export interface PromptInput {
   thread: Pick<Thread, "id">;
   /** Last line of the prompt: how to go on with a run that began elsewhere or before a restart. */
   goOn?: string;
+  /** Something Helm has to say about this turn only, which a resumed session has to hear too. */
+  notice?: string;
 }
 
 /** {@link promptLines} plus the messages they came from, so a harness can send their images natively too. */
@@ -182,6 +184,7 @@ export function promptTurn(
   if (!fresh && cursor.interrupted) {
     lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");
   }
+  if (input.notice) lines.push(`[system] ${input.notice}`);
   lines.push(...msgs.map(fmt));
   if (input.goOn) lines.push(input.goOn);
   else if (!msgs.length) {

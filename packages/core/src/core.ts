@@ -77,6 +77,7 @@ import {
   type TaskListResult,
   type TaskMeta,
 } from "./repositories/tasks";
+import { threadChanges, type ThreadChanges } from "./repositories/thread-changes";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
 import { ThreadLinkRepository } from "./repositories/thread-links";
 import { systemClock, type Clock } from "./util/clock";
@@ -1280,6 +1281,11 @@ export class HelmCore {
 
   getSyncCursor(): SyncCursor {
     return this.oplog.getCursor();
+  }
+
+  /** `threads.changes`. */
+  threadChanges(q: { cursor?: SyncCursor; limit: number }): ThreadChanges {
+    return this.db.tx(() => threadChanges(this, q));
   }
 
   exportOpsSince(cursor: SyncCursor = {}, limit?: number): OpLogEntry[] {

@@ -6,9 +6,9 @@ import type { AgentRole, Thread, ThreadId } from "@helm/protocol";
 import { runStatusLabel } from "../../src/components/ThreadPrimitives";
 import { ThreadConversation } from "../../src/components/ThreadConversation";
 import { BackHeader, EmptyState, ListRow, ModalSheet, StatusDot } from "../../src/components/ui";
-import { VOICE_ROUTE, errorText, useHelm, useThreadLive } from "../../src/lib/helm";
+import { VOICE_ROUTE, chats, errorText, useHelm, useThreadLive } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
-import { cachedThread, watchThread } from "../../src/lib/thread-watch";
+import { watchThread } from "../../src/lib/thread-watch";
 
 /* ------------------------------------------------------------------------ */
 /* Screen                                                                   */
@@ -22,7 +22,7 @@ export default function ThreadScreen() {
   const { pod, connection } = useHelm();
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
-  const [thread, setThread] = useState<Thread | undefined>(() => cachedThread(pod, threadId));
+  const [thread, setThread] = useState<Thread | undefined>(() => chats.thread(threadId));
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -30,7 +30,7 @@ export default function ThreadScreen() {
 
   useEffect(() => {
     if (!live || !threadId) return;
-    setThread((shown) => shown?.id === threadId ? shown : cachedThread(pod, threadId));
+    setThread((shown) => shown?.id === threadId ? shown : chats.thread(threadId));
     const stopWatching = watchThread(pod, threadId, setThread);
     let active = true;
     void pod.rpc("agents.list", {}).then((result) => { if (active) setRoles(result.roles); }).catch(() => undefined);

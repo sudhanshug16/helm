@@ -196,10 +196,13 @@ describe("every other route keeps a body limit", () => {
       .map((r) => [r.path, r.method === "ALL" ? "POST" : r.method])).entries()];
     expect(routes.map(([path]) => path)).toEqual(expect.arrayContaining(["/api/rpc", "/mcp", "/api/webhooks/slack", "/api/webhooks/github", "/api/mesh/ops", "/api/attachments/upload"]));
     for (const [path, method] of routes) {
-      if (path === "/api/clips/upload") continue;
+      if (path === "/api/clips/upload" || path === "/api/files/content") continue; // streamed to disk
       expect([path, await headOnly(t.url, method, path.replace(/:\w+/g, "x"), `Content-Length: ${129 * MB}`)]).toEqual([path, "HTTP/1.1 413 Payload Too Large"]);
     }
     expect(await headOnly(t.url, "POST", "/api/webhooks/slack", `Content-Length: ${33 * MB}`)).toContain("413");
+    // Cloud folder files: up to 2 GB, and from nobody but the owner.
+    expect(await headOnly(t.url, "PUT", "/api/files/content?path=a.bin", `Content-Length: ${2049 * MB}`)).toContain("413");
+    expect(await headOnly(t.url, "PUT", "/api/files/content?path=a.bin", `Origin: https://evil.example\r\nContent-Length: ${1500 * MB}`)).toContain("401");
   });
 
   test("an unauthenticated caller cannot start a clip upload", async () => {
