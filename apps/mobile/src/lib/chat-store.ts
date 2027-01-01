@@ -1,5 +1,5 @@
 import {
-  isTerminalRunStatus, previewToolCall, type AgentRun, type SyncCursor, type Thread, type ThreadId, type ThreadMessage, type ThreadStatus,
+  isTerminalRunStatus, previewToolCall, type AgentRun, type ChatUi, type SyncCursor, type Thread, type ThreadId, type ThreadMessage, type ThreadStatus,
 } from "@helm/protocol";
 import type { OutboxEntry } from "./outbox";
 import { TOOL_PREVIEW_REQUEST_CHARS } from "./tool-preview";
@@ -31,6 +31,8 @@ CREATE INDEX IF NOT EXISTS messages_newest ON messages(thread_id, created_at, id
 CREATE INDEX IF NOT EXISTS messages_age ON messages(created_at);
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_thread ON runs(thread_id, id);
+CREATE TABLE IF NOT EXISTS chat_uis (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_uis_thread ON chat_uis(thread_id, created_at, id);
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL);
 `;
 /** Older messages leave the phone. Opening their chat online downloads them again. */
@@ -213,6 +215,28 @@ export class ChatStore {
     }
   }
 
+  /** Stores inline UIs for a chat. False when there is no room: the chat still shows them in memory. */
+  saveUis(uis: readonly ChatUi[]): boolean {
+    if (!uis.length) return true;
+    try {
+      this.write((sql) => sql.tx(() => {
+        for (const ui of uis) {
+          sql.run("INSERT OR REPLACE INTO chat_uis (id, thread_id, created_at, json) VALUES (?, ?, ?, ?)",
+            [ui.id, ui.threadId, ui.createdAt, JSON.stringify(ui)]);
+        }
+      }));
+      return true;
+    } catch (error) {
+      console.warn("Helm could not keep inline UIs on this phone:", reason(error));
+      return false;
+    }
+  }
+
+  /** Inline UIs cached for a chat, oldest first. */
+  uis(threadId: string): ChatUi[] {
+    return this.read<ChatUi>("SELECT json FROM chat_uis WHERE thread_id = ? ORDER BY created_at ASC, id ASC", [threadId]);
+  }
+
   /** Newest first, like `threads.list`. */
   threads(status: ThreadStatus, limit: number): Thread[] {
     return this.read<Thread>("SELECT json FROM threads WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?", [status, limit]);
@@ -305,7 +329,7 @@ function setMeta(sql: Sql, key: "cursor" | "ahead", value: SyncCursor | Ahead) {
 }
 
 function dropChats(sql: Sql) {
-  for (const table of ["threads", "messages", "runs", "meta"]) sql.run(`DELETE FROM ${table}`, []);
+  for (const table of ["threads", "messages", "runs", "chat_uis", "meta"]) sql.run(`DELETE FROM ${table}`, []);
 }
 
 /** Whether `run` is what a chat shows as its last run, given the one it shows now. Run ids sort by when they were made. */

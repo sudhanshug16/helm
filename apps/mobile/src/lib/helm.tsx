@@ -216,10 +216,22 @@ export function useHelm(topics = '') {
 }
 
 const getActiveRuns = () => streamStore.getSnapshot().activeRunsByThread;
+const getLastRuns = () => streamStore.getSnapshot().lastRunByThread;
+const getPendingSecrets = () => streamStore.getSnapshot().pendingSecrets;
 
 /** Active run per thread. This does not re-render the screen for every streamed token. */
 export function useActiveRuns(): StreamSnapshot["activeRunsByThread"] {
   return useSyncExternalStore(streamStore.subscribe, getActiveRuns, getActiveRuns);
+}
+
+/** Most recent run seen per thread (terminal or active). */
+export function useLastRuns(): StreamSnapshot["lastRunByThread"] {
+  return useSyncExternalStore(streamStore.subscribe, getLastRuns, getLastRuns);
+}
+
+/** Pending secret requests across all threads (does not re-render on streamed text deltas). */
+export function usePendingSecrets(): StreamSnapshot["pendingSecrets"] {
+  return useSyncExternalStore(streamStore.subscribe, getPendingSecrets, getPendingSecrets);
 }
 
 const getThreads = () => streamStore.getSnapshot().threads;

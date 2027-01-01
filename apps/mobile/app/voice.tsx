@@ -9,7 +9,7 @@ import type {
   DictationConfig, DictationConfigPatch, DictationHistoryEntry, DictationPolishProvider, DictationProvider,
   GeminiTranscribeMode, SarvamOutputMode,
 } from "@helm/protocol";
-import { formatElapsed } from "../src/components/ThreadPrimitives";
+import { formatElapsed } from "../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, Feedback, Panel, SectionHeader, SegmentedControl, StatusDot,
   VoiceWaveform, monoFont, useUi,

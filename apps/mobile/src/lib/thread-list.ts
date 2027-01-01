@@ -1,4 +1,4 @@
-import type { Thread, ThreadStatus } from "@helm/protocol";
+import { isListedChat, type Thread, type ThreadStatus } from "@helm/protocol";
 
 /** Rows a chat list holds: the first page of `threads.list` for one status. */
 export const THREAD_LIST_LIMIT = 100;
@@ -34,4 +34,5 @@ export function applyThread(list: ThreadList, status: ThreadStatus, thread: Thre
   return { list: { items: items.slice(0, THREAD_LIST_LIMIT), more }, incomplete: pastPage };
 }
 
-export const countUnread = (list: ThreadList | undefined) => list?.items.filter((thread) => thread.unreadCount > 0).length ?? 0;
+export const countUnread = (list: ThreadList | undefined) =>
+  list?.items.filter((thread) => thread.unreadCount > 0 && isListedChat({ ...thread, status: thread.status ?? "active" })).length ?? 0;

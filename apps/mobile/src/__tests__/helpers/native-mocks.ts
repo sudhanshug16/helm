@@ -76,7 +76,8 @@ mock.module("react-native", () => ({
   Linking: { openURL: async () => undefined },
   StyleSheet: { create: <T,>(styles: T) => styles, hairlineWidth: 1 },
   useColorScheme: () => "dark",
-  View: host("View"), Text: host("Text"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
+  useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
+  View: host("View"), Text: host("Text"), Image: host("Image"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
   KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), Switch: host("Switch"), FlatList: host("FlatList"),
 }));

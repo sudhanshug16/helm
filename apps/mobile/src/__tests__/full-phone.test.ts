@@ -9,7 +9,7 @@ import { FakeSocket, healthFixture, installRpc, messageFixture } from "./helpers
 // Loading the DOM is slow on a busy machine. The wait below ends as soon as its condition holds.
 setDefaultTimeout(30_000);
 
-const { ThreadConversation } = await import("../components/ThreadConversation");
+const { ThreadConversation } = await import("../components/chat");
 const { chats, pod } = await import("../lib/helm");
 
 const socket = globalThis.WebSocket;

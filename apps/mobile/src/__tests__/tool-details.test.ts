@@ -11,7 +11,7 @@ setDefaultTimeout(30_000);
 
 const { pod, streamStore } = await import("../lib/helm");
 const { HelmCore: Core } = await import("../../../../packages/core/src/index");
-const { ThreadConversation } = await import("../components/ThreadConversation");
+const { ThreadConversation } = await import("../components/chat");
 
 interface TestDaemon { url: string; stop(): Promise<void>; daemon: { core: HelmCore; hub: { publish(event: unknown): unknown } } }
 // Loaded by path: this app's older TypeScript cannot check the daemon's sources.
@@ -85,14 +85,22 @@ async function openChat(kind: "side_chat" | "task_thread" = "side_chat") {
   const filler = Array.from({ length: Math.floor(TOOL_BUDGET_CHARS / each) }, (_, i): ToolCall => ({ id: `new-${i}`, tool: "new", input: null, output: "x".repeat(1_000), status: "succeeded" }));
   post([...filler, { id: "rest", tool: "rest", input: "y".repeat(TOOL_BUDGET_CHARS % each), status: "succeeded" }]);
   screen = await openScreen(createElement(ThreadConversation, { threadId: thread.id as ThreadId }));
-  await shows("Old first");
+  await shows("2 steps · 1 failed");
   return { old };
 }
+/** Expands a folded step group by its summary prefix and waits for `waitForRow` to mount. */
+const expandGroup = async (prefix: string, waitForRow?: () => unknown) => {
+  const button = screen.labelled(prefix, "")[0] ?? [...document.querySelectorAll<HTMLElement & { press?: () => void }>('[aria-label]')].find((el) => el.getAttribute("aria-label")?.startsWith(prefix));
+  expect(button?.press).toBeDefined();
+  button!.press!();
+  if (waitForRow) await waitFor(() => Boolean(waitForRow()), `${prefix} expanded`);
+};
 /** A row is named after the call in words, with its arguments once they are loaded. */
 const row = (words: string, status = "Done") => screen.labelled(words, `, ${status}`)[0]!;
 
 test("a closed row needs no values; opening one loads its whole message once", async () => {
   await openChat();
+  await expandGroup("2 steps · 1 failed", () => row("Old first"));
   expect(row("Old first").textContent).toBe("Old first  old input A▸");
   expect(row("Old second", "Failed").textContent).toBe("Old second  old input BFailed▸");
   expect(sentOf("threads.message")).toEqual([]);
@@ -119,15 +127,19 @@ test("a closed row needs no values; opening one loads its whole message once", a
 
 test("rows within the budget open without a request, and task chats load theirs too", async () => {
   await openChat("task_thread");
-  screen.labelled("New, Done")[0]!.press!();
+  await expandGroup("100 steps", () => screen.labelled("New, 99 times, Done")[0]);
+  await shows("×99");
+  screen.labelled("New, 99 times, Done")[0]!.press!();
   await shows("xxx");
   expect(sentOf("threads.message")).toEqual([]);
+  await expandGroup("2 steps · 1 failed", () => row("Old first"));
   row("Old first").press!();
   await shows("old output A");
 });
 
 test("a failed load says so and can be retried", async () => {
   await openChat();
+  await expandGroup("2 steps · 1 failed", () => row("Old first"));
   respond = (method, _params, send) => method === "threads.message" ? Promise.reject(new Error("Network request failed")) : send();
   row("Old first").press!();
   await shows("Could not load details: Network request failed");
@@ -139,6 +151,7 @@ test("a failed load says so and can be retried", async () => {
 
 test("a load cut off by a dropped connection finishes by itself once the pod is back", async () => {
   await openChat();
+  await expandGroup("2 steps · 1 failed", () => row("Old first"));
   let down = true;
   respond = (_method, _params, send) => down ? Promise.reject(new Error("Network request failed")) : send();
   row("Old first").press!();
@@ -152,6 +165,7 @@ test("a load cut off by a dropped connection finishes by itself once the pod is 
 
 test("an open row keeps its values when the page is loaded again and when an event replaces the message", async () => {
   const { old } = await openChat();
+  await expandGroup("2 steps · 1 failed", () => row("Old first"));
   row("Old first").press!();
   await shows("old output A");
   const pages = sentOf("threads.messages").length;
@@ -182,6 +196,7 @@ test("a pod that predates the budget sends every value, and no row needs a reque
   globalThis.fetch = ((input: string, init: RequestInit) => { const body = JSON.parse(String(init.body)); if (body.method === "threads.messages") lastId = body.id; return outer(input, init); }) as typeof fetch;
   try {
     await openChat();
+    await expandGroup("2 steps · 1 failed", () => row("Old first"));
     row("Old first").press!();
     await shows("old output A");
     expect(sentOf("threads.message")).toEqual([]);
@@ -243,11 +258,11 @@ test("an interrupted reply names what was stopped; a waiting message stands belo
   expect(text).toContain("Stopped before it was finished. Stopped with it: Download model.");
   expect(text).toContain("Waits while commands run");
   expect(text).toContain("Your message waits for: Download model, Install runtime");
-  // Newest first on this screen.
-  expect(text.indexOf("how long will it take?")).toBeLessThan(text.indexOf("All started."));
-  expect(text.indexOf("Waits while commands run")).toBeLessThan(text.indexOf("All started."));
-  expect(text.indexOf("All started.")).toBeLessThan(text.indexOf("and how big?"));
-  expect(text.indexOf("and how big?")).toBeLessThan(text.indexOf("go on"));
+  // Chronological order (oldest first, nothing upside down): waiting message stands below the live reply.
+  expect(text.indexOf("go on")).toBeLessThan(text.indexOf("and how big?"));
+  expect(text.indexOf("and how big?")).toBeLessThan(text.indexOf("All started."));
+  expect(text.indexOf("All started.")).toBeLessThan(text.indexOf("how long will it take?"));
+  expect(text.indexOf("how long will it take?")).toBeLessThan(text.indexOf("Waits while commands run"));
   expect(screen.labelled("Stop and send now")).toHaveLength(1);
   screen.labelled("Stop and send now")[0]!.press!();
   await waitFor(() => sentOf("runs.cancel").length === 1, "the run to be stopped");

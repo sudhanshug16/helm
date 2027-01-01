@@ -16,7 +16,7 @@ import {
 import { parseDate } from "../../lib/dates";
 import { errorText, useHelm } from "../../lib/helm";
 import { useTheme, type ThemeColors } from "../../lib/theme";
-import { MarkdownText } from "../MarkdownText";
+import { MarkdownText } from "./MarkdownText";
 import { Banner, Button, Chip, Feedback, ModalSheet, monoFont, useUi, type ButtonTone, type Tone } from "../ui";
 
 export type MobileUiActionOutcome = DaemonSystemOutput<"chats.uiAction">;
@@ -50,6 +50,7 @@ export interface SandboxWebViewProps {
 export interface MobileUiPartProps {
   ui: ChatUi;
   call?: ToolCall;
+  onOpenLink?: (url: string) => void;
   onSendMessage?: (text: string) => void | Promise<void>;
   onRunAction?: (input: {
     uiId: ChatUi["id"];
@@ -61,6 +62,8 @@ export interface MobileUiPartProps {
   /** Optional WebView component injection (e.g. `react-native-webview` or test stub). */
   WebViewComponent?: ComponentType<SandboxWebViewProps>;
 }
+
+export type UiPartProps = MobileUiPartProps;
 
 /* ------------------------------ sandbox constants ------------------------------ */
 

@@ -11,8 +11,7 @@ setDefaultTimeout(30_000);
 
 const { pod, dictation } = await import("../lib/helm");
 const { DictationStrip, MicButton, useInlineDictation } = await import("../components/TaskPrimitives");
-const { ThreadConversation } = await import("../components/ThreadConversation");
-const { VoiceComposer } = await import("../components/ThreadPrimitives");
+const { ThreadConversation, VoiceComposer } = await import("../components/chat");
 
 const socket = globalThis.WebSocket;
 let rpc: ReturnType<typeof installRpc>;
