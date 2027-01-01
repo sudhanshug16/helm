@@ -118,8 +118,8 @@ var HelmApps = (function () {
     var shotsHtml = shots.length
       ? '<div class="ap-shots">' + shots.map(function (src, idx) {
           return '<button type="button" class="ap-shot-btn" data-apps-act="zoom-shot" data-approval="' + esc(item.id) + '" data-shot-idx="' + idx + '">' +
-            '<img alt="Preview ' + (idx + 1) + " of " + esc(item.name) + '" src="' + esc(src) + '">' +
-            '<div class="ap-shot-cap">Preview ' + (idx + 1) + " \u2014 click to enlarge</div></button>";
+            '<img alt="Picture from the author ' + (idx + 1) + " of " + esc(item.name) + '" src="' + esc(src) + '">' +
+            '<div class="ap-shot-cap"><strong>Picture from the author</strong>' + DOT + "Preview " + (idx + 1) + " \u2014 click to enlarge</div></button>";
         }).join("") + "</div>"
       : '<div class="ap-shot-empty">No preview pictures attached with this submission.</div>';
 
@@ -152,7 +152,7 @@ var HelmApps = (function () {
           '<label class="st-field-lbl"><span>A short word for ' + esc(item.authorName) + ' (optional when approving, helpful when declining)</span>' +
           '<input class="field" data-apps-word="' + esc(item.id) + '" value="' + esc(draft.word || "") + '" placeholder="e.g. Looks good, or please add a confirmation before messaging drivers"></label>' +
           '<label class="st-check"><input type="checkbox" data-apps-trust="' + esc(item.id) + '"' + (draft.trustAuthor ? " checked" : "") + '>' +
-          '<span><strong>Trust ' + esc(item.authorName) + ' for future updates</strong> \u2014 their next releases go live right away, except when they add scripts, local commands, or new write connections.</span></label>' +
+          '<span><strong>Trust ' + esc(item.authorName) + ' for future updates</strong> \u2014 their next updates go live right away, except when they add or change a connection, add or change a write action, weaken a confirmation, add scripts or local commands, or add a first code part.</span></label>' +
           (draft.error ? '<div class="err" style="margin:0">' + esc(draft.error) + "</div>" : "") +
           '<div class="ap-decide-acts">' +
             '<button type="button" class="btn primary" data-apps-act="approve" data-approval="' + esc(item.id) + '"' + (draft.busy ? " disabled" : "") + '>' + (draft.busy ? "Working\u2026" : "Approve &amp; make live") + "</button>" +
@@ -233,6 +233,15 @@ var HelmApps = (function () {
       "</div>";
     }
 
+    if (mode === "restore") {
+      return '<div class="ap-drawer">' +
+        '<div><strong>Bring back ' + esc(app.name) + '?</strong><div class="dim" style="font-size:12.5px;margin-top:3px">Clears the recall so this app can be used and updated again.</div></div>' +
+        '<input class="field" data-apps-reason="' + esc(app.hubAppId) + '" value="' + esc(state.actionReason[app.hubAppId] || "") + '" placeholder="Optional note for the audit log">' +
+        '<div class="form-row"><button type="button" class="btn small primary" data-apps-act="restore-confirm" data-app="' + esc(app.hubAppId) + '">Bring back app</button>' +
+        '<button type="button" class="btn small ghost" data-apps-act="close-drawer" data-app="' + esc(app.hubAppId) + '">Cancel</button></div>' +
+      "</div>";
+    }
+
     if (mode === "takeover") {
       var owners = (state.possibleOwners || []);
       var opts = owners.map(function (o) {
@@ -273,8 +282,9 @@ var HelmApps = (function () {
         '<div class="ap-card-acts">' +
           '<button type="button" class="btn small" data-apps-act="toggle-drawer" data-drawer="releases" data-app="' + esc(app.hubAppId) + '">Releases</button>' +
           (state.isAdmin && app.ownerDisabled ? '<button type="button" class="btn small primary" data-apps-act="toggle-drawer" data-drawer="takeover" data-app="' + esc(app.hubAppId) + '">Take over</button>' : "") +
-          (state.canEdit && app.state === "live" ? '<button type="button" class="btn small" data-apps-act="toggle-drawer" data-drawer="withdraw" data-app="' + esc(app.hubAppId) + '">Withdraw</button>' : "") +
-          (state.isAdmin && (app.state === "live" || app.state === "withdrawn") ? '<button type="button" class="btn small danger ghost" data-apps-act="toggle-drawer" data-drawer="recall" data-app="' + esc(app.hubAppId) + '">Recall</button>' : "") +
+          (state.canEdit && !app.recalled && app.state === "live" ? '<button type="button" class="btn small" data-apps-act="toggle-drawer" data-drawer="withdraw" data-app="' + esc(app.hubAppId) + '">Withdraw</button>' : "") +
+          (state.isAdmin && !app.recalled && (app.state === "live" || app.state === "withdrawn") ? '<button type="button" class="btn small danger ghost" data-apps-act="toggle-drawer" data-drawer="recall" data-app="' + esc(app.hubAppId) + '">Recall</button>' : "") +
+          (state.isAdmin && (app.recalled || app.state === "recalled") ? '<button type="button" class="btn small primary" data-apps-act="toggle-drawer" data-drawer="restore" data-app="' + esc(app.hubAppId) + '">Bring back</button>' : "") +
         "</div>" +
       "</div>" +
       renderAppDrawer(app, state, h) +
@@ -284,10 +294,10 @@ var HelmApps = (function () {
   function renderLightbox(state) {
     var lb = state.lightbox;
     if (!lb || !lb.src) return "";
-    return '<div class="ap-lightbox" role="dialog" aria-modal="true" aria-label="App preview picture" data-apps-act="close-lightbox">' +
+    return '<div class="ap-lightbox" role="dialog" aria-modal="true" aria-label="Picture from the author" data-apps-act="close-lightbox">' +
       '<div class="ap-lightbox-box" data-apps-stop="1">' +
-        '<div class="ap-lightbox-head"><strong>' + esc(lb.title || "Preview") + '</strong><span class="spacer"></span><button type="button" class="btn small" data-apps-act="close-lightbox">Close</button></div>' +
-        '<div class="ap-lightbox-body"><img alt="' + esc(lb.title || "Preview") + '" src="' + esc(lb.src) + '"></div>' +
+        '<div class="ap-lightbox-head"><strong>' + esc(lb.title || "Picture from the author") + '</strong><span class="badge">Picture from the author</span><span class="spacer"></span><button type="button" class="btn small" data-apps-act="close-lightbox">Close</button></div>' +
+        '<div class="ap-lightbox-body"><img alt="' + esc(lb.title || "Picture from the author") + '" src="' + esc(lb.src) + '"></div>' +
       "</div></div>";
   }
 

@@ -1950,7 +1950,7 @@ const SCRIPT = `
         var appr = appsSt.approvals.find(function (a) { return a.id === el.dataset.approval; });
         var idx = Number(el.dataset.shotIdx || 0);
         if (appr && appr.screenshots && appr.screenshots[idx]) {
-          appsSt.lightbox = { title: appr.name + " \u2014 Preview " + (idx + 1), src: HelmApps.safeImgSrc(appr.screenshots[idx]) };
+          appsSt.lightbox = { title: appr.name + " \u2014 Picture from the author (" + (idx + 1) + ")", src: HelmApps.safeImgSrc(appr.screenshots[idx]) };
           paintApps();
         }
         return;
@@ -2015,6 +2015,15 @@ const SCRIPT = `
         await api("POST", "/api/apps/" + encodeURIComponent(rcId) + "/recall", { reason: reason });
         delete appsSt.openDrawer[rcId]; delete appsSt.actionReason[rcId];
         toast("App recalled from everybody");
+        await loadAppsData();
+        return paintApps();
+      }
+      if (act === "restore-confirm") {
+        var rsId = el.dataset.app;
+        var rsReason = (appsSt.actionReason[rsId] || "").trim();
+        await api("POST", "/api/apps/" + encodeURIComponent(rsId) + "/restore", rsReason ? { reason: rsReason } : {});
+        delete appsSt.openDrawer[rsId]; delete appsSt.actionReason[rsId];
+        toast("App brought back");
         await loadAppsData();
         return paintApps();
       }

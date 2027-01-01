@@ -158,14 +158,16 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
     const user = principalUser(principal);
 
     let repoPath: string;
+    let appLocks: string[] = [];
     if (target.kind === "app") {
       const existing = ctx.store.getHubApp(target.appId);
+      appLocks = existing?.locks ?? [];
       if (push) {
         if (!isEditor(principal)) {
           return c.json({ error: "Only editors or admins can push to app repositories." }, 403);
         }
-        if (existing?.recalled && !isAdmin(principal)) {
-          return c.json({ error: "This app was recalled by an admin and cannot be pushed to." }, 403);
+        if (existing?.recalled) {
+          return c.json({ error: "This app was recalled by an admin. Bring it back explicitly before updating it." }, 403);
         }
       } else {
         if (!existing) {
@@ -177,8 +179,9 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
       }
       repoPath = appRepoPath(ctx, target.appId);
     } else {
-      if (push && !isEditor(principal)) {
-        return c.json({ error: "Only editors or admins can push to the company setup repository." }, 403);
+      // Company setup git contains admin-only items and locks, so git access (fetch and push) is admin-only.
+      if (!isAdmin(principal)) {
+        return c.json({ error: "Only admins can access the company setup repository through git." }, 403);
       }
       repoPath = setupRepoPath(ctx);
     }
@@ -202,6 +205,7 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
         HELM_GIT_HOOK_SCRIPT: gitHookScriptPath(),
         HELM_GIT_HOOK_KIND: target.kind,
         HELM_GIT_HOOK_ROLE: role,
+        ...(target.kind === "app" && appLocks.length > 0 ? { HELM_GIT_HOOK_APP_LOCKS: JSON.stringify(appLocks) } : {}),
       };
       if (bodyLength !== undefined) {
         env.CONTENT_LENGTH = String(bodyLength);
@@ -220,10 +224,10 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
       const bodyRead = await readBoundedBody(req, APP_REPO_LIMITS.maxPushBodyBytes);
       if (!bodyRead.ok) return bodyRead.response;
 
-      // Re-verify caller is still authenticated and still editor/admin after reading body.
+      // Re-verify caller is still authenticated and still authorized after reading body.
       const stillPrincipal = ctx.auth.resolveRequest(req);
-      if (!stillPrincipal || !isEditor(stillPrincipal)) {
-        return c.json({ error: "Only editors or admins can push." }, 403);
+      if (!stillPrincipal || !isEditor(stillPrincipal) || (target.kind === "setup" && !isAdmin(stillPrincipal))) {
+        return c.json({ error: target.kind === "setup" ? "Only admins can push to the company setup repository." : "Only editors or admins can push." }, 403);
       }
 
       return withRepoLock(ctx, target.lockKey, async () => {

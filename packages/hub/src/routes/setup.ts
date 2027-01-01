@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { effectiveAppRole, isEditor, principalUser, type HubEnv } from "../auth";
+import { effectiveAppRole, isAdmin, isEditor, principalUser, type HubEnv } from "../auth";
 import { gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import {
   AppForbiddenError,
@@ -12,9 +12,11 @@ import {
   canonicalSetupDoc,
   diffSetupDocs,
   filterSetupForRole,
+  filterSetupVisibleToEditor,
   getCurrentSetupDoc,
   giveSetupItemLocked,
   isAccidentalBulkWipe,
+  isAdminOnlySetupItem,
   releaseSetupLocked,
   rollbackSetupLocked,
   setupItemKey,
@@ -72,7 +74,11 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const { doc } = getCurrentSetupDoc(ctx);
     const applicable = filterSetupForRole(doc, role);
-    const visibleDoc = isEditor(principal) ? doc : { ...doc, items: applicable };
+    const visibleDoc = isAdmin(principal)
+      ? doc
+      : isEditor(principal)
+        ? filterSetupVisibleToEditor(doc)
+        : { ...doc, items: applicable };
 
     const activeUsers = ctx.store.listUsers().filter((u) => !u.disabled);
     const byRole = { person: 0, editor: 0, admin: 0 };
@@ -135,7 +141,11 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!full) return c.json({ error: "Setup release document not found." }, 404);
     const doc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(full.setupJson)));
     const applicable = filterSetupForRole(doc, role);
-    const visibleDoc = isEditor(principal) ? doc : { ...doc, items: applicable };
+    const visibleDoc = isAdmin(principal)
+      ? doc
+      : isEditor(principal)
+        ? filterSetupVisibleToEditor(doc)
+        : { ...doc, items: applicable };
 
     return c.json({
       release: full.number,
@@ -217,11 +227,13 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         confirmRemovals: body.data.confirmRemovals,
         principal,
         authorUser,
+        preserveAdminOnlyItems: !isAdmin(principal),
       });
       ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
         user: authorUser,
         detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
       });
+      const visible = isAdmin(principal) ? res.doc : filterSetupVisibleToEditor(res.doc);
       return c.json({
         ok: true,
         release: res.release.number,
@@ -230,9 +242,9 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         hash: res.release.hash,
         words: res.release.words,
         itemCount: res.release.itemCount,
-        items: res.doc.items,
+        items: visible.items,
         diff: res.diff,
-        doc: res.doc,
+        doc: visible,
       });
     } catch (err) {
       if (err instanceof SetupRemovalConfirmError) {
@@ -249,11 +261,16 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
   app.post("/api/setup/preview", ctx.auth.requireEditor({ changes: false }), async (c) => {
     const body = await parseJsonBody(c, PreviewBodySchema);
     if (!body.ok) return body.response;
-    const { doc: currentDoc } = getCurrentSetupDoc(ctx);
+    const principal = c.get("principal");
+    const { doc: fullCurrentDoc } = getCurrentSetupDoc(ctx);
+    const currentDoc = isAdmin(principal) ? fullCurrentDoc : filterSetupVisibleToEditor(fullCurrentDoc);
 
     let candidateRaw: unknown;
     let strippedSecrets: string[] = [];
     if ("item" in body.data) {
+      if (!isAdmin(principal) && isAdminOnlySetupItem(body.data.item)) {
+        return c.json({ error: "Only admins can view or change admin-only setup items." }, 403);
+      }
       const { item: sanitized, stripped } = stripSetupItemSecrets(body.data.item);
       strippedSecrets = stripped;
       const key = setupItemKey(sanitized);
@@ -267,6 +284,9 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     const validated = validateSetupDoc(candidateRaw);
     if (!validated.ok) {
       return c.json({ valid: false, issues: validated.errors, strippedSecrets }, 400);
+    }
+    if (!isAdmin(principal) && validated.doc.items.some((i) => isAdminOnlySetupItem(i))) {
+      return c.json({ error: "Only admins can view or change admin-only setup items." }, 403);
     }
     const diff = diffSetupDocs(currentDoc, validated.doc);
     return c.json({
@@ -295,11 +315,13 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         confirmRemovals: body.data.confirmRemovals,
         principal,
         authorUser,
+        preserveAdminOnlyItems: !isAdmin(principal),
       });
       ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
         user: authorUser,
         detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
       });
+      const visible = isAdmin(principal) ? res.doc : filterSetupVisibleToEditor(res.doc);
       return c.json(
         {
           ok: true,
@@ -309,7 +331,7 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
           words: res.release.words,
           itemCount: res.release.itemCount,
           diff: res.diff,
-          doc: res.doc,
+          doc: visible,
         },
         201,
       );
@@ -388,6 +410,7 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         user: authorUser,
         detail: `${res.release.itemCount} item(s)`,
       });
+      const visible = isAdmin(principal) ? res.doc : filterSetupVisibleToEditor(res.doc);
       return c.json({
         ok: true,
         release: res.release.number,
@@ -397,8 +420,8 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         hash: res.release.hash,
         words: res.release.words,
         itemCount: res.release.itemCount,
-        items: res.doc.items,
-        doc: res.doc,
+        items: visible.items,
+        doc: visible,
       });
     } catch (err) {
       if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
