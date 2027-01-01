@@ -109,6 +109,7 @@ const port = Number(process.env.HELM_PORT);
 const dataDir = process.env.HELM_DATA_DIR!;
 await Bun.write(dataDir + "/credentials.json", JSON.stringify({ ownerToken: "tok-wl" }));
 let desktopWs: any = null;
+const callResults = new Map<string, any>();
 Bun.serve({
   port,
   hostname: "127.0.0.1",
@@ -124,6 +125,10 @@ Bun.serve({
       desktopWs.send(body);
       return new Response("ok");
     }
+    if (p.startsWith("/result/")) {
+      const id = p.slice("/result/".length);
+      return callResults.has(id) ? Response.json(callResults.get(id)) : new Response("pending", { status: 404 });
+    }
     if (p === "/api/rpc") {
       const body = await req.json();
       if (body.method === "dictation.get") return Response.json({ id: body.id, result: { config: { enabled: true, shortcut: "Control+Shift+Space", autoPaste: true, restoreClipboard: true } } });
@@ -133,14 +138,19 @@ Bun.serve({
   },
   websocket: {
     open(ws) {
-      if (ws.data === "link") desktopWs = ws;
       if (ws.data === "events") ws.send(JSON.stringify({ kind: "hello", streamId: "wl-1", podId: "pod_wl" }));
+    },
+    close(ws) {
+      if (desktopWs === ws) desktopWs = null;
     },
     message(ws, msg) {
       const d = JSON.parse(String(msg));
       if (d.type === "hello") {
         ws.send(JSON.stringify({ type: "ready" }));
         ws.send(JSON.stringify({ type: "browser", connected: true }));
+        desktopWs = ws;
+      } else if (d.type === "result" && typeof d.id === "string") {
+        callResults.set(d.id, d);
       }
     },
   },
@@ -197,20 +207,27 @@ Bun.serve({
   await sendSay(sockPath, "setup", "closed", "");
   console.log("PASS WL 2/6: Setup window mapped on Wayland and visible in sway compositor tree");
 
-  // 4. Quick Search overlay via /ws/desktop search.open call
-  await until("/ws/desktop connected", async () => {
+  // 4. Quick Search overlay via /ws/desktop search.open call (retry if a slow runner hits search's 1.4s late guard)
+  let searchCallNum = 0;
+  await until("/ws/desktop search.open accepted", async () => {
+    const id = `s${++searchCallNum}`;
     const r = await fetch(`http://127.0.0.1:${port}/call`, {
       method: "POST",
       body: JSON.stringify({
         type: "call",
-        id: "s1",
+        id,
         key: "test-key-wl",
         method: "search.open",
         params: { sent: Date.now(), dark: true, tabs: [{ id: "1", title: "Hyprland Wiki", url: "https://wiki.hypr.land" }] },
       }),
     });
-    return r.ok;
-  });
+    if (!r.ok) return false;
+    const res = await until(`result for ${id}`, async () => {
+      const rr = await fetch(`http://127.0.0.1:${port}/result/${id}`);
+      return rr.ok ? rr.json() : null;
+    }, 3_000).catch(() => null);
+    return Boolean(res?.ok && res?.result?.open === true);
+  }, 20_000);
   const searchState = await until("search overlay visible on layer-shell", () => {
     const s = readUi()?.windows?.search;
     return s?.visible ? s : null;
@@ -265,6 +282,14 @@ Bun.serve({
   console.log("PASS WL 6/6: Clips recorder panel mapped on Wayland and closed cleanly");
 
   console.log("ALL HEADLESS WAYLAND (SWAY/WLROOTS) GTK4 UI TESTS PASSED");
+} catch (err) {
+  const mainLog = join(work, "own/logs/main.jsonl");
+  const uiFile = join(work, "own/ui-windows.json");
+  console.error("try-wayland-linux diagnostics:");
+  if (existsSync(uiFile)) console.error("ui-windows.json:", readFileSync(uiFile, "utf8").trim());
+  if (existsSync(mainLog)) console.error("main.jsonl:\n" + readFileSync(mainLog, "utf8").trim());
+  if (stderr.trim()) console.error("stderr:\n" + stderr.trim());
+  throw err;
 } finally {
   if (appProc) {
     const exitP = new Promise<void>((r) => appProc!.once("exit", () => r()));

@@ -262,7 +262,7 @@ jobs:
           - arch: amd64
             target: x64
             appimage_arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             target: arm64
             appimage_arch: aarch64
@@ -298,8 +298,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            clang lld libdbus-1-dev libcurl4-openssl-dev libgtk-4-dev libgtk4-layer-shell-dev \
+            clang lld meson ninja-build pkg-config patchelf libwayland-dev wayland-protocols \
+            libdbus-1-dev libcurl4-openssl-dev libgtk-4-dev \
             libx11-dev dbus sway wtype wl-clipboard ffmpeg pipewire-bin squashfs-tools dpkg-dev binutils
+
+      - name: Build gtk4-layer-shell from source
+        run: apps/mac/scripts/build-gtk4-layer-shell.sh --cache-dir "${{ runner.temp }}/gtk4-layer-shell"
 
       - uses: ./.github/actions/setup-blood
 
