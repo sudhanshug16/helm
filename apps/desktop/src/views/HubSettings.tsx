@@ -248,7 +248,11 @@ export function HubTemplatePanel({ api, status, initial, initialApply, connected
   }, [connected, load, preloaded]);
 
   async function apply(dryRun: boolean) {
-    const { result } = await api.hubTemplateApply(dryRun);
+    const { result } = await api.hubTemplateApply({ dryRun, agreed: commands.map(({ command }) => command) }).catch(async (reason) => {
+      // It may have changed since it was shown here.
+      await load().catch(() => undefined);
+      throw reason;
+    });
     setLastApply(result);
     setState((prev) => prev && { ...prev, checklist: result.checklist, appliedVersion: result.dryRun ? prev.appliedVersion : result.appliedVersion });
     notify(dryRun ? `Template preview · ${templateApplySummary(result)}` : `Template v${result.appliedVersion} applied · ${templateApplySummary(result)}`);

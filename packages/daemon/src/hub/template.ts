@@ -17,6 +17,7 @@ import {
   type HubTemplateApplyResult,
   type HubMasterTemplateInput,
   type HubTemplateChecklistItem,
+  type HubTemplateCommand,
   type HubTemplateExportInput,
   type HubTemplateExportResult,
   type HubTemplateMcpSecret,
@@ -75,6 +76,10 @@ export async function fetchHubTemplate(hubClient: { requestJson<T>(path: string)
   if (body?.template === null || body?.template === undefined) return null;
   return HubMasterTemplateSchema.parse(body.template);
 }
+
+/** The commands that the person has not been shown, in one line to tell them. Empty: they have seen all. */
+export const unseenCommands = (commands: readonly HubTemplateCommand[], agreed: readonly string[]): string =>
+  commands.filter(({ command }) => !agreed.includes(command)).map(({ name, command }) => `${name} (${command})`).join(", ");
 
 /** Publish a template to the hub (`PUT /api/admin/template`, admin only) and return what it stored. */
 export async function publishHubTemplate(

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
+import { setupTool } from "../hub/tool-config";
 import { LlmRouter, type HubLlm } from "../llm/router";
 import { SecretStore } from "../secrets";
 import { cleanupDirs, startDaemon, until } from "./helpers";
@@ -246,6 +247,45 @@ describe("agents on the Hub's accounts", () => {
       await t.stop();
     }
   });
+
+  test("nor is one that `helm hub setup` wrote and Helm never had, also after a restart", async () => {
+    const home = mkdtempSync(join(tmpdir(), "helm-setup-key-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const own = "my-own-chosen-key-123", dataDir = join(home, ".helm"), hubUrl = "https://hub.test", sent: string[] = [];
+    const taken = async (env: Record<string, string>, saved?: string) => {
+      const t = await startDaemon({
+        env: { HOME: home, PATH: "", ...env }, config: { dataDir, dbPath: join(dataDir, "helm.db") }, internalModel: "real",
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const req = new Request(input as string, init);
+          sent.push(`${new URL(req.url).host} ${JSON.stringify([...req.headers])}`);
+          return fakeVendor(req);
+        }) as typeof fetch,
+      });
+      try {
+        const { secrets, llm, dictation } = t.daemon;
+        secrets.set("hub_api_key", "hk_other");
+        if (saved) secrets.set("openai_api_key", saved);
+        for (const provider of ["openai", "gemini"] as const) {
+          await llm.complete({ system: "", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], config: { provider, model: "m" } }).catch(() => undefined);
+        }
+        return [
+          ...(["openai", "gemini"] as const).map((provider) => llm.canServe({ provider, model: "m" })),
+          ...dictation.getStatus().providers.filter(({ id }) => id === "openai" || id === "gemini").map(({ available }) => available),
+        ];
+      } finally {
+        await t.stop();
+      }
+    };
+    // The shell profile exports each key beside the address it is for. Nothing else on this computer knows the key.
+    const exported = { GEMINI_API_KEY: own, GOOGLE_GEMINI_BASE_URL: `${hubUrl}/p/agy`, OPENAI_API_KEY: own, OPENAI_BASE_URL: `${hubUrl}/p/router/v1` };
+    for (let start = 0; start < 2; start++) expect(await taken(exported)).toEqual([false, false, false, false]);
+    // The key alone, from a helmd that was started without the addresses, or one that the person saved as OpenAI's.
+    for (const tool of ["antigravity", "openai"] as const) setupTool(tool, { homeDir: home, env: { HOME: home, SHELL: "/bin/zsh" }, hubUrl, slug: "x", apiKey: own });
+    expect(await taken({ GEMINI_API_KEY: own }, own)).toEqual([false, false, false, false]);
+    expect(sent.filter((line) => line.includes(own))).toEqual([]);
+    // A key of the vendor stays one, also with an address that is no Hub's.
+    expect(await taken({ GEMINI_API_KEY: "AIza-real", OPENAI_BASE_URL: "https://api.openai.com/v1" }, "sk-real")).toEqual([true, true, true, true]);
+  }, 30_000);
 
   test("a direct API key of the computer goes first; one the vendor refuses gives way to the Hub", async () => {
     const s = await setup();

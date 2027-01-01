@@ -449,5 +449,127 @@ describe("joining a Hub with a link", () => {
     expect(await mine.cli("login", await hub.inviteFor("Sam"))).toBe(0);
     expect(mine.read()[0]).toContain("hk_entered-by-hand");
     expect(mine.read()[1]).toContain(mine.saved().apiKey);
+    expect(mine.text()).toContain(`Could not change the key in ${join(mine.home, ".claude/settings.json")}: the Hub does not say whose key stands there. To use the new one for claude, run: helm hub setup claude`);
+    expect(mine.text()).not.toContain("hk_entered-by-hand");
+  }, 30_000);
+
+  for (const how of ["Helm", "helm hub login"]) test(`${how} that joins also replaces a key that only the tools still have`, async () => {
+    const hub = await startHub();
+    const { home, key, cli, read } = await oldHome(hub, hub.link);
+    // `helm hub setup` ran with Helm's key, without a login. Later Helm got the container's key from another computer.
+    rmSync(join(home, ".helm/hub-cli.json"));
+    const container = terminal();
+    expect(await container.login([await hub.inviteFor("Sam")])).toBe(0);
+    const copied = (JSON.parse(readFileSync(container.file, "utf8")) as { apiKey: string }).apiKey;
+    const before = read(), link = await hub.inviteFor("Sam");
+    let next: string;
+    if (how === "Helm") {
+      const pod = await computer(undefined, join(home, ".helm"), home);
+      await pod.rpc("hub.configure", { config: { url: hub.url, enabled: true }, apiKey: copied });
+      await pod.rpc("hub.join", { link });
+      next = pod.daemon.secrets.resolveRef("secret:hub_api_key")!;
+    } else {
+      expect(await cli("login", link)).toBe(0);
+      next = (JSON.parse(readFileSync(join(home, ".helm/hub-cli.json"), "utf8")) as { apiKey: string }).apiKey;
+    }
+    expect([key, copied]).not.toContain(next);
+    expect(read()).toEqual(before.map((file) => file.replaceAll(key, next).replace(`MY_TOOL_KEY="${next}"`, `MY_TOOL_KEY="${key}"`)));
+  }, 30_000);
+
+  test("the new key never goes to the Hub of before, however slow the new one is", async () => {
+    const [old, next] = [await startHub(), await startHub()];
+    const homeDir = mkdtempSync(join(tmpdir(), "helm-move-"));
+    cleanups.push(() => rmSync(homeDir, { recursive: true, force: true }));
+    const dataDir = join(homeDir, ".helm");
+    const sent: string[] = [];
+    let slow: { host: string; until: Promise<void>; asked: () => void } | undefined;
+    const pod = await computer((async (input: string, init?: RequestInit) => {
+      const { host, pathname } = new URL(input), key = new Headers(init?.headers).get("authorization")?.replace("Bearer ", "");
+      if (key) sent.push(`${host} ${key}`);
+      const res = await fetch(input, init);
+      if (host === slow?.host && pathname === "/api/me") {
+        slow.asked();
+        await slow.until;
+      }
+      return res;
+    }) as typeof fetch, dataDir, homeDir);
+    const hold = (url: string) => {
+      const [until, asked] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      slow = { host: new URL(url).host, until: until.promise, asked: asked.resolve };
+      return { release: until.resolve, asked: asked.promise };
+    };
+    const key = () => pod.daemon.secrets.resolveRef("secret:hub_api_key")!;
+    await pod.rpc("hub.join", { link: old.link });
+    const first = key();
+    // A login for the new Hub that helmd did not take over: joining asks that Hub whose key it is.
+    const login = (link: string) => runHubCli(["login", link], { homeDir, dataDir, env: {}, daemonUrl: null, stdout: () => {}, stderr: () => {} });
+    expect(await login(next.link)).toBe(0);
+
+    // The old Hub is asked who this is, and answers only after the move.
+    const late = hold(old.url);
+    const asking = pod.daemon.hubClient.syncNow();
+    await late.asked;
+    const link = await next.inviteFor("Sam");
+    const answer = hold(next.url);
+    const joining = pod.rpc("hub.join", { link });
+    await answer.asked;
+    for (let i = 0; i < 3; i++) await Promise.all([pod.daemon.hubClient.pollEvents(), pod.daemon.hubSync.announceMesh()]);
+    answer.release();
+    expect(await joining).toMatchObject({ url: next.url, connected: true });
+    late.release();
+    await asking;
+    await pod.daemon.hubClient.pollEvents();
+    expect(key()).not.toBe(first);
+    expect(sent.filter((line) => line.startsWith(new URL(old.url).host) && !line.endsWith(` ${first}`))).toEqual([]);
+    // Git syncs at the address in the identity, with the key of now.
+    expect(pod.daemon.hubClient.gitSync()).toMatchObject({ apiKey: key(), identity: { gitUserRepoUrl: expect.stringContaining(next.url) } });
+    expect((JSON.parse(readFileSync(join(dataDir, "hub-cli.json"), "utf8")) as { apiKey: string }).apiKey).toBe(key());
+  }, 30_000);
+
+  test("a login from before helmd started brings only the commands that the person saw then", async () => {
+    const { url, link, inviteFor, saveTemplate } = await startHub();
+    const tool = { id: "files", name: "files", transport: "stdio" as const, command: "sh", args: ["-c", "true"] };
+    const shown = "files: sh -c true";
+    /** helmd starts after the login, has read the template, and had time to take it. */
+    const start = async ({ dataDir }: { dataDir: string }) => {
+      const read = Promise.withResolvers<void>();
+      const pod = await computer((async (input: string, init?: RequestInit) => {
+        const res = await fetch(input, init);
+        if (new URL(input).pathname === "/api/template") read.resolve();
+        return res;
+      }) as typeof fetch, dataDir);
+      await read.promise;
+      const list = async () => (await pod.rpc("mcp.servers.list")).servers.map(({ id }: { id: string }) => id);
+      for (let i = 0; i < 30 && !(await list()).length; i++) await Bun.sleep(10);
+      expect(await pod.rpc("hub.status")).toMatchObject({ configured: true });
+      return { pod, list };
+    };
+
+    const early = terminal();
+    expect(await early.login([link])).toBe(0);
+    expect(early.text()).not.toContain("run these commands");
+    await saveTemplate({ version: "1.0.1", mcpServers: [tool] });
+    const { pod, list } = await start(early);
+    expect(await list()).toEqual([]);
+    expect(await pod.rpc("hub.template.get")).toMatchObject({ appliedVersion: null });
+    // Left for the person to apply, who then sees it. Not if it changed once more since.
+    expect((await pod.rpcRaw("hub.template.apply", {})).body).toMatchObject({ ok: false, error: { code: "conflict", message: expect.stringContaining("files (sh -c true)") } });
+    await pod.rpc("hub.template.apply", { dryRun: true });
+    expect(await list()).toEqual([]);
+    await pod.rpc("hub.template.apply", { agreed: ["sh -c true"] });
+    expect(await list()).toEqual(["files"]);
+
+    // With a key the command line names them too, and asks.
+    const key = (JSON.parse(readFileSync(early.file, "utf8")) as { apiKey: string }).apiKey;
+    const no = terminal("no");
+    expect(await no.login(["--url", url, "--key", key])).not.toBe(0);
+    expect(no.asked[0]).toContain(shown);
+    expect(existsSync(no.file)).toBe(false);
+    for (const args of [["--url", url, "--key", key], [await inviteFor("Sam")]]) {
+      const yes = terminal();
+      expect(await yes.login([...args, "--yes"])).toBe(0);
+      expect(yes.text()).toContain(shown);
+      expect(await (await start(yes)).list()).toEqual(["files"]);
+    }
   }, 30_000);
 });

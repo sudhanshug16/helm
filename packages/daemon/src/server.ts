@@ -5,6 +5,7 @@ import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
 import { readStoredHubCliCredentials, renewHubKey } from "./hub/cli-hub";
+import { setupHubKeys } from "./hub/tool-config";
 import { setupToolsFromEnv } from "./hub/tool-config";
 import {
   claimNewFile,
@@ -13,7 +14,7 @@ import {
   resolveSafeLocalPath,
   saveFile,
 } from "./files/cloud-folder-sync";
-import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
+import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, unseenCommands, type HubTemplateDeps } from "./hub/template";
 import { AutomationCronRunner } from "./automations/cron";
 import { AutomationRunner } from "./automations/runner";
 import { AutomationStore } from "./automations/store";
@@ -43,6 +44,7 @@ import {
   MAX_SYNC_FILE_BYTES,
   APP_KEY_HEADER,
   PROTOCOL_VERSION,
+  templateCommands,
   type HelmServerFrame,
   type HelmStreamEvent,
   type HubMasterTemplate,
@@ -320,7 +322,8 @@ export class HelmDaemon {
   private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
   /** This start took over a `helm hub login` made while helmd was not running. */
-  private tookCliLogin = false;
+  /** The commands of the company's template that the person agreed to in `helm hub login`, when this start took that login over. */
+  private cliLoginAgreed?: readonly string[];
   private readonly streamId = crypto.randomUUID();
   private readonly env: Record<string, string | undefined>;
   private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
@@ -411,7 +414,7 @@ export class HelmDaemon {
       onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
       cliKeys: () => {
         const cli = readStoredHubCliCredentials({ dataDir: this.config.dataDir });
-        return [cli?.apiKey, cli?.adminKey];
+        return [cli?.apiKey, cli?.adminKey, ...setupHubKeys({ ...env, HELM_DATA_DIR: this.config.dataDir })];
       },
       onNewKey: async (joined, before) => {
         const homeDir = env.HOME ?? env.USERPROFILE;
@@ -670,7 +673,7 @@ export class HelmDaemon {
       setupToolsFromEnv(env, (tool, error) => this.logger.warn(`${tool} is not set up for the Hub`, { error: error.message }));
     }
     else if (persistent) {
-      this.tookCliLogin = this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
+      if (this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets)) this.cliLoginAgreed = readStoredHubCliCredentials({ dataDir: this.config.dataDir })?.agreed ?? [];
     }
     this.hubSync = new HubSyncRelay({
       core: this.core,
@@ -1288,16 +1291,16 @@ export class HelmDaemon {
     const status = await this.hubClient.join(link, agreed);
     if (!status.connected) return status;
     void this.hubSync.announceMesh().catch(() => undefined);
-    await this.takeCompanyTemplate();
+    await this.takeCompanyTemplate(agreed);
     return this.hubClient.getStatus();
   }
 
   /** What the company set up, right after this pod got on its Hub. */
-  private async takeCompanyTemplate(): Promise<void> {
+  private async takeCompanyTemplate(agreed: readonly string[]): Promise<void> {
     try {
-      await this.hubTemplateApply();
+      await this.hubTemplateApply({ agreed });
     } catch (e) {
-      // A Hub without a template is fine, and a template that failed can be applied again from Settings.
+      // A Hub without a template is fine. One that failed, or runs more than the person agreed to, can be applied from Settings.
       this.logger.info("hub template not applied after joining", { error: redactSecrets(errorMessage(e)) });
     }
   }
@@ -1313,10 +1316,13 @@ export class HelmDaemon {
     }
   }
 
-  /** `hub.template.apply`: fetch the org template and apply it (or preview with `dryRun`). */
-  async hubTemplateApply(opts: { dryRun?: boolean } = {}): Promise<HubTemplateApplyResult> {
+  /** `hub.template.apply`: fetch the org template and apply it (or preview with `dryRun`). `agreed`: the commands in it that the person saw. */
+  async hubTemplateApply({ agreed = [], ...opts }: { dryRun?: boolean; agreed?: readonly string[] } = {}): Promise<HubTemplateApplyResult> {
     const template = await fetchHubTemplate(this.hubClient);
     if (!template) throw new HelmError("not_found", "Helm Hub has no Master Template yet");
+    // The one that is applied, not the one the person was shown: an admin may have changed it since.
+    const unseen = opts.dryRun ? "" : unseenCommands(templateCommands(template), agreed);
+    if (unseen) throw new HelmError("conflict", `The template also sets up commands on this computer that you have not been shown: ${unseen}. Nothing was applied. Look at it in Settings, Helm Hub, and apply it there if you agree.`);
     return applyHubMasterTemplate(template, this.hubTemplateDeps(), opts);
   }
 
@@ -1455,7 +1461,7 @@ export class HelmDaemon {
       this.githubPrWatcher.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
-    if (this.tookCliLogin) void this.takeCompanyTemplate();
+    if (this.cliLoginAgreed) void this.takeCompanyTemplate(this.cliLoginAgreed);
     void this.checkHarnesses();
     this.harnessTimer = setInterval(() => void this.checkHarnesses(), HARNESS_CHECK_MS);
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);

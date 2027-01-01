@@ -705,9 +705,9 @@ export const DaemonSystemMethods = {
     "Fetch the org's Master Template from Helm Hub with this pod's live onboarding checklist.",
   ),
   "hub.template.apply": method(
-    z.object({ dryRun: z.boolean().optional() }).default({}),
+    z.object({ dryRun: z.boolean().optional(), agreed: z.array(z.string()).default([]) }).prefault({}),
     z.object({ result: HubTemplateApplyResultSchema }),
-    "Apply (or preview with dryRun) the Hub Master Template: adds missing web apps, agents, routing rules, MCP servers, memory and dictation vocabulary without overwriting user changes.",
+    "Apply (or preview with dryRun) the Hub Master Template (`agreed`: the commands in it that the person saw; with another one in it by now, nothing is applied): adds missing web apps, agents, routing rules, MCP servers, memory and dictation vocabulary without overwriting user changes.",
   ),
   "hub.template.export": method(
     HubTemplateExportInputSchema.default({}),

@@ -69,9 +69,11 @@ Install the CLI first ([docs/installation.md](installation.md#cli--daemon-only--
 # With an invite link, from your admin or from another of your devices. Keep the quotes.
 # When helmd runs on this computer, it joins and takes the company's template; otherwise it does both when it starts.
 # It asks first when the template runs commands on this computer, or the computer moves to another account (--yes to skip).
+# If the template has other commands by the time helmd starts, helmd leaves it for you to apply under Settings, Helm Hub.
 helm hub login 'https://hub.example.com/join#...'
 
-# With a key you made for this device in the Hub dashboard, under Your account
+# With a key you made for this device in the Hub dashboard, under Your account. A helmd that runs takes the key, and
+# leaves the template for you to apply in Settings; otherwise this asks about its commands too.
 helm hub login --url https://hub.example.com --key <your-hub-api-key>
 
 # Admin who will also add providers & connect OAuth accounts
@@ -162,9 +164,9 @@ Pass `--provider <slug>` if you have multiple providers of the same type (e.g., 
 | **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + managed `# >>> helm-hub >>>` block in your shell profile (`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`; pass `--no-shell` to print instead) | Uses `agy`'s native model catalog routed through `https://<hub>/p/<slug>` with `x-goog-api-key`. Run `source ~/.bashrc` (or `~/.zshrc`) or open a new shell right after setup so the current terminal picks up the env vars. |
 | **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<your-hub-api-key>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your Hub API key) and any OpenAI SDK. |
 
-When this computer joins the Hub again with a new link, the files above and `~/.helm/hub-cli.json` get its new key, where Helm wrote the old one. Nothing else in them changes.
+When this computer joins the Hub again with a new link, the files above and `~/.helm/hub-cli.json` get its new key, where Helm wrote an old one of the same person. Nothing else in them changes. `helm hub login` names a file whose key the Hub does not know.
 
-Helm itself never takes a Hub key from `OPENAI_API_KEY` or `GEMINI_API_KEY` for a key of the vendor, so it is not sent to OpenAI or Google.
+Helm itself never takes a Hub key from `OPENAI_API_KEY` or `GEMINI_API_KEY` for a key of the vendor, so it is not sent to OpenAI or Google. It knows one by its `hk_`, by being a key that Helm, `helm hub login` or `helm hub setup` has on this computer, and by a Hub's address (`…/p/<slug>`) in `OPENAI_BASE_URL` or `GOOGLE_GEMINI_BASE_URL` beside it.
 
 #### Clean rollback (`helm hub unsetup`)
 
@@ -255,7 +257,7 @@ An admin still has ways to reach more, so give the role only to people you would
 
 - They can reset an account and open the new invite themselves. That signs out all of the person's devices, and the person sees it in their log.
 - What they push to the shared automations runs on everybody's computers. Only admins can push there.
-- The company's template (**Master Template** in the dashboard) can hold tools that are commands. Each computer that joins, or on which somebody presses **Apply / Sync Template**, adds them and runs them with that person's rights. Helm and `helm hub login` name the commands before the person agrees, **Settings → Helm Hub** lists them, and the audit log entry for a saved template has them in full.
+- The company's template (**Master Template** in the dashboard) can hold tools that are commands. Each computer that joins, or on which somebody presses **Apply / Sync Template**, adds them and runs them with that person's rights. Helm and `helm hub login` name the commands before the person agrees, **Settings → Helm Hub** lists them, a template that has others by the time it is applied is not taken until the person has seen those, and the audit log entry for a saved template has them in full.
 - They choose the providers' addresses, so where prompts go.
 
 Each of these is in the audit log, under the admin's name. The server's own admin key can also add cloud hosts, which get the keys of the containers they run. It belongs to no person, so the log cannot say who used it: keep it for setting up, and give people their own admin accounts.

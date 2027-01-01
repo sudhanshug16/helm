@@ -369,7 +369,7 @@ describe("Org Master Template & Onboarding Checklist", () => {
     const api = hubAutomationsApi(callSystem);
     expect(await api.hubTemplateGet()).toEqual(templateState);
     await api.hubTemplateApply();
-    await api.hubTemplateApply(true);
+    await api.hubTemplateApply({ dryRun: true });
     expect(await api.secretsSet("tracker_token", "trk_live")).toEqual({ ref: "secret:tracker_token" });
     expect(calls).toEqual([
       { method: "hub.template.get", input: {} },

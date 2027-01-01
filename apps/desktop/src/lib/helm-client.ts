@@ -50,8 +50,7 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
     /** The org's Master Template from Helm Hub plus this pod's live onboarding checklist. */
     hubTemplateGet: (signal?: AbortSignal) => callSystem("hub.template.get", {}, signal),
     /** Apply (or preview with `dryRun`) the Hub Master Template; only adds what is missing. */
-    hubTemplateApply: (dryRun?: boolean, signal?: AbortSignal) =>
-      callSystem("hub.template.apply", dryRun === undefined ? {} : { dryRun }, signal),
+    hubTemplateApply: (input: { dryRun?: boolean; agreed?: string[] } = {}) => callSystem("hub.template.apply", input),
     /** Snapshot this pod into a Master Template (credential values become per-teammate `requiredSecrets`). */
     hubTemplateExport: (input: Params<"hub.template.export"> = {}, signal?: AbortSignal) => callSystem("hub.template.export", input, signal),
     /** Publish a Master Template to Helm Hub (Hub admins only). */

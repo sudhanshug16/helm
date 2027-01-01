@@ -8,7 +8,7 @@ import { companyItems, JoinHubPanel } from "../components/HubJoin";
 import { useBrowserTab } from "../lib/browser-tab";
 import { hubAutomationsApi, type CallSystemFn } from "../lib/helm-client";
 import { useHelmStore } from "../store/useHelmStore";
-import { HubSettings } from "../views/HubSettings";
+import { HubSettings, HubTemplatePanel } from "../views/HubSettings";
 import { button, click, installDom, type, type Field, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
 
@@ -208,6 +208,19 @@ describe("what the company set up", () => {
     ]);
     expect(items("hub_first")[0]).toMatchObject({ done: true, detail: expect.stringContaining("before this computer's own logins") });
     expect(items("never")[0]).toMatchObject({ done: false, detail: expect.stringContaining("Not used") });
+  });
+
+  test("is applied with the commands that were shown, and read again when it has others by now", async () => {
+    const withTool = (version: string, args: string[]) => ({ agents: [], checklist: [], appliedVersion: null, error: null, template: HubMasterTemplateSchema.parse({ version, mcpServers: [{ id: "files", name: "Files", transport: "stdio", command: "files-mcp", args }] }) });
+    const why = "The template also sets up commands on this computer that you have not been shown.";
+    const { api, calls } = fakeApi({ "hub.template.get": withTool("1.0.1", ["--root", "/"]), "hub.template.apply": new Error(why) });
+    const { container } = await dom.mount(<HubTemplatePanel api={api} connected initial={withTool("1.0.0", [])} />);
+    await click(button(container, "Apply / Sync Template"));
+    expect(calls).toEqual([["hub.template.apply", { dryRun: false, agreed: ["files-mcp"] }], ["hub.template.get", {}]]);
+    expect(container.textContent).toContain("files-mcp --root /");
+    calls.length = 0;
+    await click(button(container, "Apply / Sync Template"));
+    expect(calls[0]).toEqual(["hub.template.apply", { dryRun: false, agreed: ["files-mcp --root /"] }]);
   });
 
   test("names agents, habits, skills and the container", () => {

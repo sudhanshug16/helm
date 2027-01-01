@@ -64,6 +64,7 @@ import type { AutomationHubSync, AutomationSyncResult } from "../automations/sto
 import type { HubProxiedDictationProvider } from "../dictation/service";
 import type { HubLlm, HubLlmRoute, HubProxiedLlmProvider } from "../llm/router";
 import { errorMessage, type Logger } from "../util/log";
+import { unseenCommands } from "./template";
 
 export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
 /** Whose chats and secrets this computer holds: the account it was last connected to. */
@@ -92,9 +93,9 @@ export interface HubClientDeps {
   secrets: { resolveRef(ref: string | undefined): string | undefined; set(name: string, value: string): void };
   /** What this computer is called in the person's list of devices. */
   deviceName?: () => string;
-  /** The keys `helm hub login` saved on this computer. */
+  /** The keys that `helm hub login` and `helm hub setup` left on this computer. */
   cliKeys?: () => (string | undefined)[];
-  /** This computer joined and has a new key. `before`: the one it had. Finishes before the join does. */
+  /** This computer joined and uses its new key. `before`: the one it had. Finishes before the join does. */
   onNewKey?: (joined: { hubUrl: string; hubId: string; email: string; key: string }, before: string | undefined) => Promise<void>;
   /** The Hub refused this computer's key, and said why. Called once per reason. */
   onSignedOut?: (message: string) => void;
@@ -519,19 +520,20 @@ export class HubClient implements HubAgents, HubLlm {
    */
   async join(raw: string, agreed: readonly string[] = []): Promise<HubStatus> {
     const { hubId, email, commands } = await this.readJoinLink(raw);
-    const unseen = commands.filter(({ command }) => !agreed.includes(command));
-    if (unseen.length) throw new HelmError("conflict", `Joining also sets up commands on this computer that you have not been shown: ${unseen.map(({ name, command }) => `${name} (${command})`).join(", ")}. Open the link again if you agree.`);
+    const unseen = unseenCommands(commands, agreed);
+    if (unseen) throw new HelmError("conflict", `Joining also sets up commands on this computer that you have not been shown: ${unseen}. Open the link again if you agree.`);
     const link = this.joinLink(raw);
     const deviceName = (this.deps.deviceName?.() || "Helm").slice(0, 80);
     const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName }, fetch: this.fetchImpl }).catch(joinFailed);
     const before = this.apiKey();
-    this.storeKey(apiKey.key);
     // Now, not at the first connection: a Hub that does not answer at once has this computer all the same.
     this.saveAccount({ hubId, url: link.hubUrl, email });
+    // The address the person saw and agreed to, which just answered, not the one the reply names. In one step with the
+    // key, and before anything is waited for: what runs in the meantime must not send the new key to the Hub of before.
+    const status = await this.configure({ url: link.hubUrl, enabled: true }, apiKey.key);
     // A container goes on with the key it was started with.
     if (!this.envConnection) await this.deps.onNewKey?.({ hubUrl: link.hubUrl, hubId, email, key: apiKey.key }, before);
-    // The address the person saw and agreed to, which just answered, not the one the reply names.
-    return this.configure({ url: link.hubUrl, apiKeyRef: DEFAULT_HUB_API_KEY_REF, enabled: true });
+    return status;
   }
 
   private joinLink(raw: string): HubJoinLink {
@@ -633,14 +635,21 @@ export class HubClient implements HubAgents, HubLlm {
       return null;
     }
     const wasConnected = this.connected;
+    // This computer may have moved to another Hub while the old one answered. Its git address must not get the new key.
+    const moved = () => {
+      const now = this.active();
+      return now?.url !== base.url || now.apiKey !== base.apiKey;
+    };
     try {
       const [, identity] = await Promise.all([this.loadProviders(0), this.request<unknown>(base, "/api/me")]);
+      if (moved()) return this.identityCache;
       this.identityCache = HubIdentitySchema.parse(identity);
       this.connected = true;
       this.lastError = this.signedOut = null;
       this.saveAccount({ hubId: this.identityCache.hubId, url: base.url, email: this.identityCache.email });
       if (!wasConnected) this.deps.logger?.info("hub connected", { area: "hub", host: hostOf(base.url) });
     } catch (e) {
+      if (moved()) return this.identityCache;
       this.connected = false;
       const error = redactSecrets(errorMessage(e));
       if (e instanceof HubHttpError && e.signedOut) {

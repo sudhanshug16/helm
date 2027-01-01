@@ -130,7 +130,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect((await d.rpc("hub.template.get")).appliedVersion).toBeNull();
 
       // -- Apply for real.
-      const first = (await d.rpc("hub.template.apply", {})).result;
+      const first = (await d.rpc("hub.template.apply", { agreed: ["db-mcp --readonly"] })).result;
       expect(first).toMatchObject({ ...expected, dryRun: false });
       expect(first.skippedExisting).toBe(3); // docs (same URL), kubernetes, helm (dupe)
       expect(first.checklist.some((i: HubTemplateChecklistItem) => i.kind === "error")).toBe(false);
@@ -167,7 +167,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       await d.rpc("mcp.servers.remove", { id: "local-db" });
       await d.rpc("hub.configure", { config: { proxyDictation: false } });
 
-      const second = (await d.rpc("hub.template.apply", {})).result;
+      const second = (await d.rpc("hub.template.apply", { agreed: ["db-mcp --readonly"] })).result;
       expect(second).toMatchObject({
         addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0, addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0,
       });
