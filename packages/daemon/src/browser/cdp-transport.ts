@@ -1,6 +1,7 @@
 import { accessSync, chmodSync, constants, mkdirSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { BrowserError } from "./ardia-hub";
 
 type Env = Record<string, string | undefined>;
 
@@ -15,6 +16,12 @@ export interface CdpTransport {
   onEvent(listener: (event: CdpEvent) => void): void;
   onClose(listener: () => void): void;
   close(): Promise<void>;
+}
+
+/** Where a browser listens for CDP (`ws://…`) and the token it wants. */
+export interface RemoteCdp {
+  url: string;
+  token: string;
 }
 
 export function detectChromiumBinary(env: Env = process.env): string | undefined {
@@ -73,7 +80,10 @@ export function chromiumArgs(profileDir: string, headless: boolean): string[] {
 export async function launchChromium(binary: string, profileDir: string, headless: boolean): Promise<CdpTransport> {
   mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   chmodSync(profileDir, 0o700);
+  // Web pages have no business near helmd's credentials, so its browser doesn't get them either.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^HELM_|TOKEN|SECRET|PASSWORD|KEY/i.test(name)));
   const proc = Bun.spawn([binary, ...chromiumArgs(profileDir, headless)], {
+    env,
     stdin: "ignore", stdout: "ignore", stderr: "pipe",
   });
   const reader = proc.stderr.getReader();
@@ -123,13 +133,34 @@ export async function launchChromium(binary: string, profileDir: string, headles
   }
 }
 
+/** A browser that already runs somewhere else, behind a token. */
+export async function connectCdp({ url, token }: RemoteCdp): Promise<CdpTransport> {
+  const socket = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("it did not answer in 10 seconds")), 10_000);
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("the connection failed")), { once: true });
+      socket.addEventListener("close", ({ code }) => reject(new Error(`the connection was refused (${code})`)), { once: true });
+    });
+    return new SocketTransport(socket);
+  } catch (error) {
+    socket.close();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 class SocketTransport implements CdpTransport {
   private nextId = 0;
   private listener?: (event: CdpEvent) => void;
   private closed?: () => void;
   private readonly pending = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
 
-  constructor(private readonly socket: WebSocket, private readonly stopProcess: (graceful?: boolean) => Promise<void>) {
+  /** `stopProcess` only for a browser that was started here: any other is left running. */
+  constructor(private readonly socket: WebSocket, private readonly stopProcess?: (graceful?: boolean) => Promise<void>) {
     socket.addEventListener("message", ({ data }) => {
       const message = JSON.parse(String(data));
       if (message.id === undefined) {
@@ -146,7 +177,7 @@ class SocketTransport implements CdpTransport {
     socket.addEventListener("close", () => {
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer);
-        pending.reject(new Error("Chromium DevTools disconnected"));
+        pending.reject(new Error("Browser DevTools disconnected"));
       }
       this.pending.clear();
       this.closed?.();
@@ -156,10 +187,10 @@ class SocketTransport implements CdpTransport {
   send<T>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> {
     const id = ++this.nextId;
     return new Promise<T>((resolve, reject) => {
-      if (this.socket.readyState !== WebSocket.OPEN) return reject(new Error("Chromium DevTools is disconnected"));
+      if (this.socket.readyState !== WebSocket.OPEN) return reject(new Error("Browser DevTools is disconnected"));
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Chromium command timed out: ${method}`));
+        reject(new BrowserError(`Browser command timed out: ${method}`, "timeout"));
       }, 15_000);
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -176,6 +207,7 @@ class SocketTransport implements CdpTransport {
   onClose(listener: () => void): void { this.closed = listener; }
 
   async close(): Promise<void> {
+    if (!this.stopProcess) return this.socket.close();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const graceful = this.socket.readyState === WebSocket.OPEN;
     try {

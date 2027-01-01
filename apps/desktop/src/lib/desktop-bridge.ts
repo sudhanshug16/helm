@@ -310,7 +310,7 @@ export interface DesktopArdiaApi {
 }
 
 /** `at`: the place it is about, never an address. `read`: the page of that chat has just shown it. */
-export interface SystemNotice { text: string; at?: HelmPlace; read?: boolean }
+export interface SystemNotice { text: string; at?: HelmPlace; read?: boolean; /** An agent waits for an answer there. */ asks?: true }
 
 export interface HelmDesktopBridge {
   platform: string;
@@ -336,6 +336,8 @@ export interface HelmDesktopBridge {
   notice?(notice: SystemNotice): void;
   /** That chat was read: its notification can go. */
   noticeRead?(threadId: string): void;
+  /** Nothing waits for the person in that chat any more, or, without one, outside of chats. */
+  noticeAnswered?(threadId?: string): void;
   /** Point & Ask: point at anything on screen and ask an agent about it. */
   pointAsk?: DesktopPointAskApi;
 }

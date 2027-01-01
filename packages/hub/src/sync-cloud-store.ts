@@ -9,6 +9,7 @@ import {
   type HubMeshPeer,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
+  type HubSyncFileVersion,
   type OpLogEntry,
 } from "@helm/protocol";
 import { newHubId, nowIso } from "./db";
@@ -17,6 +18,10 @@ import { newHubId, nowIso } from "./db";
  * Storage helpers for Hub's multi-device sync relay (OpLog, AES-256-GCM secrets,
  * unified workspace/attachment file manifests) and multi-region AWS Cloud Pods.
  */
+
+/** How long replaced and deleted files can be brought back. */
+const KEPT_VERSIONS_MS = 30 * 24 * 60 * 60 * 1000;
+const KEPT_VERSIONS_PER_PATH = 20;
 
 export interface StoredSyncSecrets {
   userId: string;
@@ -49,6 +54,8 @@ export interface StoredCloudPod {
   region: string;
   containerName: string;
   ownerToken: string;
+  /** The pod's own Hub key. */
+  hubApiKey: string;
   status: HubCloudPodStatus;
   lastError: string | null;
   lastSeenAt: string | null;
@@ -75,6 +82,7 @@ interface SyncFileRow {
   sha256: string | null;
   size_bytes: number;
   mtime_ms: number;
+  executable: number;
   version: number;
   deleted: number;
   updated_by_pod_id: string | null;
@@ -104,6 +112,7 @@ interface CloudPodRow {
   region: string;
   container_name: string;
   owner_token: string;
+  hub_api_key: string;
   status: HubCloudPodStatus;
   last_error: string | null;
   last_seen_at: string | null;
@@ -143,6 +152,7 @@ function toSyncFile(r: SyncFileRow): HubSyncFileEntry {
     sha256: r.sha256,
     sizeBytes: r.size_bytes,
     mtimeMs: r.mtime_ms,
+    executable: r.executable === 1,
     version: r.version,
     deleted: r.deleted === 1,
     updatedByPodId: r.updated_by_pod_id,
@@ -176,6 +186,7 @@ function toCloudPod(r: CloudPodRow): StoredCloudPod {
     region: r.region,
     containerName: r.container_name,
     ownerToken: r.owner_token,
+    hubApiKey: r.hub_api_key,
     status: r.status,
     lastError: r.last_error,
     lastSeenAt: r.last_seen_at,
@@ -220,8 +231,20 @@ export class HubSyncCloudStore {
     return reread?.mesh_token ?? candidate;
   }
 
+  /**
+   * After keys stopped: the mesh gets a token which the devices that had them do not know, and only computers known to
+   * have a key that works keep their place, because the others are sent that token. So one that has not announced itself
+   * since the Hub began to note the key (`key_id` is null) goes too. It is back with its next announce.
+   */
+  renewMesh(userId: string): void {
+    this.db.query(`DELETE FROM hub_mesh_peers WHERE user_id = ?1 AND (key_id IS NULL
+      OR key_id NOT IN (SELECT id FROM hub_api_keys WHERE user_id = ?1 AND revoked_at IS NULL))`).run(userId);
+    this.db.query("UPDATE hub_users SET mesh_token = ? WHERE id = ?").run(`hmt_${randomBytes(32).toString("base64url")}`, userId);
+  }
+
   upsertMeshPeer(
     userId: string,
+    keyId: string,
     peer: {
       podId: string;
       podName: string;
@@ -236,9 +259,10 @@ export class HubSyncCloudStore {
     this.db
       .query(
         `INSERT INTO hub_mesh_peers
-           (user_id, pod_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
-         VALUES ($user, $podId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
+           (user_id, pod_id, key_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
+         VALUES ($user, $podId, $keyId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
          ON CONFLICT(user_id, pod_id) DO UPDATE SET
+           key_id = excluded.key_id,
            pod_name = CASE WHEN excluded.pod_name <> '' THEN excluded.pod_name ELSE hub_mesh_peers.pod_name END,
            advertise_url = excluded.advertise_url,
            tailscale_ip = excluded.tailscale_ip,
@@ -250,6 +274,7 @@ export class HubSyncCloudStore {
       .run({
         user: userId,
         podId: peer.podId,
+        keyId,
         podName: peer.podName,
         advertiseUrl: peer.advertiseUrl,
         tailscaleIp: peer.tailscaleIp ?? null,
@@ -483,76 +508,115 @@ export class HubSyncCloudStore {
     return row ? toSyncFile(row) : null;
   }
 
-  upsertSyncFile(input: {
+  /**
+   * Replaces what is at a path, or deletes it (`content: null`), if its version is still `expectedVersion` (0: nothing was ever there).
+   * What was there is kept, see {@link dropOldVersions}. On a mismatch nothing changes and `current` says what is there.
+   */
+  writeSyncFile(input: {
     userId: string;
     namespace: HubSyncFileNamespace;
     path: string;
-    sha256: string;
-    sizeBytes: number;
-    mtimeMs: number;
+    expectedVersion: number;
+    content: { sha256: string; sizeBytes: number; mtimeMs: number; executable: boolean } | null;
     updatedByPodId?: string | null;
-  }): HubSyncFileEntry {
-    const now = nowIso();
-    const existing = this.getSyncFile(input.userId, input.namespace, input.path);
-    const nextVersion = (existing?.version ?? 0) + 1;
-    this.db
-      .query(
-        `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, version, deleted, updated_by_pod_id, updated_at)
-         VALUES ($user, $ns, $path, $sha, $size, $mtime, $version, 0, $pod, $now)
-         ON CONFLICT(user_id, namespace, path) DO UPDATE SET
-           sha256 = excluded.sha256, size_bytes = excluded.size_bytes, mtime_ms = excluded.mtime_ms,
-           version = excluded.version, deleted = 0, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
-      )
-      .run({
-        user: input.userId,
-        ns: input.namespace,
-        path: input.path,
-        sha: input.sha256,
-        size: input.sizeBytes,
-        mtime: Math.round(input.mtimeMs),
-        version: nextVersion,
-        pod: input.updatedByPodId ?? null,
-        now,
-      });
-    return this.getSyncFile(input.userId, input.namespace, input.path)!;
+  }): { ok: true; entry: HubSyncFileEntry } | { ok: false; current: HubSyncFileEntry | null } {
+    const { userId, namespace, path, content } = input;
+    return this.db.transaction(() => {
+      const existing = this.getSyncFile(userId, namespace, path);
+      if ((existing?.version ?? 0) !== input.expectedVersion) return { ok: false as const, current: existing };
+      const now = nowIso();
+      if (existing?.sha256 && existing.sha256 !== content?.sha256) {
+        this.db
+          .query(
+            `INSERT INTO hub_sync_file_versions (user_id, namespace, path, version, sha256, size_bytes, mtime_ms, executable, replaced_at)
+             SELECT user_id, namespace, path, version, sha256, size_bytes, mtime_ms, executable, $now FROM hub_sync_files
+             WHERE user_id = $user AND namespace = $ns AND path = $path`,
+          )
+          .run({ user: userId, ns: namespace, path, now });
+      }
+      this.db
+        .query(
+          `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, executable, version, deleted, updated_by_pod_id, updated_at)
+           VALUES ($user, $ns, $path, $sha, $size, $mtime, $executable, $version, $deleted, $pod, $now)
+           ON CONFLICT(user_id, namespace, path) DO UPDATE SET
+             sha256 = excluded.sha256, size_bytes = excluded.size_bytes, mtime_ms = excluded.mtime_ms, executable = excluded.executable,
+             version = excluded.version, deleted = excluded.deleted, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
+        )
+        .run({
+          user: userId,
+          ns: namespace,
+          path,
+          sha: content?.sha256 ?? null,
+          size: content?.sizeBytes ?? 0,
+          mtime: Math.round(content?.mtimeMs ?? Date.now()),
+          executable: content?.executable ? 1 : 0,
+          version: input.expectedVersion + 1,
+          deleted: content ? 0 : 1,
+          pod: input.updatedByPodId ?? null,
+          now,
+        });
+      return { ok: true as const, entry: this.getSyncFile(userId, namespace, path)! };
+    })();
   }
 
-  markSyncFileDeleted(input: {
-    userId: string;
-    namespace: HubSyncFileNamespace;
-    path: string;
-    mtimeMs?: number;
-    updatedByPodId?: string | null;
-  }): HubSyncFileEntry {
-    const now = nowIso();
-    const existing = this.getSyncFile(input.userId, input.namespace, input.path);
-    const nextVersion = (existing?.version ?? 0) + 1;
-    this.db
+  /** What the Hub still has of replaced and deleted files, newest first; of one path when given. */
+  listSyncFileVersions(userId: string, namespace: HubSyncFileNamespace, path?: string): HubSyncFileVersion[] {
+    const rows = this.db
       .query(
-        `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, version, deleted, updated_by_pod_id, updated_at)
-         VALUES ($user, $ns, $path, NULL, 0, $mtime, $version, 1, $pod, $now)
-         ON CONFLICT(user_id, namespace, path) DO UPDATE SET
-           sha256 = NULL, size_bytes = 0, mtime_ms = excluded.mtime_ms,
-           version = excluded.version, deleted = 1, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
+        `SELECT * FROM hub_sync_file_versions WHERE user_id = $user AND namespace = $ns AND ($path IS NULL OR path = $path)
+         ORDER BY replaced_at DESC, path ASC, version DESC`,
       )
-      .run({
-        user: input.userId,
-        ns: input.namespace,
-        path: input.path,
-        mtime: Math.round(input.mtimeMs ?? Date.now()),
-        version: nextVersion,
-        pod: input.updatedByPodId ?? null,
-        now,
-      });
-    return this.getSyncFile(input.userId, input.namespace, input.path)!;
+      .all({ user: userId, ns: namespace, path: path ?? null }) as (SyncFileRow & { sha256: string; replaced_at: string })[];
+    return rows.map((r) => ({
+      path: r.path,
+      version: r.version,
+      sha256: r.sha256,
+      sizeBytes: r.size_bytes,
+      mtimeMs: r.mtime_ms,
+      executable: r.executable === 1,
+      replacedAt: r.replaced_at,
+    }));
   }
 
-  /** Whether any live file row across all users still references `sha256` (safe GC check). */
-  isBlobReferenced(sha256: string): boolean {
-    const row = this.db
-      .query("SELECT 1 AS hit FROM hub_sync_files WHERE sha256 = ? AND deleted = 0 LIMIT 1")
-      .get(sha256) as { hit: number } | null;
-    return row !== null;
+  /**
+   * Forgets a user's replaced content after 30 days. Sooner only where a file that changes all the time would fill the disk: a path keeps its
+   * newest 20, and all of it together may take as much room as the user's quota. Returns the hashes that lost a use.
+   */
+  dropOldVersions(userId: string, nowMs = Date.now()): string[] {
+    const rows = this.db
+      .query(
+        `DELETE FROM hub_sync_file_versions WHERE rowid IN (
+           SELECT id FROM (
+             SELECT rowid AS id, replaced_at,
+               ROW_NUMBER() OVER (PARTITION BY namespace, path ORDER BY version DESC) AS nth,
+               SUM(size_bytes) OVER (ORDER BY replaced_at DESC, rowid DESC) AS total
+             FROM hub_sync_file_versions WHERE user_id = $user
+           ) WHERE nth > $perPath OR total > $quota OR replaced_at < $oldest
+         ) RETURNING sha256`,
+      )
+      .all({
+        user: userId,
+        perPath: KEPT_VERSIONS_PER_PATH,
+        quota: this.getUserStorageQuotaBytes(userId),
+        oldest: new Date(nowMs - KEPT_VERSIONS_MS).toISOString(),
+      }) as { sha256: string }[];
+    return [...new Set(rows.map((r) => r.sha256))];
+  }
+
+  /** The content of a user's files and of what the Hub kept of them, to be removed with the account. */
+  userBlobs(userId: string): string[] {
+    const rows = this.db
+      .query("SELECT sha256 FROM hub_sync_files WHERE user_id = $user AND sha256 IS NOT NULL UNION SELECT sha256 FROM hub_sync_file_versions WHERE user_id = $user")
+      .all({ user: userId }) as { sha256: string }[];
+    return rows.map((r) => r.sha256);
+  }
+
+  /** Whether any file, or any kept version of one, of any user still needs this content; `except` one user. */
+  isBlobReferenced(sha256: string, except = ""): boolean {
+    return this.db
+      .query(`SELECT 1 FROM hub_sync_files WHERE sha256 = $sha AND user_id <> $except
+              UNION ALL SELECT 1 FROM hub_sync_file_versions WHERE sha256 = $sha AND user_id <> $except LIMIT 1`)
+      .get({ sha: sha256, except }) !== null;
   }
 
   // -- Multi-region Cloud Pod Hosts ----------------------------------------
@@ -681,6 +745,7 @@ export class HubSyncCloudStore {
     region: string;
     containerName: string;
     ownerToken: string;
+    hubApiKey: string;
     status: HubCloudPodStatus;
     lastError?: string | null;
     lastSeenAt?: string | null;
@@ -690,11 +755,11 @@ export class HubSyncCloudStore {
     const id = existing?.id ?? newHubId("cpod");
     this.db
       .query(
-        `INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, status, last_error, last_seen_at, created_at, updated_at)
-         VALUES ($id, $user, $host, $region, $container, $token, $status, $err, $seen, $now, $now)
+        `INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, hub_api_key, status, last_error, last_seen_at, created_at, updated_at)
+         VALUES ($id, $user, $host, $region, $container, $token, $key, $status, $err, $seen, $now, $now)
          ON CONFLICT(user_id) DO UPDATE SET
            host_id = excluded.host_id, region = excluded.region, container_name = excluded.container_name,
-           owner_token = excluded.owner_token, status = excluded.status, last_error = excluded.last_error,
+           owner_token = excluded.owner_token, hub_api_key = excluded.hub_api_key, status = excluded.status, last_error = excluded.last_error,
            last_seen_at = COALESCE(excluded.last_seen_at, hub_cloud_pods.last_seen_at), updated_at = excluded.updated_at`,
       )
       .run({
@@ -704,12 +769,38 @@ export class HubSyncCloudStore {
         region: input.region.trim().toLowerCase(),
         container: input.containerName,
         token: input.ownerToken,
+        key: input.hubApiKey,
         status: input.status,
         err: input.lastError ?? null,
         seen: input.lastSeenAt ?? null,
         now,
       });
+    this.db.query("INSERT INTO hub_cloud_files (user_id, host_id) VALUES (?, ?) ON CONFLICT DO UPDATE SET forgotten_pod = 0").run(input.userId, input.hostId);
     return this.getCloudPodByUser(input.userId)!;
+  }
+
+  /** The hosts that have files of a user, also from a container they no longer have. */
+  hostsWithFiles(userId: string): StoredCloudHost[] {
+    return (this.db.query("SELECT h.* FROM hub_cloud_hosts h JOIN hub_cloud_files f ON f.host_id = h.id WHERE f.user_id = ?").all(userId) as CloudHostRow[]).map(toCloudHost);
+  }
+
+  /** Whether a host may still run a container of a user that the Hub has no record of any more. */
+  setPodForgotten(userId: string, hostId: string, forgotten: boolean): void {
+    this.db.query("UPDATE hub_cloud_files SET forgotten_pod = ? WHERE user_id = ? AND host_id = ?").run(forgotten ? 1 : 0, userId, hostId);
+  }
+
+  forgottenPods(): { userId: string; host: StoredCloudHost }[] {
+    const rows = this.db.query("SELECT f.user_id, h.* FROM hub_cloud_files f JOIN hub_cloud_hosts h ON h.id = f.host_id WHERE f.forgotten_pod = 1").all() as (CloudHostRow & { user_id: string })[];
+    return rows.map((row) => ({ userId: row.user_id, host: toCloudHost(row) }));
+  }
+
+  /** The email addresses of everybody who has files on a host. */
+  filesOnHost(hostId: string): string[] {
+    return (this.db.query("SELECT u.email FROM hub_users u JOIN hub_cloud_files f ON f.user_id = u.id WHERE f.host_id = ? ORDER BY u.email").all(hostId) as { email: string }[]).map((r) => r.email);
+  }
+
+  cloudFilesDeleted(userId: string, hostId: string): void {
+    this.db.query("DELETE FROM hub_cloud_files WHERE user_id = ? AND host_id = ?").run(userId, hostId);
   }
 
   getCloudPodByUser(userId: string): StoredCloudPod | null {

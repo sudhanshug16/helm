@@ -24,10 +24,11 @@ class Win {
 const AREA = { x: 0, y: 25, width: 1440, height: 875 }, FRAME: [number, number, number, number] = [100, 50, 1200, 800];
 const opening = { get sent() { return Date.now(); }, frame: FRAME, dark: false, tabs: [{ id: "t1", title: "Mine", url: "https://a.test/" }] };
 let wins: Win[], chosen: unknown[], asked: unknown[], handlers: Map<string, (event: { sender: unknown }, value?: unknown) => unknown>, panel: InstanceType<typeof SearchPanel>;
+let went: Promise<void> = Promise.resolve();
 beforeEach(() => {
-  wins = []; chosen = []; asked = []; handlers = new Map();
+  went = Promise.resolve(); wins = []; chosen = []; asked = []; handlers = new Map();
   panel = new SearchPanel({ createWindow: () => { const win = new Win(); wins.push(win); return win as never; }, base: () => "http://helm.localhost:4242",
-    ask: async (method, params) => { asked.push([method, params]); return ["items"]; }, choose: async (target) => { chosen.push(target); }, area: () => AREA });
+    ask: async (method, params) => { asked.push([method, params]); return ["items"]; }, choose: async (target) => { chosen.push(target); await went; }, area: () => AREA });
   const keep = (channel: string, run: never) => { handlers.set(channel, run); };
   panel.registerIpc({ handle: keep, on: keep } as never);
 });
@@ -47,12 +48,23 @@ test("one window, made ahead, opens over the browser and closes with the second 
 
 test("a press elsewhere closes it, and every closing tells the page once to forget the browser's tabs", async () => {
   void panel.warm(); loaded();
-  for (const close of [() => wins[0]!.hears.get("blur")!(), () => panel.close(), () => handlers.get(IPC.searchClose)!(mine()), () => handlers.get(IPC.searchChoose)!(mine(), { tab: "t1" })]) {
+  for (const close of [() => wins[0]!.hears.get("blur")!(), () => panel.close(), () => handlers.get(IPC.searchClose)!(mine()), () => handlers.get(IPC.searchChoose)!(mine(), { action: "ask" })]) {
     const before = sent(EVENTS.searchClosed).length;
     await panel.toggle(opening); close();
     expect(wins[0]!.visible).toBe(false);
     expect(sent(EVENTS.searchClosed)).toHaveLength(before + 1);
   }
+});
+
+test("it goes to the chosen thing first and hides then, so the keyboard isn't given back to the old window after that", async () => {
+  void panel.warm(); loaded(); await panel.toggle(opening);
+  let there!: () => void; went = new Promise((done) => { there = done; });
+  handlers.get(IPC.searchChoose)!(mine(), { tab: "t1" }); handlers.get(IPC.searchChoose)!(mine(), { tab: "t1" });
+  await Bun.sleep(5); expect([chosen, wins[0]!.visible]).toEqual([[{ tab: "t1" }], true]);
+  there(); await Bun.sleep(5); expect(wins[0]!.visible).toBe(false);
+  // One that takes long doesn't keep it, and never closes the next one.
+  went = new Promise(() => {}); await panel.toggle(opening); handlers.get(IPC.searchChoose)!(mine(), { tab: "t1" }); await Bun.sleep(450); expect(wins[0]!.visible).toBe(false);
+  await panel.toggle(opening); handlers.get(IPC.searchChoose)!(mine(), { tab: "t1" }); panel.close(); await panel.toggle(opening); await Bun.sleep(450); expect(wins[0]!.visible).toBe(true);
 });
 
 test("bookmarks that come after it was closed are dropped", async () => {

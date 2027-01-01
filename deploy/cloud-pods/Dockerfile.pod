@@ -1,47 +1,72 @@
-# Per-user Helm Cloud Pod container image (ARM64 + x64 Linux).
-# Includes helmd, Playwright Chromium (lazy launch + 10m idle shutdown), and coding CLIs
-# pre-wired via container env to Helm Hub's `/p/<slug>` endpoints.
-FROM oven/bun:1-debian
+# syntax=docker/dockerfile:1
+#
+# One person's always-on helmd, with Claude Code, Codex and Chromium (linux/amd64 and linux/arm64).
+#
+#   docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=0.2.18 -f deploy/cloud-pods/Dockerfile.pod .
+#
+# from the repository root, with the version of what is checked out.
+#
+# The Cloud Pod Agent runs it (packages/hub/src/cloud-agent/server.ts) with /data and /workspace mounted, the person's
+# tokens in its environment and seccomp.json, without which Chromium's sandbox can't start.
 
-ENV DEBIAN_FRONTEND=noninteractive
+ARG BUN_VERSION=1.4.3
 
-# Install Node.js 22 (for agent CLIs), git, curl, ca-certificates, and Chromium runtime deps.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git gnupg openssh-client unzip \
-    libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
-    libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
-    libgbm1 libasound2t64 libpango-1.0-0 libcairo2 fonts-liberation \
-  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-  && apt-get install -y --no-install-recommends nodejs \
-  && rm -rf /var/lib/apt/lists/*
-
+FROM oven/bun:${BUN_VERSION}-slim AS build
 WORKDIR /app
+# Manifests first, so that the dependencies are cached while the code changes.
 COPY package.json bun.lock tsconfig.base.json ./
+COPY packages/protocol/package.json packages/protocol/
+COPY packages/core/package.json packages/core/
+COPY packages/daemon/package.json packages/daemon/
+RUN bun install --frozen-lockfile --ignore-scripts --filter @helm/daemon
 COPY packages/protocol packages/protocol
 COPY packages/core packages/core
 COPY packages/daemon packages/daemon
 # The page scripts helmd shares with Ardia's plugin.
 COPY apps/desktop/ardia-plugin/src/shared apps/desktop/ardia-plugin/src/shared
+# What helmd says it is: in Helm, in error reports, and to other pods.
+ARG HELM_BUILD_VERSION
+RUN test -n "$HELM_BUILD_VERSION" || { echo "Add --build-arg HELM_BUILD_VERSION=<version>, for example \$(git describe --tags)" >&2; exit 1; }; \
+  bun run --cwd packages/daemon build:binary
 
-RUN bun install --frozen-lockfile --ignore-scripts
+FROM node:24-trixie-slim
+# The Cloud Pod Agent removes images with this label once a newer one has their name and no container uses them.
+LABEL helm.image=cloud-pod
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates chromium curl fonts-liberation git openssh-client unzip \
+  && rm -rf /var/lib/apt/lists/*
 
-# Install Playwright + Chromium for on-demand phone/background browser tasks (auto-shuts down after 10m idle).
-RUN bun add playwright && bunx playwright install chromium
+ARG CLAUDE_CODE_VERSION=2.1.358
+ARG CODEX_VERSION=0.180.0
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
+  && npm cache clean --force \
+  && claude --version && codex --version
 
-# Pre-install coding CLIs so cloud pods work with zero laptop setup.
-RUN npm install -g @anthropic-ai/claude-code @openai/codex || true
+COPY --from=build /app/packages/daemon/dist/bin/helmd /usr/local/bin/helmd
 
-RUN mkdir -p /data /workspace
-VOLUME ["/data", "/workspace"]
-EXPOSE 4242
+# Not root: Claude Code refuses to skip permission prompts as root, and Chromium to start its sandbox. The home folder,
+# with the CLIs' logins and sessions, is on the data volume; ssh finds it through the user's entry, not through $HOME.
+RUN usermod -l helm -d /data/home node && groupmod -n helm node \
+  && install -d -o helm -g helm -m 700 /data /workspace
+USER 1000:1000
 
-ENV HELM_HOST=0.0.0.0 \
+ENV HOME=/data/home \
+    HELM_HOST=0.0.0.0 \
     HELM_PORT=4242 \
     HELM_DATA_DIR=/data \
     HELM_CLOUD_WORKSPACE_DIR=/workspace \
+    HELM_ALLOW_LOOPBACK_NOAUTH=0 \
     HELM_TAILSCALE=0 \
-    HELM_PLAYWRIGHT=1 \
-    HELM_PLAYWRIGHT_HEADLESS=1 \
-    HELM_PLAYWRIGHT_IDLE_MS=600000
+    HELM_PLAYWRIGHT_IDLE_MS=600000 \
+    HELM_UPDATE_CHECK_MS=0 \
+    HELM_SELF_UPDATE=0 \
+    DISABLE_AUTOUPDATER=1
 
-CMD ["bun", "run", "packages/daemon/src/bin.ts", "d"]
+VOLUME ["/data", "/workspace"]
+EXPOSE 4242
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:4242/health >/dev/null || exit 1
+
+# Where helmd starts is where an agent works when its chat has no other folder.
+WORKDIR /workspace
+CMD ["sh", "-c", "mkdir -p \"$HOME\" && exec helmd"]

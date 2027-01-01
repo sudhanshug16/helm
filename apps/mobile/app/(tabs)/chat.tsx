@@ -7,9 +7,8 @@ import {
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
 import { formatElapsed, runStatusLabel } from "../../src/components/ThreadPrimitives";
-import { errorText, useDictation, useHelm, useActiveRuns, usePolled, useThreadList } from "../../src/lib/helm";
+import { errorText, useDictation, useHelm, useActiveRuns, useOutbox, usePolled, useThreadList } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
-import { THREAD_LIST_LIMIT } from "../../src/lib/thread-list";
 
 type Filter = "active" | "unread" | "archived";
 const FILTERS = [
@@ -48,6 +47,7 @@ export default function Chat() {
   const s = useUi();
   const { pod, connection, refresh, badges, streamStore } = useHelm("agent");
   const activeRuns = useActiveRuns();
+  const outbox = useOutbox();
   const live = connection.state === "online";
   const [filter, setFilter] = useState<Filter>("active");
   const status = filter === "archived" ? "archived" : "active";
@@ -111,12 +111,11 @@ export default function Chat() {
     return () => { active = false; clearTimeout(timer); };
   }, [live, pod, search]);
 
-  const source = threads ?? pod.cached("threads.list", { status, limit: THREAD_LIST_LIMIT })?.items;
-  const visible = useMemo(() => (source ?? [])
-    .filter((thread) => filter !== "unread" || thread.unreadCount > 0), [filter, source]);
+  const visible = useMemo(() => (threads ?? [])
+    .filter((thread) => filter !== "unread" || thread.unreadCount > 0), [filter, threads]);
   usePolled(() => (hits ?? visible).map((item) => timeAgo(item.updatedAt)).join());
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
-  const unreadIds = (source ?? []).filter((thread) => thread.unreadCount > 0).map((thread) => thread.id);
+  const unreadIds = (threads ?? []).filter((thread) => thread.unreadCount > 0).map((thread) => thread.id);
 
   async function onRefresh() {
     setRefreshing(true);
@@ -251,8 +250,8 @@ export default function Chat() {
           {filter === "unread" && unreadIds.length > 0 && (
             <SectionHeader title="Unread" detail={`${unreadIds.length}`} action={{ label: "Mark all read", onPress: () => void markAllRead() }} />
           )}
-          {source === undefined && live && <EmptyState title="Loading chats…" />}
-          {source !== undefined && visible.length === 0 && (
+          {threads === undefined && live && <EmptyState title="Loading chats…" />}
+          {threads !== undefined && visible.length === 0 && (
             <EmptyState
               title={filter === "unread" ? "You're all caught up" : filter === "archived" ? "No archived chats" : "No chats yet"}
               body={filter === "active" ? "Start a new chat or tap Talk to speak to your agent." : undefined}
@@ -263,7 +262,8 @@ export default function Chat() {
             const role = roleById.get(thread.roleId);
             const run = activeRuns[thread.id];
             const title = thread.title.trim() || `${role?.name ?? "Helm"} · New chat`;
-            const detail = run ? runStatusLabel(run) : thread.firstQuestion;
+            const unsent = outbox.find((entry) => entry.threadId === thread.id);
+            const detail = unsent ? (unsent.state === "failed" ? "Message not sent" : "Waiting to send") : run ? runStatusLabel(run) : thread.firstQuestion;
             const subtitle = [role?.name, thread.kind === "task_thread" ? "Task" : thread.kind === "role_main" ? "Main" : undefined, detail, timeAgo(thread.updatedAt)]
               .filter(Boolean).join(" · ");
             return (

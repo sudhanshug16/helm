@@ -213,6 +213,9 @@ function errorMessageOf(e: unknown): string {
  * recorded in `core.automationRuns` and reported to Helm Hub when connected.
  */
 export class AutomationRunner {
+  /** Executions that are not over and recorded yet. */
+  running = 0;
+
   constructor(private readonly deps: AutomationRunnerDeps) {}
 
   /** Run a headless (or any) automation's `run(ctx)`. */
@@ -318,6 +321,15 @@ export class AutomationRunner {
   }
 
   private async execute(source: AutomationSource, opts: ExecuteOptions): Promise<ExecuteResult> {
+    this.running++;
+    try {
+      return await this.executeAndRecord(source, opts);
+    } finally {
+      this.running--;
+    }
+  }
+
+  private async executeAndRecord(source: AutomationSource, opts: ExecuteOptions): Promise<ExecuteResult> {
     const { manifest } = source;
     const budget: AutomationBudget = manifest.budget;
     const runId = `mrun_${ulid()}`;

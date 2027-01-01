@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { AppState, KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
+import { KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { useRouter } from "expo-router";
 import type { DaemonSystemOutput } from "@helm/protocol";
 import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, SectionHeader, StatusDot, monoFont, useUi, type Tone,
 } from "../src/components/ui";
-import { bridge, errorText, usePods, usePolled } from "../src/lib/helm";
+import { changePod, errorText, usePods, usePolled } from "../src/lib/helm";
 import type { SavedPod } from "../src/lib/pod-client";
 import { useThemeColors } from "../src/lib/theme";
 
@@ -31,20 +32,10 @@ function latencyTone(ms?: number): Tone {
 
 const host = (url: string) => url.replace(/^https?:\/\//, "");
 
-/** Pause Android forwarding while the active pod changes, then re-point it at the new pod. */
-async function changePod(task: () => Promise<unknown>) {
-  await bridge.pauseForwarding();
-  try {
-    await task();
-  } finally {
-    await bridge.syncForwarding().catch(() => undefined);
-    bridge.setForeground(AppState.currentState === "active");
-  }
-}
-
 export default function PodsScreen() {
   const s = useUi();
   const c = useThemeColors();
+  const router = useRouter();
   const { pods, autoFailover, activeUrl, connection, pod } = usePods();
   const online = connection.state === "online";
 
@@ -54,9 +45,6 @@ export default function PodsScreen() {
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ url: "", token: "", name: "" });
   const [formError, setFormError] = useState<string>();
-  const [connectingCloud, setConnectingCloud] = useState(false);
-  const [cloudForm, setCloudForm] = useState({ hubUrl: "https://helm.noscrubs.dev", apiKey: "" });
-  const [cloudError, setCloudError] = useState<string>();
   const [confirmRemove, setConfirmRemove] = useState<string>();
 
   const [mesh, setMesh] = useState<MeshStatus>();
@@ -124,34 +112,6 @@ export default function PodsScreen() {
     }
   }
 
-  async function connectCloudPod() {
-    setCloudError(undefined);
-    setBusy("cloud-add");
-    try {
-      const base = cloudForm.hubUrl.trim().replace(/\/+$/, "");
-      const apiKey = cloudForm.apiKey.trim();
-      if (!base || !apiKey) throw new Error("Enter your Helm Hub URL and API key");
-      const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; } })();
-      const res = await fetch(`${base}/api/cloud/pod/ensure`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-        body: JSON.stringify(tz ? { timezone: tz } : {}),
-      });
-      const json = (await res.json()) as { pod?: { proxyUrl?: string; region?: string }; error?: string };
-      if (!res.ok || !json.pod?.proxyUrl) throw new Error(json.error ?? `Hub returned HTTP ${res.status}`);
-      const label = json.pod.region ? `Cloud Pod (${json.pod.region})` : "Cloud Pod";
-      await changePod(() => pod.addPod(json.pod!.proxyUrl!, apiKey, label, true));
-      setConnectingCloud(false);
-      setCloudForm((now) => ({ ...now, apiKey: "" }));
-      setFeedback({ text: `Connected to ${label}` });
-      void pod.probePods().catch(() => undefined);
-    } catch (error) {
-      setCloudError(errorText(error));
-    } finally {
-      setBusy(undefined);
-    }
-  }
-
   const podRow = (saved: SavedPod) => {
     const active = saved.url === activeUrl;
     const status: { tone: Tone; label: string } = active
@@ -203,9 +163,9 @@ export default function PodsScreen() {
               <Text style={s.subheading}>Saved pods</Text>
               <Text style={s.muted}>{pods.length}</Text>
             </View>
-            {pods.length === 0 ? <Text style={s.muted}>No pods saved on this device yet. Add one with its Tailscale or LAN URL and access token.</Text> : pods.map(podRow)}
+            {pods.length === 0 ? <Text style={s.muted}>Nothing here yet. Join your company with its link or QR code, or add a computer by its address.</Text> : pods.map(podRow)}
             <View style={[s.actions, s.divider]}>
-              <Button tone="primary" label="Connect Cloud Pod" onPress={() => { setCloudError(undefined); setConnectingCloud(true); }} />
+              <Button tone="primary" label="Join with a link" onPress={() => router.push("/join")} />
               <Button label="+ Add Pod" onPress={() => { setFormError(undefined); setAdding(true); }} />
               <Button label="Probe all" disabled={pods.length === 0} loading={busy === "probe"}
                 onPress={() => void act("probe", () => pod.probePods(), "Probed every saved pod")} />
@@ -219,7 +179,7 @@ export default function PodsScreen() {
             <View style={[s.spread, s.divider]}>
               <View style={{ flex: 1, gap: 2 }}>
                 <Text style={s.label}>Auto-failover across mesh</Text>
-                <Text style={s.muted}>Automatically switch to another online pod in your mesh if the active pod goes offline.</Text>
+                <Text style={s.muted}>While the pod you chose is offline, use the reachable one with the newest data. Helm goes back when yours returns.</Text>
               </View>
               <Switch
                 accessibilityLabel="Auto-failover across mesh" value={autoFailover}
@@ -342,7 +302,7 @@ export default function PodsScreen() {
               </Panel>
             </>
           )}
-          {!connection.url && pods.length === 0 ? <Banner tone="accent" title="Pair your first pod" body="The URL is your computer's Tailscale address with port 4242, and `helm d --print-token` shows the owner token there." /> : null}
+          {!connection.url && pods.length === 0 ? <Banner tone="accent" title="Add your own computer" body="The URL is your computer's Tailscale address with port 4242, and `helm d --print-token` shows the owner token there." /> : null}
         </ScrollView>
       </KeyboardAvoidingView>
 
@@ -357,19 +317,6 @@ export default function PodsScreen() {
           secureTextEntry autoCapitalize="none" autoCorrect={false} />
         <Field label="Name (optional)" placeholder="e.g. Home Mac" value={form.name} onChangeText={(name) => setForm((now) => ({ ...now, name }))} maxLength={80} />
         <Feedback text={formError} error />
-      </ModalSheet>
-
-      <ModalSheet visible={connectingCloud} onClose={() => setConnectingCloud(false)} title="Connect via Helm Hub (Cloud Pod)"
-        footer={<View style={[s.actions, { justifyContent: "flex-end" }]}>
-          <Button label="Cancel" onPress={() => setConnectingCloud(false)} />
-          <Button tone="primary" label="Connect" loading={busy === "cloud-add"} disabled={!cloudForm.hubUrl.trim() || !cloudForm.apiKey.trim()} onPress={() => void connectCloudPod()} />
-        </View>}>
-        <Text style={s.muted}>Auto-provisions your nearest AWS Cloud Pod and connects directly over HTTPS — no Tailscale required.</Text>
-        <Field label="Helm Hub URL" placeholder="https://helm.noscrubs.dev" value={cloudForm.hubUrl}
-          onChangeText={(hubUrl) => setCloudForm((now) => ({ ...now, hubUrl }))} autoCapitalize="none" autoCorrect={false} keyboardType="url" />
-        <Field label="Hub API key" placeholder="hk_…" value={cloudForm.apiKey}
-          onChangeText={(apiKey) => setCloudForm((now) => ({ ...now, apiKey }))} secureTextEntry autoCapitalize="none" autoCorrect={false} />
-        <Feedback text={cloudError} error />
       </ModalSheet>
     </SafeAreaView>
   );

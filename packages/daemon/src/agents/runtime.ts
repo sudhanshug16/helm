@@ -44,8 +44,8 @@ import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolD
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
+import { modelForTurn } from "./default-agent";
 import {
-  CLOUD_CREDENTIAL_REFS,
   INTERNAL_FALLBACK_ORDER,
   InternalCompleteError,
   parseStructured,
@@ -291,6 +291,8 @@ export class AgentRuntime {
   private readonly states = new Map<string, RunState>();
   private readonly active = new Set<string>();
   private readonly hops = new Map<string, number>();
+  /** Ids of steering messages left for a queued run, until a run reads them. */
+  private readonly unread = new Set<string>();
   /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
   private readonly live = new Map<string, LiveTrace>();
   private unsubscribe?: () => void;
@@ -299,7 +301,7 @@ export class AgentRuntime {
   private readonly internalRuns = new Map<string, AbortController>();
   /** `${roleId}:${purpose}` → hidden `system_internal` thread id. */
   private readonly internalThreads = new Map<string, string>();
-  /** Per-thread serialization of direct-API runs (a follow-up waits for the active run). */
+  /** Per-thread serialization of runs (a follow-up waits for the active run). */
   private readonly threadLocks = new Map<string, Promise<void>>();
   /** Runs roles whose provider is `acp` through local ACP harnesses. */
   readonly acp?: AcpRunner;
@@ -326,8 +328,12 @@ export class AgentRuntime {
       /** Pre-turn handoff sync barrier, prompt workspace context, and post-turn flush for Hub Cloud Workspace. */
       cloudWorkspace?: {
         prepareForTurn: () => Promise<unknown>;
+        /** Brings the files attached to these messages here. */
+        fetchAttachments: (messages: readonly PromptMessage[]) => Promise<unknown>;
         flushAfterTurn: () => void;
         promptSection: () => string | undefined;
+        /** What the agent should know about the synced folder in this turn, such as files that are still on their way. */
+        turnNotice: () => string | undefined;
       };
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment">;
     },
@@ -514,7 +520,7 @@ export class AgentRuntime {
     const session = this.acp?.sessionInfo(threadId);
     return {
       run,
-      harness: role ? this.harnessFor(role) : "unknown",
+      harness: role ? this.harnessFor(state?.role ?? role) : "unknown",
       ...(session ? { session } : {}),
       text: text.slice(-LIVE_TEXT_CHARS),
       toolCalls: [...calls.values()],
@@ -602,7 +608,7 @@ export class AgentRuntime {
     if (!runs.length || runs.some((r) => r.podId !== core.podId)) return undefined;
     const running = runs.find((r) => r.status === "running");
     const queued = runs.find((r) => r.status === "queued");
-    if (!running) return queued ? { runId: queued.id } : undefined;
+    if (!running) return queued && this.leaveFor(queued, message);
     const state = this.states.get(running.id);
     if (state) {
       state.steer.push(message);
@@ -621,12 +627,12 @@ export class AgentRuntime {
     });
     if (native) {
       void native.then(
-        (ok) => { if (!ok) this.interruptForSteer(threadId, running.id); },
-        () => this.interruptForSteer(threadId, running.id),
+        (ok) => { if (!ok) this.interruptForSteer(message, running.id); },
+        () => this.interruptForSteer(message, running.id),
       );
       return { runId: running.id };
     }
-    return this.interruptForSteer(threadId, running.id);
+    return this.interruptForSteer(message, running.id);
   }
 
   /**
@@ -634,8 +640,9 @@ export class AgentRuntime {
    * tool calls are kept) and start a continuation run that the per-thread lock admits as soon as the
    * stopped turn unwinds. Reuses a run already queued on the thread instead of adding another.
    */
-  private interruptForSteer(threadId: string, runningId: string): { runId: RunId } | undefined {
+  private interruptForSteer(message: ThreadMessage, runningId: string): { runId: RunId } | undefined {
     const { core, logger } = this.deps;
+    const { threadId } = message;
     const running = core.runs.get(runningId);
     if (running && !isTerminalRunStatus(running.status)) {
       try {
@@ -645,17 +652,22 @@ export class AgentRuntime {
       }
     }
     const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued");
-    if (queued) return { runId: queued.id };
+    if (queued) return this.leaveFor(queued, message);
     const thread = core.getThread(threadId);
     if (!thread || thread.status !== "active") return undefined;
     const agentId = running?.agentId ?? core.getDefaultRoleId();
     if (!agentId) return undefined;
     const next = core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: core.podId });
     logger.info("steering interrupted the active turn", { area: "steer", interruptedRunId: runningId, runId: next.id });
-    return { runId: next.id };
+    return this.leaveFor(next, message);
   }
 
-  /** Serialize direct-API runs per thread: resolves with the release once earlier runs finished. */
+  private leaveFor(run: AgentRun, message: ThreadMessage): { runId: RunId } {
+    this.unread.add(message.id);
+    return { runId: run.id };
+  }
+
+  /** Serialize runs per thread: resolves with the release once earlier runs finished. */
   private async lockThread(threadId: string): Promise<() => void> {
     const prev = this.threadLocks.get(threadId) ?? Promise.resolve();
     let unlock!: () => void;
@@ -868,7 +880,7 @@ export class AgentRuntime {
       const model = config.mode === "cloud" && (config.provider ?? "openai") === provider ? config.model : INTERNAL_CLOUD_DEFAULT_MODELS[provider];
       const cloud = config.mode === "cloud";
       const effort = cloud ? config.effort : "none";
-      const baseCfg = {
+      const cfg = {
         provider,
         model,
         ...(effort ? { effort } : {}),
@@ -876,14 +888,11 @@ export class AgentRuntime {
         ...(cloud && config.maxTokens ? { maxTokens: config.maxTokens } : {}),
         ...(cloud && config.temperature !== undefined ? { temperature: config.temperature } : {}),
         ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
+        ...(config.apiKeyEnvOrRef ? { apiKeyEnvOrRef: config.apiKeyEnvOrRef } : {}),
       } as ModelConfig;
       if (provider === "openai-compatible" && !config.baseUrl) continue;
-      const refs = config.apiKeyEnvOrRef ? [config.apiKeyEnvOrRef] : CLOUD_CREDENTIAL_REFS[provider];
-      for (const ref of [undefined, ...refs]) {
-        const cfg = ref ? { ...baseCfg, apiKeyEnvOrRef: ref } : baseCfg;
-        if (llm.canServe(cfg)) return cfg;
-      }
-      if (!requireCredential) return config.apiKeyEnvOrRef ? { ...baseCfg, apiKeyEnvOrRef: config.apiKeyEnvOrRef } : baseCfg;
+      // The router finds the vendor's default key. Naming one here would also send it to an address in the config.
+      if (!requireCredential || llm.canServe(cfg)) return cfg;
     }
     return undefined;
   }
@@ -957,44 +966,51 @@ export class AgentRuntime {
   async execute(runId: string): Promise<void> {
     const { core, logger } = this.deps;
     if (this.active.has(runId)) return;
-    const run = core.runs.get(runId);
-    if (!run || isTerminalRunStatus(run.status) || run.podId !== core.podId) return;
-    if (run.status !== "queued") return;
+    const ready = (): AgentRun | undefined => {
+      const run = core.runs.get(runId);
+      return run?.status === "queued" && run.podId === core.podId ? run : undefined;
+    };
+    if (!ready()) return;
     this.active.add(runId);
     try {
-      const original = core.getRole(run.agentId);
+      // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices and pull
+      // what they wrote. It can bring in messages, settings or a Stop, so everything about the turn is read after it.
+      await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
+      const run = ready();
+      if (!run) return;
+      const saved = core.getRole(run.agentId);
+      const original = saved && { ...saved, modelConfig: await modelForTurn(saved.modelConfig, this.deps.llm) };
       const thread = core.getThread(run.threadId);
       if (!original || !thread) throw new Error("run role or thread no longer exists");
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");
-      const history = core.threads.recentTranscript(thread.id, MAX_HISTORY);
+      const { history, wake } = this.turnHistory(run);
       const role = routeChat(original, thread, history);
       if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
-      const hop = this.hopFor(run, history);
+      const hop = this.hopFor(run, wake, history);
       this.hops.set(run.id, hop);
       if (hop > (this.deps.maxHops ?? 6)) {
         core.updateRunStatus(run.id, "failed", { error: `agent-to-agent hop limit reached (${hop})` });
         return;
       }
-      // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices
-      // and pull latest synced workspace files before handing off to the agent.
-      await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
-      if (role.modelConfig.provider === "acp") {
-        await this.executeAcp(run, role, thread, history);
-        return;
-      }
-      // A follow-up queued behind an active direct-API run on this thread starts only once it finished.
+      // A follow-up queued behind an active run on this thread starts only once it finished, with what arrived meanwhile.
       const release = await this.lockThread(thread.id);
       try {
-        const current = core.runs.get(run.id);
-        if (!current || current.status !== "queued") return;
-        const latest = core.threads.recentTranscript(thread.id, MAX_HISTORY);
+        await this.deps.cloudWorkspace?.fetchAttachments(this.turnHistory(run).history).catch(() => undefined);
+        if (!ready()) return;
+        const latest = this.turnHistory(run).history;
+        const notice = this.deps.cloudWorkspace?.turnNotice();
+        for (const m of latest) this.unread.delete(m.id);
+        if (role.modelConfig.provider === "acp") {
+          await this.executeAcp(run, role, thread, latest, notice);
+          return;
+        }
         core.updateRunStatus(run.id, "running");
         const state: RunState = {
           run,
           role,
           thread,
           requester: requesterOf(latest),
-          system: joinSystemPrompt(this.systemPrompt(role, thread)),
+          system: [joinSystemPrompt(this.systemPrompt(role, thread)), notice].filter(Boolean).join("\n\n"),
           tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
           messages: toLlmHistory(latest, role, thread, core, this.deps.resolveAttachment),
           toolCalls: [],
@@ -1019,7 +1035,7 @@ export class AgentRuntime {
   }
 
   /** One ACP turn: the harness owns the tool loop; Helm streams, grants permission requests, and records the reply. */
-  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[]): Promise<void> {
+  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[], notice?: string): Promise<void> {
     const { core } = this.deps;
     if (!this.acp) throw new Error("ACP agents are not enabled on this daemon");
     const prompt = this.systemPrompt(role, thread);
@@ -1031,6 +1047,7 @@ export class AgentRuntime {
       system: prompt.stable,
       volatile: prompt.volatile,
       memoryRev: core.memoryRev,
+      notice,
       requester: requesterOf(history),
     });
     const now = core.runs.get(run.id);
@@ -1056,13 +1073,37 @@ export class AgentRuntime {
     if (run && !isTerminalRunStatus(run.status)) core.updateRunStatus(runId, "failed", { error: errorMessage(e).slice(0, 1000) });
   }
 
-  private hopFor(run: AgentRun, history: PromptMessage[]): number {
-    // Wakes from outside (an inbound event or schedule, a T3 Code result) start a new chain. The wake message
-    // is found by id, not position: an earlier run's reply can land after it while this run is queued.
+  /**
+   * The transcript for one turn, and the message that queued it. Each queued run answers its own message, so those of
+   * runs still waiting on this pod are left for them: taking them here would leave those runs with nothing to do.
+   * Replies written while this run waited answered neither its message nor the steering messages left for it after
+   * that, so they go before those.
+   */
+  private turnHistory(run: AgentRun): { history: PromptMessage[]; wake?: PromptMessage } {
+    const { core } = this.deps;
+    const history = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
+    const isReply = (m: PromptMessage) => m.authorType === "agent" && !!m.runId && core.runs.get(m.runId)?.threadId === run.threadId;
+    const wakeOf = (r: AgentRun) => {
+      const id = core.threads.wakeMessageId(r);
+      const m = history.findLast((m) => m.id === id);
+      // A run queued without a message (a retry) only continues the chat.
+      return m && !isReply(m) ? m : undefined;
+    };
+    const wake = wakeOf(run);
+    const waiting = core.listActiveRuns().filter((r) =>
+      r.id !== run.id && r.threadId === run.threadId && r.podId === core.podId && r.status === "queued");
+    const held = new Set(waiting.map(wakeOf));
+    const turn = history.filter((m) => m === wake || !held.has(m));
+    if (!wake) return { history: turn };
+    const at = turn.indexOf(wake);
+    const lastReply = turn.findLastIndex(isReply);
+    const unanswered = (m: PromptMessage, i: number) => i === at || i > lastReply || (i > at && this.unread.has(m.id));
+    return { history: [...turn.filter((m, i) => !unanswered(m, i)), ...turn.filter(unanswered)], wake };
+  }
+
+  private hopFor(run: AgentRun, wake: PromptMessage | undefined, history: PromptMessage[]): number {
+    // Wakes from outside (an inbound event or schedule, a T3 Code result) start a new chain.
     // A background chat's report is agent work, so it keeps counting.
-    const order = (id: string) => id.slice(id.lastIndexOf("_") + 1);
-    const wake = history.reduce<PromptMessage | undefined>(
-      (w, m) => (order(m.id) < order(run.id) && (!w || order(m.id) > order(w.id)) ? m : w), undefined);
     // Task status changes and failed runs are caused by agents too, so they keep counting.
     const event = run.triggerEventId ? this.deps.core.events.getEvent(run.triggerEventId) : undefined;
     const agentCaused = event?.source === "internal" && /^(task\.status\.|run\.failed$)/.test(event.channelOrRepo);

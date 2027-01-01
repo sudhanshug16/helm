@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { ARDIA_PROTOCOL_VERSION, ArdiaMessage, HELM_ARDIA_BROWSER, newId, type BrowserTabInfo } from "@helm/protocol";
 import { ArdiaHub, type HubSocket } from "../browser/ardia-hub";
-import type { PlaywrightPod } from "../browser/playwright-pod";
+import type { CdpBrowserPod } from "../browser/cdp-browser";
 import { BrowserRouter } from "../browser/router";
 import { createLogger } from "../util/log";
 import { until } from "./helpers";
@@ -77,7 +77,7 @@ for (const [who, stop] of [
   const elsewhere: string[] = [];
   const router = new BrowserRouter({
     podId: newId("pod"), hub: browser.hub, logger: createLogger("silent"),
-    playwright: { hasTab: () => false, available: true, detect: async () => { elsewhere.push("managed"); return false; } } as unknown as PlaywrightPod,
+    cdpBrowser: { hasTab: () => false, available: true, detect: async () => { elsewhere.push("managed"); return { available: false }; } } as unknown as CdpBrowserPod,
     peers: () => ({ browserPeers: () => { elsewhere.push("peer"); return []; }, postToPeer: async () => new Response() }),
   });
   const running = router.route({ action: { kind: "snapshot_aria" } });
@@ -93,7 +93,7 @@ test("a step stopped on another computer is not handed to the next one", async (
   let answer = { error: "Stopped", code: "stopped" };
   const router = new BrowserRouter({
     podId: newId("pod"), hub, logger: createLogger("silent"),
-    playwright: { hasTab: () => false, available: false, detect: async () => false } as unknown as PlaywrightPod,
+    cdpBrowser: { hasTab: () => false, available: false, detect: async () => ({ available: false }) } as unknown as CdpBrowserPod,
     peers: () => ({
       browserPeers: () => ["b", "c"].map((podId) => ({ podId, baseUrl: `http://${podId}.example`, browsers: ["chrome_extension"] })),
       postToPeer: async (baseUrl) => { asked.push(baseUrl); return Response.json(answer, { status: 503 }); },

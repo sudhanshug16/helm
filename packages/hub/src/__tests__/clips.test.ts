@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HubClipSchema } from "@helm/protocol";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
+import { createUser } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -24,17 +25,6 @@ async function req(hub: HubServer, method: string, path: string, init: { key?: s
   const headers: Record<string, string> = { ...(init.headers ?? {}) };
   if (init.key) headers.authorization = `Bearer ${init.key}`;
   return hub.fetch(new Request(`http://hub.local${path}`, { method, headers, body: init.body }));
-}
-
-async function createUser(hub: HubServer, email: string): Promise<{ userId: string; key: string }> {
-  const res = await req(hub, "POST", "/api/admin/users", {
-    key: hub.adminKey,
-    body: JSON.stringify({ email }),
-    headers: { "content-type": "application/json" },
-  });
-  expect(res.status).toBe(201);
-  const json = (await res.json()) as { user: { id: string }; apiKey: { key: string } };
-  return { userId: json.user.id, key: json.apiKey.key };
 }
 
 function clipForm(meta: Record<string, unknown>, video = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4, 5, 6]), thumb?: Uint8Array): FormData {
@@ -112,14 +102,24 @@ describe("Hub clip sharing", () => {
     expect((await req(hub, "POST", "/api/clips", { body: clipForm({ title: "x" }) })).status).toBe(401);
     expect((await req(hub, "POST", "/api/clips", { key: hub.adminKey, body: clipForm({ title: "x" }) })).status).toBe(403);
 
-    const created = (await (await req(hub, "POST", "/api/clips", { key: alice.key, body: clipForm({ title: "private-ish" }) })).json()) as { clip: { id: string } };
+    const created = (await (await req(hub, "POST", "/api/clips", { key: alice.key, body: clipForm({ title: "private-ish" }) })).json()) as { clip: { id: string; watchUrl: string } };
     expect((await req(hub, "GET", `/api/clips/${created.clip.id}`, { key: bob.key })).status).toBe(404);
     expect((await req(hub, "DELETE", `/api/clips/${created.clip.id}`, { key: bob.key })).status).toBe(404);
     const bobList = (await (await req(hub, "GET", "/api/clips", { key: bob.key })).json()) as { clips: unknown[] };
     expect(bobList.clips).toHaveLength(0);
-    // The admin key sees everyone's clips.
-    const adminList = (await (await req(hub, "GET", "/api/clips", { key: hub.adminKey })).json()) as { clips: unknown[] };
-    expect(adminList.clips).toHaveLength(1);
+    // An admin has no more to see than anybody else, but can take down a clip whose public link they came across.
+    const boss = await createUser(hub, "boss@example.com", { role: "admin" });
+    expect(await (await req(hub, "GET", "/api/clips", { key: boss.key })).json()).toEqual({ clips: [] });
+    expect(await (await req(hub, "GET", `/api/clips?userId=${alice.userId}`, { key: boss.key })).json()).toEqual({ clips: [] });
+    for (const key of [boss.key, hub.adminKey]) {
+      expect((await req(hub, "GET", `/api/clips/${created.clip.id}`, { key })).status).toBe(404);
+      expect((await req(hub, "DELETE", `/api/clips/${created.clip.id}`, { key })).status).toBe(404);
+    }
+    const token = created.clip.watchUrl.split("/c/")[1];
+    expect((await req(hub, "DELETE", `/api/clips/${token}`, { key: bob.key })).status).toBe(404);
+    expect((await req(hub, "DELETE", `/api/clips/${token}`, { key: boss.key })).status).toBe(200);
+    expect((await req(hub, "GET", `/c/${token}`)).status).toBe(404);
+    expect(hub.store.listAudit(1)[0]).toMatchObject({ actor: "boss@example.com", action: "Deleted a shared clip", user: "alice@example.com", detail: "private-ish" });
   });
 
   test("validation: missing/empty video is rejected and oversize clips get 413", async () => {

@@ -1,79 +1,39 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { MAX_CLIP_UPLOAD_BYTES } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { z } from "zod";
-import { constantTimeEquals } from "../auth";
-import { CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
+import { constantTimeEquals, sha256Hex } from "../auth";
+import { AS_SENT, type FetchLike } from "../context";
+import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER, containerNameForUser } from "../routes/cloud";
+import { Containers, runDocker, type ContainerSpec, type DockerCommand } from "./containers";
 
 /**
  * Regional Cloud Pod Agent — runs on each regional AWS EC2 host (e.g. `ap-south-1`, `us-east-1`).
  *
- * Manages per-user Docker containers (`helm-pod-<userId>`) bound strictly to `127.0.0.1:<port>`
- * with persistent EBS bind mounts (`/srv/helm-pods/<userId>/{data,workspace}`), and exposes a
- * single authenticated HTTP + WebSocket reverse proxy (`/agent/proxy/:userId/*`) for Helm Hub.
+ * Each person has two containers here: `helm-pod-<userId>` runs helmd and the agents, on `127.0.0.1:<port>` with
+ * persistent bind mounts, and `helm-pod-<userId>-browser` runs Blood Browser for signed-out public pages, with no
+ * folders, secrets or published port. Only those two share a network. The agent keeps them on the current image and
+ * settings, starts a stopped pod when somebody uses it, and exposes one authenticated HTTP + WebSocket reverse proxy
+ * (`/agent/proxy/:userId/*`) for Helm Hub.
  */
 
-export interface EnsureContainerInput {
-  userId: string;
-  userEmail: string;
-  userName: string;
-  containerName: string;
-  port: number;
-  ownerToken: string;
-  syncKey: string;
-  hubUrl: string;
-  hubApiKey: string;
-  dataDir: string;
-  workspaceDir: string;
-  envFilePath: string;
-  image: string;
-  memoryLimit: string;
-  cpuLimit: string;
-}
+/** Blood Browser 0.1.14 (linux/amd64 + linux/arm64). Its own packaging runs it as nobody, behind a token. */
+export const BROWSER_IMAGE = "ghcr.io/context-dot-dev/blood-browser@sha256:12343a44e5bd7d149901e3797134084972164f31de98d83e900031ed81216e79";
 
-export interface PodContainerRuntime {
-  ensure(input: EnsureContainerInput): Promise<void>;
-  restart(containerName: string): Promise<void>;
-  stop(containerName: string): Promise<void>;
-  remove(containerName: string): Promise<void>;
-  inspectStatus(containerName: string): Promise<"running" | "stopped" | "missing">;
-}
+/** The user Dockerfile.pod runs as. */
+const POD_UID = 1000;
 
-export interface ManagedPodRecord {
-  userId: string;
-  containerName: string;
-  port: number;
-  userEmail: string;
-  userName: string;
-  createdAt: string;
-  updatedAt: string;
-}
+/**
+ * Linux counts threads here, and Chromium alone has hundreds. At the limit its pages break for good and no command starts any more, so this
+ * only stops what runs away: a pod's memory is what bounds its work.
+ */
+const POD_MAX_PROCESSES = "4096";
 
-export interface CloudAgentOptions {
-  region: string;
-  agentToken: string;
-  stateDir: string;
-  /** Local EBS root for fast per-user `/data` (SQLite WAL + Chromium profile). */
-  podsRootDir: string;
-  /** Optional separate root (e.g. AWS EFS One Zone at `/mnt/helm-efs`) for per-user `/workspace`. Defaults to `podsRootDir`. */
-  workspacesRootDir?: string;
-  podImage?: string;
-  memoryLimit?: string;
-  cpuLimit?: string;
-  basePort?: number;
-  maxPods?: number;
-  runtime?: PodContainerRuntime;
-  fetch?: (req: Request) => Promise<Response>;
-  log?: (msg: string) => void;
-}
-
-interface AgentWsData {
-  upstreamUrl: string;
-  authorization: string | null;
-  upstream?: WebSocket;
-  pending: (string | Uint8Array)[];
-}
+/** Docker's default profile, plus the user namespaces Chromium's sandbox is made of. */
+const POD_SECCOMP = join(import.meta.dir, "../../../../deploy/cloud-pods/seccomp.json");
 
 const EnsureBodySchema = z.object({
   userId: z.string().trim().min(1).max(120),
@@ -84,16 +44,49 @@ const EnsureBodySchema = z.object({
   syncKey: z.string().trim().min(8).max(512),
   hubUrl: z.string().trim().url(),
   hubApiKey: z.string().trim().min(4).max(512),
-  providers: z
-    .array(
-      z.object({
-        slug: z.string().min(1),
-        type: z.string().min(1),
-        name: z.string().optional(),
-      }),
-    )
-    .default([]),
+  providers: z.array(z.object({ slug: z.string().min(1), type: z.string().min(1) })).default([]),
 });
+
+/** All that a pod's containers are made from, so that the agent can make them again by itself. */
+const PodRecordSchema = EnsureBodySchema.extend({
+  port: z.number().int(),
+  browserToken: z.string().min(32),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+type PodRecord = z.infer<typeof PodRecordSchema>;
+
+export interface CloudAgentOptions {
+  region: string;
+  agentToken: string;
+  stateDir: string;
+  /** Local EBS root for fast per-user `/data` (SQLite WAL, home folder, Chromium profile). */
+  podsRootDir: string;
+  /** Optional separate root (e.g. AWS EFS One Zone at `/mnt/helm-efs`) for per-user `/workspace`. Defaults to `podsRootDir`. */
+  workspacesRootDir?: string;
+  podImage?: string;
+  memoryLimit?: string;
+  cpuLimit?: string;
+  basePort?: number;
+  maxPods?: number;
+  docker?: DockerCommand;
+  fetch?: FetchLike;
+  log?: (msg: string) => void;
+  /** How long a started pod may take to answer. */
+  startTimeoutMs?: number;
+  /** How often running pods are compared with the current image and settings. */
+  reconcileMs?: number;
+  /** A request in which nothing moved for this long counts as hung, and does not hold up a new container. */
+  hungRequestMs?: number;
+}
+
+interface AgentWsData {
+  userId: string;
+  upstreamUrl: string;
+  authorization: string | null;
+  upstream?: WebSocket;
+  pending: (string | Uint8Array)[];
+}
 
 const HOP_HEADERS = new Set([
   "connection",
@@ -107,132 +100,68 @@ const HOP_HEADERS = new Set([
   "host",
 ]);
 
-/** Run a Docker CLI command cleanly and throw a concise error on non-zero exit. */
-async function runDocker(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
-  const proc = Bun.spawn(["docker", ...args], { stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { ok: exitCode === 0, stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
-}
-
-/** Real Docker container runtime used on AWS EC2 hosts. */
-export function createDockerPodRuntime(): PodContainerRuntime {
+/** What differs between people. What every pod has is in Dockerfile.pod. */
+export function podEnv(rec: Omit<PodRecord, "port" | "createdAt" | "updatedAt" | "containerName" | "userId">): Record<string, string> {
+  const tools = (["claude", "codex"] as const).flatMap((type) => {
+    const provider = rec.providers.find((p) => p.type === type);
+    return provider ? [`${type}=${provider.slug}`] : [];
+  });
   return {
-    async inspectStatus(containerName) {
-      const res = await runDocker(["inspect", "-f", "{{.State.Running}}", containerName]);
-      if (!res.ok) return "missing";
-      return res.stdout === "true" ? "running" : "stopped";
-    },
-    async ensure(input) {
-      const status = await this.inspectStatus(input.containerName);
-      if (status === "running") return;
-      if (status === "stopped") {
-        const started = await runDocker(["start", input.containerName]);
-        if (started.ok) return;
-        await runDocker(["rm", "-f", input.containerName]);
-      }
-      const res = await runDocker([
-        "run",
-        "-d",
-        "--name",
-        input.containerName,
-        "--restart",
-        "unless-stopped",
-        "--init",
-        "--memory",
-        input.memoryLimit,
-        "--cpus",
-        input.cpuLimit,
-        "--pids-limit",
-        "512",
-        "-p",
-        `127.0.0.1:${input.port}:4242`,
-        "-v",
-        `${input.dataDir}:/data`,
-        "-v",
-        `${input.workspaceDir}:/workspace`,
-        "--env-file",
-        input.envFilePath,
-        input.image,
-      ]);
-      if (!res.ok) throw new Error(`docker run failed: ${res.stderr || res.stdout}`);
-    },
-    async restart(containerName) {
-      const res = await runDocker(["restart", containerName]);
-      if (!res.ok) throw new Error(`docker restart failed: ${res.stderr || res.stdout}`);
-    },
-    async stop(containerName) {
-      const res = await runDocker(["stop", containerName]);
-      if (!res.ok && !res.stderr.includes("No such container")) {
-        throw new Error(`docker stop failed: ${res.stderr || res.stdout}`);
-      }
-    },
-    async remove(containerName) {
-      const res = await runDocker(["rm", "-f", containerName]);
-      if (!res.ok && !res.stderr.includes("No such container")) {
-        throw new Error(`docker rm failed: ${res.stderr || res.stdout}`);
-      }
-    },
+    HELM_POD_NAME: `${(rec.userName || rec.userEmail || "cloud").slice(0, 60)}-cloud`,
+    HELM_TOKEN: rec.ownerToken,
+    HELM_MESH_TOKEN: rec.syncKey,
+    HELM_HUB_URL: rec.hubUrl.replace(/\/+$/, ""),
+    HELM_HUB_API_KEY: rec.hubApiKey,
+    HELM_HUB_TOOLS: tools.join(","),
+    HELM_PUBLIC_BROWSER_URL: "ws://public-browser:9222",
+    HELM_PUBLIC_BROWSER_TOKEN: rec.browserToken,
   };
 }
 
-/** Build the per-container `.env` lines pre-wiring Hub sync, LLM proxy, coding CLIs, and lazy Chromium. */
-export function buildPodEnvFile(input: {
-  userName: string;
-  userEmail: string;
-  ownerToken: string;
-  syncKey: string;
-  hubUrl: string;
-  hubApiKey: string;
-  providers: readonly { slug: string; type: string }[];
-}): string {
-  const cleanHub = input.hubUrl.replace(/\/+$/, "");
-  const lines: string[] = [
-    "HELM_HOST=0.0.0.0",
-    "HELM_PORT=4242",
-    "HELM_DATA_DIR=/data",
-    "HELM_CLOUD_WORKSPACE_DIR=/workspace",
-    "HELM_TAILSCALE=0",
-    "HELM_ALLOW_LOOPBACK_NO_AUTH=0",
-    "HELM_PLAYWRIGHT=1",
-    "HELM_PLAYWRIGHT_HEADLESS=1",
-    "HELM_PLAYWRIGHT_IDLE_MS=600000",
-    `HELM_POD_NAME=${(input.userName || input.userEmail || "cloud").replace(/[\r\n]/g, " ").slice(0, 60)}-cloud`,
-    `HELM_TOKEN=${input.ownerToken}`,
-    `HELM_MESH_TOKEN=${input.syncKey}`,
-    `HELM_HUB_URL=${cleanHub}`,
-    `HELM_HUB_API_KEY=${input.hubApiKey}`,
-    "HELM_HUB_SYNC=1",
-  ];
-  const claude = input.providers.find((p) => p.type === "claude");
-  const codex = input.providers.find((p) => p.type === "codex");
-  const agy = input.providers.find((p) => p.type === "antigravity");
-  const openaiCompat = input.providers.find((p) => p.type === "openai_compat");
-  if (claude) {
-    lines.push(`ANTHROPIC_BASE_URL=${cleanHub}/p/${claude.slug}`);
-    lines.push(`ANTHROPIC_API_KEY=${input.hubApiKey}`);
+/**
+ * Gives a folder to the pod's user. What a pod wrote when it still ran as root becomes that user's too; links in there
+ * are changed themselves, never what they point at.
+ */
+async function ownDir(dir: string): Promise<void> {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.getuid?.() !== 0 || statSync(dir).uid === POD_UID) return;
+  const inside = readdirSync(dir).map((name) => join(dir, name));
+  if (inside.length && (await Bun.spawn(["chown", "-Rh", `${POD_UID}:${POD_UID}`, "--", ...inside]).exited) !== 0) {
+    throw new Error(`could not give ${dir} to the pod's user`);
   }
-  if (codex || openaiCompat) {
-    const slug = (codex ?? openaiCompat)!.slug;
-    lines.push(`OPENAI_BASE_URL=${cleanHub}/p/${slug}/v1`);
-    lines.push(`OPENAI_API_KEY=${input.hubApiKey}`);
-  }
-  if (agy) {
-    lines.push(`GOOGLE_GEMINI_BASE_URL=${cleanHub}/p/${agy.slug}`);
-    lines.push(`GEMINI_API_KEY=${input.hubApiKey}`);
-  }
-  return `${lines.join("\n")}\n`;
+  chownSync(dir, POD_UID, POD_UID); // Last, because it marks the folder as done.
+}
+
+/** Passes a body on, and tells when a part of it went by and when it is over. */
+function watched(body: ReadableStream<Uint8Array>, moved: () => void, ended: () => void): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        moved();
+        if (!done) return controller.enqueue(value);
+        ended();
+        controller.close();
+      } catch (error) {
+        ended();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      ended();
+      return reader.cancel(reason);
+    },
+  });
 }
 
 export interface CloudAgentServer {
   app: Hono;
   fetch: (req: Request) => Response | Promise<Response>;
   listen(port?: number, hostname?: string): Server<AgentWsData>;
+  /** Moves running pods that are not at work to the current image and settings, and removes images that nothing uses any more. */
+  reconcile(): Promise<void>;
   close(): Promise<void>;
-  listPods(): ManagedPodRecord[];
 }
 
 export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServer {
@@ -242,26 +171,26 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   mkdirSync(workspacesRootDir, { recursive: true, mode: 0o700 });
 
   const stateFile = join(opts.stateDir, "pods.json");
-  const runtime = opts.runtime ?? createDockerPodRuntime();
-  const fetchImpl = opts.fetch ?? ((req: Request) => fetch(req));
+  const fetchImpl: FetchLike = opts.fetch ?? ((req, init) => fetch(req, init));
   const log = opts.log ?? ((m: string) => console.error(`[helm-cloud-agent:${opts.region}] ${m}`));
+  const containers = new Containers(opts.docker ?? runDocker, log);
   const basePort = opts.basePort ?? 45000;
   const maxPods = opts.maxPods ?? 100;
   const podImage = opts.podImage ?? "helm-cloud-pod:latest";
   const memoryLimit = opts.memoryLimit ?? "4g";
   const cpuLimit = opts.cpuLimit ?? "2";
+  const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-  const pods = new Map<string, ManagedPodRecord>();
+  const pods = new Map<string, PodRecord>();
   if (existsSync(stateFile)) {
     try {
-      const loaded = JSON.parse(readFileSync(stateFile, "utf8")) as ManagedPodRecord[];
-      if (Array.isArray(loaded)) {
-        for (const rec of loaded) {
-          if (rec?.userId && typeof rec.port === "number") pods.set(rec.userId, rec);
-        }
+      for (const raw of JSON.parse(readFileSync(stateFile, "utf8")) as unknown[]) {
+        const rec = PodRecordSchema.safeParse(raw);
+        if (rec.success) pods.set(rec.data.userId, rec.data);
+        else log("skipped a pod in the state file that is not complete; it comes back when its owner uses it");
       }
     } catch (err) {
-      log(`could not load state file: ${err instanceof Error ? err.message : String(err)}`);
+      log(`could not load state file: ${errorText(err)}`);
     }
   }
 
@@ -283,6 +212,165 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     const presented = req.headers.get(CLOUD_AGENT_TOKEN_HEADER)?.trim();
     return !!presented && constantTimeEquals(presented, opts.agentToken);
   };
+
+  /* ------------------------------ containers ------------------------------ */
+
+  const networkOf = (containerName: string) => `${containerName}-net`;
+  const browserOf = (containerName: string) => `${containerName}-browser`;
+  const dirNameOf = (userId: string) => userId.replace(/[^a-zA-Z0-9_-]/g, "_");
+
+  const browserSpec = (rec: PodRecord, envDir: string): ContainerSpec => ({
+    name: browserOf(rec.containerName),
+    image: BROWSER_IMAGE,
+    options: [
+      "--restart", "unless-stopped", "--network", networkOf(rec.containerName), "--network-alias", "public-browser",
+      "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      "--memory", "1g", "--cpus", "1", "--pids-limit", "256",
+    ],
+    env: { BLOOD_BROWSER_TOKEN: rec.browserToken },
+    envFile: join(envDir, "browser.env"),
+  });
+
+  const podSpec = (rec: PodRecord, envDir: string, dataDir: string, workspaceDir: string): ContainerSpec => ({
+    name: rec.containerName,
+    image: podImage,
+    options: [
+      "--restart", "unless-stopped", "--init", "--network", networkOf(rec.containerName),
+      "--security-opt", "no-new-privileges", "--security-opt", `seccomp=${POD_SECCOMP}`,
+      "--label", `helm.seccomp=${sha256Hex(readFileSync(POD_SECCOMP, "utf8"))}`, // The path stays the same when the file changes.
+      "--memory", memoryLimit, "--cpus", cpuLimit, "--pids-limit", POD_MAX_PROCESSES,
+      "-p", `127.0.0.1:${rec.port}:4242`,
+      "-v", `${dataDir}:/data`, "-v", `${workspaceDir}:/workspace`,
+    ],
+    env: podEnv(rec),
+    envFile: join(envDir, "pod.env"),
+    prepare: async () => {
+      await ownDir(dataDir);
+      await ownDir(workspaceDir);
+      // A Chromium that was killed leaves its profile locked, in the name of a container that is gone. The next one would
+      // take that for another computer's and never open it.
+      rmSync(join(dataDir, "browser-profile/SingletonLock"), { force: true });
+    },
+  });
+
+  const askHealth = (rec: PodRecord): Promise<Response> =>
+    fetchImpl(new Request(`http://127.0.0.1:${rec.port}/health`, {
+      headers: { authorization: `Bearer ${rec.ownerToken}` }, signal: AbortSignal.timeout(5000),
+    }));
+
+  /** The requests on their way to each pod or back, such as a large upload, and when something last moved in them. */
+  const passing = new Map<string, Set<{ movedAt: number }>>();
+  const isPassing = (userId: string): boolean => {
+    const since = Date.now() - (opts.hungRequestMs ?? 2 * 60_000);
+    return [...(passing.get(userId) ?? [])].some((request) => request.movedAt > since);
+  };
+  const startPassing = (userId: string) => {
+    const request = { movedAt: Date.now() };
+    const open = passing.get(userId) ?? new Set();
+    passing.set(userId, open.add(request));
+    return { moved: () => { request.movedAt = Date.now(); }, ended: () => { open.delete(request); } };
+  };
+
+  /**
+   * Whether the pod can be replaced without ending any work in it. One that can't be reached has none, but one that is
+   * only slow to answer may have a lot. No new request reaches it meanwhile, so the short ones are over in a moment.
+   */
+  const isIdle = async (rec: PodRecord): Promise<boolean> => {
+    for (let waited = 0; isPassing(rec.userId); waited += 50) {
+      if (waited >= 1000) return false;
+      await Bun.sleep(50);
+    }
+    try {
+      const health = (await (await askHealth(rec)).json()) as { activeRuns?: number; activeJobs?: number };
+      return !health.activeRuns && !health.activeJobs && !isPassing(rec.userId);
+    } catch (err) {
+      return (err as Error).name !== "TimeoutError";
+    }
+  };
+
+  const waitHealthy = async (rec: PodRecord): Promise<void> => {
+    const deadline = Date.now() + (opts.startTimeoutMs ?? 60_000);
+    while (!(await askHealth(rec).then((res) => res.ok, () => false))) {
+      if (Date.now() >= deadline) throw new Error(`${rec.containerName} was started but does not answer`);
+      await Bun.sleep(250);
+    }
+  };
+
+  /** Pods known to be up. Any other is looked at, and started if need be, before a request goes to it. */
+  const awake = new Set<string>();
+  /** One change to a pod's containers at a time. */
+  const queues = new Map<string, Promise<unknown>>();
+  const inTurn = <T>(userId: string, change: () => Promise<T>): Promise<T> => {
+    const turn = (queues.get(userId) ?? Promise.resolve()).then(change);
+    queues.set(userId, turn.catch(() => undefined));
+    return turn;
+  };
+
+  /** The pod as it is now, for use inside a turn: it may have been deleted or changed while the turn was waited for. */
+  const current = (userId: string): PodRecord => {
+    const rec = pods.get(userId);
+    if (!rec) throw new Error("the pod was deleted");
+    return rec;
+  };
+
+  /** Makes, starts or replaces the pod's containers, inside a turn. True when the pod's own was started. */
+  const update = async (rec: PodRecord, mayReplace: () => Promise<boolean>): Promise<boolean> => {
+    const userDir = dirNameOf(rec.userId);
+    const envDir = join(opts.podsRootDir, userDir);
+    mkdirSync(envDir, { recursive: true, mode: 0o700 });
+    // Eight addresses each: Docker's own pools run out after about 30 networks. deploy/cloud-pods/firewall.sh has the range.
+    const nth = rec.port - basePort;
+    await containers.ensureNetwork(networkOf(rec.containerName), `10.231.${nth >> 5}.${(nth & 31) * 8}/29`);
+    try {
+      await containers.ensure(browserSpec(rec, envDir), mayReplace);
+    } catch (err) {
+      log(`no public browser for ${rec.userId}, its pages open in the pod's Chromium: ${errorText(err)}`);
+    }
+    return containers.ensure(podSpec(rec, envDir, join(envDir, "data"), join(workspacesRootDir, userDir, "workspace")), mayReplace);
+  };
+
+  /** Has the pod run, on the current image and settings unless it is at work. Inside a turn. */
+  const bringUp = async (rec: PodRecord): Promise<void> => {
+    await update(rec, async () => {
+      // From here its requests wait for the new container, so that none starts work in the old one or is lost with it.
+      const wasAwake = awake.delete(rec.userId);
+      const idle = await isIdle(rec);
+      if (!idle && wasAwake) awake.add(rec.userId);
+      return idle;
+    });
+    await waitHealthy(rec);
+    awake.add(rec.userId);
+  };
+
+  const waking = new Map<string, Promise<void>>();
+  const wake = async (userId: string): Promise<void> => {
+    if (awake.has(userId)) return;
+    let turn = waking.get(userId);
+    if (!turn) {
+      turn = inTurn(userId, () => bringUp(current(userId))).finally(() => waking.delete(userId));
+      waking.set(userId, turn);
+    }
+    await turn;
+  };
+
+  const reconcile = async (): Promise<void> => {
+    // Here and not when a pod starts, which must not wait for a download.
+    await containers.pull(BROWSER_IMAGE).catch((err) => log(`could not get the public browser: ${errorText(err)}`));
+    for (const userId of [...pods.keys()]) {
+      try {
+        await inTurn(userId, async () => {
+          const rec = pods.get(userId);
+          // A stopped pod stays so. It gets the current image when it is used.
+          if (rec && (await containers.status(rec.containerName)) === "running") await bringUp(rec);
+        });
+      } catch (err) {
+        log(`could not update the pod of ${userId}: ${errorText(err)}`);
+      }
+    }
+    await containers.removeOldImages().catch((err) => log(`could not remove old images: ${errorText(err)}`));
+  };
+
+  /* -------------------------------- routes -------------------------------- */
 
   const app = new Hono();
 
@@ -306,9 +394,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   app.get("/agent/pods", async (c) => {
     const list = await Promise.all(
-      [...pods.values()].map(async (rec) => ({
-        ...rec,
-        status: await runtime.inspectStatus(rec.containerName),
+      [...pods.values()].map(async ({ userId, containerName, port, createdAt, updatedAt }) => ({
+        userId, containerName, port, createdAt, updatedAt, status: await containers.status(containerName),
       })),
     );
     return c.json({ region: opts.region, pods: list });
@@ -326,111 +413,86 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       return c.json({ error: "invalid body", issues: parsed.error.issues }, 400);
     }
     const input = parsed.data;
-    let rec = pods.get(input.userId);
-    if (!rec) {
-      if (pods.size >= maxPods) {
-        return c.json({ error: `host capacity reached (${maxPods} pods)` }, 507);
-      }
-      const now = new Date().toISOString();
-      rec = {
-        userId: input.userId,
-        containerName: input.containerName,
-        port: allocatePort(),
-        userEmail: input.userEmail,
-        userName: input.userName,
-        createdAt: now,
-        updatedAt: now,
-      };
-      pods.set(input.userId, rec);
-      persist();
-    } else {
-      rec.updatedAt = new Date().toISOString();
-      persist();
+    if (!pods.has(input.userId) && pods.size >= maxPods) {
+      return c.json({ error: `host capacity reached (${maxPods} pods)` }, 507);
     }
-
-    const safeUserDir = input.userId.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const userDataRoot = join(opts.podsRootDir, safeUserDir);
-    const dataDir = join(userDataRoot, "data");
-    const workspaceDir = workspacesRootDir === opts.podsRootDir
-      ? join(userDataRoot, "workspace")
-      : join(workspacesRootDir, safeUserDir, "workspace");
-    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
-    const envFilePath = join(userDataRoot, "pod.env");
-    writeFileSync(
-      envFilePath,
-      buildPodEnvFile({
-        userName: input.userName,
-        userEmail: input.userEmail,
-        ownerToken: input.ownerToken,
-        syncKey: input.syncKey,
-        hubUrl: input.hubUrl,
-        hubApiKey: input.hubApiKey,
-        providers: input.providers,
-      }),
-      { mode: 0o600 },
-    );
-
     try {
-      await runtime.ensure({
-        userId: input.userId,
-        userEmail: input.userEmail,
-        userName: input.userName,
-        containerName: rec.containerName,
-        port: rec.port,
-        ownerToken: input.ownerToken,
-        syncKey: input.syncKey,
-        hubUrl: input.hubUrl,
-        hubApiKey: input.hubApiKey,
-        dataDir,
-        workspaceDir,
-        envFilePath,
-        image: podImage,
-        memoryLimit,
-        cpuLimit,
+      await inTurn(input.userId, async () => {
+        const known = pods.get(input.userId);
+        // The Hub gives a pod a new key when a device was signed out. Whoever had that device may have something running in
+        // the pod, so that ends now, also in the middle of work.
+        if (known?.hubApiKey !== input.hubApiKey) {
+          awake.delete(input.userId);
+          await containers.stop(input.containerName);
+        }
+        const now = new Date().toISOString();
+        const rec: PodRecord = {
+          ...input,
+          port: known?.port ?? allocatePort(),
+          browserToken: known?.browserToken ?? randomBytes(32).toString("hex"),
+          createdAt: known?.createdAt ?? now,
+          updatedAt: now,
+        };
+        pods.set(input.userId, rec);
+        persist();
+        await bringUp(rec);
       });
-      return c.json({ ok: true, pod: rec, region: opts.region });
+      return c.json({ ok: true, region: opts.region });
     } catch (err) {
-      log(`ensure failed for ${input.userId}: ${err instanceof Error ? err.message : String(err)}`);
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      log(`ensure failed for ${input.userId}: ${errorText(err)}`);
+      return c.json({ error: errorText(err) }, 500);
     }
   });
 
-  app.post("/agent/pods/:userId/restart", async (c) => {
-    const rec = pods.get(c.req.param("userId"));
-    if (!rec) return c.json({ error: "pod not found" }, 404);
-    try {
-      await runtime.restart(rec.containerName);
-      rec.updatedAt = new Date().toISOString();
-      persist();
-      return c.json({ ok: true, pod: rec });
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
-    }
+  /** A change that somebody asked for, to a pod that is there. */
+  const changePod = (path: string, change: (rec: PodRecord) => Promise<void>) =>
+    app.post(path, async (c) => {
+      const userId = c.req.param("userId")!;
+      if (!pods.has(userId)) return c.json({ error: "pod not found" }, 404);
+      try {
+        await inTurn(userId, async () => {
+          const rec = current(userId);
+          awake.delete(userId);
+          await change(rec);
+        });
+        return c.json({ ok: true });
+      } catch (err) {
+        return c.json({ error: errorText(err) }, 500);
+      }
+    });
+
+  // Also for a pod that hangs, so nothing is asked of it first.
+  changePod("/agent/pods/:userId/restart", async (rec) => {
+    if (!(await update(rec, async () => true))) await containers.restart(rec.containerName);
+    await waitHealthy(rec);
+    awake.add(rec.userId);
   });
 
-  app.post("/agent/pods/:userId/stop", async (c) => {
-    const rec = pods.get(c.req.param("userId"));
-    if (!rec) return c.json({ error: "pod not found" }, 404);
-    try {
-      await runtime.stop(rec.containerName);
-      return c.json({ ok: true, pod: rec });
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
-    }
+  changePod("/agent/pods/:userId/stop", async (rec) => {
+    await containers.stop(rec.containerName);
+    await containers.stop(browserOf(rec.containerName));
   });
 
+  /** `?data=1`: also the person's files, for an account that is deleted. A pod that was deleted before may have left some. */
   app.delete("/agent/pods/:userId", async (c) => {
     const userId = c.req.param("userId");
-    const rec = pods.get(userId);
-    if (!rec) return c.json({ error: "pod not found" }, 404);
+    const withData = c.req.query("data") === "1";
+    if (!pods.has(userId) && !withData) return c.json({ error: "pod not found" }, 404);
     try {
-      await runtime.remove(rec.containerName);
-      pods.delete(userId);
-      persist();
-      return c.json({ ok: true });
+      await inTurn(userId, async () => {
+        awake.delete(userId);
+        const name = pods.get(userId)?.containerName ?? containerNameForUser(userId);
+        if (withData) await containers.discard(name);
+        else await containers.remove(name);
+        await containers.remove(browserOf(name));
+        await containers.removeNetwork(networkOf(name));
+        if (withData) for (const root of new Set([opts.podsRootDir, workspacesRootDir])) rmSync(join(root, dirNameOf(userId)), { recursive: true, force: true });
+        pods.delete(userId);
+        persist();
+      });
+      return c.json({ ok: true, dataDeleted: withData });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      return c.json({ error: errorText(err) }, 500);
     }
   });
 
@@ -438,7 +500,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   app.all("/agent/proxy/:userId/*", async (c) => {
     const userId = c.req.param("userId");
     const rec = pods.get(userId);
-    if (!rec) return c.json({ error: "pod not found on this host" }, 404);
+    if (!rec) return c.json({ error: "pod not found on this host" }, 404, { [CLOUD_AGENT_NO_POD_HEADER]: "1" });
     const reqUrl = new URL(c.req.url);
     const prefix = `/agent/proxy/${encodeURIComponent(userId)}`;
     const rawPrefix = `/agent/proxy/${userId}`;
@@ -457,35 +519,52 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     });
 
     const hasBody = !["GET", "HEAD"].includes(c.req.method.toUpperCase());
-    const upstreamReq = new Request(targetUrl, {
-      method: c.req.method,
-      headers,
-      body: hasBody ? c.req.raw.body : undefined,
-      duplex: hasBody ? "half" : undefined,
-    } as RequestInit);
-    try {
-      const res = await fetchImpl(upstreamReq);
-      const outHeaders = new Headers();
-      res.headers.forEach((value, key) => {
-        if (!HOP_HEADERS.has(key.toLowerCase())) outHeaders.set(key, value);
-      });
-      return new Response(res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
-    } catch (err) {
-      return c.json({ error: `container unreachable: ${err instanceof Error ? err.message : String(err)}` }, 502);
+    for (let attempt = 1; ; attempt++) {
+      let request: ReturnType<typeof startPassing> | undefined;
+      try {
+        await wake(userId);
+        request = startPassing(userId);
+        const { moved, ended } = request;
+        const res = await fetchImpl(new Request(targetUrl, {
+          method: c.req.method,
+          headers,
+          body: hasBody && c.req.raw.body ? watched(c.req.raw.body, moved, () => undefined) : undefined,
+          duplex: hasBody ? "half" : undefined,
+        } as RequestInit), AS_SENT);
+        const outHeaders = new Headers();
+        res.headers.forEach((value, key) => {
+          if (!HOP_HEADERS.has(key.toLowerCase())) outHeaders.set(key, value);
+        });
+        // An event stream stays open for as long as somebody listens, and is no work.
+        const counts = res.body && !res.headers.get("content-type")?.startsWith("text/event-stream");
+        if (!counts) ended();
+        return new Response(counts ? watched(res.body!, moved, ended) : res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
+      } catch (err) {
+        request?.ended();
+        // It may have been stopped behind the agent's back: look again. A body can be sent only once.
+        const wasUp = awake.delete(userId);
+        if (!wasUp || hasBody || attempt > 1) return c.json({ error: `container unreachable: ${errorText(err)}` }, 502);
+      }
     }
   });
 
   let server: Server<AgentWsData> | null = null;
+  let reconcileTimer: ReturnType<typeof setInterval> | undefined;
 
   return {
     app,
     fetch: (req) => app.fetch(req),
-    listPods: () => [...pods.values()],
+    reconcile,
     listen(port = 4444, hostname = "127.0.0.1") {
+      void reconcile();
+      reconcileTimer = setInterval(() => void reconcile(), opts.reconcileMs ?? 5 * 60_000);
+      reconcileTimer.unref();
       server = Bun.serve<AgentWsData>({
         port,
         hostname,
         idleTimeout: 255,
+        // As in helmd, which holds each route to its own limit. Bun's default of 128 MB would refuse clips and Cloud folder files.
+        maxRequestBodySize: 2 * MAX_CLIP_UPLOAD_BYTES,
         async fetch(req, srv) {
           if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
             if (!isAuthorized(req)) return new Response("unauthorized", { status: 401 });
@@ -495,10 +574,16 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
             const userId = decodeURIComponent(m[1]!);
             const rec = pods.get(userId);
             if (!rec) return new Response("pod not found", { status: 404 });
+            try {
+              await wake(userId);
+            } catch (err) {
+              return new Response(`container unreachable: ${errorText(err)}`, { status: 502 });
+            }
             const suffix = m[2] || "/ws";
             const upstreamUrl = `ws://127.0.0.1:${rec.port}${suffix}${reqUrl.search}`;
             const ok = srv.upgrade(req, {
               data: {
+                userId,
                 upstreamUrl,
                 authorization: req.headers.get("authorization"),
                 pending: [],
@@ -539,6 +624,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
               }
             });
             upstream.addEventListener("error", () => {
+              awake.delete(data.userId); // The client comes back, and then the pod is looked at.
               try {
                 ws.close(1011, "pod upstream error");
               } catch {
@@ -569,6 +655,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       return server;
     },
     async close() {
+      clearInterval(reconcileTimer);
       if (server) await server.stop(true);
       server = null;
     },

@@ -18,7 +18,7 @@ function healthPod(name: string) {
   const sockets = new Set<ServerWebSocket<unknown>>();
   let selfUrl = "";
   const node = (): PodNode => ({
-    id: podId as PodNode["id"], name, baseUrl: selfUrl, capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, os: "linux", arch: "x64", labels: [] },
+    id: podId as PodNode["id"], name, baseUrl: selfUrl, capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, harnesses: [], os: "linux", arch: "x64", labels: [] },
     status: "online", isAnchor: false, lastHeartbeatAt: nowIso(), version: "test",
   });
   const handlers: Partial<Record<RpcMethod, () => unknown>> = {

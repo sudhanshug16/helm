@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CLAUDE_ATTACHMENT_NOTE } from "../acp/claude-cli";
-import { promptLines, steeredCursor, steeringLine, type PromptCore } from "../acp/prompt";
+import { newCursor, promptLines, steeringLine, type PromptCore } from "../acp/prompt";
 import { formatMessageAttachments, imageDimensions, inlineAttachments, MAX_INLINE_TEXT_BYTES, MAX_PROMPT_IMAGES, promptImagePaths, readImageBase64 } from "../attachments/prompt";
 import { AttachmentStore, AttachmentTooLargeError, isAttachmentId, MAX_ATTACHMENT_BYTES } from "../attachments/store";
 import { AnthropicProvider } from "../llm/providers/anthropic";
@@ -206,7 +206,7 @@ describe("prompt helpers", () => {
   const png = (name = "shot.png", bytes: Uint8Array = PNG) => store.save({ bytes, name });
   const message = (id: string, content: string, attachments: Attachment[] = [], extra = {}) =>
     ({ id, threadId: "thr_1", authorType: "owner", authorId: "owner", authorName: "Owner", content, attachments, toolCalls: [], createdAt: "2026-12-22T00:00:00.000Z", ...extra }) as never;
-  const core: PromptCore = { runs: { get: () => undefined } };
+  const core: PromptCore = { podId: "pod_1", podName: () => undefined, runs: { get: () => undefined }, threads: { getMessage: () => undefined } };
 
   test("the manifest names each file and where to read it", () => {
     const a = png();
@@ -249,19 +249,17 @@ describe("prompt helpers", () => {
     expect(promptImagePaths([{ attachments: [png("fake.png", text("nope"))] }], resolve)).toEqual([]);
   });
 
-  test("attachment-only messages reach the prompt and move the cursor", () => {
+  test("attachment-only messages reach the prompt", () => {
     const a = png();
     const history = [message("msg_1", "hi"), message("msg_2", "", [a]), message("msg_3", "")];
     const role = { id: "agt_1" } as never;
     const thread = { id: "thr_1" } as never;
-    for (const cursor of [{ fresh: true }, { fresh: false, lastMessageId: "msg_1" }]) {
+    for (const cursor of [newCursor(), { seen: new Set(["msg_1"]), runs: new Set<string>() }]) {
       const out = promptLines({ history, role, thread }, cursor, core, resolve);
       expect(out.at(-1)).toBe(`[msg_2] Owner (owner): ${formatMessageAttachments([a], resolve)}`);
       expect(out.join("\n")).not.toContain("msg_3");
     }
     expect(steeringLine(message("msg_2", "see this", [a]), resolve)).toBe(`[msg_2] Owner (owner): see this\n${formatMessageAttachments([a], resolve)}`);
-    // An undelivered attachment-only message is not skipped over.
-    expect(steeredCursor([message("m1", "a"), message("m2", "", [a]), message("m3", "b")], "m1", new Set(["m3"]), "run_1")).toBe("m1");
   });
 });
 

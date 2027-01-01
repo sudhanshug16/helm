@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { CHAT_DEBUG_MAX_BYTES, ChatDebugSnapshotSchema, type ChatDebugSnapshot } from "@helm/protocol";
 import { negotiateDebugFormat } from "../routes/debug";
 import { createHubServer, type HubServer } from "../server";
+import { createUser as newUser } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -28,11 +29,7 @@ async function req(hub: HubServer, method: string, path: string, init: { key?: s
   return hub.fetch(new Request(`http://hub.local${path}`, { method, headers, body: init.body }));
 }
 
-async function createUser(hub: HubServer, email: string): Promise<string> {
-  const res = await req(hub, "POST", "/api/admin/users", { key: hub.adminKey, body: JSON.stringify({ email }) });
-  expect(res.status).toBe(201);
-  return ((await res.json()) as { apiKey: { key: string } }).apiKey.key;
-}
+const createUser = async (hub: HubServer, email: string): Promise<string> => (await newUser(hub, email)).key;
 
 const URI = "helm://chat/thread/thr_01JABCDEFGHJKMNPQRSTVWXYZ0";
 

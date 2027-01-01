@@ -190,7 +190,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
   reg.register({
     name: "helm_automation_publish",
     title: "Publish automation",
-    description: "Publish a personal App or Automation to the org's shared automations repo on Helm Hub (moves it to scope `shared`).",
+    description: "Publish a personal App or Automation to the org's shared automations repo on Helm Hub (moves it to scope `shared`). Only a Hub admin can.",
     input: Id.extend({ message: z.string().trim().min(1).optional() }),
     run: async (i) => {
       const res = await store.publishToShared(i.id, hub.gitSync(), i.message);
@@ -216,7 +216,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
         user: identity ? { userId: identity.userId, name: identity.name, email: identity.email, role: identity.role } : null,
         webhooks: status.connected ? (await hub.listWebhooks().catch(() => ({ webhooks: [] }))).webhooks.map(({ name, kind, url, enabled, defaultTopic }) => ({ name, kind, url, enabled, ...(defaultTopic && { topic: defaultTopic }) })) : [],
         webhookHelp: "GitHub events have topics like github.pull_request.opened, Slack ones like slack.message. Any other sender's have the webhook's topic, plus what follows its address (/build/failed adds .build.failed). Trigger: { kind: 'webhook', topicPattern: 'github.pull_request.*' }; it runs once per event.",
-        proxy: { llm: status.config.proxyLlm, dictation: status.config.proxyDictation },
+        proxy: { agents: status.config.agentMode, dictation: status.config.proxyDictation },
         allowedProviders: identity?.allowedProviders ?? [],
         mcpServers: mcpServerInventory(deps.mcpClients.list(), deps.mcpOAuthStatus, ctx.roleId ? role ?? { allowedMcpServers: [] } : undefined),
       };

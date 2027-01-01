@@ -46,6 +46,14 @@ await suite([
     await app.call("tabs.reload", { tab }); await sleep(500); await until("dark after a reload", async () => (await theme()) === "dark", 6000);
     await app.call("settings.set", { values: { appearance: "light" } }); await until("light", async () => (await theme()) === "light");
   }],
+  ["a task's chat is named without the key Helm puts before it, asleep and loaded; the same words typed by a person stay", async () => {
+    const { task } = await rpc("tasks.create", { title: "Move a booking" }), { thread } = await rpc("threads.create", { kind: "side_chat", title: "", taskId: task.id });
+    assert.equal(thread.title, `${task.key}: Move a booking`); await seed({ op: "say", id: thread.id, text: "Done." });
+    const tab = await until("its tab", async () => (await app.chat(thread.id))[0]); assert.equal(tab.title, "Move a booking");
+    await app.call("activate_tab", { tab: tab.id }); await until("its page", () => page(app, tab.id, "!!document.querySelector('textarea')")); await sleep(500); assert.equal(await page(app, tab.id, "document.title"), "Move a booking"); assert.ok((await page(app, tab.id, "document.body.innerText")).includes(task.key));
+    const { id } = await seed({ op: "chat", text: `${task.key}: a word about this` }); await seed({ op: "say", id, text: "Yes?" }); assert.equal((await until("the other tab", async () => (await app.chat(id))[0])).title, `${task.key}: a word about this`);
+    for (const one of [tab, (await app.chat(id))[0]]) await app.call("close_tab", { tab: one.id });
+  }],
   ["a sleeping chat renamed in Helm, for the picture", async () => { await seed({ op: "title", id: ids.release, text: "Deploy checklist" }); await sleep(400); app.shot(`${app.dir}/e-marks.png`); }],
   ["closing a chat's tab reads it and keeps it away until there is news", async () => {
     await app.call("close_tab", { tab: (await app.chat(made))[0].id });

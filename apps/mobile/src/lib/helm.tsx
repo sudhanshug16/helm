@@ -4,21 +4,44 @@ import { AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
 import type { ThreadStatus } from "@helm/protocol";
 import { AndroidBridge } from "./android-bridge";
+import { ChatStore } from "./chat-store";
+import { ChatSync } from "./chat-sync";
+import { outboxFiles } from "./device-files";
 import { DictationController, type DictationSnapshot } from "./dictation";
+import { openDb } from "./open-db";
+import { ChatOutbox, type OutboxEntry } from "./outbox";
 import { PodClient } from "./pod-client";
 import {
   HelmStreamStore, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
 } from "./stream-store";
 import { ThemeProvider } from "./theme";
+import { THREAD_LIST_LIMIT } from "./thread-list";
 
 const pod = new PodClient();
 const bridge = new AndroidBridge(pod);
-const streamStore = new HelmStreamStore(pod);
+/** Chats on this phone's disk. */
+const chats = new ChatStore(openDb());
+const chatSync = new ChatSync(pod, chats, (runs) => runs.forEach((run) => streamStore.handle({ type: "run.updated", run })));
+pod.known = () => chatSync.known();
+const streamStore: HelmStreamStore = new HelmStreamStore(chatSync, undefined, undefined, () => chats.cursor()
+  && { threads: chats.threads("active", THREAD_LIST_LIMIT), runs: chats.runs() });
+const outbox = new ChatOutbox(pod, chats, outboxFiles(pod));
 const dictation = new DictationController(pod, bridge);
 let initialized: Promise<void> | undefined;
 
-export { pod, bridge, streamStore, dictation };
+export { pod, bridge, chats, chatSync, outbox, streamStore, dictation };
 export const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong";
+
+/** Pause Android forwarding while the active pod changes, then re-point it at the new pod. */
+export async function changePod(task: () => Promise<unknown>) {
+  await bridge.pauseForwarding();
+  try {
+    await task();
+  } finally {
+    await bridge.syncForwarding().catch(() => undefined);
+    bridge.setForeground(AppState.currentState === "active");
+  }
+}
 
 /* ------------------------------------------------------------------------ */
 /* Launch reasons (Quick Settings tile / voice keyboard)                    */
@@ -89,7 +112,10 @@ export function HelmSession({ children }: PropsWithChildren) {
   useEffect(() => {
     pod.start();
     bridge.start();
+    // Before the stream store, which shows what `chatSync` keeps.
+    chatSync.start();
     streamStore.start();
+    outbox.start();
     dictation.start();
     initialized ??= pod.restore().then(() => bridge.restore());
     void initialized.catch((error) => console.warn("Helm settings:", errorText(error)));
@@ -107,7 +133,8 @@ export function HelmSession({ children }: PropsWithChildren) {
         pod.start();
         bridge.setForeground(true);
         void bridge.refreshCapabilities().catch(() => undefined);
-        void pod.refreshHealth();
+        // The event stream asks for missed changes when it reconnects; this does not wait for that.
+        void pod.refreshHealth().then(() => streamStore.refreshThreads("active"));
       } else {
         bridge.setForeground(false);
         pod.stop();
@@ -122,7 +149,9 @@ export function HelmSession({ children }: PropsWithChildren) {
       subscription.remove();
       offPod();
       dictation.stop();
+      outbox.stop();
       streamStore.stop();
+      chatSync.stop();
       bridge.stop();
       pod.stop();
     };
@@ -206,6 +235,11 @@ export function useThreadList(status: ThreadStatus) {
 /** Live streaming text, tool calls, active/last run and pending secret cards for one thread. */
 export function useThreadLive(threadId: string | undefined): ThreadLive {
   return useStoreThreadLive(streamStore, threadId);
+}
+
+/** Messages this phone still has to send, oldest first. */
+export function useOutbox(): readonly OutboxEntry[] {
+  return useSyncExternalStore(outbox.subscribe, outbox.getEntries, outbox.getEntries);
 }
 
 const getPodNames = () => streamStore.getSnapshot().podNamesById;

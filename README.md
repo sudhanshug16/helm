@@ -52,14 +52,15 @@ See [docs/installation.md](docs/installation.md) for the complete platform matri
 
 ```sh
 # Standalone Hub client (no local daemon required)
-helm hub login --url https://hub.example.com --key hk_...
+helm hub login 'https://hub.example.com/join#...'   # the invite link you were sent
 helm hub status                       # identity, 5h/weekly USD spend, providers, local CLIs
 helm hub providers --stats            # explicit /p/<slug> URLs & live subscription quota
-helm hub setup all                    # configure claude, codex, agy (+ shell profile; pass --no-shell to skip)
+helm hub setup all                    # claude, codex, agy outside Helm (agents in Helm need no setup)
 
 # Admin provider & OAuth setup (use --no-browser on headless SSH boxes)
 helm hub provider add claude claude-team
 helm hub auth claude-team             # captures localhost OAuth callback (or --no-browser paste)
+helm hub add-key claude-team          # company API key next to the subscriptions
 
 # Self-update & local pod daemon
 helm update                           # update helm / helmd from GitHub Releases (--check, --version)

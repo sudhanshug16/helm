@@ -5,6 +5,8 @@ import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, type HelmStreamEvent } from "@
 import { MockLlmProvider, type LlmRequest, type MockScript } from "../llm/router";
 import { CHAT_TITLE_SYSTEM } from "../agents/chat-titler";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
+import { HarnessAccess } from "../acp/access";
+import type { Env } from "../acp/presets";
 import { silentLogger } from "../util/log";
 import type { DaemonConfigInput } from "../config";
 
@@ -32,6 +34,9 @@ export function withInternalStub(script: MockScript, stub: InternalStub): MockSc
     return script[Math.min(n, script.length - 1)] ?? { text: "" };
   };
 }
+
+/** Harnesses run with the computer's own login: no Hub. */
+export const ownAccess = (env: Env): HarnessAccess => new HarnessAccess({ env, clientVersion: "test", logger: silentLogger });
 
 export interface TestDaemon {
   daemon: HelmDaemon;
@@ -66,7 +71,6 @@ export async function startDaemon(
   const daemon = await createHelmDaemon({
     logger: silentLogger,
     background: false,
-    playwrightLoader: () => Promise.reject(new Error("playwright not installed in tests")),
     memoryWriterSettleMs: 60_000,
     ...opts,
     // Deterministic seeded Main agent (no ACP harness detection on the test machine).
@@ -81,7 +85,7 @@ export async function startDaemon(
       chromeToken: CHROME_TOKEN,
       meshToken: MESH_TOKEN,
       tailscale: false,
-      enablePlaywright: !!(opts.cdpBrowser || opts.cdpTransport || opts.playwrightLoader),
+      enablePlaywright: !!(opts.cdpBrowser || opts.cdpTransport),
       podName: "test-pod",
       syncIntervalMs: 60_000,
       ...opts.config,

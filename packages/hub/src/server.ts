@@ -1,7 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
-import { Hono } from "hono";
+import { MAX_SYNC_FILE_BYTES } from "@helm/protocol";
+import { Hono, type MiddlewareHandler } from "hono";
+import { sweepAccounts } from "./accounts";
 import { HubAuth, resolveAdminKey, type HubEnv } from "./auth";
 import { resolveBlobStore, type HubBlobStore } from "./blob-store";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
@@ -12,16 +14,16 @@ import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
 import {
   CLOUD_AGENT_TOKEN_HEADER,
   cloudRoutes,
-  ensureUserCloudPod,
   extractProxyHubKey,
-  resolveProxyTarget,
+  proxyTarget,
 } from "./routes/cloud";
 import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { providerRoutes } from "./routes/providers";
+import { joinRoutes } from "./routes/join";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
-import { DEFAULT_MAX_SYNC_FILE_BYTES, syncRoutes } from "./routes/sync";
+import { syncRoutes } from "./routes/sync";
 import { telemetryRoutes } from "./routes/telemetry";
 import { templateRoutes } from "./routes/template";
 import { webhookRoutes } from "./routes/webhooks";
@@ -30,6 +32,9 @@ interface ProxyWsData {
   upstreamUrl: string;
   agentToken: string;
   ownerToken: string;
+  /** The key it was opened with. */
+  keyId: string;
+  forget?: () => void;
   upstream?: WebSocket;
   pending: (string | Uint8Array)[];
 }
@@ -51,14 +56,14 @@ export interface HubServerOptions {
   fetch?: FetchLike;
   /** Environment to read provider keys from (default `process.env`). */
   env?: Record<string, string | undefined>;
-  /** Allow members to push to `org/shared.git` (default true). */
-  orgRepoWritable?: boolean;
   /** Max webhook body size in bytes (default 1 MiB). */
   maxWebhookBytes?: number;
   /** Max clip video upload in bytes (default 1 GiB, or `HELM_HUB_MAX_CLIP_BYTES`). */
   maxClipBytes?: number;
-  /** Max synced file upload in bytes (default 50 MiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
+  /** Max synced file upload in bytes (default 2 GiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
   maxSyncFileBytes?: number;
+  /** See `HubContext.finishAnswersMs` (default 10 minutes). */
+  finishAnswersMs?: number;
   /** Override blob storage backend (defaults to S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
   blobStore?: HubBlobStore;
   log?: (message: string) => void;
@@ -78,6 +83,47 @@ export interface HubServer {
   /** Start listening; `port: 0` picks a free port. Fills `publicUrl` from the bound address if it wasn't set. */
   listen(port?: number, hostname?: string): Server<ProxyWsData>;
   close(): Promise<void>;
+}
+
+/** An answer that is still being given, such as a model's or a container's stream, ends when the key it was asked with stops. */
+function endWithKey(auth: HubAuth): MiddlewareHandler<HubEnv> {
+  return async (c, next) => {
+    await next();
+    const principal = c.get("principal");
+    const { body } = c.res;
+    if (principal?.kind !== "user" || !body) return;
+    const { keyId } = principal;
+    // That the key has stopped is an answer it still gets.
+    if (c.res.status === 401 && !auth.isActive(keyId)) return;
+    const reader = body.getReader();
+    let forget = () => {};
+    const guarded = new ReadableStream<Uint8Array>({
+      start(controller) {
+        forget = auth.whenStopped(keyId, () => {
+          controller.close();
+          void reader.cancel().catch(() => undefined);
+        });
+      },
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (!done) return controller.enqueue(value);
+          forget();
+          controller.close();
+        } catch (err) {
+          forget();
+          try { controller.error(err); } catch { /* it has ended */ }
+        }
+      },
+      cancel(reason) {
+        forget();
+        return reader.cancel(reason);
+      },
+    });
+    const { status, statusText, headers } = c.res;
+    c.res = undefined;
+    c.res = new Response(guarded, { status, statusText, headers });
+  };
 }
 
 export function createHubServer(opts: HubServerOptions): HubServer {
@@ -107,13 +153,16 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     publicUrl: (opts.publicUrl ?? "http://127.0.0.1:4343").replace(/\/+$/, ""),
     upstreamKeys,
     upstreamBases: opts.upstreamBases ?? {},
-    fetch: opts.fetch ?? ((req) => fetch(req)),
-    orgRepoWritable: opts.orgRepoWritable ?? true,
+    fetch: opts.fetch ?? ((req, init) => fetch(req, init)),
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
     maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),
-    maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : DEFAULT_MAX_SYNC_FILE_BYTES),
+    finishAnswersMs: opts.finishAnswersMs ?? 10 * 60_000,
+    maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : MAX_SYNC_FILE_BYTES),
     blobStore: opts.blobStore ?? resolveBlobStore(dataDir, env),
     activeTransfers: new Map(),
+    ensuringPods: new Map(),
+    deletingAccounts: new Map(),
+    sweepErrors: new Map(),
     log,
   };
 
@@ -133,6 +182,13 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   });
   app.notFound((c) => c.json({ error: "not found" }, 404));
 
+  // The dashboard keeps its user's key where any page of this origin can read it. So only the Hub's own pages, which say
+  // what they need, run here: nothing that somebody uploaded, or that a provider answered.
+  app.use(async (c, next) => {
+    await next();
+    if (!c.res.headers.has("content-security-policy")) c.res.headers.set("content-security-policy", "sandbox");
+  });
+
   app.get("/", (c) => c.redirect("/dashboard"));
   app.get("/healthz", (c) => c.json({ ok: true, service: "helm-hub", version: HUB_VERSION }));
   app.get("/dashboard", (c) => {
@@ -146,7 +202,10 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     return c.html(renderDashboardHtml());
   });
 
+  for (const path of ["/pods/me", "/pods/me/*", "/p/*", "/proxy/*", "/git/*"]) app.use(path, endWithKey(auth));
+
   app.route("/", adminRoutes(ctx));
+  app.route("/", joinRoutes(ctx));
   app.route("/", eventRoutes(ctx));
   app.route("/", webhookRoutes(ctx));
   app.route("/", providerRoutes(ctx));
@@ -160,6 +219,9 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   app.route("/", debugRoutes(ctx));
 
   let server: Server<ProxyWsData> | null = null;
+  let sweeping: ReturnType<typeof setInterval> | undefined;
+  let sweep: Promise<void> | undefined;
+  const sweepOnce = () => { sweep ??= sweepAccounts(ctx).catch((err: unknown) => log(`account sweep failed: ${err instanceof Error ? err.message : String(err)}`)).finally(() => { sweep = undefined; }); };
 
   return {
     app,
@@ -170,12 +232,14 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     adminKeyGenerated: admin.generated,
     adminKeyPath: admin.path,
     listen(port = 4343, hostname = "127.0.0.1") {
-      // Clip uploads are large multipart bodies; allow them (plus thumbnail/meta headroom) past Bun's 128 MiB default.
+      sweepOnce();
+      sweeping = setInterval(sweepOnce, 60_000);
+      // Clips and synced files are large; allow them (plus thumbnail/meta headroom) past Bun's 128 MiB default.
       server = Bun.serve<ProxyWsData>({
         port,
         hostname,
         idleTimeout: 255,
-        maxRequestBodySize: ctx.maxClipBytes + 16 * 1024 * 1024,
+        maxRequestBodySize: Math.max(ctx.maxClipBytes, ctx.maxSyncFileBytes ?? 0) + 16 * 1024 * 1024,
         async fetch(req, srv) {
           if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
             const reqUrl = new URL(req.url);
@@ -183,22 +247,16 @@ export function createHubServer(opts: HubServerOptions): HubServer {
               const rawKey = extractProxyHubKey(req);
               const principal = rawKey ? ctx.auth.resolve(rawKey) : null;
               if (!principal || principal.kind !== "user") {
-                return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } });
+                return new Response(JSON.stringify(principal ? { error: "unauthorized" } : ctx.auth.refusal(rawKey)), { status: 401, headers: { "content-type": "application/json" } });
               }
-              let target = resolveProxyTarget(ctx, principal.user.id);
-              if (!target) {
-                try {
-                  const ensured = await ensureUserCloudPod(ctx, principal.user, {
-                    timezone: req.headers.get("x-helm-timezone") ?? undefined,
-                    countryCode: req.headers.get("cf-ipcountry") ?? undefined,
-                  });
-                  target = { pod: ensured.pod, host: ensured.host };
-                } catch (err) {
-                  return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "cloud pod unavailable" }), {
-                    status: 503,
-                    headers: { "content-type": "application/json" },
-                  });
-                }
+              let target: Awaited<ReturnType<typeof proxyTarget>>;
+              try {
+                target = await proxyTarget(ctx, principal.user, req.headers);
+              } catch (err) {
+                return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "cloud pod unavailable" }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
               }
               const suffix = reqUrl.pathname.replace(/^\/pods\/me/, "") || "/ws";
               const fwdSearch = new URLSearchParams(reqUrl.search);
@@ -211,6 +269,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
                   upstreamUrl,
                   agentToken: target.host.agentToken,
                   ownerToken: target.pod.ownerToken,
+                  keyId: principal.keyId,
                   pending: [],
                 },
               });
@@ -223,6 +282,8 @@ export function createHubServer(opts: HubServerOptions): HubServer {
         websocket: {
           open(ws: ServerWebSocket<ProxyWsData>) {
             const data = ws.data;
+            data.forget = ctx.auth.whenStopped(data.keyId, () => ws.close(1008, "signed out"));
+            if (!ctx.auth.isActive(data.keyId)) return;
             const NativeWs = WebSocket as unknown as new (url: string, options?: { headers?: Record<string, string> }) => WebSocket;
             const upstream = new NativeWs(data.upstreamUrl, {
               headers: {
@@ -271,6 +332,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
             }
           },
           close(ws: ServerWebSocket<ProxyWsData>) {
+            ws.data.forget?.();
             try {
               ws.data.upstream?.close();
             } catch {
@@ -288,8 +350,10 @@ export function createHubServer(opts: HubServerOptions): HubServer {
       return server;
     },
     async close() {
+      clearInterval(sweeping);
       if (server) await server.stop(true);
       server = null;
+      await sweep;
       store.close();
     },
   };

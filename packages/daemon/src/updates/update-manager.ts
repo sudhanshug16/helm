@@ -45,6 +45,10 @@ type LocalPhase = Pick<PodUpdateState, "phase" | "detail" | "error" | "progressP
 type UpdateTarget = UpdateApplyResult["targets"][number];
 type PlannedPeer = { url: string; status: PeerUpdateStatus; components: UpdateComponent[]; clients: ConnectedClientInfo[] };
 
+/** The phase of a pod that isn't updating. One that is behind but can't update itself, a Cloud Pod, is not up to date. */
+const restingPhase = (release: Release, pod: Pick<PodUpdateState, "updateAvailable" | "daemonVersion">): UpdatePhase =>
+  pod.updateAvailable ? "available" : isNewerVersion(release.version, pod.daemonVersion) ? "idle" : "up_to_date";
+
 export class UpdateManager {
   private latest?: Release;
   private checkedAt?: string;
@@ -164,7 +168,7 @@ export class UpdateManager {
         if (this.stopped || repo !== this.config().repo) return this.emitSummary();
         this.latest = release;
         this.checkedAt = this.time();
-        if (!this.localJob && !this.restartPending) this.setPhase(this.localState().updateAvailable ? "available" : "up_to_date");
+        if (!this.localJob && !this.restartPending) this.setPhase(restingPhase(release, this.localState()));
       } catch (error) {
         if (!this.stopped && repo === this.config().repo) {
           this.checkedAt = this.time();
@@ -612,7 +616,7 @@ export class UpdateManager {
         availableComponents, updateAvailable: availableComponents.length > 0,
         ...(error ? { phase: "error", error } :
           ["idle", "available", "up_to_date"].includes(pod.phase) && release
-            ? { phase: availableComponents.length ? "available" : "up_to_date" } : {}),
+            ? { phase: restingPhase(release, { ...pod, updateAvailable: availableComponents.length > 0 }) } : {}),
       });
       if (!error) clients.push(...peer.clients);
     }

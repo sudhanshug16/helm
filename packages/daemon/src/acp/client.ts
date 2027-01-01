@@ -152,6 +152,9 @@ interface Pending {
   reject: (e: Error) => void;
 }
 
+/** Gemini CLI asks for a Google sign-in on its own stdout and then waits for a key press, in the middle of a request. */
+const SIGN_IN_PROMPT = /Do you want to continue\? \[Y\/n\]|Enter the authorization code/;
+
 /**
  * A spawned ACP agent process speaking JSON-RPC 2.0 as newline-delimited
  * JSON over stdin/stdout (the ACP stdio transport). Requests are matched to
@@ -265,6 +268,11 @@ export class AcpProcess {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
           if (line) this.onLine(line);
+        }
+        if (!buf.trimStart().startsWith("{") && SIGN_IN_PROMPT.test(buf)) {
+          for (const p of this.pending.values()) p.reject(new AcpRpcError(ACP_ERRORS.authRequired, `ACP ${p.method}: Not logged in`));
+          this.kill();
+          return;
         }
       }
       if (buf.trim()) this.onLine(buf.trim());

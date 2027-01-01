@@ -114,6 +114,8 @@ export class HelmStreamStore {
     private readonly pod: StreamPod,
     private readonly debounceMs = SUMMARY_DEBOUNCE_MS,
     private readonly retryMs = THREADS_RETRY_MS,
+    /** Chats kept on the phone, shown until the pod's answer. */
+    private readonly saved: () => { threads: Thread[]; runs: AgentRun[] } | undefined = () => undefined,
   ) {
     const current = pod.getSnapshot();
     this.snapshot = this.empty(current.revision);
@@ -128,9 +130,14 @@ export class HelmStreamStore {
   };
 
   private empty(revision: number): StreamSnapshot {
+    const saved = this.saved();
+    const active = saved && { items: saved.threads, more: false };
     return {
-      revision, streamingByThread: {}, activeRunsByThread: {}, lastRunByThread: {},
-      pendingSecrets: [], threads: {}, badges: emptyBadges, podNamesById: {},
+      revision, streamingByThread: {}, activeRunsByThread: {},
+      // Whether a run still goes on, only the pod knows.
+      lastRunByThread: Object.fromEntries((saved?.runs ?? []).filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run])),
+      pendingSecrets: [], threads: active ? { active } : {},
+      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {},
     };
   }
 
@@ -165,7 +172,7 @@ export class HelmStreamStore {
     this.expected.clear();
   }
 
-  /** Clears all live state (pod switch or disconnect). Only a pod switch drops the chat lists. */
+  /** Clears all live state (pod switch or disconnect). Only a pod switch drops the chat lists and machine names. */
   reset() {
     this.clearTimers();
     this.dirty = false;
@@ -174,7 +181,7 @@ export class HelmStreamStore {
     const { revision } = this.pod.getSnapshot();
     const switched = revision !== this.snapshot.revision;
     if (switched) this.syncPhases.clear();
-    this.set({ ...this.empty(revision), ...(!switched && { threads: this.snapshot.threads }) });
+    this.set({ ...this.empty(revision), ...(!switched && { threads: this.snapshot.threads, podNamesById: this.snapshot.podNamesById }) });
   }
 
   private onPodChange() {

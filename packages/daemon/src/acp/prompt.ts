@@ -1,10 +1,13 @@
 import type { PromptMessage } from "@helm/core";
-import type { AgentRole, Thread, ThreadMessage } from "@helm/protocol";
+import { toolInputLine, type AgentRole, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { hasPromptContent, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 
-/** What the prompt helpers need from core: which thread a run belongs to, and thread lineage. */
+/** What the prompt helpers need from core: which thread and pod a run belongs to, thread lineage, and stored tool calls. */
 export interface PromptCore {
-  runs: { get(id: string): { threadId: string } | undefined };
+  podId: string;
+  podName(id: string): string | undefined;
+  runs: { get(id: string): { threadId: string; podId?: string } | undefined };
+  threads: { getMessage(id: string): { toolCalls: ToolCall[] } | undefined };
   getThread?(id: string): (Pick<Thread, "id" | "parentThreadId" | "branchFromMessageId"> & { createdAt?: string }) | undefined;
 }
 
@@ -21,7 +24,7 @@ export type MessageOrigin = "own" | "same_role_elsewhere" | "other";
  * a parent or sibling chat, a `helm_handoff` result posted back into the parent, a parent steering
  * its fork) is an incoming message, never the agent's own utterance, even though `authorId` matches.
  */
-export function messageOrigins(core: PromptCore, role: Pick<AgentRole, "id">, thread: Pick<Thread, "id">): {
+export function messageOrigins(core: Pick<PromptCore, "runs" | "getThread">, role: Pick<AgentRole, "id">, thread: Pick<Thread, "id">): {
   origin: (m: PromptMessage) => MessageOrigin;
   /** Thread the cross-thread message was sent from, when known. */
   sourceThread: (m: PromptMessage) => string | undefined;
@@ -75,43 +78,53 @@ export function steeringLine(
 }
 
 /**
- * Where a harness session's cursor lands after a turn that received steering messages mid-turn:
- * past `lastSeen`, over the steered messages (and the run's own replies), stopping at the first
- * message that was not delivered to the turn so it is still sent next.
+ * What a harness session has taken in; its next prompt is every other message. A position in the transcript
+ * cannot say this: messages are ordered by when they were written, so one written on another pod can sync in
+ * before the last one this session read. Neither can "the agent wrote it": a reply is only in the session's own
+ * context when this session produced it, not another pod, another harness or a direct-API run of the same chat.
  */
-export function steeredCursor(
-  history: readonly { id: string; runId?: string; content: string; attachments?: readonly unknown[] }[],
-  lastSeen: string | undefined,
-  steered: ReadonlySet<string>,
-  runId: string,
-): string | undefined {
-  if (!steered.size) return lastSeen;
-  const idx = lastSeen ? history.findIndex((m) => m.id === lastSeen) : -1;
-  let cursor = lastSeen;
-  for (const m of history.slice(idx + 1)) {
-    if (steered.has(m.id)) cursor = m.id;
-    else if (m.runId === runId || !hasPromptContent(m)) continue;
-    else break;
-  }
-  return cursor;
+export interface SessionCursor {
+  /** Messages it was given, in a prompt or steered into a turn. Empty: nothing yet, so send the whole transcript. */
+  seen: Set<string>;
+  /** Runs it executed: what they wrote is its own output. */
+  runs: Set<string>;
+  /** Its previous turn was cancelled / interrupted before it finished. */
+  interrupted?: boolean;
 }
 
-export interface PromptCursor {
-  /** First prompt of a harness session: send the whole transcript. */
-  fresh: boolean;
-  /** Last thread message the harness session already processed. */
-  lastMessageId?: string;
-  /** The session's previous turn was cancelled / interrupted before it finished. */
-  interrupted?: boolean;
+export const newCursor = (): SessionCursor => ({ seen: new Set(), runs: new Set() });
+
+/**
+ * Record what a turn processed: its history and the messages steered into it. Call it when the turn completed, or was
+ * cancelled after it produced output (text or tool calls); otherwise the next turn delivers those messages again.
+ */
+export function markSeen(cursor: SessionCursor, history: readonly { id: string }[], steered: Iterable<string> = []): void {
+  for (const m of history) cursor.seen.add(m.id);
+  for (const id of steered) cursor.seen.add(id);
+}
+
+/** Tool calls of other pods' replies listed in one prompt, newest first. */
+const MAX_REMOTE_TOOL_CALLS = 100;
+const REMOTE_TOOL_CALL_CHARS = 160;
+
+/** What an own reply did on another pod, one line per call without outputs. Lists the newest `max` calls and counts the rest. */
+function remoteToolLines(calls: readonly ToolCall[], max: number): string {
+  const shown = calls.slice(Math.max(0, calls.length - max));
+  const lines = shown.map((c) => {
+    const input = toolInputLine(c.input, REMOTE_TOOL_CALL_CHARS);
+    return `- ${c.tool}${input ? ` ${input}` : ""}${c.status === "succeeded" ? "" : ` (${c.status})`}`;
+  });
+  if (shown.length < calls.length) lines.unshift(`- …${calls.length - shown.length} earlier calls not listed`);
+  return `[Tools you used there]\n${lines.join("\n")}`;
 }
 
 /**
  * The prompt lines for one harness turn (shared by generic ACP, `codex app-server` and the `claude`
- * CLI): the whole transcript on a fresh session, else every message after `lastMessageId` except
- * this thread's own prior replies (the harness already has those). Messages the same role sent
- * from another thread are always delivered and labelled so the model reads them as instructions.
+ * CLI): the whole transcript on a fresh session, else every message the session has not taken in (see
+ * {@link SessionCursor}). Own replies made on another pod are labelled as such and list the tools used there.
+ * Messages the same role sent from another thread are labelled so the model reads them as instructions.
  */
-export function promptLines(input: PromptInput, cursor: PromptCursor, core: PromptCore, resolveAttachment?: AttachmentResolver): string[] {
+export function promptLines(input: PromptInput, cursor: SessionCursor, core: PromptCore, resolveAttachment?: AttachmentResolver): string[] {
   return promptTurn(input, cursor, core, resolveAttachment).lines;
 }
 
@@ -119,59 +132,62 @@ export interface PromptInput {
   history: PromptMessage[];
   role: Pick<AgentRole, "id">;
   thread: Pick<Thread, "id">;
+  /** Something Helm has to say about this turn only, which a resumed session has to hear too. */
+  notice?: string;
 }
 
 /** {@link promptLines} plus the messages they came from, so a harness can send their images natively too. */
 export function promptTurn(
   input: PromptInput,
-  cursor: PromptCursor,
+  cursor: SessionCursor,
   core: PromptCore,
   resolveAttachment?: AttachmentResolver,
 ): { lines: string[]; messages: PromptMessage[] } {
   const { origin, sourceThread } = messageOrigins(core, input.role, input.thread);
+  /** The other pod an own reply was made on. A fork's copies carry the pod that forked, so there the run tells. */
+  const remotePod = (m: PromptMessage): string | undefined => {
+    if (origin(m) !== "own") return undefined;
+    const run = m.runId ? core.runs.get(m.runId) : undefined;
+    const pod = run && run.threadId !== input.thread.id ? run.podId : m.podId ?? run?.podId;
+    return pod === core.podId ? undefined : pod;
+  };
+  const produced = (m: PromptMessage): boolean => !!m.runId && cursor.runs.has(m.runId) && origin(m) === "own" && !remotePod(m);
+  const fresh = !cursor.seen.size;
+  const pending = fresh ? input.history : input.history.filter((m) => !cursor.seen.has(m.id) && !produced(m));
+  const tools = new Map<string, string>();
+  let left = MAX_REMOTE_TOOL_CALLS;
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const m = pending[i]!;
+    const calls = remotePod(m) ? core.threads.getMessage(m.id)?.toolCalls : undefined;
+    if (!calls?.length) continue;
+    tools.set(m.id, remoteToolLines(calls, left));
+    left = Math.max(0, left - calls.length);
+  }
   const fmt = (m: PromptMessage): string => {
     const o = origin(m);
     let tag: string = m.authorType;
-    if (o === "own") tag = `${m.authorType}, you`;
-    else if (o === "same_role_elsewhere") {
+    if (o === "own") {
+      const pod = remotePod(m);
+      tag = `${m.authorType}, you${pod ? `, your earlier reply on another machine${core.podName(pod) ? ` "${core.podName(pod)}"` : ""}` : ""}`;
+    } else if (o === "same_role_elsewhere") {
       const from = sourceThread(m);
       tag = `${m.authorType}, from another thread${from && from !== input.thread.id ? ` ${from}` : ""}`;
     }
-    return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${withAttachments(m, resolveAttachment)}`;
+    const body = [withAttachments(m, resolveAttachment), tools.get(m.id)].filter(Boolean).join("\n");
+    return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${body}`;
   };
-  let msgs: PromptMessage[];
-  if (cursor.fresh) {
-    msgs = input.history.filter(hasPromptContent);
-  } else {
-    const last = cursor.lastMessageId;
-    const idx = last ? input.history.findIndex((m) => m.id === last) : -1;
-    const after = idx >= 0 ? input.history.slice(idx + 1) : last ? input.history.filter((m) => m.id > last) : input.history;
-    msgs = after.filter((m) => hasPromptContent(m) && origin(m) !== "own");
-  }
+  // A reply stopped on another pod can hold only tool calls.
+  const msgs = pending.filter((m) => hasPromptContent(m) || tools.has(m.id));
   const lines: string[] = [];
-  if (!cursor.fresh && cursor.interrupted) {
+  if (!fresh && cursor.interrupted) {
     lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");
   }
+  if (input.notice) lines.push(`[system] ${input.notice}`);
   lines.push(...msgs.map(fmt));
   if (!msgs.length) {
-    lines.push(cursor.fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
+    lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
   }
   return { lines, messages: msgs };
-}
-
-/**
- * Where a harness session's cursor lands after a turn. A completed turn processed everything up to
- * `lastSeen`. A cancelled / failed turn only counts as having processed its prompt when it already
- * produced output (text or tool calls); otherwise the next turn re-delivers those messages.
- * Messages that arrived during the turn are newer than `lastSeen`, so they are always delivered next.
- */
-export function nextCursor(
-  previous: string | undefined,
-  lastSeen: string | undefined,
-  outcome: { completed: boolean; producedOutput: boolean },
-): string | undefined {
-  if (!lastSeen) return previous;
-  return outcome.completed || outcome.producedOutput ? lastSeen : previous;
 }
 
 /** What a harness session remembers about the volatile (memory / context) prompt it last received. */

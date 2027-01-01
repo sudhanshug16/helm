@@ -220,6 +220,10 @@ CLOUDINIT
   aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
 fi
 
+# One hop: the host can read its instance's credentials, a pod's container can't.
+aws ec2 modify-instance-metadata-options --region "$REGION" --instance-id "$INSTANCE_ID" \
+  --http-tokens required --http-put-response-hop-limit 1 >/dev/null
+
 PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
   --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
 
@@ -237,7 +241,7 @@ echo ""
 echo "Next steps:"
 echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.noscrubs.dev} -> ${PUBLIC_IP} (DNS-only / unproxied)"
 echo "  2. Deploy the Cloud Pod image + agent to ubuntu@${PUBLIC_IP}:"
-echo "     git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol packages/core packages/daemon packages/hub deploy/cloud-pods \\"
-echo "       | ssh ubuntu@${PUBLIC_IP} 'tar -xf - -C /opt/helm && cd /opt/helm && docker build -t helm-cloud-pod:latest -f deploy/cloud-pods/Dockerfile.pod . && HELM_CLOUD_REGION=${REGION} HELM_CLOUD_MAX_PODS=${MAX_PODS} HELM_CLOUD_WORKSPACES_ROOT=/mnt/helm-efs docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build'"
+echo "     git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol packages/core packages/daemon packages/hub apps/desktop/ardia-plugin/src/shared deploy/cloud-pods \\"
+echo "       | ssh ubuntu@${PUBLIC_IP} 'tar -xf - -C /opt/helm && cd /opt/helm && sudo sh deploy/cloud-pods/firewall.sh && docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=$(git -C "$(dirname "$0")" describe --tags) -f deploy/cloud-pods/Dockerfile.pod . && HELM_CLOUD_REGION=${REGION} HELM_CLOUD_MAX_PODS=${MAX_PODS} HELM_CLOUD_WORKSPACES_ROOT=/mnt/helm-efs docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build'"
 echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in /opt/helm/deploy/hub/.env on helm.noscrubs.dev"
 echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://helm.noscrubs.dev/dashboard#cloud)"

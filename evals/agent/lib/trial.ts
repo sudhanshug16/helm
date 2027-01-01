@@ -78,7 +78,6 @@ const daemon = await createHelmDaemon({
   fetch: slackFetch,
   logger,
   background: false,
-  playwrightLoader: () => Promise.reject(new Error("no browser in evals")),
   memoryWriterSettleMs: 3_600_000,
   mainAgentModel: modelConfig,
   // Chat titles and memory extraction are not under test: answer them without a model.

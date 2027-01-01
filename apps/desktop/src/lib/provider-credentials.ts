@@ -1,19 +1,17 @@
 import { splitArgs } from "./shell-args";
 
-/** Secret name + env var the daemon looks for when no credential ref is set (mirrors the daemon's auto-resolution). */
-export const PROVIDER_CREDENTIALS: Readonly<Record<string, { secret: string; env?: string }>> = {
+/** Secret name + env var the daemon looks for when neither a credential ref nor a base URL is set (mirrors `LlmRouter`). */
+const PROVIDER_CREDENTIALS: Readonly<Record<string, { secret: string; env: string }>> = {
   openai: { secret: "openai_api_key", env: "OPENAI_API_KEY" },
   gemini: { secret: "gemini_api_key", env: "GEMINI_API_KEY" },
   openrouter: { secret: "openrouter_api_key", env: "OPENROUTER_API_KEY" },
   anthropic: { secret: "anthropic_api_key", env: "ANTHROPIC_API_KEY" },
-  "openai-compatible": { secret: "openai_compatible_api_key" },
 };
 
-/** Placeholder describing where the key comes from when the credential field is blank. */
-export function credentialHint(provider: string): string {
-  const c = PROVIDER_CREDENTIALS[provider];
-  if (!c) return "";
-  return c.env ? `auto: secret:${c.secret} or env:${c.env}` : `optional · auto: secret:${c.secret}`;
+/** Placeholder describing where the key comes from when the credential field is blank. An address of its own gets only a key named here. */
+export function credentialHint(provider: string, baseUrl?: string): string {
+  const c = baseUrl?.trim() ? undefined : PROVIDER_CREDENTIALS[provider];
+  return c ? `auto: secret:${c.secret} or env:${c.env}` : "env:VAR or secret:name";
 }
 
 /**

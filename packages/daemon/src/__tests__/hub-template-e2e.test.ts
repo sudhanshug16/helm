@@ -6,6 +6,7 @@ import type { HubMasterTemplateInput, HubTemplateChecklistItem } from "@helm/pro
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { makeMember } from "./hub-helper";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -81,10 +82,8 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
     let t: TestDaemon | undefined;
     try {
       // -- Hub: a member + an org Master Template published by the admin.
-      const created = await hubCall(hub, "POST", "/api/admin/users", hub.adminKey, { email: "dev@acme.test", name: "Dev" });
-      expect(created.status).toBe(201);
-      const memberKey = created.json.apiKey.key as string;
-      const userId = created.json.user.id as string;
+      const memberKey = await makeMember(hub, { email: "dev@acme.test", name: "Dev" });
+      const userId = hub.store.getUserByEmail("dev@acme.test")!.id;
       expect((await hubCall(hub, "PUT", "/api/admin/template", memberKey, TEMPLATE)).status).toBe(403);
       expect((await hubCall(hub, "PUT", "/api/admin/template", hub.adminKey, TEMPLATE)).status).toBe(200);
 
@@ -131,7 +130,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect((await d.rpc("hub.template.get")).appliedVersion).toBeNull();
 
       // -- Apply for real.
-      const first = (await d.rpc("hub.template.apply", {})).result;
+      const first = (await d.rpc("hub.template.apply", { agreed: ["db-mcp --readonly"] })).result;
       expect(first).toMatchObject({ ...expected, dryRun: false });
       expect(first.skippedExisting).toBe(3); // docs (same URL), kubernetes, helm (dupe)
       expect(first.checklist.some((i: HubTemplateChecklistItem) => i.kind === "error")).toBe(false);
@@ -159,16 +158,16 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect(dict.dictionary).toEqual(["kubernetes", "Helm", "Terraform"]);
       expect(dict.snippets).toEqual([{ trigger: "my standup", replacement: "Yesterday / Today / Blockers" }]);
       expect(dict).toMatchObject({ provider: "groq", polishProvider: "anthropic", polishModel: "claude-haiku-5-5" });
-      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: true, proxyLlm: true });
+      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: true, agentMode: "own_first" });
       expect((await d.rpc("hub.template.get")).appliedVersion).toBe("2.1.0");
 
       // -- User customizations and deletions survive a re-sync.
       await d.rpc("browser.apps.delete", { id: "chat" });
       await d.rpc("dictation.set", { config: { dictionary: ["kubernetes", "Helm"], provider: "auto" } });
       await d.rpc("mcp.servers.remove", { id: "local-db" });
-      await d.rpc("hub.configure", { config: { proxyDictation: false, proxyLlm: false } });
+      await d.rpc("hub.configure", { config: { proxyDictation: false } });
 
-      const second = (await d.rpc("hub.template.apply", {})).result;
+      const second = (await d.rpc("hub.template.apply", { agreed: ["db-mcp --readonly"] })).result;
       expect(second).toMatchObject({
         addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0, addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0,
       });
@@ -176,7 +175,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect((await d.rpc("browser.apps.list")).apps.map((a: { id: string }) => a.id)).toEqual(["my-docs"]);
       expect((await d.rpc("dictation.get")).config).toMatchObject({ dictionary: ["kubernetes", "Helm"], provider: "auto" });
       expect((await d.rpc("mcp.servers.list")).servers.map((s: { id: string }) => s.id)).toEqual(["tracker"]);
-      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: false, proxyLlm: false });
+      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: false });
       expect(core.listRoutingRules().rules.filter((r) => r.name === "GitHub PRs")).toHaveLength(1);
       expect(remembered()).toHaveLength(3);
 
@@ -236,9 +235,8 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
     let author: TestDaemon | undefined;
     let member: TestDaemon | undefined;
     try {
-      const lead = await hubCall(hub, "POST", "/api/admin/users", hub.adminKey, { email: "lead@acme.test", role: "admin" });
-      const dev = await hubCall(hub, "POST", "/api/admin/users", hub.adminKey, { email: "dev@acme.test" });
-      author = await startDaemon({ env: { HUB_KEY: lead.json.apiKey.key } });
+      const [lead, dev] = [await makeMember(hub, { email: "lead@acme.test", role: "admin" }), await makeMember(hub, { email: "dev@acme.test" })];
+      author = await startDaemon({ env: { HUB_KEY: lead } });
       await author.rpc("hub.configure", { config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true, proxyDictation: true } });
       await author.rpc("browser.apps.upsert", { app: { id: "chat", name: "Team Chat", url: "https://chat.example.com" } });
       await author.rpc("dictation.set", { config: { dictionary: ["Terraform"] } });
@@ -252,10 +250,10 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       const published = await author.rpc("hub.template.publish", { template: exported.template });
       expect(published.template).toMatchObject({ name: "Acme Snapshot", version: "3.0.0" });
       expect(Date.parse(published.template.updatedAt)).toBeGreaterThan(0);
-      expect((await hubCall(hub, "GET", "/api/template", dev.json.apiKey.key)).json.template).toEqual(published.template);
+      expect((await hubCall(hub, "GET", "/api/template", dev)).json.template).toEqual(published.template);
 
       // Members can snapshot (to copy JSON) but the hub refuses their publish.
-      member = await startDaemon({ env: { HUB_KEY: dev.json.apiKey.key } });
+      member = await startDaemon({ env: { HUB_KEY: dev } });
       await member.rpc("hub.configure", { config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true } });
       const denied = await member.rpcRaw("hub.template.publish", { template: exported.template });
       expect(denied.body).toMatchObject({ ok: false });

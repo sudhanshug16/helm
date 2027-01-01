@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpModelRegistry, parseAcpModels, toReasoningEffort, type AcpModelRegistryOptions } from "../acp/models";
-import { cleanupDirs, startDaemon, until } from "./helpers";
+import { cleanupDirs, startDaemon, until, ownAccess } from "./helpers";
 
 const AGENT = join(import.meta.dir, "fixtures", "mock-acp-models-agent.ts");
 const work = mkdtempSync(join(tmpdir(), "helm-acp-models-"));
@@ -19,7 +19,7 @@ afterAll(() => {
 function registry(env: Record<string, string> = {}, extra: Partial<AcpModelRegistryOptions> = {}) {
   const log = join(work, `spawns-${++n}.log`);
   const reg = new AcpModelRegistry({
-    env: { PATH: process.env.PATH ?? "", HOME: work, MOCK_MODELS_LOG: log, HELM_OWNER_TOKEN: "must-not-leak", HELM_API_KEY: "nope", ...env },
+    access: ownAccess({ PATH: process.env.PATH ?? "", HOME: work, MOCK_MODELS_LOG: log, HELM_OWNER_TOKEN: "must-not-leak", HELM_API_KEY: "nope", ...env }),
     clientVersion: "test",
     probeCwd,
     ...extra,

@@ -1,3 +1,4 @@
+import { assertMetered } from "./paths";
 import {
   asFiniteNumber,
   clampPercent,
@@ -46,7 +47,8 @@ export const CLAUDE_DEFAULT_USER_AGENT = "claude-cli/2.1.354 (external, cli)";
 export const CLAUDE_USAGE_USER_AGENT = "claude-code/2.1.354";
 export const CLAUDE_ANTHROPIC_VERSION = "2023-06-01";
 
-export const CLAUDE_REQUIRED_BETAS = ["oauth-2025-04-20", "claude-code-20250219"] as const;
+const CLAUDE_OAUTH_BETA = "oauth-2025-04-20";
+export const CLAUDE_REQUIRED_BETAS = [CLAUDE_OAUTH_BETA, "claude-code-20250219"] as const;
 export const CLAUDE_BASELINE_BETAS = [
   "claude-code-20250219",
   "oauth-2025-04-20",
@@ -363,6 +365,38 @@ function injectClaudeCodeSystemBlock(bodyText: string): string {
   return JSON.stringify({ ...parsed, system: nextSystem });
 }
 
+/** `/messages` and `/models` are served with and without `/v1`. Throws for anything a shared account may not be asked. */
+function claudeApiPath(path: string, method: string): string {
+  const absolute = (path.startsWith("/") ? path : `/${path}`).replace(/\/+$/, "");
+  const full = /^\/(messages|models)(\/|$)/.test(absolute) ? `/v1${absolute}` : absolute;
+  assertMetered("anthropic", method, full);
+  return full;
+}
+
+/** The key has no credit left, or is at the limit set for it: HTTP 402, or 400 with "Your credit balance is too low" or "You have reached your specified API usage limits". */
+export const isOutOfCreditError = (status: number, text: string): boolean => status === 402 || /credit balance is too low|reached your specified API usage limits/i.test(text);
+
+/**
+ * The same request paid with an Anthropic API key. The caller's headers and body go through as they are, apart from
+ * the beta that turns on subscription sign-in: nothing of what a subscription needs is added.
+ */
+export function buildClaudeApiKeyRequest(params: Omit<ClaudeForwardRequestParams, "accessToken" | "sessionId"> & { apiKey: string }): UpstreamForwardPlan {
+  const path = claudeApiPath(params.path, params.method);
+  const headers = cloneSanitizedHeaders(params.incomingHeaders);
+  headers.set("x-api-key", params.apiKey);
+  if (!headers.has("anthropic-version")) headers.set("anthropic-version", CLAUDE_ANTHROPIC_VERSION);
+  const betas = (headers.get("anthropic-beta") ?? "").split(",").map((b) => b.trim()).filter((b) => b && b !== CLAUDE_OAUTH_BETA);
+  if (betas.length) headers.set("anthropic-beta", betas.join(","));
+  else headers.delete("anthropic-beta");
+  const method = params.method.toUpperCase();
+  return {
+    url: `${(params.baseUrl ?? CLAUDE_API_BASE_URL).replace(/\/+$/, "")}${path}${params.search ? `?${params.search.replace(/^\?/, "")}` : ""}`,
+    method,
+    headers,
+    body: method === "GET" || method === "HEAD" ? null : normalizeBodyBytes(params.bodyBytes),
+  };
+}
+
 /**
  * Build an upstream Anthropic Messages API request using a Claude OAuth Bearer token.
  * Native Claude Code clients pass their headers/body intact; non-CC callers receive
@@ -370,15 +404,7 @@ function injectClaudeCodeSystemBlock(bodyText: string): string {
  */
 export function buildClaudeForwardRequest(params: ClaudeForwardRequestParams): UpstreamForwardPlan {
   const base = (params.baseUrl ?? CLAUDE_API_BASE_URL).replace(/\/+$/, "");
-  let normalizedPath = params.path.startsWith("/") ? params.path : `/${params.path}`;
-  if (
-    normalizedPath === "/messages" ||
-    normalizedPath.startsWith("/messages/") ||
-    normalizedPath === "/models" ||
-    normalizedPath.startsWith("/models/")
-  ) {
-    normalizedPath = `/v1${normalizedPath}`;
-  }
+  const normalizedPath = claudeApiPath(params.path, params.method);
 
   const isMessagesEndpoint =
     normalizedPath === "/v1/messages" || normalizedPath === "/v1/messages/count_tokens";

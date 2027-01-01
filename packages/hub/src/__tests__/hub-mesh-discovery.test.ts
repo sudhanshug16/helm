@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HubMeshDirectoryResponseSchema } from "@helm/protocol";
 import { createHubServer } from "../server";
+import { createUser } from "./helpers";
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -19,17 +20,6 @@ afterEach(async () => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-async function createUser(hubUrl: string, adminKey: string, email: string, name: string): Promise<string> {
-  const res = await fetch(`${hubUrl}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email, name }),
-  });
-  expect(res.status).toBe(201);
-  const body = (await res.json()) as { apiKey: { key: string } };
-  return body.apiKey.key;
-}
-
 describe("Helm Hub automatic account-scoped mesh directory", () => {
   test("adopts first pod's mesh token, returns peers per account, isolates users, and supports delete", async () => {
     const hub = createHubServer({ dataDir: tempDir("helm-hub-mesh-"), dbPath: ":memory:" });
@@ -37,8 +27,8 @@ describe("Helm Hub automatic account-scoped mesh directory", () => {
     cleanups.push(() => hub.close());
     const hubUrl = `http://127.0.0.1:${srv.port}`;
 
-    const keyAlice = await createUser(hubUrl, hub.adminKey, "alice@example.com", "Alice");
-    const keyBob = await createUser(hubUrl, hub.adminKey, "bob@example.com", "Bob");
+    const keyAlice = (await createUser(hub, "alice@example.com")).key;
+    const keyBob = (await createUser(hub, "bob@example.com")).key;
 
     const announce = async (key: string, payload: Record<string, unknown>) =>
       fetch(`${hubUrl}/api/mesh/announce`, {

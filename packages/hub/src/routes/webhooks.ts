@@ -358,8 +358,11 @@ export function webhookRoutes(ctx: HubContext): Hono<HubEnv> {
   app.delete("/api/webhooks/:id", ctx.auth.requireAuth(), (c) => {
     const principal = c.get("principal");
     const id = c.req.param("id");
-    const deleted = isAdmin(principal) || principal.kind === "admin" ? ctx.store.deleteAnyWebhook(id) : ctx.store.deleteWebhook(principal.user.id, id);
-    return deleted ? c.json({ ok: true }) : missing(c);
+    if (principal.kind === "user" && ctx.store.deleteWebhook(principal.user.id, id)) return c.json({ ok: true });
+    const deleted = isAdmin(principal) ? ctx.store.deleteAnyWebhook(id) : null;
+    if (!deleted) return missing(c);
+    ctx.auth.audit(c, "Deleted a webhook", { user: ctx.store.getUser(deleted.userId), detail: deleted.name });
+    return c.json({ ok: true });
   });
 
   const receive = async (c: Context<HubEnv>) => {

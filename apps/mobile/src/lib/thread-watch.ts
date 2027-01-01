@@ -4,15 +4,6 @@ import { PodRpcError, type PodClient } from "./pod-client";
 const STATUSES = ["active", "archived"] as const;
 const RETRY_MS = [2_000, 5_000];
 
-/** The thread as Chat last listed it, to show while the current one loads. */
-export function cachedThread(pod: Pick<PodClient, "cached">, threadId: ThreadId): Thread | undefined {
-  for (const status of STATUSES) {
-    const match = pod.cached("threads.list", { status, limit: 100 })?.items.find((thread) => thread.id === threadId);
-    if (match) return match;
-  }
-  return undefined;
-}
-
 /** For pods without `threads.get`: only finds a thread among the newest 500 of its status. */
 async function searchThread(pod: Pick<PodClient, "rpc">, threadId: ThreadId): Promise<Thread | undefined> {
   for (const status of STATUSES) {

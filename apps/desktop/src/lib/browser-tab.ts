@@ -4,7 +4,8 @@ import { composerDraftKey } from "../components/ChatPane";
 import { errorText, useHelmStore, type HelmState, type SettingsTab } from "../store/useHelmStore";
 import { isBrowserTab, parseChatHash, tabIsNewChat } from "./browser-tab-flag";
 import { chatIconSvg, preferredChatIcon } from "./chat-icons";
-import { chatLabel } from "./chat-list";
+import { tellQuestionOnScreen } from "./question-on-screen";
+import { chatLabel, withoutTaskKey } from "./chat-list";
 import { clearSendId, getDraft, sendIdFor, setDraft } from "./drafts";
 import { parsePlaceHash, placeHash, type HelmPlace } from "./places-url";
 import { popoutLabel, type PopoutTarget } from "./popout";
@@ -103,7 +104,10 @@ function goTo(want: HelmPlace) {
     if (want.id) state.openAutomation(want.id, want.place === "scripted" ? "ui" : "headless");
     else state.setAppsMode(want.place);
   } else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
-  else if (want.place === "settings") state.openSettings((want.tab ?? "general") as SettingsTab);
+  else if (want.place === "settings") {
+    if (want.join) useHelmStore.setState({ hubJoinLink: want.join });
+    state.openSettings((want.tab ?? "general") as SettingsTab);
+  }
 }
 
 /** Icons by the words of a chat's title, as its tab would have. */
@@ -134,6 +138,8 @@ export function useBrowserTab(target: PopoutTarget) {
           last = before ? placeHash(before) : "";
           const want = parsePlaceHash(section, window.location.hash);
           if (want) goTo(want);
+          // A join link must leave the address, even when the page was on that tab already.
+          if (want?.place === "settings" && want.join) last = "";
         }
         const now = useHelmStore.getState(), shown = shownPlace(section, now);
         const detail = shown && "id" in shown && shown.id && section !== "board" ? now.viewDetail?.title : undefined;
@@ -175,9 +181,10 @@ export function useBrowserTab(target: PopoutTarget) {
       if (!thread) return;
       const hash = `#thread=${thread.id}`;
       if (window.location.hash !== hash) window.history.replaceState(null, "", hash);
-      const { title } = chatLabel(thread, undefined, state.tasks.find((task) => task.id === thread.taskId));
+      const task = state.tasks.find((item) => item.id === thread.taskId), label = chatLabel(thread, undefined, task).title;
+      const { title } = withoutTaskKey(label, thread, task);
       if (document.title !== title) document.title = title;
-      setFavicon(iconHref(thread.id, title));
+      setFavicon(iconHref(thread.id, label));
     };
     const moved = () => { opened = -1; sync(); };
     sync();
@@ -185,6 +192,7 @@ export function useBrowserTab(target: PopoutTarget) {
     const theme = new MutationObserver(sync);
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("hashchange", moved);
-    return () => { theme.disconnect(); off(); window.removeEventListener("hashchange", moved); };
+    const quiet = chat ? tellQuestionOnScreen() : undefined;
+    return () => { quiet?.(); theme.disconnect(); off(); window.removeEventListener("hashchange", moved); };
   }, [target]);
 }

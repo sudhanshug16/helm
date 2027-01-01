@@ -10,7 +10,7 @@ import { renderDashboardHtml } from "../dashboard";
 import { HUB_MIGRATIONS, HubStore } from "../db";
 import { extractDotPath } from "../routes/webhooks";
 import { createHubServer, type HubServer } from "../server";
-import { call, createUser, type Json } from "./helpers";
+import { acceptInvite, call, createUser, type Json } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -156,10 +156,10 @@ describe("a webhook belongs to one user", () => {
     await patch({ enabled: true, name: "Renamed" });
     expect((await github(hub, made, pull())).status).toBe(202);
     expect((await list(hub, alice))[0]).toMatchObject({ name: "Renamed", url: made.webhook.url });
-    const disable = (disabled: boolean) => call(hub, "PATCH", `/api/admin/users/${alice.userId}`, { key: hub.adminKey, body: { disabled } });
-    await disable(true);
+    await call(hub, "POST", `/api/admin/users/${alice.userId}/disable`, { key: hub.adminKey });
     expect((await github(hub, made, pull())).status).toBe(404);
-    await disable(false);
+    const again = await call(hub, "POST", `/api/admin/users/${alice.userId}/enable`, { key: hub.adminKey });
+    alice.key = await acceptInvite(hub, again.json.invite.url);
     expect((await call(hub, "DELETE", `/api/webhooks/${made.webhook.id}`, { key: alice.key })).status).toBe(200);
     expect((await github(hub, made, pull())).status).toBe(404);
     expect((await call(hub, "DELETE", `/api/webhooks/${made.webhook.id}`, { key: alice.key })).status).toBe(404);

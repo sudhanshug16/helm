@@ -1,3 +1,4 @@
+import { askForUsage, assertMetered } from "./paths";
 import {
   cloneSanitizedHeaders,
   normalizeBodyBytes,
@@ -60,6 +61,8 @@ export function joinOpenAiCompatUrl(baseUrl: string, path: string, search?: stri
 export function buildOpenAiCompatForwardRequest(params: OpenAiCompatForwardRequestParams): UpstreamForwardPlan {
   const url = joinOpenAiCompatUrl(params.config.baseUrl, params.path, params.search);
   const method = params.method.toUpperCase();
+  const path = `/v1${`/${params.path}`.replace(/^\/+/, "/").replace(/^\/v1(?=\/)/, "").replace(/\/+$/, "")}`;
+  assertMetered("openai", method, path, params.bodyBytes);
 
   const headers = cloneSanitizedHeaders(params.incomingHeaders);
   if (params.config.apiKey?.trim()) {
@@ -71,6 +74,7 @@ export function buildOpenAiCompatForwardRequest(params: OpenAiCompatForwardReque
     }
   }
 
-  const body = method === "GET" || method === "HEAD" ? null : normalizeBodyBytes(params.bodyBytes);
-  return { url, method, headers, body };
+  if (method === "GET" || method === "HEAD") return { url, method, headers, body: null };
+  const { body, hideUsage } = askForUsage(method, path, normalizeBodyBytes(params.bodyBytes));
+  return { url, method, headers, body, hideUsage };
 }

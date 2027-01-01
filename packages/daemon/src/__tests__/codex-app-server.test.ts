@@ -21,7 +21,7 @@ import {
 import type { AcpTurnResult } from "../acp/runner";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
-import { until } from "./helpers";
+import { until, ownAccess } from "./helpers";
 
 const MOCK = join(import.meta.dir, "fixtures", "mock-codex-app-server.ts");
 const work = mkdtempSync(join(tmpdir(), "helm-codex-"));
@@ -87,7 +87,7 @@ beforeAll(() => {
     mcpUrl: () => "http://127.0.0.1:9/mcp",
     ownerToken: "owner-secret",
     clientVersion: "9.9.9-test",
-    env: { PATH: process.env.PATH, HOME: work, MOCK_CODEX_LOG: LOG, HELM_TOKEN: "must-not-leak" },
+    access: ownAccess({ PATH: process.env.PATH, HOME: work, MOCK_CODEX_LOG: LOG, HELM_TOKEN: "must-not-leak" }),
     command: process.execPath,
     args: [MOCK],
     cancelGraceMs: 3000,

@@ -1,8 +1,11 @@
-# Regional AWS EC2 Cloud Pod Host stack (run on each regional m7g.2xlarge box).
+# Regional AWS EC2 Cloud Pod Host stack (run on each regional m7g.2xlarge box), from the repository root:
 #
-#   cp .env.example .env
-#   docker build -t helm-cloud-pod:latest -f deploy/cloud-pods/Dockerfile.pod .
+#   sudo sh deploy/cloud-pods/firewall.sh
+#   docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=<version> -f deploy/cloud-pods/Dockerfile.pod .
 #   docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build
+#
+# The agent makes the pods' own containers. It moves pods to a newly built image within five minutes, each as soon as no
+# agent is working in it, and then removes the old image.
 #
 name: helm-cloud-host
 

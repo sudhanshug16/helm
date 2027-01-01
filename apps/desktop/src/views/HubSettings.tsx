@@ -4,16 +4,19 @@ import {
   Server, ShieldCheck, TriangleAlert, Upload, WandSparkles,
 } from "lucide-react";
 import type {
-  DaemonSystemOutput, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
+  DaemonSystemOutput, HubAgentMode, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
   HubTemplateExportResult, IssueReport, IssueStatus,
 } from "@helm/protocol";
+import { templateCommands } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { HubAccountPanel, type HubAccount } from "../components/HubAccountPanel";
+import { CommandList, companyItems, JoinHubPanel } from "../components/HubJoin";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
 import { openAppCloudFolder } from "../lib/helm-app";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
-import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
+import { HUB_API_KEY_SECRET, normalizeHubUrl } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -21,7 +24,7 @@ export interface HubDraft {
   url: string;
   apiKey: string;
   enabled: boolean;
-  proxyLlm: boolean;
+  agentMode: HubAgentMode;
   proxyDictation: boolean;
   syncData?: boolean;
   cloudFolderEnabled?: boolean;
@@ -37,7 +40,7 @@ export function hubDraft(status?: HubStatus): HubDraft {
     url: config?.url ?? status?.url ?? "",
     apiKey: "",
     enabled: config?.enabled ?? false,
-    proxyLlm: config?.proxyLlm ?? false,
+    agentMode: config?.agentMode ?? "own_first",
     proxyDictation: config?.proxyDictation ?? false,
     syncData: config?.syncData ?? true,
     cloudFolderEnabled: config?.cloudFolderEnabled ?? true,
@@ -54,12 +57,18 @@ const positiveInt = (value: string, label: string) => {
   return n;
 };
 
+const AGENT_MODES: { value: HubAgentMode; label: string; hint: string }[] = [
+  { value: "own_first", label: "Its own logins, then the Hub", hint: "The Hub's accounts are used where this computer is not signed in." },
+  { value: "hub_first", label: "The Hub, then its own logins", hint: "This computer's logins are used when the Hub cannot help." },
+  { value: "never", label: "Only its own logins", hint: "The Hub's accounts are never used here." },
+];
+
 /** Draft → `hub.configure` patch (validated; the raw key is handled separately). */
 export function hubPatch(draft: HubDraft): HubConfigPatch {
   return {
     url: normalizeHubUrl(draft.url),
     enabled: draft.enabled,
-    proxyLlm: draft.proxyLlm,
+    agentMode: draft.agentMode,
     proxyDictation: draft.proxyDictation,
     ...(draft.syncData !== undefined ? { syncData: draft.syncData } : {}),
     ...(draft.cloudFolderEnabled !== undefined ? { cloudFolderEnabled: draft.cloudFolderEnabled } : {}),
@@ -141,6 +150,7 @@ export function templateApplySummary(result: HubTemplateApplyResult): string {
     [result.addedRoutingRules, "routing rule", "routing rules"],
     [result.addedMcpServers, "MCP server", "MCP servers"],
     [result.addedMemoryItems, "memory item", "memory items"],
+    [result.addedHabits, "habit", "habits"],
     [result.addedDictionaryWords, "dictation word", "dictation words"],
     [result.addedSnippets, "snippet", "snippets"],
   ];
@@ -160,6 +170,7 @@ export function templateCounts(template: HubMasterTemplate): { label: string; va
 
 const checklistKindLabel: Record<string, string> = {
   web_app: "Site", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", automation: "Script", error: "Error",
+  agents: "AI", habits: "Habits", container: "Container",
 };
 
 /** Template MCP servers each teammate signs in to with OAuth 2.1 (HTTP + `oauth` not disabled). */
@@ -200,9 +211,9 @@ function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret, oauth }: {
   </li>;
 }
 
-/** Settings → Helm Hub → the org's Master Template with a live onboarding checklist and Apply / Sync. */
-export function HubTemplatePanel({ api, initial, initialApply, connected = true }: {
-  api: HubAutomationsApi; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
+/** Settings → Helm Hub → what the company set up, and what is left for the person to do. */
+export function HubTemplatePanel({ api, status, initial, initialApply, connected = true }: {
+  api: HubAutomationsApi; status?: HubStatus; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
 }) {
   const notify = useHelmStore((state) => state.notify);
   const [state, setState] = useState<HubTemplateState | undefined>(initial);
@@ -237,7 +248,11 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
   }, [connected, load, preloaded]);
 
   async function apply(dryRun: boolean) {
-    const { result } = await api.hubTemplateApply(dryRun);
+    const { result } = await api.hubTemplateApply({ dryRun, agreed: commands.map(({ command }) => command) }).catch(async (reason) => {
+      // It may have changed since it was shown here.
+      await load().catch(() => undefined);
+      throw reason;
+    });
     setLastApply(result);
     setState((prev) => prev && { ...prev, checklist: result.checklist, appliedVersion: result.dryRun ? prev.appliedVersion : result.appliedVersion });
     notify(dryRun ? `Template preview · ${templateApplySummary(result)}` : `Template v${result.appliedVersion} applied · ${templateApplySummary(result)}`);
@@ -261,11 +276,13 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
 
   const template = state?.template ?? null;
   const oauthServers = useMemo(() => templateOAuthServerIds(template), [template]);
-  const checklist = state?.checklist ?? [];
+  // What is left to do comes first.
+  const checklist = [...state ? companyItems({ ...state, status }) : [], ...state?.checklist ?? []].sort((a, b) => Number(a.done) - Number(b.done));
   const done = checklist.filter((item) => item.done).length;
+  const commands = templateCommands(template);
   const outdated = !!template && state?.appliedVersion !== template.version;
 
-  return <Panel title="Org Master Template & Onboarding Checklist" icon={LayoutTemplate} actions={<>
+  return <Panel title="Set up by your company" icon={LayoutTemplate} actions={<>
     <button type="button" className="btn h-7 px-2.5 text-xs" aria-label="Refresh template" disabled={refreshing.busy || !connected}
       onClick={() => void refreshing.run(() => load().catch((reason) => setError(errorText(reason))))}>
       {refreshing.busy ? <Spinner size={12} /> : <RefreshCw size={12} />}</button>
@@ -276,11 +293,11 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
   </>}>
     {error || state?.error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error || state?.error}</p>
       : !state ? <div className="grid h-20 place-items-center"><Spinner /></div>
-      : !template ? <EmptyState compact icon={LayoutTemplate} title="No Master Template yet">
-          Your Hub admin can publish one from the Hub dashboard → Master Template. It bundles sites, routing rules, MCP servers, shared memory and dictation words for every teammate.
+      : !template && !checklist.length ? <EmptyState compact icon={LayoutTemplate} title="Nothing here yet">
+          A Hub admin can add sites, connectors, habits and skills for everyone in the Hub dashboard, under Master Template.
         </EmptyState>
       : <div className="flex flex-col">
-          <div className="flex flex-col gap-3 p-4">
+          {template && <div className="flex flex-col gap-3 p-4">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-fg">{template.name}</span>
               <Pill tone="info">v{template.version}</Pill>
@@ -293,16 +310,17 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
               {templateCounts(template).map((count) => <Stat key={count.label} label={count.label}>{formatInt(count.value)}</Stat>)}
             </div>
+            {commands.length > 0 && <div className="flex flex-col gap-1.5 text-xs text-fg-2"><p>Tools in it run these commands on this computer:</p><CommandList commands={commands} /></div>}
             {lastApply && <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-fg-2">
               <Pill tone={lastApply.dryRun ? "info" : "ok"}>{lastApply.dryRun ? "Preview" : `Applied v${lastApply.appliedVersion}`}</Pill>
               <span>{lastApply.dryRun ? "Would add " : ""}{templateApplySummary(lastApply)}</span>
               {lastApply.skippedExisting > 0 && <span className="text-fg-3">· {formatInt(lastApply.skippedExisting)} already present or customized</span>}
             </p>}
             <p className="text-2xs text-fg-3">Applying only adds what is missing. Anything you renamed, edited or removed stays the way you left it.</p>
-          </div>
+          </div>}
           <div className="flex items-center gap-2 border-t border-line px-4 py-2 text-xs text-fg-2">
             <ClipboardCheck size={13} className="text-fg-3" />
-            <span className="font-medium text-fg">Onboarding Checklist</span>
+            <span className="font-medium text-fg">Your list</span>
             <span className="ml-auto tnum">{formatInt(done)} of {formatInt(checklist.length)} done</span>
           </div>
           {checklist.length
@@ -314,7 +332,7 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
                   oauth={item.kind === "mcp" && !item.done && item.refId && oauthServers.has(item.refId)
                     ? { signingIn: oauthFlow.busyId === item.refId, onSignIn: () => void oauthFlow.signIn(item.refId as string) } : undefined} />)}
               </ul>
-            : <p className="border-t border-line px-4 py-3 text-xs text-fg-3">Nothing to set up — this template has no onboarding steps.</p>}
+            : <p className="border-t border-line px-4 py-3 text-xs text-fg-3">Nothing left for you to do.</p>}
         </div>}
   </Panel>;
 }
@@ -334,8 +352,8 @@ export const SNAPSHOT_SECTIONS: { key: SnapshotSection; label: string; count: (c
   { key: "memory", label: "Memory", count: (c) => formatInt((c.memoryFacts ?? 0) + (c.workingBlocks ?? 0)) },
   { key: "dictation", label: "Dictation & dictionary", count: (c) => formatInt((c.dictionaryWords ?? 0) + (c.snippets ?? 0)) },
   {
-    key: "proxy", label: "Proxy LLM & Dictation via Hub",
-    count: (_c, t) => [t.proxyLlm ? "LLM" : "", t.dictation.proxyViaHub ? "Dictation" : ""].filter(Boolean).join(" + ") || "Off",
+    key: "proxy", label: "Dictation via Hub",
+    count: (_c, t) => t.dictation.proxyViaHub ? "On" : "Off",
   },
 ];
 
@@ -345,7 +363,7 @@ export const ALL_SNAPSHOT_SECTIONS: SnapshotSelection = { webApps: true, routing
 export function snapshotInclude(selection: SnapshotSelection): HubTemplateExportInclude {
   return {
     webApps: selection.webApps, routingRules: selection.routingRules, mcpServers: selection.mcpServers,
-    memory: selection.memory, dictation: selection.dictation, proxyLlm: selection.proxy, proxyDictation: selection.proxy, onboardingSteps: true,
+    memory: selection.memory, dictation: selection.dictation, proxyDictation: selection.proxy, onboardingSteps: true,
   };
 }
 
@@ -373,10 +391,6 @@ export function mergeSnapshotIntoTemplate(existing: HubMasterTemplate | null | u
     const { proxyViaHub: snapshotProxy, ...snapshotDictation } = snapshot.dictation;
     const proxyViaHub = selection.proxy ? snapshotProxy : existingProxy;
     out.dictation = { ...(selection.dictation ? snapshotDictation : existingDictation), ...(proxyViaHub !== undefined ? { proxyViaHub } : {}) };
-  }
-  if (selection.proxy) {
-    if (snapshot.proxyLlm !== undefined) out.proxyLlm = snapshot.proxyLlm;
-    else delete out.proxyLlm;
   }
   const generated = new Set(snapshot.onboardingSteps.map((step) => step.id));
   out.onboardingSteps = [...existing.onboardingSteps.filter((step) => !generated.has(step.id)), ...snapshot.onboardingSteps];
@@ -520,9 +534,36 @@ export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, init
   </Panel>;
 }
 
+/** What keeps the Cloud folder from syncing, and what the owner can answer. */
+export function CloudFolderProblems({ status, busy, onAnswer }: {
+  status: HubCloudFolderStatus;
+  busy: boolean;
+  onAnswer: (answer: { confirmDeletes?: number; restoreMissing?: boolean }) => void;
+}) {
+  const { decision, problems, problemCount } = status;
+  return <>
+    {status.lastError && <p className="text-xs text-bad selectable">{status.lastError}</p>}
+    {decision && <div className="flex flex-wrap gap-2">
+      <button type="button" className="btn h-7 px-2.5 text-xs" disabled={busy} onClick={() => onAnswer({ restoreMissing: true })}>
+        {decision.kind === "folder" ? "Set up the folder again" : "Bring them back"}
+      </button>
+      {decision.kind === "deletes" && <button type="button" className="btn btn-danger h-7 px-2.5 text-xs" disabled={busy} onClick={() => onAnswer({ confirmDeletes: decision.count })}>
+        Delete {formatInt(decision.count)} files everywhere
+      </button>}
+    </div>}
+    {problemCount > 0 && <details className="text-xs text-fg-2">
+      <summary className="cursor-pointer">{formatInt(problemCount)} {problemCount === 1 ? "file is" : "files are"} not synced</summary>
+      <ul className="mt-1 flex max-h-48 flex-col gap-1 overflow-y-auto">
+        {problems.map(({ path, message }) => <li key={path} className="selectable"><span className="font-mono text-fg">{path}</span> <span className="text-fg-3">{message}</span></li>)}
+        {problemCount > problems.length && <li className="text-fg-3">and {formatInt(problemCount - problems.length)} more</li>}
+      </ul>
+    </details>}
+  </>;
+}
+
 /** Settings → Helm Hub: connection, proxying, sync throttling, and issue reports. */
 export function HubSettings({ initial, api: apiOverride }: {
-  initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial };
+  initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial; account?: HubAccount };
   api?: HubAutomationsApi;
 }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
@@ -593,12 +634,13 @@ export function HubSettings({ initial, api: apiOverride }: {
   const badge = hubStatusBadge(status);
   const identity = test?.identity ?? status?.identity ?? null;
   const hubUrl = (() => { try { return normalizeHubUrl(draft.url); } catch { return ""; } })();
-  const keySaved = !!status?.configured;
+  // The saved key belongs to the saved address. Another one needs its own.
+  const keySaved = !!status?.configured && hubUrl === status.url;
 
   async function saveChanges() {
     setError("");
     try {
-      const next = await saveHubSettings(callSystem, hubPatch(draft), draft.apiKey);
+      const next = await api.hubConfigure(hubPatch(draft), draft.apiKey.trim());
       setStatus(next);
       setDraft(hubDraft(next));
       setDirty(false);
@@ -614,9 +656,8 @@ export function HubSettings({ initial, api: apiOverride }: {
     try {
       const url = normalizeHubUrl(draft.url);
       if (!url) throw new Error("Enter your Helm Hub URL first.");
-      // A newly typed key is stored (write-only) so the pod can test with it; settings stay untouched until Save.
-      const apiKeyRef = draft.apiKey.trim() ? await storeHubApiKey(callSystem, draft.apiKey) : undefined;
-      setTest(await api.hubTest({ config: { url, enabled: true, ...(apiKeyRef && { apiKeyRef }) } }));
+      const apiKey = draft.apiKey.trim();
+      setTest(await api.hubTest({ config: { url, enabled: true }, ...(apiKey && { apiKey }) }));
     } catch (reason) {
       setTest({ ok: false, identity: null, error: errorText(reason) });
     }
@@ -653,13 +694,14 @@ export function HubSettings({ initial, api: apiOverride }: {
     }
   }
 
-  async function syncFilesNow() {
+  async function syncFilesNow(answer: { confirmDeletes?: number; restoreMissing?: boolean } = {}) {
     try {
-      const res = await callSystem("hub.files.syncNow", {});
+      const res = await callSystem("hub.files.syncNow", answer);
       setFilesStatus(res.status);
-      notify(`Synced · ↑${res.files.uploaded} ↓${res.files.downloaded} files · ↑${res.opLog.pushed} ↓${res.opLog.pulled} ops`);
+      notify(res.status.lastError ?? `Synced · ↑${res.files.uploaded} ↓${res.files.downloaded} files · ↑${res.opLog.pushed} ↓${res.opLog.pulled} ops`);
     } catch (reason) {
       notify(errorText(reason));
+      void loadCloudAndFiles();
     }
   }
 
@@ -677,6 +719,11 @@ export function HubSettings({ initial, api: apiOverride }: {
   }
 
   return <>
+    <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); setTemplateRev((n) => n + 1); void loadCloudAndFiles(); }} />
+    {(status?.connected || initial?.template) && <HubTemplatePanel key={templateRev} api={api} status={status} connected={!!status?.connected}
+      {...(initial?.template && templateRev === 0 ? { initial: initial.template } : {})} {...(initial?.templateApply && templateRev === 0 ? { initialApply: initial.templateApply } : {})} />}
+    {status?.connected && <HubAccountPanel key={status.identity?.userId} api={api} {...(initial?.account && { initial: initial.account })} />}
+
     <Panel title="Connection" icon={Cloud} actions={<Pill tone={badge.tone}>{badge.label}</Pill>}>
       <div className="flex flex-col gap-4 p-4">
         <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your Automations, shared scripted apps and Automations, LLM / dictation proxying, and issue reports.</p>
@@ -685,10 +732,10 @@ export function HubSettings({ initial, api: apiOverride }: {
             <input className="field font-mono text-sm" name="hubUrl" value={draft.url} placeholder="https://hub.example.com" spellCheck={false} autoComplete="off"
               onChange={(e) => update({ url: e.target.value })} />
           </label>
-          <label className="label">User API key
+          <label className="label">API key of this device
             <div className="relative">
               <input className="field pr-9 font-mono text-sm" name="hubApiKey" type={revealKey ? "text" : "password"} value={draft.apiKey} autoComplete="off" spellCheck={false}
-                placeholder={keySaved ? "Saved · type to replace" : "hub_…"} onChange={(e) => update({ apiKey: e.target.value })} />
+                placeholder={keySaved ? "Saved · type to replace" : "hk_…"} onChange={(e) => update({ apiKey: e.target.value })} />
               <button type="button" className="icon-btn absolute top-1/2 right-0.5 size-7 -translate-y-1/2" tabIndex={-1}
                 aria-label={revealKey ? "Hide API key" : "Show API key"} onClick={() => setRevealKey((value) => !value)}>
                 {revealKey ? <EyeOff size={13} /> : <Eye size={13} />}</button>
@@ -717,9 +764,6 @@ export function HubSettings({ initial, api: apiOverride }: {
         {status?.identity && !test && <p className="flex items-center gap-2 text-xs text-fg-3">Signed in as <IdentityLine identity={status.identity} /></p>}
       </div>
     </Panel>
-
-    {(status?.connected || initial?.template) && <HubTemplatePanel key={templateRev} api={api} connected={!!status?.connected}
-      {...(initial?.template && templateRev === 0 ? { initial: initial.template } : {})} {...(initial?.templateApply && templateRev === 0 ? { initialApply: initial.templateApply } : {})} />}
 
     {(status?.configured || initial?.snapshot) && <HubTemplateSnapshotPanel api={api} hubUrl={hubUrl} isAdmin={identity?.role === "admin"} connected={!!status?.connected}
       {...(initial?.snapshot ? { initial: initial.snapshot } : {})} onPublished={() => setTemplateRev((n) => n + 1)} />}
@@ -772,8 +816,8 @@ export function HubSettings({ initial, api: apiOverride }: {
           )}
         </div>
 
-        <Toggle name="syncData" checked={draft.syncData ?? true} onChange={(syncData) => update({ syncData })} label="Sync data & encrypted secrets via Hub"
-          description="Replicates chats, tasks, AES-256-GCM encrypted secrets, and chat attachments through Hub so devices stay in sync without Tailscale." />
+        <Toggle name="syncData" checked={draft.syncData ?? true} onChange={(syncData) => update({ syncData })} label="Sync data & secrets via Hub"
+          description="Replicates chats, tasks, secrets, and chat attachments through Hub so devices stay in sync without Tailscale. Whoever runs the Hub's server can read them." />
         <Toggle name="cloudFolderEnabled" checked={draft.cloudFolderEnabled ?? true} onChange={(cloudFolderEnabled) => update({ cloudFolderEnabled })} label="Auto-sync local Cloud folder"
           description="Mirrors your Cloud Pod /workspace into your local synced folder (Finder / Windows Explorer / Linux file manager)." />
 
@@ -788,7 +832,7 @@ export function HubSettings({ initial, api: apiOverride }: {
           <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void openLocalCloudFolder()}>
             <FolderOpen size={12} /> Open folder
           </button>
-          <button type="button" className="btn h-7 px-2.5 text-xs" disabled={filesSyncAct.busy || !status?.configured} onClick={() => void filesSyncAct.run(syncFilesNow)}>
+          <button type="button" className="btn h-7 px-2.5 text-xs" disabled={filesSyncAct.busy || !status?.configured} onClick={() => void filesSyncAct.run(() => syncFilesNow())}>
             {filesSyncAct.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Sync now
           </button>
         </div>
@@ -826,14 +870,18 @@ export function HubSettings({ initial, api: apiOverride }: {
             )}
           </div>
         )}
-        {filesStatus?.lastError && <p className="text-xs text-bad selectable">{filesStatus.lastError}</p>}
+        {filesStatus && <CloudFolderProblems status={filesStatus} busy={filesSyncAct.busy} onAnswer={(answer) => void filesSyncAct.run(() => syncFilesNow(answer))} />}
       </div>
     </Panel>
 
-    <Panel title="API Proxy" icon={Route}>
+    <Panel title="AI accounts" icon={Route}>
       <div className="flex flex-col gap-4 p-4">
-        <Toggle name="proxyLlm" checked={draft.proxyLlm} onChange={(proxyLlm) => update({ proxyLlm })} label="Proxy LLM requests through Hub"
-          description="Use the team's central provider keys; usage is accounted per user on the Hub." />
+        <label className="label">Agents on this computer use
+          <select className="field" name="agentMode" value={draft.agentMode} onChange={(e) => update({ agentMode: e.target.value as HubAgentMode })}>
+            {AGENT_MODES.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}
+          </select>
+          <span className="text-xs font-normal text-fg-3">{AGENT_MODES.find((mode) => mode.value === draft.agentMode)?.hint} Only for this computer.</span>
+        </label>
         <Toggle name="proxyDictation" checked={draft.proxyDictation} onChange={(proxyDictation) => update({ proxyDictation })} label="Proxy Dictation requests through Hub"
           description="Send dictation audio to the Hub's transcription proxy instead of a local key." />
         <div className="flex flex-wrap items-center gap-2 text-xs text-fg-3">

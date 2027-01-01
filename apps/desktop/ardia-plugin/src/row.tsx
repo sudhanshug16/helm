@@ -64,7 +64,7 @@ export default function ChatRow(props: Props, cx: ViewContext<Props>) {
   // A tab that isn't loaded keeps the title it was made with, so a chat renamed meanwhile is drawn from Helm's
   // title, and so is one that loads in the background: its page calls itself "Helm" until it knows its chat. A name the
   // person gave the tab themselves is theirs, and stays.
-  const tab = current(), title = thread ? model.title(thread) : undefined;
+  const tab = current(), title = thread ? model.title(thread) : undefined, label = thread ? model.label(thread) : undefined;
   const stale = !!tab && !!title && !tab.active && tab.title !== title && (tab.title === helm.named[props.chat] || tab.title === "Helm");
   const shown = mark && !hovered && !target ? mark : null;
   // Every step redraws the window, so all running chats turn on the same beat, and only as often as looks smooth.
@@ -79,7 +79,7 @@ export default function ChatRow(props: Props, cx: ViewContext<Props>) {
   helm.pointers.set(props.tabId, { hover, moved, typed });
   useWidth(cx, !!tab?.active, !!shown && !stale);
   if (mark) helm.marked.set(props.tabId, redraw); else if (helm.marked.get(props.tabId) === redraw) helm.marked.delete(props.tabId);
-  const face = stale ? { ...tab, title, favicon: chatIcon(props.chat, title) } : tab;
+  const face = stale ? { ...tab, title, favicon: chatIcon(props.chat, label ?? title) } : tab;
   return (
     <div class="relative w-full">
       <KeepsPress label={title ?? tab?.title ?? "Chat"} width={helm.sidebar} />

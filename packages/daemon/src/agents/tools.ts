@@ -51,6 +51,7 @@ export interface ToolServices {
   core: HelmCore;
   browser: BrowserRouter;
   cdpBrowser: CdpBrowserPod;
+  publicBrowser?: CdpBrowserPod;
   webApps: WebAppsStore;
   ardiaHub: ArdiaHub;
   mcp: McpClientManager;
@@ -965,12 +966,13 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_browser_tabs",
     title: "List browser tabs and Web Apps",
-    description: "Find the owner's saved Web Apps, pod browser tabs, and the tabs agents may use in the owner's browser, Ardia (`ardiaTabs`).",
+    description: "Find the owner's saved Web Apps, the tabs of the pod's Chromium (`tabs`) and of its Blood Browser (`publicTabs`), and the tabs agents may use in the owner's browser, Ardia (`ardiaTabs`).",
     input: z.object({}),
     readOnly: true,
     run: async () => ({
       apps: s.webApps.listApps().map(compactWebApp),
       tabs: (await s.cdpBrowser.listTabs()).map(compactTab),
+      ...(s.publicBrowser && { publicTabs: (await s.publicBrowser.listTabs()).map(compactTab) }),
       ardiaTabs: s.ardiaHub.tabs().map(compactTab),
     }),
   });
@@ -979,18 +981,23 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_open",
     title: "Open browser tab",
     description:
-      "Open a URL, or open a saved Web App by appId. mode: managed-pod (isolated pod Chromium, no owner logins; focuses the tab), " +
-      "user-chrome (a tab in the owner's own browser, Ardia, signed in with their sessions; opens in the BACKGROUND and never steals the " +
-      "owner's focus unless activate: true), auto (user-chrome when newTab is set and Ardia is connected, else managed-pod). " +
-      "user-chrome fails with \"Ardia is not connected\" when the owner's Ardia isn't open on this computer: use managed-pod for pages that need no login, " +
-      "and ask the owner to open Ardia for the rest. auto then opens the page in managed-pod, signed out. " +
+      "Open a URL, or open a saved Web App by appId. The modes are different browsers that share no cookies or logins:\n" +
+      "- public: Blood Browser, a light browser for signed-out public pages, on computers that have it. Its encryption is unaudited: " +
+      "NEVER type a password, code, key or other secret there. A page it can't show (the site blocks it or asks for a captcha, it stays blank, " +
+      "or it has audio or video) opens in managed-pod instead, and `note` says why. " +
+      "So the address may be loaded twice: for links that work once or carry a login (magic links, password resets, private shares) choose managed-pod.\n" +
+      "- managed-pod: the pod's own Chromium, without the owner's logins; focuses the tab. For signing in, forms with private data, media and downloads.\n" +
+      "- user-chrome: a tab in the owner's own browser, Ardia, signed in with their sessions; opens in the BACKGROUND and never steals the owner's focus unless activate: true. " +
+      "Fails with \"Ardia is not connected\" when their Ardia isn't open on this computer: ask them to open it for pages that need their login.\n" +
+      "- auto: user-chrome when newTab is set and Ardia is connected; else public for a URL when this computer has it; else managed-pod.\n" +
+      "`engine` in the result says which of the pod's browsers has the tab (blood or chromium). It stays there: to move on in another browser, open the page again with that mode. " +
       'To work in a logged-in Web App without disturbing the owner\'s own tab, open a background sub-tab: { mode: "user-chrome", appId: "slack", newTab: true }, ' +
       "act on the returned tab.tabId with helm_browser_action (mode: user-chrome), then close it with helm_browser_close.",
     input: z.object({
       url: z.string().trim().min(1).optional(),
       appId: z.string().trim().min(1).optional(),
       pinned: z.boolean().optional(),
-      activate: z.boolean().optional().describe("Bring the tab to the front. Default: true for managed-pod, false for user-chrome."),
+      activate: z.boolean().optional().describe("Bring the tab to the front. Default: true in the pod's browsers, false for user-chrome."),
       mode: BrowserMode.default("auto"),
       newTab: z.boolean().optional().describe("In user-chrome every tab is a new one; with mode auto this picks user-chrome when Ardia is connected."),
     }).default({ mode: "auto" }),
@@ -1002,8 +1009,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         });
         return { tab, via: "chrome_extension", mode: "user-chrome" };
       }
-      return s.cdpBrowser.openTab({
-        ...(i.url && { url: i.url }), ...(i.appId && { appId: i.appId }), ...(i.pinned !== undefined && { pinned: i.pinned }),
+      return s.browser.openPodTab({
+        mode: i.mode, ...(i.url && { url: i.url }), ...(i.appId && { appId: i.appId }), ...(i.pinned !== undefined && { pinned: i.pinned }),
         activate: i.activate ?? true,
       });
     },
@@ -1013,37 +1020,37 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_close",
     title: "Close browser tab",
     description:
-      "Close a browser tab by tabId. mode: managed-pod (pod Chromium tab), user-chrome (a tab an agent opened in Ardia; the owner's own tabs " +
-      "are refused), auto (user-chrome when tabId is a delegated tab there, else managed-pod).",
+      "Close a browser tab by tabId. mode: managed-pod or public (a tab of the pod's own browsers), user-chrome (a tab an agent opened in Ardia; the owner's own tabs " +
+      "are refused), auto (user-chrome when tabId is a delegated tab there, else the pod's).",
     input: z.object({ tabId: z.number().int().nonnegative(), mode: BrowserMode.default("auto") }),
     run: async (i) => {
       let userChrome = i.mode === "user-chrome";
       if (i.mode === "auto" && s.ardiaHub.tabs().some(({ tabId }) => tabId === i.tabId)) {
         // The pod's tabs and the owner's are numbered separately: never guess between two live tabs.
-        if ((await s.cdpBrowser.listTabs()).some(({ tabId }) => tabId === i.tabId)) {
+        if (s.browser.hasPodTab(i.tabId)) {
           throw new Error(`tab ${i.tabId} exists both in the pod browser and in the owner's browser; pass mode "managed-pod" or "user-chrome"`);
         }
         userChrome = true;
       }
       if (userChrome) return { ...(await s.ardiaHub.closeTab(i.tabId)), via: "chrome_extension", mode: "user-chrome" };
-      return s.cdpBrowser.closeTab(i.tabId);
+      return s.browser.closePodTab(i.tabId);
     },
   });
 
   t({
     name: "helm_browser_status",
     title: "Browser status",
-    description: "What browsers this computer has: whether the owner's Ardia is connected (`ardia.connected`, needed for mode user-chrome), the tabs agents may use there, and the pod's managed browser.",
+    description: "What browsers this computer has: whether the owner's Ardia is connected (`ardia.connected`, needed for mode user-chrome), the tabs agents may use there, the pod's own browser, and whether it has Blood Browser for public pages (`public`).",
     input: z.object({}),
     readOnly: true,
-    run: async () => ({ local: s.browser.localCapabilities(), ardia: s.ardiaHub.status(), tabs: s.ardiaHub.tabs() }),
+    run: async () => ({ local: s.browser.localCapabilities(), public: !!s.publicBrowser, ardia: s.ardiaHub.status(), tabs: s.ardiaHub.tabs() }),
   });
 
   t({
     name: "helm_browser_action",
     title: "Browser action",
     description:
-      "Act in a browser: snapshot_aria (returns [ref=...] handles; <select>s list their options), click/hover/type/press by ref, select (pick a native <select> option by value or label — use instead of click/type on dropdowns), navigate, screenshot, dialog (accept/dismiss an open alert/confirm/prompt; a result carrying `dialog` means one is open and the page waits for it). mode: user-chrome (the tabs agents may use in the owner's Ardia), managed-pod (isolated Chromium), auto (the first, else the second). Without a tabId it fails over to other computers of the owner; when none has Ardia connected, user-chrome fails with \"Ardia is not connected\".",
+      "Act in a browser: snapshot_aria (returns [ref=...] handles; <select>s list their options), click/hover/type/press by ref, select (pick a native <select> option by value or label — use instead of click/type on dropdowns), navigate, screenshot, dialog (accept/dismiss an open alert/confirm/prompt; a result carrying `dialog` means one is open and the page waits for it). mode: user-chrome (the tabs agents may use in the owner's Ardia), managed-pod (the pod's Chromium), public (Blood Browser, signed out: NEVER type passwords or secrets there, its encryption is unaudited), auto (the first, else the pod's browser that the last page was opened in). Pass the tabId from helm_browser_open: a tab is always acted on in the browser it is in, whatever the mode. Without a tabId it fails over to other computers of the owner; when none has Ardia connected, user-chrome fails with \"Ardia is not connected\".",
     input: z.object({
       mode: BrowserMode.default("auto"),
       affinityPodId: z.string().optional(),

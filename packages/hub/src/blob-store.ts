@@ -1,5 +1,7 @@
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { S3Client } from "bun";
 
 /**
@@ -7,6 +9,8 @@ import { S3Client } from "bun";
  * - Uses Bun's native `S3Client` when `HELM_HUB_S3_BUCKET` is configured (virtually infinite,
  *   covered by AWS credits, never fills the Hub Lightsail SSD).
  * - Falls back to local disk (`<dataDir>/sync-blobs/<aa>/<sha256>`) for local dev/tests.
+ *
+ * Files are up to 2 GiB, so nothing here holds a whole one in memory.
  */
 
 export interface BlobReadResult {
@@ -16,9 +20,23 @@ export interface BlobReadResult {
 
 export interface HubBlobStore {
   readonly kind: "s3" | "local";
-  put(sha256: string, bytes: Uint8Array): Promise<void>;
+  /** Stores the finished file at `path`, whose content has this hash. The file may be moved away; the caller removes what is left. */
+  put(sha256: string, path: string): Promise<void>;
   get(sha256: string): Promise<BlobReadResult | null>;
   delete(sha256: string): Promise<void>;
+}
+
+const busy = new Map<string, Promise<unknown>>();
+
+/** One thing at a time per content, so that nobody deletes what somebody else is just storing. */
+export async function withBlob<T>(sha256: string, run: () => Promise<T>): Promise<T> {
+  const mine = (busy.get(sha256) ?? Promise.resolve()).then(run, run);
+  busy.set(sha256, mine);
+  try {
+    return await mine;
+  } finally {
+    if (busy.get(sha256) === mine) busy.delete(sha256);
+  }
 }
 
 /** Local filesystem content-addressed store under `<dataDir>/sync-blobs`. */
@@ -31,20 +49,11 @@ export class LocalBlobStore implements HubBlobStore {
     return join(this.dataDir, "sync-blobs", sha256.slice(0, 2), sha256);
   }
 
-  async put(sha256: string, bytes: Uint8Array): Promise<void> {
+  async put(sha256: string, path: string): Promise<void> {
     const dest = this.pathFor(sha256);
     if (existsSync(dest)) return;
-    const dir = join(this.dataDir, "sync-blobs", sha256.slice(0, 2));
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-    try {
-      writeFileSync(tmp, bytes, { mode: 0o600 });
-      renameSync(tmp, dest);
-    } catch (err) {
-      rmSync(tmp, { force: true });
-      if (existsSync(dest)) return;
-      throw err;
-    }
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+    renameSync(path, dest);
   }
 
   async get(sha256: string): Promise<BlobReadResult | null> {
@@ -58,6 +67,43 @@ export class LocalBlobStore implements HubBlobStore {
     rmSync(this.pathFor(sha256), { force: true });
   }
 }
+
+const UPLOADS_DIR = "sync-uploads";
+
+/** Uploads that a stopped Hub left unfinished. */
+export function removeLeftoverUploads(dataDir: string): void {
+  rmSync(join(dataDir, UPLOADS_DIR), { recursive: true, force: true });
+}
+
+/** Writes an upload to a temporary file as it arrives; `null` when it is over `maxBytes`. The caller removes the file. */
+export async function receiveUpload(
+  dataDir: string,
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<{ path: string; sha256: string; sizeBytes: number } | null> {
+  const dir = join(dataDir, UPLOADS_DIR);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, randomUUID());
+  const hash = createHash("sha256");
+  let sizeBytes = 0;
+  const file = await open(path, "wx", 0o600);
+  let whole = false;
+  try {
+    for await (const chunk of body ?? []) {
+      sizeBytes += chunk.byteLength;
+      if (sizeBytes > maxBytes) return null;
+      hash.update(chunk);
+      for (let at = 0; at < chunk.byteLength;) at += (await file.write(chunk, at)).bytesWritten;
+    }
+    whole = true;
+  } finally {
+    await file.close();
+    if (!whole) rmSync(path, { force: true });
+  }
+  return { path, sha256: hash.digest("hex"), sizeBytes };
+}
+
+const S3_PART_BYTES = 8 * 1024 * 1024;
 
 export interface S3BlobStoreOptions {
   bucket: string;
@@ -91,26 +137,25 @@ export class S3BlobStore implements HubBlobStore {
     return `${this.prefix}/${sha256.slice(0, 2)}/${sha256}`;
   }
 
-  async put(sha256: string, bytes: Uint8Array): Promise<void> {
+  async put(sha256: string, path: string): Promise<void> {
     const key = this.keyFor(sha256);
     if (await this.client.exists(key)) return;
-    await this.client.write(key, bytes, { type: "application/octet-stream" });
+    const writer = this.client.file(key).writer({ type: "application/octet-stream", partSize: S3_PART_BYTES, queueSize: 2, retry: 3 });
+    for await (const chunk of Bun.file(path).stream()) {
+      writer.write(chunk);
+      await writer.flush();
+    }
+    await writer.end();
   }
 
   async get(sha256: string): Promise<BlobReadResult | null> {
     const key = this.keyFor(sha256);
-    const file = this.client.file(key);
-    if (!(await file.exists())) return null;
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    return { body: bytes, sizeBytes: bytes.byteLength };
+    if (!(await this.client.exists(key))) return null;
+    return { body: this.client.file(key).stream(), sizeBytes: await this.client.size(key) };
   }
 
   async delete(sha256: string): Promise<void> {
-    try {
-      await this.client.delete(this.keyFor(sha256));
-    } catch {
-      /* ignore missing object */
-    }
+    await this.client.delete(this.keyFor(sha256));
   }
 }
 

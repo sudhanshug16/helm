@@ -66,7 +66,7 @@ test("only listed calls with the right details are relayed, and none of them cap
   }
   expect(app.got.some((frame) => frame.type === "call")).toBe(false);
   // Adding to this list needs a look at docs/app-link.md in helm-for-ardia: no call may start a capture.
-  expect(Object.keys(DESKTOP_CALLS).sort()).toEqual(["app.status", "browserSettings.open", "cli.install", "cli.status", "clips.export", "cloudFolder.open", "diagnostics.get", "dictation.hotkey", "dictation.sync",
+  expect(Object.keys(DESKTOP_CALLS).sort()).toEqual(["app.status", "browserSettings.open", "chat.onScreen", "cli.install", "cli.status", "clips.export", "cloudFolder.open", "diagnostics.get", "dictation.hotkey", "dictation.sync",
     "hotkeys.pause", "logs.open", "microphone.forget", "microphone.get", "microphone.name", "microphone.set", "permissions.get", "permissions.openSettings", "permissions.request",
     "pointAsk.get", "pointAsk.set", "pointAsk.start", "recorder.open", "recordings.delete", "recordings.list", "recordings.retry", "search.more", "search.open", "telemetry.get", "telemetry.set"]);
 });

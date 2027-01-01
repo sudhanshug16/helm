@@ -140,8 +140,9 @@ describe("protocol schemas: providers, quotas, budgets, and identity compatibili
     }
   });
 
-  test("HubIdentitySchema stays backward compatible and accepts optional USD limits + budget", () => {
+  test("HubIdentitySchema accepts optional USD limits + budget", () => {
     const base = {
+      hubId: "hub_1",
       userId: "usr_1",
       email: "a@example.com",
       name: "A",

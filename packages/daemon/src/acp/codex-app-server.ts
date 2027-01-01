@@ -43,9 +43,10 @@ import { promptImagePaths } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
+import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch, StartedWorkError, type HarnessLaunch } from "./access";
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptKey, promptTurn, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
+import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
 import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
@@ -168,6 +169,8 @@ interface PendingRequest {
   reject: (e: Error) => void;
 }
 
+const APP_SERVER_ARGS = ["app-server", "--stdio"];
+
 /** A spawned `codex app-server` speaking JSON-RPC 2.0 as newline-delimited JSON on stdin/stdout. */
 export class CodexAppServerProcess {
   private readonly proc: Subprocess<"pipe", "pipe", "pipe">;
@@ -179,7 +182,7 @@ export class CodexAppServerProcess {
   readonly exited: Promise<number | null>;
 
   constructor(private readonly opts: CodexAppServerProcessOptions) {
-    const args = opts.args ?? ["app-server", "--stdio"];
+    const args = opts.args ?? APP_SERVER_ARGS;
     try {
       this.proc = Bun.spawn([opts.command, ...args], {
         cwd: opts.cwd,
@@ -474,11 +477,25 @@ export async function probeCodexAppServerModels(opts: CodexProbeOptions): Promis
   }
 }
 
+/** Whether Codex can reach a model with the login or provider of its own config; `undefined` when it cannot say. */
+export async function codexSignedIn(opts: { command: string; env: Env; clientVersion: string; timeoutMs?: number }): Promise<boolean | undefined> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const proc = new CodexAppServerProcess({ command: opts.command, cwd: tmpdir(), env: opts.env });
+  try {
+    await proc.initialize(opts.clientVersion, timeoutMs);
+    const res = await proc.request<{ account?: unknown; requiresOpenaiAuth?: unknown }>("account/read", {}, { timeoutMs });
+    // Another provider in the person's config.toml needs no OpenAI account.
+    return typeof res?.requiresOpenaiAuth === "boolean" ? !!res.account || !res.requiresOpenaiAuth : undefined;
+  } finally {
+    proc.kill();
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Turn runner                                                                */
 /* -------------------------------------------------------------------------- */
 
-/** Env var (in the app-server's own env) holding the bearer token for Helm's MCP endpoint. Contains `TOKEN` so Codex's default shell env policy keeps it out of agent commands. */
+/** Env var (in the app-server's own env) holding the bearer token for Helm's MCP endpoint. Kept out of the commands the agent runs (`hideFromCodexCommands`). */
 export const CODEX_MCP_TOKEN_ENV = "HELM_CODEX_MCP_TOKEN";
 
 export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
@@ -491,6 +508,8 @@ export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
 }
 
 interface Conn {
+  /** Login the process was started with. */
+  login: HarnessLaunch;
   proc: CodexAppServerProcess;
   init: CodexInitializeResponse;
   /** Codex thread id → active Helm turn. */
@@ -498,7 +517,7 @@ interface Conn {
   lastUsed: number;
 }
 
-interface Session extends VolatileCursor {
+interface Session extends VolatileCursor, SessionCursor {
   threadId: string;
   key: string;
   conn: Conn;
@@ -507,10 +526,6 @@ interface Session extends VolatileCursor {
   /** Model / effort the thread started with (restored when the role goes back to "Harness default"). */
   startModel?: string;
   startEffort?: string;
-  /** Last thread message the Codex thread has processed. */
-  lastMessageId?: string;
-  /** The previous turn was cancelled / failed before it finished. */
-  interrupted?: boolean;
   usageTotal?: CodexTokenUsageBreakdown;
   lastUsed: number;
 }
@@ -523,6 +538,7 @@ interface ItemMeta {
 }
 
 interface Turn {
+  conn: Conn;
   runId: string;
   thread: Thread;
   requester: ToolContext["requester"];
@@ -539,7 +555,7 @@ interface Turn {
   lastSummaryAt: number;
   thinking: boolean;
   lastError?: string;
-  /** Thread messages delivered into this turn with `turn/steer` (the session cursor moves past them). */
+  /** Thread messages delivered into this turn with `turn/steer` (the session has seen them). */
   steered: Set<string>;
   usageStart?: CodexTokenUsageBreakdown;
   usageEnd?: CodexTokenUsageBreakdown;
@@ -550,6 +566,7 @@ interface Turn {
 
 /** An in-flight `completeInternal` turn on its own ephemeral Codex thread. */
 interface InternalTurn {
+  conn: Conn;
   codexThreadId: string;
   turnId?: string;
   messages: Map<string, string>;
@@ -661,7 +678,19 @@ export class CodexAppServerRunner {
   async completeInternal(req: CodexInternalRequest): Promise<InternalCompletionResult> {
     if (!this.available()) throw new InternalBackendUnavailableError("Codex: `codex` was not found on PATH");
     if (req.signal.aborted) throw abortError(req.signal);
-    const conn = await this.connection();
+    let login = await this.opts.access.launch("codex-acp");
+    try {
+      return await this.internalTurn(req, await this.connection(login));
+    } catch (e) {
+      if (req.signal.aborted || e instanceof InternalToolUseError) throw e;
+      const next = isLoginError(e) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
+      if (!next) throw await this.opts.access.explain("codex-acp", login, e);
+      login = next;
+      return this.internalTurn(req, await this.connection(login));
+    }
+  }
+
+  private async internalTurn(req: CodexInternalRequest, conn: Conn): Promise<InternalCompletionResult> {
     if (!this.internalCwd) {
       this.internalCwd = mkdtempSync(join(tmpdir(), "helm-internal-codex-"));
     }
@@ -686,7 +715,7 @@ export class CodexAppServerRunner {
       fail = reject;
     });
     completed.catch(() => {});
-    const turn: InternalTurn = { codexThreadId, messages: new Map(), done, fail };
+    const turn: InternalTurn = { conn, codexThreadId, messages: new Map(), done, fail };
     this.internal.set(codexThreadId, turn);
     const onAbort = () => {
       this.interruptInternal(conn, turn);
@@ -732,6 +761,7 @@ export class CodexAppServerRunner {
       this.internal.delete(codexThreadId);
       if (conn.proc.alive) conn.proc.request("thread/unsubscribe", { threadId: codexThreadId }, { timeoutMs: 10_000 }).catch(() => {});
       conn.lastUsed = Date.now();
+      this.retire(conn);
     }
   }
 
@@ -831,7 +861,7 @@ export class CodexAppServerRunner {
    */
   steer(runId: string, message: { id: string; text: string; imagePaths?: string[] }): Promise<boolean> | undefined {
     const turn = this.turnsByRun.get(runId);
-    const conn = this.conn;
+    const conn = turn?.conn;
     if (!turn || turn.cancelled || !turn.turnId || !conn?.proc.alive) return undefined;
     const params = {
       threadId: turn.codexThreadId,
@@ -856,10 +886,10 @@ export class CodexAppServerRunner {
     const turn = this.turnsByRun.get(runId);
     if (!turn || turn.cancelled) return false;
     this.releaseTurn(turn);
-    const conn = this.conn;
+    const { conn } = turn;
     this.interrupt(turn);
     const timer = setTimeout(() => {
-      if (this.turnsByRun.get(runId) === turn && conn?.proc.alive) {
+      if (this.turnsByRun.get(runId) === turn && conn.proc.alive) {
         this.opts.logger.warn("codex app-server ignored turn/interrupt; killing it", { runId, pid: conn.proc.pid });
         conn.proc.kill();
       }
@@ -879,7 +909,30 @@ export class CodexAppServerRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running");
 
-    const session = await this.ensureSession(input);
+    let login = await this.opts.access.launch("codex-acp");
+    const resumed = this.hasSession(input.thread.id);
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      const message = errorMessage(e);
+      const next = !(e instanceof StartedWorkError) && isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
+      const foreign = !(e instanceof StartedWorkError) && resumed && isForeignHistoryError(message);
+      if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e);
+      this.opts.logger.info(next ? "own Codex login refused; starting over on Helm Hub" : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
+      if (next) login = next;
+      this.dropSession(input.thread.id);
+    }
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      throw await this.opts.access.explain("codex-acp", login, e);
+    }
+  }
+
+  private async turnOn(input: AcpTurnInput, login: HarnessLaunch, messageId: MessageId): Promise<AcpTurnResult> {
+    const { core } = this.opts;
+    const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
+    const session = await this.ensureSession(input, login);
     const conn = session.conn;
     let complete!: (t: CodexTurn) => void;
     let fail!: (e: Error) => void;
@@ -889,6 +942,7 @@ export class CodexAppServerRunner {
     });
     completed.catch(() => {});
     const turn: Turn = {
+      conn,
       runId: input.run.id,
       thread: input.thread,
       requester: input.requester,
@@ -912,20 +966,17 @@ export class CodexAppServerRunner {
     if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
     conn.turns.set(session.codexThreadId, turn);
     this.turnsByRun.set(input.run.id, turn);
-    const startSeen = input.history.at(-1)?.id;
-    // Messages steered into the turn were processed by it too: the cursor moves past them.
-    // Without any, it stays at `startSeen`, so the transcript (every message, with its tool output) is not read.
-    const seen = () => turn.steered.size ? steeredCursor(core.threads.transcript(input.thread.id), startSeen, turn.steered, turn.runId) : startSeen;
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       const text = this.turnText(turn);
       session.interrupted = true;
-      session.lastMessageId = nextCursor(session.lastMessageId, seen(), { completed: false, producedOutput: !!text || turn.toolCalls.size > 0 });
+      if (text || turn.toolCalls.size) markSeen(session, input.history, turn.steered);
       return { text, messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
       const params = this.turnStartParams(session, input);
       session.interrupted = false;
+      session.runs.add(turn.runId);
       const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", params, { timeoutMs: this.timeout() });
       if (res?.turn?.id) {
         turn.turnId = res.turn.id;
@@ -938,11 +989,12 @@ export class CodexAppServerRunner {
       if (done.status === "failed") {
         session.interrupted = true;
         const msg = done.error?.message || turn.lastError || "turn failed";
-        throw new Error(`Codex: ${msg}${/(log ?in|sign ?in|auth|401|unauthori[sz]ed)/i.test(msg) ? " (run `codex login` in a terminal)" : ""}`);
+        const Failure = turn.toolCalls.size || turn.messages.size ? StartedWorkError : Error;
+        throw new Failure(`Codex: ${msg}${login.via === "own" && /(log ?in|sign ?in|auth|401|unauthori[sz]ed)/i.test(msg) ? " (run `codex login` in a terminal)" : ""}`);
       }
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
-      session.lastMessageId = nextCursor(session.lastMessageId, seen(), { completed: true, producedOutput: true });
+      markSeen(session, input.history, turn.steered);
       return { text: this.turnText(turn), messageId, toolCalls, stopReason: "end_turn" };
     } catch (e) {
       if (turn.cancelled) return partial();
@@ -954,6 +1006,7 @@ export class CodexAppServerRunner {
       if (conn.turns.get(session.codexThreadId) === turn) conn.turns.delete(session.codexThreadId);
       this.turnsByRun.delete(input.run.id);
       session.lastUsed = conn.lastUsed = Date.now();
+      this.retire(conn);
     }
   }
 
@@ -974,9 +1027,9 @@ export class CodexAppServerRunner {
   }
 
   private buildPrompt(session: Session, input: AcpTurnInput): { text: string; imagePaths: string[] } {
-    const fresh = !session.lastMessageId;
+    const fresh = !session.seen.size;
     const { resolveAttachment } = this.opts;
-    const { lines, messages } = promptTurn(input, { fresh, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core, resolveAttachment);
+    const { lines, messages } = promptTurn(input, session, this.opts.core, resolveAttachment);
     // The stable prompt is the thread's developer instructions; memory / context ride on the turn when they change.
     const memory = volatileBlock(input, session, session.lastMemoryRev === undefined && !session.lastVolatileHash);
     const body = fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
@@ -1008,8 +1061,8 @@ export class CodexAppServerRunner {
   }
 
   private interrupt(turn: Turn): void {
-    const conn = this.conn;
-    if (!conn?.proc.alive) return;
+    const { conn } = turn;
+    if (!conn.proc.alive) return;
     if (!turn.turnId) {
       turn.interruptPending = true;
       return;
@@ -1026,12 +1079,6 @@ export class CodexAppServerRunner {
     return this.opts.requestTimeoutMs ?? 120_000;
   }
 
-  private env(): Env {
-    const env = stripHelmSecrets(this.opts.env ?? process.env);
-    env[CODEX_MCP_TOKEN_ENV] = this.opts.ownerToken;
-    return env;
-  }
-
   private command(env: Env): string {
     const command = this.opts.command ?? findCodexExecutable(env);
     if (!command) throw new Error("Codex: `codex` was not found on PATH; install the Codex CLI or use the codex-acp adapter");
@@ -1043,12 +1090,12 @@ export class CodexAppServerRunner {
     return cfg.acpCwd ?? process.cwd();
   }
 
-  private async ensureSession(input: AcpTurnInput): Promise<Session> {
+  private async ensureSession(input: AcpTurnInput, login: HarnessLaunch): Promise<Session> {
     const cwd = this.cwdFor(input.role);
-    const key = JSON.stringify([cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
+    const key = JSON.stringify([cwd, login.login, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key === key && existing.conn.proc.alive && existing.conn === this.conn) return existing;
-    const conn = await this.connection();
+    if (existing && existing.key === key && existing.conn.proc.alive && existing.conn === this.conn && sameLaunch(existing.conn.login, login)) return existing;
+    const conn = await this.connection(login);
     if (existing && existing.key === key) {
       // The app-server restarted: rejoin the persisted Codex thread, sending only messages it has not seen.
       try {
@@ -1088,7 +1135,10 @@ export class CodexAppServerRunner {
     const codexThreadId = res?.thread?.id;
     if (!codexThreadId) throw new Error(`Codex: ${resume ? "thread/resume" : "thread/start"} returned no thread id`);
     const model = input.role.modelConfig.model;
+    const { seen, runs } = resume ?? newCursor();
     const session: Session = {
+      seen,
+      runs,
       threadId: input.thread.id,
       key,
       conn,
@@ -1096,7 +1146,6 @@ export class CodexAppServerRunner {
       cwd,
       ...(resume?.startModel ? { startModel: resume.startModel } : !model || model === ACP_DEFAULT_MODEL ? (res.model ? { startModel: res.model } : {}) : {}),
       ...(resume?.startEffort ? { startEffort: resume.startEffort } : !input.role.modelConfig.effort && res.reasoningEffort ? { startEffort: res.reasoningEffort } : {}),
-      ...(resume?.lastMessageId ? { lastMessageId: resume.lastMessageId } : {}),
       ...(resume?.usageTotal ? { usageTotal: resume.usageTotal } : {}),
       ...(resume?.lastMemoryRev !== undefined ? { lastMemoryRev: resume.lastMemoryRev } : {}),
       ...(resume?.lastVolatileHash ? { lastVolatileHash: resume.lastVolatileHash } : {}),
@@ -1107,25 +1156,36 @@ export class CodexAppServerRunner {
     return session;
   }
 
-  private connection(): Promise<Conn> {
-    if (this.conn?.proc.alive) return Promise.resolve(this.conn);
-    if (this.connecting) return this.connecting;
-    const p = this.spawn().finally(() => {
+  /** The running process when it has this login, else a new one. */
+  private async connection(login: HarnessLaunch): Promise<Conn> {
+    // Another caller may be starting one right now, for this login or another.
+    while (this.connecting) await this.connecting.catch(() => undefined);
+    const old = this.conn;
+    if (old?.proc.alive && sameLaunch(old.login, login)) return old;
+    this.conn = undefined;
+    if (old) this.retire(old);
+    const p = this.spawn(login).finally(() => {
       if (this.connecting === p) this.connecting = undefined;
     });
     this.connecting = p;
     return p;
   }
 
-  private async spawn(): Promise<Conn> {
+  /** Stop a process that another login replaced, once its last turn is over. */
+  private retire(conn: Conn): void {
+    if (conn === this.conn || conn.turns.size || [...this.internal.values()].some((t) => t.conn === conn)) return;
+    conn.proc.kill();
+  }
+
+  private async spawn(login: HarnessLaunch): Promise<Conn> {
     const { logger, clientVersion } = this.opts;
-    const env = this.env();
+    const env = { ...login.env, [CODEX_MCP_TOKEN_ENV]: this.opts.ownerToken };
     const command = this.command(env);
     let conn!: Conn;
     const spawnedAt = Date.now();
     const proc = new CodexAppServerProcess({
       command,
-      ...(this.opts.args ? { args: this.opts.args } : {}),
+      args: [...(this.opts.args ?? APP_SERVER_ARGS), ...hideFromCodexCommands(CODEX_MCP_TOKEN_ENV), ...login.args],
       cwd: process.cwd(),
       env,
       onRequest: (method, params) => this.onServerRequest(conn, method, params),
@@ -1135,7 +1195,7 @@ export class CodexAppServerRunner {
         logger.info("codex app-server exited", { area: "harness", harness: "codex", command, code, durationMs: Date.now() - spawnedAt, stderr: stderr.slice(-500) });
       },
     });
-    conn = { proc, init: { userAgent: "", codexHome: "", platformFamily: "", platformOs: "" }, turns: new Map(), lastUsed: Date.now() };
+    conn = { login, proc, init: { userAgent: "", codexHome: "", platformFamily: "", platformOs: "" }, turns: new Map(), lastUsed: Date.now() };
     try {
       conn.init = await proc.initialize(clientVersion, this.timeout());
     } catch (e) {
@@ -1154,7 +1214,7 @@ export class CodexAppServerRunner {
     const err = new Error(`codex app-server exited${conn.proc.stderrSummary()}`);
     for (const turn of conn.turns.values()) turn.fail(err);
     conn.turns.clear();
-    for (const t of this.internal.values()) t.fail(err);
+    for (const t of this.internal.values()) if (t.conn === conn) t.fail(err);
   }
 
   private sweep(): void {

@@ -34,10 +34,11 @@ import {
   type AcpToolCallFields,
 } from "./client";
 import { BareAcpPool, InternalBackendUnavailableError, type BareAcpLaunchConfig, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
+import { isLoginError, sameLaunch, StartedWorkError, type HarnessAccess, type HarnessLaunch } from "./access";
 import { ClaudeCliRunner } from "./claude-cli";
 import { CodexAppServerRunner, type CodexInternalRequest } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
-import { nextCursor, promptKey, promptTurn, volatileBlock, type VolatileCursor } from "./prompt";
+import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
 import { mcpStdioProxyLaunch } from "./proxy-launch";
 
 export interface AcpRunnerOptions {
@@ -49,6 +50,8 @@ export interface AcpRunnerOptions {
   ownerToken: string;
   clientVersion: string;
   env?: Env;
+  /** Which login each harness runs with: the computer's own or Helm Hub. */
+  access: HarnessAccess;
   /** After `session/cancel`, kill the agent if the prompt has not returned within this. Default 10s. */
   cancelGraceMs?: number;
   /** Local file behind a message attachment, so agents can open it. */
@@ -70,6 +73,8 @@ export interface AcpTurnInput {
   volatile?: string;
   /** `HelmCore.memoryRev` when this turn's `volatile` was built. */
   memoryRev?: number;
+  /** See {@link PromptInput}. */
+  notice?: string;
   requester: ToolContext["requester"];
 }
 
@@ -83,6 +88,7 @@ export interface AcpTurnResult {
 interface Conn {
   key: string;
   launch: AcpLaunch;
+  login: HarnessLaunch;
   proc: AcpProcess;
   init: AcpInitializeResult;
   sessions: Set<string>;
@@ -90,19 +96,15 @@ interface Conn {
   lastUsed: number;
 }
 
-interface Session extends VolatileCursor {
+interface Session extends VolatileCursor, SessionCursor {
   key: string;
   conn: Conn;
   sessionId: string;
   caps: Pick<AcpNewSessionResult, "configOptions" | "models" | "modes">;
   model: string;
   effort?: AgentRole["modelConfig"]["effort"];
-  /** Last thread message the agent has processed. */
-  lastMessageId?: string;
   /** The session already received Helm's context block (first prompt sent). */
   primed?: boolean;
-  /** The previous turn was cancelled before it finished. */
-  interrupted?: boolean;
   lastCostUsd: number;
   lastUsed: number;
 }
@@ -166,7 +168,7 @@ export class AcpRunner {
   constructor(private readonly opts: AcpRunnerOptions) {
     this.codex = new CodexAppServerRunner(opts);
     this.claude = new ClaudeCliRunner(opts);
-    this.bare = new BareAcpPool({ env: opts.env ?? process.env, clientVersion: opts.clientVersion, logger: opts.logger });
+    this.bare = new BareAcpPool({ access: opts.access, clientVersion: opts.clientVersion, logger: opts.logger });
   }
 
   /* --------------------------- internal one-shots --------------------------- */
@@ -368,7 +370,26 @@ export class AcpRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running");
 
-    const session = await this.ensureSession(input);
+    const preset = this.harnessPreset(input.role);
+    let login = await this.opts.access.launch(preset);
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      const next = preset && preset !== "custom" && !(e instanceof StartedWorkError) && isLoginError(e) ? await this.opts.access.afterRefusedLogin(preset, login) : undefined;
+      if (!next) throw await this.opts.access.explain(preset, login, e);
+      login = next;
+      this.dropAcpSession(input.thread.id);
+    }
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      throw await this.opts.access.explain(preset, login, e);
+    }
+  }
+
+  private async turnOn(input: AcpTurnInput, login: HarnessLaunch, messageId: MessageId): Promise<AcpTurnResult> {
+    const { core } = this.opts;
+    const session = await this.openSession(input, login);
     const conn = session.conn;
     const turn: Turn = {
       runId: input.run.id,
@@ -386,24 +407,24 @@ export class AcpRunner {
       hadToolSinceText: false,
     };
     const latest = core.runs.get(input.run.id);
-    if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
+    if (!latest || isTerminalRunStatus(latest.status)) return { text: "", messageId, toolCalls: [], stopReason: "cancelled" };
     conn.turns.set(session.sessionId, turn);
     this.turnsByRun.set(input.run.id, turn);
     const prompt = this.buildPrompt(session, input);
     session.primed = true;
     session.interrupted = false;
-    const lastSeen = input.history.at(-1)?.id;
+    session.runs.add(turn.runId);
     const startCost = session.lastCostUsd;
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       session.interrupted = true;
-      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: false, producedOutput: !!turn.text.trim() || turn.toolCalls.size > 0 });
+      if (turn.text.trim() || turn.toolCalls.size) markSeen(session, input.history);
       return { text: turn.text.trim(), messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
       const res = await acp.prompt(conn.proc, session.sessionId, prompt);
       if (turn.cancelled || res?.stopReason === "cancelled") return partial();
-      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
+      markSeen(session, input.history);
       const usage = res?.usage ?? undefined;
       const costUsd = Math.max(0, session.lastCostUsd - startCost);
       if (usage || costUsd) {
@@ -420,7 +441,7 @@ export class AcpRunner {
       if (turn.cancelled) return partial();
       session.interrupted = true;
       if (!conn.proc.alive) this.dropAcpSession(input.thread.id);
-      throw e;
+      throw turn.text || turn.toolCalls.size ? new StartedWorkError(errorMessage(e)) : e;
     } finally {
       turn.abort.abort();
       conn.turns.delete(session.sessionId);
@@ -432,7 +453,7 @@ export class AcpRunner {
   private buildPrompt(session: Session, input: AcpTurnInput): AcpContentBlock[] {
     const fresh = !session.primed;
     const { resolveAttachment } = this.opts;
-    const { lines, messages } = promptTurn(input, { fresh: !session.lastMessageId, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core, resolveAttachment);
+    const { lines, messages } = promptTurn(input, session, this.opts.core, resolveAttachment);
     const blocks: AcpContentBlock[] = [];
     const memory = volatileBlock(input, session, fresh);
     if (fresh) {
@@ -462,20 +483,20 @@ export class AcpRunner {
 
   /* ------------------------------- sessions -------------------------------- */
 
-  private env(): Env {
-    const env = { ...(this.opts.env ?? process.env) };
-    // Never leak Helm's own credentials into third-party agent processes.
-    for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
-    return env;
+  /** The preset whose login a role uses; an own command brings its own login. */
+  private harnessPreset(role: AgentRole): AgentRole["modelConfig"]["acpPreset"] {
+    const config = { ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] };
+    return config.acpCommand ? undefined : config.acpPreset;
   }
 
-  private async ensureSession(input: AcpTurnInput): Promise<Session> {
-    const env = this.env();
-    const launch = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, env);
+  private async openSession(input: AcpTurnInput, login: HarnessLaunch): Promise<Session> {
+    const resolved = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, login.env);
+    const launch = { ...resolved, args: [...resolved.args, ...login.args] };
     const key = JSON.stringify([
       launch.command,
       launch.args,
       launch.cwd,
+      login.login,
       input.role.id,
       input.role.systemInstructions,
       input.role.allowedTools,
@@ -483,13 +504,13 @@ export class AcpRunner {
       promptKey(input.system),
     ]);
     const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key === key && existing.conn.proc.alive) {
+    if (existing && existing.key === key && existing.conn.proc.alive && sameLaunch(existing.conn.login, login)) {
       if (existing.model === input.role.modelConfig.model && existing.effort === input.role.modelConfig.effort) return existing;
       if (await this.trySwitchSessionModel(existing, input.role)) return existing;
     }
     if (existing) this.dropAcpSession(input.thread.id);
 
-    const conn = await this.connection(launch, env);
+    const conn = await this.connection(launch, login);
     let res: AcpNewSessionResult;
     try {
       res = await acp.newSession(conn.proc, launch.cwd, this.mcpServersFor(conn, input.thread));
@@ -502,6 +523,7 @@ export class AcpRunner {
     }
     if (!res?.sessionId) throw new Error(`${launch.label}: session/new returned no sessionId`);
     const session: Session = {
+      ...newCursor(),
       key,
       conn,
       sessionId: res.sessionId,
@@ -610,18 +632,18 @@ export class AcpRunner {
     ];
   }
 
-  private connection(launch: AcpLaunch, env: Env): Promise<Conn> {
-    const key = JSON.stringify([launch.command, launch.args, launch.cwd]);
+  private connection(launch: AcpLaunch, login: HarnessLaunch): Promise<Conn> {
+    const key = JSON.stringify([launch.command, launch.args, launch.cwd, login.login, login.key]);
     const live = this.conns.get(key);
     if (live?.proc.alive) return Promise.resolve(live);
     const pending = this.connecting.get(key);
     if (pending) return pending;
-    const p = this.spawn(key, launch, env).finally(() => this.connecting.delete(key));
+    const p = this.spawn(key, launch, login).finally(() => this.connecting.delete(key));
     this.connecting.set(key, p);
     return p;
   }
 
-  private async spawn(key: string, launch: AcpLaunch, env: Env): Promise<Conn> {
+  private async spawn(key: string, launch: AcpLaunch, login: HarnessLaunch): Promise<Conn> {
     const { logger, clientVersion } = this.opts;
     let conn!: Conn;
     const spawnedAt = Date.now();
@@ -629,7 +651,7 @@ export class AcpRunner {
       command: launch.command,
       args: launch.args,
       cwd: launch.cwd,
-      env,
+      env: login.env,
       handlers: {
         request: (method, params) => this.onAgentRequest(conn, method, params),
         notification: (method, params) => {
@@ -642,7 +664,7 @@ export class AcpRunner {
         logger.info("acp agent exited", { area: "harness", harness: "acp", command: launch.command, code, durationMs: Date.now() - spawnedAt, stderr: stderr.slice(-500) });
       },
     });
-    conn = { key, launch, proc, init: { protocolVersion: 0 }, sessions: new Set(), turns: new Map(), lastUsed: Date.now() };
+    conn = { key, launch, login, proc, init: { protocolVersion: 0 }, sessions: new Set(), turns: new Map(), lastUsed: Date.now() };
     try {
       conn.init = await acp.initialize(proc, clientVersion);
     } catch (e) {

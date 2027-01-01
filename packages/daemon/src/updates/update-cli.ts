@@ -219,6 +219,10 @@ export async function runUpdateCli(args: string[], deps: UpdateCliDeps = {}): Pr
       throw error;
     }
 
+    if (!installer.platform) {
+      errOut("helm update: this is a Cloud Pod. Its helmd comes with the image that its host runs, see deploy/cloud-pods/README.md.");
+      return 1;
+    }
     const asset = daemonAsset(release, installer.platform);
     if (!asset) {
       errOut(

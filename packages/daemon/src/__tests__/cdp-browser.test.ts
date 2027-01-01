@@ -1,13 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import { BrowserAction, newId, WEB_APPS_SETTING_KEY, type WebApp, helmAgentTemplate } from "@helm/protocol";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { CdpBrowserPod, chromiumArgs, detectChromiumBinary, type CdpEvent, type CdpTransport } from "../browser/cdp-browser";
+import { CdpBrowserPod, MAX_TABS, chromiumArgs, detectChromiumBinary, type CdpEvent, type CdpTransport } from "../browser/cdp-browser";
+import { BrowserError } from "../browser/ardia-hub";
+import { launchChromium } from "../browser/cdp-transport";
 import { CLICK_POINT_BODY } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
 import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
-import { PlaywrightPod } from "../browser/playwright-pod";
 import { WebAppsStore } from "../browser/web-apps";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -178,6 +179,23 @@ test("discovers executable overrides, builds persistent launch arguments, and ap
   expect(transport.commands("Page.addScriptToEvaluateOnNewDocument")[0]?.params.source).toContain("navigator, 'webdriver'");
 });
 
+test("Chromium is started without helmd's credentials", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-chromium-"));
+  const binary = join(dir, "chromium");
+  writeFileSync(binary, `#!/bin/sh\nenv > "${dir}/env"\n`);
+  chmodSync(binary, 0o755);
+  process.env.HELM_TEST_TOKEN = "secret-of-helmd";
+  try {
+    await expect(launchChromium(binary, join(dir, "profile"), true)).rejects.toThrow("exited before opening DevTools");
+  } finally {
+    delete process.env.HELM_TEST_TOKEN;
+  }
+  const env = readFileSync(join(dir, "env"), "utf8");
+  expect(env).toContain("PATH=");
+  expect(env).not.toContain("secret-of-helmd");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("app tabs deduplicate concurrently, pin, navigate, and prune closed targets", async () => {
   const { browser, transport } = fixture();
   const [first, second] = await Promise.all([
@@ -309,20 +327,15 @@ test("Stop all succeeds when a tab is already gone, and reports one that stays o
   await expect(browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "reload" }) })).rejects.toMatchObject({ code: "no_tab" });
 });
 
-test("a step stopped while Chromium starts is not done in Playwright instead", async () => {
+test("a step stopped while Chromium starts ends", async () => {
   const transport = new MockCdp();
   const gate = hold(transport, "Browser.getVersion");
-  let launched = 0;
-  const t = await start({
-    cdpTransport: transport,
-    playwrightLoader: async () => ({ chromium: { launchPersistentContext: async () => { launched++; throw new Error("unexpected"); } } }),
-  });
+  const t = await start({ cdpTransport: transport });
   const step = t.rpc("tools.call", { name: "helm_browser_action", arguments: { mode: "managed-pod", action: { kind: "snapshot_aria" } } });
   await gate.reached;
   await t.rpc("browser.stop_all", { reason: "Emergency stop" });
   gate.release();
   expect(await step).toMatchObject({ status: "error", error: expect.stringContaining("Emergency stop") });
-  expect(launched).toBe(0);
 });
 
 test("a tab's address, title and loading state follow the page", async () => {
@@ -398,42 +411,107 @@ test("agent browser tools work for an Orchestrator and runtime supplies structur
   expect(offered).toContain("helm_browser_action");
 });
 
-test("managed routing falls back to Playwright on Chromium startup failure and recognizes its existing tab IDs", async () => {
-  class FailedCdp extends MockCdp {
-    override async send<T>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> {
-      if (method === "Browser.getVersion") throw new Error("DevTools failed to start");
-      return super.send(method, params, sessionId);
-    }
-  }
-  let started = 0;
-  const t = await start({
-    cdpTransport: new FailedCdp(),
-    playwrightLoader: async () => ({
-      chromium: {
-        launchPersistentContext: async () => {
-          started++;
-          return {
-            close: async () => {},
-            newPage: async () => ({
-              url: () => "about:blank",
-              title: async () => "Fallback",
-              evaluate: async () => "Playwright",
-              isClosed: () => false,
-            }),
-          };
-        },
-      },
-    }),
-  });
-  const action = { kind: "snapshot_aria" };
-  const act = (step: Record<string, unknown>) => t.rpc("tools.call", { name: "helm_browser_action", arguments: { ...step, action } });
+test("a step without a tab opens one in the pod's Chromium, found again by its id and not open to a takeover", async () => {
+  const t = await start({ cdpTransport: new MockCdp() });
+  const act = (step: Record<string, unknown>) => t.rpc("tools.call", { name: "helm_browser_action", arguments: { ...step, action: { kind: "snapshot_aria" } } });
   const { output: first } = await act({ mode: "managed-pod" });
-  expect(first).toMatchObject({ via: "managed_playwright", ok: true, ariaSnapshot: "Playwright" });
+  expect(first).toMatchObject({ via: "managed_playwright", engine: "chromium", ok: true });
   expect(await act({ mode: "auto", tabId: first.tabId })).toMatchObject({ status: "ok", output: { tabId: first.tabId, ok: true } });
-  expect(started).toBe(1);
   expect(await t.rpc("tools.call", { name: "helm_browser_takeover", arguments: { tabId: first.tabId, reason: "Sign in" } })).toMatchObject({ status: "error", error: expect.stringContaining("user-chrome") });
   await t.rpc("browser.stop_all", {});
   expect((await act({ mode: "auto", tabId: first.tabId })).status).toBe("error");
+});
+
+test("an unused browser closes after its idle time, but not under an action, and starts again when needed", async () => {
+  const transport = new MockCdp();
+  let closed = 0;
+  transport.close = async () => { closed++; };
+  const browser = new CdpBrowserPod({ profileDir: "/unused", headless: true, transport, idleMs: 40, webApps: { listApps: () => [] } });
+  browsers.push(browser);
+  const { tab: { tabId } } = await browser.openTab();
+  await browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "wait", ms: 120 }) });
+  expect(closed).toBe(0);
+  await until(() => closed === 1);
+  expect(browser.running).toBe(false);
+  expect(browser.hasTab(tabId)).toBe(false);
+  await browser.openTab();
+  expect(browser.running).toBe(true);
+});
+
+/** A Chromium that ran out of processes: it lists its tabs and makes new ones, but no page answers, until it is started again. */
+function outOfProcesses(transport: MockCdp) {
+  const state = { broken: true, restarts: 0 };
+  const send = transport.send.bind(transport);
+  transport.send = async <T>(method: string, params?: Record<string, unknown>, sessionId?: string) => {
+    if (state.broken && sessionId) throw new BrowserError(`Browser command timed out: ${method}`, "timeout");
+    return send<T>(method, params, sessionId);
+  };
+  transport.close = async () => {
+    state.restarts++;
+    state.broken = false;
+    transport.targets.clear();
+  };
+  return state;
+}
+
+test("a Chromium in which even an empty page doesn't answer is started again, and the page opens in the new one", async () => {
+  const { browser, transport } = fixture();
+  const { tab: old } = await browser.openTab({ url: "https://example.com" });
+  const chromium = outOfProcesses(transport);
+  const { tab, tabs } = await browser.openTab({ url: "https://example.org" });
+  expect([tab.url, tabs.length, chromium.restarts]).toEqual(["https://example.org/", 1, 1]);
+  await expect(browser.action({ requestId: newId("browserAction"), tabId: old.tabId, action: BrowserAction.parse({ kind: "snapshot_aria" }) })).rejects.toMatchObject({ code: "no_tab" });
+  // It is tried once again, not for ever.
+  const again = outOfProcesses(transport);
+  transport.close = async () => { again.restarts++; };
+  await expect(browser.openTab({ url: "https://example.net" })).rejects.toThrow("timed out");
+  expect(again.restarts).toBe(2);
+});
+
+test("after a step that took too long only a broken Chromium is started again, not one with a busy page", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "https://example.com" });
+  const step = () => browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "snapshot_aria" }) });
+  const send = transport.send.bind(transport);
+  transport.send = async <T>(method: string, params?: Record<string, unknown>, sessionId?: string) => {
+    if (sessionId === "session-1") throw new BrowserError(`Browser command timed out: ${method}`, "timeout");
+    return send<T>(method, params, sessionId);
+  };
+  expect(await step()).toMatchObject({ ok: false, error: expect.stringContaining("timed out") });
+  await until(() => transport.commands("Target.closeTarget").length === 1); // the empty page it tried
+  expect([browser.hasTab(tabId), transport.targets.size]).toEqual([true, 1]);
+
+  const chromium = outOfProcesses(transport);
+  expect((await step()).ok).toBe(false);
+  await until(() => chromium.restarts === 1);
+  expect([browser.hasTab(tabId), browser.running]).toEqual([false, false]);
+  expect((await browser.openTab()).tabs).toHaveLength(1);
+});
+
+test("a page that crashed is closed and says so", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "https://example.com" });
+  const step = browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "wait", ms: 10_000 }) });
+  transport.emit("Target.targetCrashed", { targetId: "1", status: "crashed", errorCode: 1 });
+  expect(await step).toMatchObject({ ok: false, error: expect.stringContaining("The page crashed") });
+  expect([browser.hasTab(tabId), transport.targets.size]).toEqual([false, 0]);
+});
+
+test("the tab that nobody used for longest closes when there are too many, but no pinned one and none at work", async () => {
+  const { browser, transport } = fixture();
+  const open = async (input = {}) => (await browser.openTab(input)).tab.tabId;
+  const act = (tabId: number, kind: object) => browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse(kind) });
+  const pinned = await open({ pinned: true });
+  const working = await open();
+  const used = await open();
+  const unused = await open();
+  while (transport.targets.size < MAX_TABS) await open();
+  await act(used, { kind: "snapshot_aria" });
+  const step = act(working, { kind: "wait", ms: 200 });
+  const opened = await open({ url: "https://example.com" });
+  expect(transport.targets.size).toBe(MAX_TABS);
+  expect([pinned, working, used, unused, opened].map((id) => browser.hasTab(id))).toEqual([true, true, true, false, true]);
+  expect((await step).ok).toBe(true);
 });
 
 test("press with a ref focuses that element before dispatching the key", async () => {
@@ -619,111 +697,4 @@ test("ARIA snapshot caps a <select>'s options list at about 280 characters", () 
   expect(options.length).toBeLessThanOrEqual(300);
   expect(options).toMatch(/, … \(\+\d+ more\)$/);
   expect(options.startsWith("Very long option label Very long option label 0, ")).toBe(true);
-});
-
-test("Playwright select runs the shared in-page matcher on the ref", async () => {
-  const evaluated: string[] = [];
-  const page = {
-    url: () => "https://example.com/", title: async () => "Example", isClosed: () => false,
-    keyboard: { press: async () => {} },
-    locator: () => ({ count: async () => 1 }),
-    evaluate: async (expression: string) => { evaluated.push(expression); return { value: "canceled", label: "Canceled" }; },
-  };
-  const silent = { debug() {}, info() {}, warn() {}, error() {} };
-  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
-  const pod = new PlaywrightPod({
-    profileDir, headless: true, enabled: true, logger: silent,
-    loader: async () => ({ chromium: { launchPersistentContext: async () => ({ newPage: async () => page, pages: () => [page], close: async () => {} }) } }),
-  });
-  const result = await pod.action({ requestId: newId("browserAction"), action: BrowserAction.parse({ kind: "select", ref: "e2", value: "Canceled" }) });
-  expect(result).toMatchObject({ ok: true });
-  expect(evaluated).toHaveLength(1);
-  expect(evaluated[0]).toContain('"e2"');
-  expect(evaluated[0]).toContain("HTMLSelectElement");
-  await pod.close();
-  rmSync(profileDir, { recursive: true, force: true });
-});
-
-test("Playwright hover uses locator.hover; dialog answers the page's pending dialog", async () => {
-  const log: string[] = [];
-  let onDialog: ((dialog: unknown) => void) | undefined;
-  const page = {
-    url: () => "https://example.com/", title: async () => "Example", isClosed: () => false,
-    keyboard: { press: async () => {} },
-    on: (event: string, listener: (dialog: unknown) => void) => { if (event === "dialog") onDialog = listener; },
-    locator: (selector: string) => ({
-      count: async () => (selector.includes("e4") ? 1 : 0),
-      hover: async () => { log.push(`hover:${selector}`); },
-    }),
-  };
-  const silent = { debug() {}, info() {}, warn() {}, error() {} };
-  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
-  const pod = new PlaywrightPod({
-    profileDir, headless: true, enabled: true, logger: silent,
-    loader: async () => ({ chromium: { launchPersistentContext: async () => ({ newPage: async () => page, pages: () => [page], close: async () => {} }) } }),
-  });
-  const run = (action: Record<string, unknown>) => pod.action({ requestId: newId("browserAction"), tabId: 1, action: BrowserAction.parse(action) });
-  await pod.openTab();
-  expect(await run({ kind: "hover", ref: "e4" })).toMatchObject({ ok: true });
-  expect(log).toEqual(['hover:[data-helm-ref="e4"]']);
-  expect(await run({ kind: "dialog", accept: true })).toMatchObject({ ok: false, error: "No JavaScript dialog is open on this tab" });
-  onDialog!({ type: () => "prompt", message: () => "Name?", defaultValue: () => "", accept: async (text?: string) => { log.push(`accept:${text}`); }, dismiss: async () => {} });
-  expect(await run({ kind: "dialog", accept: true, promptText: "Ada" })).toMatchObject({ ok: true });
-  expect(log.at(-1)).toBe("accept:Ada");
-  await pod.close();
-  rmSync(profileDir, { recursive: true, force: true });
-});
-
-test("closing Playwright while it starts ends the waiting step and closes that browser before the next one starts", async () => {
-  const log: string[] = [];
-  const launches: (() => void)[] = [];
-  const page = { url: () => "about:blank", title: async () => "", isClosed: () => false, evaluate: async () => "- main" };
-  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
-  const pod = new PlaywrightPod({
-    profileDir, headless: true, enabled: true, logger: { debug() {}, info() {}, warn() {}, error() {} },
-    loader: async () => ({ chromium: { launchPersistentContext: async () => {
-      log.push("launch");
-      await new Promise<void>((resolve) => launches.push(resolve));
-      return { newPage: async () => { log.push("page"); return page; }, close: async () => { log.push("close"); } };
-    } } }),
-  });
-  const step = () => pod.action({ requestId: newId("browserAction"), action: BrowserAction.parse({ kind: "snapshot_aria" }) });
-  const stopped = Promise.allSettled([step()]);
-  await until(() => launches.length === 1);
-  await pod.close("Emergency stop");
-  const next = step();
-  launches[0]!();
-  expect(await stopped).toMatchObject([{ status: "rejected", reason: { code: "stopped", message: "Emergency stop" } }]);
-  await until(() => launches.length === 2);
-  expect(log).toEqual(["launch", "close", "launch"]);
-  launches[1]!();
-  expect(await next).toMatchObject({ ok: true, ariaSnapshot: "- main" });
-  await pod.close();
-  expect(log).toEqual(["launch", "close", "launch", "page", "close"]);
-  rmSync(profileDir, { recursive: true, force: true });
-});
-
-test("Playwright press targets a ref via locator.press, or the page keyboard without one", async () => {
-  const pressed: string[] = [];
-  const page = {
-    url: () => "https://example.com/", title: async () => "Example", isClosed: () => false,
-    keyboard: { press: async (key: string) => { pressed.push(`page:${key}`); } },
-    locator: (selector: string) => ({
-      count: async () => (selector.includes("e4") ? 1 : 0),
-      press: async (key: string) => { pressed.push(`${selector}:${key}`); },
-    }),
-  };
-  const silent = { debug() {}, info() {}, warn() {}, error() {} };
-  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
-  const pod = new PlaywrightPod({
-    profileDir, headless: true, enabled: true, logger: silent,
-    loader: async () => ({ chromium: { launchPersistentContext: async () => ({ newPage: async () => page, pages: () => [page], close: async () => {} }) } }),
-  });
-  const run = (action: Record<string, unknown>) => pod.action({ requestId: newId("browserAction"), action: BrowserAction.parse(action) });
-  expect(await run({ kind: "press", key: "Enter", ref: "e4" })).toMatchObject({ ok: true });
-  expect(await run({ kind: "press", key: "a", modifiers: 2 })).toMatchObject({ ok: true });
-  expect(await run({ kind: "press", key: "Enter", ref: "e9" })).toMatchObject({ ok: false, error: "Unknown ref. Take a fresh ARIA snapshot." });
-  expect(pressed).toEqual(['[data-helm-ref="e4"]:Enter', "page:Control+a"]);
-  await pod.close();
-  rmSync(profileDir, { recursive: true, force: true });
 });
