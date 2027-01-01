@@ -717,7 +717,7 @@ describe("who waits for nobody", () => {
     openLid(w, A, true);
     await w.play(2 * SECOND);
     expect([works(w, runId), held(A)]).toEqual(["", 1]);
-    await w.play(20 * SECOND, () => works(w, runId) !== "");
+    await w.play(12 * SECOND);
     expect(at(A, runId)).toBe("A5 running");
   });
 
