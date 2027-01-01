@@ -529,6 +529,50 @@ describe("S22: data from before triggers", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("a v0.2.25 database (version 19) runs migrations 20 and 21 in order and keeps everything in it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-m019-to-21-"));
+    try {
+      const path = join(dir, "helm.db");
+      const raw = new Database(path);
+      for (const m of MIGRATIONS.filter((x) => x.version <= 19)) raw.exec(m.sql);
+      raw.exec("PRAGMA user_version = 19");
+      const at = "2026-12-20T09:00:00.000Z";
+      raw.run(
+        `INSERT INTO agent_roles (id, slug, name, kind, system_instructions, model_config_json, policy_profile_json, created_at, updated_at)
+         VALUES (?, 'helm', 'Helm', 'permanent', '', '{"provider":"anthropic","model":"claude-opus-4-6"}', '{"trustLevel":"autonomous","maxSteps":20,"allowExternalActions":true,"requireApprovalFor":[]}', ?, ?)`,
+        [DEFAULT_MAIN_AGENT_ID, at, at],
+      );
+      raw.run("INSERT INTO threads (id, role_id, title, kind, status, created_at, updated_at) VALUES ('thr_V19', ?, 'Existing chat', 'side_chat', 'active', ?, ?)", [DEFAULT_MAIN_AGENT_ID, at, at]);
+      raw.run("INSERT INTO thread_messages (id, thread_id, author_type, author_id, author_name, content, created_at) VALUES ('msg_V19', 'thr_V19', 'owner', 'owner', 'Owner', 'Keep this', ?)", [at]);
+      raw.run("INSERT INTO agent_runs (id, agent_id, thread_id, pod_id, status, model, trigger_event_id, created_at) VALUES ('run_V19', ?, 'thr_V19', 'pod_old', 'completed', 'm', 'evt_old', ?)", [DEFAULT_MAIN_AGENT_ID, at]);
+      raw.run("INSERT INTO event_inbox (id, source, connector_id, dedupe_key, payload_json, received_at) VALUES ('evt_old', 'slack', 'con_1', 'k1', '{}', ?)", [at]);
+      raw.close();
+
+      const core = new HelmCore({ path });
+      open.push(core);
+      expect(core.db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(21);
+      expect(core.getThread("thr_V19")).toMatchObject({ title: "Existing chat", status: "active" });
+      expect(core.threads.transcript("thr_V19").map((m) => m.content)).toEqual(["Keep this"]);
+      expect(core.runs.get("run_V19")).toMatchObject({ status: "completed", epoch: 1 });
+      expect(core.db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'event_inbox'")).toBeUndefined();
+      // Both migration 20 (`stalls`, `pinned_pod_id`) and migration 21 (`triggers`, `first_pod_id`) work on the upgraded DB.
+      const nextChat = core.createThread({ title: "After upgrade", firstPodId: core.podId });
+      expect(core.getThread(nextChat.id)?.firstPodId).toBe(core.podId);
+      const trig = core.saveTrigger({ name: "Daily", when: { kind: "repeat", cron: "0 9 * * *", timezone: "UTC" }, say: "Check", threadId: nextChat.id });
+      expect(core.listTriggers().map((t) => t.id)).toEqual([trig.id]);
+      const claimed = core.startOnce({
+        threadId: nextChat.id, key: dueKey(trig.id, new Date("2026-12-21T09:00:00.000Z")), triggerId: trig.id,
+        dueAt: "2026-12-21T09:00:00.000Z", podId: NOBODY,
+        message: { content: "Check", authorType: "system", authorId: trig.id, authorName: trig.name },
+      })!;
+      // Moving a queued turn from NOBODY does not increment `stalls`.
+      const moved = core.moveRun(claimed.id, { podId: core.podId, epoch: 3 });
+      expect(moved.stalls).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 test("startOnce keeps messages written in the same millisecond in write order", () => {

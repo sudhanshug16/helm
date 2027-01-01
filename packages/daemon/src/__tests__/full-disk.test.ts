@@ -147,16 +147,16 @@ test("Slack connects again, and the schedule goes on, after a write that found t
   await slack.startSocketMode();
   sockets[0]!.onmessage!({ data: JSON.stringify({ type: "hello" }) });
   const triggers = new Triggers({ core, desk, logger, lateMs: LATE_MS });
-  const saved = triggers.save({ name: "often", when: { kind: "repeat", cron: "* * * * *", timezone: "UTC" }, say: "Check" });
+  const saved = triggers.save({ name: "often", when: { kind: "repeat", cron: "*/5 * * * *", timezone: "UTC" }, say: "Check" });
   cleanups.push(() => slack.stop(), () => triggers.stop());
 
   const { setConnectorStatus, startOnce } = core;
   core.setConnectorStatus = () => { throw diskFull(); };
   core.startOnce = () => { throw diskFull(); };
   sockets[0]!.onclose!();
-  time += 60_000;
+  time += 5 * 60_000;
   await triggers.tick();
-  time += 60_000;
+  time += 5 * 60_000;
   await triggers.tick();
   await until(() => sockets.length === 2);
   expect(warned.length).toBeGreaterThanOrEqual(2);

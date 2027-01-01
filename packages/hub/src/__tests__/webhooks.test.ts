@@ -103,6 +103,37 @@ describe("starting on the database of an earlier Hub", () => {
     expect(store.recentEvents("usr_1", 10).map((e) => e.doneAt)).toEqual([null, at, at]);
     expect(store.raw.query("SELECT name FROM sqlite_master WHERE name LIKE 'hub_event_c%'").all()).toEqual([]);
   });
+
+  test("a v0.2.25 Hub database (version 17) runs migrations 18 and 19 in order and keeps everything in it", () => {
+    const file = join(tempDir(), "hub-v17.db"), raw = new Database(file, { create: true }), at = "2026-12-20T09:00:00.000Z";
+    raw.exec("PRAGMA foreign_keys = ON");
+    for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 17)) raw.exec(m.sql);
+    raw.exec("PRAGMA user_version = 17");
+    raw.run(`INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES ('usr_1', 'a@b.test', 'Alice', 'member', 'tok_1', ?, ?)`, [at, at]);
+    raw.run(`INSERT INTO hub_webhooks (id, user_id, address, name, kind, secret, created_at, updated_at) VALUES ('whk_1', 'usr_1', 'addr_1', 'GitHub', 'github', 'whsec_1', ?, ?)`, [at, at]);
+    for (let n = 1; n <= 3; n++) {
+      raw.run(`INSERT INTO hub_events (id, user_id, webhook_id, topic, source, payload_json, headers_json, received_at) VALUES (?, 'usr_1', 'whk_1', 'github.push', 'github', '{}', '{}', ?)`, [`evt_${n}`, at]);
+    }
+    raw.run(`INSERT INTO hub_event_cursors (user_id, device_id, last_ack_seq, updated_at) VALUES ('usr_1', 'laptop', 2, ?)`, [at]);
+    raw.run(`INSERT INTO hub_event_claims (event_id, handler, device_id, claimed_at) VALUES ('evt_3', 'hub:unlinked', 'laptop', ?)`, [at]);
+    raw.close();
+
+    const store = new HubStore(file);
+    cleanups.push(() => store.close());
+    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: 19 });
+    expect(store.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(store.getUser("usr_1")).toMatchObject({ email: "a@b.test", name: "Alice" });
+    expect(store.listWebhooks("usr_1").map((w) => w.id)).toEqual(["whk_1"]);
+    expect(store.waitingEvents("usr_1", 10).events.map((e) => e.id)).toEqual(["evt_3"]);
+    expect(store.recentEvents("usr_1", 10).map((e) => [e.id, e.doneAt])).toEqual([["evt_3", null], ["evt_2", at], ["evt_1", at]]);
+    // Both migration 18 (`hub_run_*`) and migration 19 (`hub_event_c*` dropped) took effect cleanly.
+    const tables = (store.raw.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name);
+    expect(tables).toContain("hub_run_pods");
+    expect(tables).toContain("hub_runs");
+    expect(tables).toContain("hub_run_steps");
+    expect(tables).not.toContain("hub_event_claims");
+    expect(tables).not.toContain("hub_event_cursors");
+  });
 });
 
 describe("a webhook belongs to one user", () => {

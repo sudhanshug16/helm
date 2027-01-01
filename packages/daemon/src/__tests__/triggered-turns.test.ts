@@ -163,7 +163,7 @@ describe("a turn that cannot begin, or not yet", () => {
   });
 
   test("while it waits for a computer, the owner gets his answer, which leaves that message alone", async () => {
-    t = await startDaemon({ script: [{ text: "Hello." }] });
+    t = await startDaemon({ coreOptions: { clock: () => new Date(Date.now() + clockOffset) }, script: [{ text: "Hello." }] });
     const { core, runtime } = t.daemon;
     const daily = trigger(core, DAILY);
     const waiting = due(core, daily, ago(3), NOBODY);
