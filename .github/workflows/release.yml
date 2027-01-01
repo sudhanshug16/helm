@@ -516,7 +516,7 @@ jobs:
     # Blood, the language it is written in, has no compiler for Intel Macs.
     runs-on: macos-15
     timeout-minutes: 30
-    # What everybody gets doesn't depend on it. Its failure shows here, and as a warning of `publish-release`.
+    # What everybody gets doesn't depend on it, except for "Start helmd". Its failure shows here, and as a warning of `publish-release`.
     continue-on-error: true
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -546,6 +546,10 @@ jobs:
         env:
           VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
         run: apps/mac/scripts/prepare.sh
+
+      # macOS lends helmd its own, older SQLite, which no Linux machine has. wait-for-small-app.sh looks for this step by name.
+      - name: Start helmd
+        run: scripts/release/smoke-helmd.sh apps/desktop/resources/bin/helmd "$VERSION"
 
       # Never published without the developer's signature: such an app could not update itself, and macOS would not open it.
       - name: Build and sign
@@ -771,7 +775,7 @@ jobs:
     needs: [prepare, release-daemon, verify-windows, release-desktop, release-android]
     # `verify-macos` is not in `needs`: GitHub can take 15 minutes to give up on finding an Apple Silicon runner, and a
     # newer push cancels a release that is still waiting. The first step waits for it, but not for a runner. Nor is
-    # `small-mac-app`, which may fail or be late without holding up the rest.
+    # `small-mac-app`, which may fail or be late without holding up the rest, unless helmd itself didn't start there.
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -816,7 +820,8 @@ jobs:
         id: small
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/release/wait-for-small-app.sh >> "$GITHUB_OUTPUT" || echo "there=false" >> "$GITHUB_OUTPUT"
+        # 3: helmd didn't start on a Mac, so nothing may be published.
+        run: scripts/release/wait-for-small-app.sh >> "$GITHUB_OUTPUT" || { [ $? -ne 3 ] || exit 3; echo "there=false" >> "$GITHUB_OUTPUT"; }
 
       - uses: actions/download-artifact@v8
         if: steps.small.outputs.there == 'true'

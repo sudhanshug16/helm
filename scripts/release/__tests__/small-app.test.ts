@@ -51,14 +51,31 @@ async function wait(states: string[], seconds = 30) {
 }
 
 test("the others wait for it only while it is under way, and never long", async () => {
-  expect(await wait(["in_progress null true", "error", "completed success true"])).toEqual({ out: "there=true\n", err: "", code: 0 });
+  expect(await wait(["in_progress null true false", "error", "completed success true false"])).toEqual({ out: "there=true\n", err: "", code: 0 });
   for (const [states, seconds, why] of [
-    [["in_progress null true", "completed failure true"], 30, "its job failed"], [["completed cancelled true"], 30, "its job failed"], [["queued null false"], 30, "no Apple silicon runner"],
-    [["in_progress null true"], 0, "took too long"], [["error"], 0, "took too long"], [["null null false"], 0, "took too long"],
+    [["in_progress null true false", "completed failure true false"], 30, "its job failed"], [["completed cancelled true false"], 30, "its job failed"], [["queued null false false"], 30, "no Apple silicon runner"],
+    [["in_progress null true false"], 0, "took too long"], [["error"], 0, "took too long"], [["null null false false"], 0, "took too long"],
   ] as const) {
     const { out, err, code } = await wait([...states], seconds);
     expect([out, code]).toEqual(["there=false\n", 0]);
     expect(err).toContain("::warning::This release has no small Mac app: ");
     expect(err).toContain(why);
+  }
+});
+
+test("nothing is published when helmd didn't start on a Mac", async () => {
+  const { out, err, code } = await wait(["in_progress null true false", "completed failure true true"]);
+  expect([out, code]).toEqual(["", 3]);
+  expect(err).toContain("::error::helmd doesn't start on macOS");
+  const yaml = text(".github/workflows/release.yml"), job = yaml.slice(yaml.indexOf("  small-mac-app:"), yaml.indexOf("  release-android:"));
+  expect(job).toContain("- name: Start helmd\n");
+  expect(text("scripts/release/wait-for-small-app.sh")).toContain('.name == "Start helmd"');
+  // The workflow's own line around the script.
+  const line = /run: (scripts\/release\/wait-for-small-app\.sh .*)/.exec(yaml)![1]!;
+  for (const [exit, want, written] of [[3, 3, ""], [1, 0, "there=false\n"]] as const) {
+    const at = mkdtempSync(join(dir, "step-"));
+    writeFileSync(join(at, "out"), "");
+    const run = Bun.spawnSync(["bash", "-e", "-c", line.replace("scripts/release/wait-for-small-app.sh", `(exit ${exit})`)], { env: { ...process.env, GITHUB_OUTPUT: join(at, "out") } });
+    expect([run.exitCode, readFileSync(join(at, "out"), "utf8")]).toEqual([want, written]);
   }
 });

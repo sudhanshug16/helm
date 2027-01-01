@@ -1057,6 +1057,7 @@ WHERE pod_id IS NULL;
  * v19 — chats where a message cut a turn short. The partial reply was stored below that message, as if it answered it:
  * it takes its place right before it. Calls that were cut off with their run were stored as failed.
  * Queued runs also name the messages that wait for them from now on.
+ * `json_each` gives the calls in their order. An `ORDER BY` inside the aggregate needs SQLite 3.44; macOS 15 has 3.43.
  */
 const M019_INTERRUPTED_TURNS = "ALTER TABLE agent_runs ADD COLUMN waiting_json TEXT;\n" + (["thread_messages", "task_messages"] as const).map((table) => /* sql */ `
 UPDATE ${table} SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', late.at, '-0.001 seconds')
@@ -1079,7 +1080,7 @@ UPDATE ${table} SET tool_calls_json = (
       json_extract(c.value, '$.error') = 'Cancelled: the run was stopped before this call finished.'
       OR (json_extract(c.value, '$.error') IS NULL AND json_extract(c.value, '$.output') IS NULL AND json_extract(c.value, '$.finishedAt') >= r.finished_at)
     ) THEN json_remove(json_set(c.value, '$.status', 'stopped'), '$.error')
-    ELSE c.value END) ORDER BY c.key)
+    ELSE c.value END))
   FROM json_each(${table}.tool_calls_json) c)
 FROM agent_runs r
 WHERE r.id = ${table}.run_id AND r.status = 'cancelled' AND ${table}.tool_calls_json LIKE '%"status":"failed"%';
