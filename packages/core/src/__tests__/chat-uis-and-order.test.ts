@@ -40,8 +40,8 @@ describe("migration 22: message order and chat_uis", () => {
       raw.close();
 
       const core = new HelmCore({ path: dbPath, clock: testClock("2027-01-01T00:00:00.000Z").clock });
-      expect(core.db.schemaVersion).toBe(22);
-      expect(LATEST_SCHEMA_VERSION).toBe(22);
+      expect(core.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+      expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(22);
       const oldMsg = core.threads.getMessage("msg_01OLD000000000000000000001")!;
       expect(oldMsg.order).toBeUndefined();
       expect(oldMsg.content).toBe("Legacy answer");
