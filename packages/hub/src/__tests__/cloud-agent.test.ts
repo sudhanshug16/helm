@@ -411,6 +411,38 @@ test("a pod that Podman could not clear up after is stopped all the same, and is
   expect(podman.containers.get(POD)!.running).toBe(true);
 });
 
+test("Podman has room in a container whose person has filled it, whatever it does with it", async () => {
+  // What the container has written, in KB and in files, as xfs_quota counts it.
+  const kb = { used: 20 * 1024 ** 2, limit: 20 * 1024 ** 2 }, files = { used: 2_000_000, limit: 2_000_000 };
+  const { podman, call, make } = setup({
+    machine: async (...command) => {
+      for (const each of command) {
+        kb.limit = Number(/^limit .*bhard=(\d+)k 1340002$/.exec(each)?.[1] ?? kb.limit);
+        files.limit = Number(/^limit .*ihard=(\d+) 1340002$/.exec(each)?.[1] ?? files.limit);
+      }
+      const report = command.find((each) => each.startsWith("report"));
+      const count = report?.includes("-i") ? files : kb;
+      return report ? `#1340002   ${count.used}   0   ${count.limit}     00 [--------]` : "";
+    },
+  });
+  const had: [string, number, number][] = [];
+  podman.before = ([command]) => {
+    if (!["run", "start", "stop", "rm"].includes(command!)) return;
+    had.push([command!, kb.limit - kb.used, files.limit - files.used]);
+    for (const count of [kb, files]) count.used = count.limit; // The person, or Podman, takes that too.
+  };
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  await call("POST", "/agent/pods/u1/restart", {});
+  // The machine starts again: Podman's containers don't run, and there is only the agent.
+  for (const container of podman.containers.values()) container.running = false;
+  had.length = 0;
+  await make().agent.reconcile();
+  expect(had).toEqual([["start", 4096, 100], ["start", 4096, 100]]);
+  await call("DELETE", "/agent/pods/u1");
+  expect(new Set(had.map(([command]) => command))).toEqual(new Set(["start", "stop", "rm"]));
+  expect(had.filter(([, kb, files]) => kb < 4096 || files < 100)).toEqual([]);
+});
+
 test("a container that Podman can't start again is made anew", async () => {
   const { podman, call } = setup();
   await call("POST", "/agent/pods/ensure", ENSURE);

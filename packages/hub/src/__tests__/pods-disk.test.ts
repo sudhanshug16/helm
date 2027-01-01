@@ -37,6 +37,8 @@ function setup() {
         if (limit[2]) project.maxFiles = Number(limit[2]);
         return "";
       }
+      const files = /^limit -p isoft=0 ihard=(\d+) (\d+)$/.exec(each);
+      if (files) projects[Number(files[2])]!.maxFiles = Number(files[1]);
       if (!each.startsWith("report")) return "";
       // As xfs_quota 6.6 prints it.
       return ["#0              2302328          0          0     00 [--------]", ...Object.entries(projects).map(([id, { used, limit, files, maxFiles }]) =>
@@ -104,10 +106,13 @@ test("when the pods have filled the disk, room is kept for Podman that nobody in
   expect(limits()).toEqual({ 1: 30 * MIB, 2: 1, 1340001: 0, 1340002: 3000 + 4096 });
   expect(said.join()).toContain("is full");
 
-  // What Podman needs to end a container is there too, also when its person has used it all.
+  // What Podman needs to start and end a container is there too, also when its person has used all of it, or made as many files as they can.
   projects[1340002]!.used += 4096;
-  await disk.letEnd();
+  await disk.letPodmanWork();
   expect(limits()).toEqual({ 1: 30 * MIB, 2: 1, 1340001: 0, 1340002: 3000 + 2 * 4096 });
+  Object.assign(projects[1340002]!, { files: 2_000_000, maxFiles: 2_000_000 });
+  await disk.letPodmanWork();
+  expect(Object.values(projects).map(({ maxFiles }) => maxFiles)).toEqual([1, 1, 0, 2_000_100]);
 
   // A pod still starts, with what helmd needs for that, also in a new container.
   space.free = 4 * GIB;

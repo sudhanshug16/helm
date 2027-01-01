@@ -36,8 +36,11 @@ const MAX_PEOPLE = 100_000;
  */
 const TO_START = { kb: 64 * 1024, files: 1000, times: 16 };
 
-/** What Podman may need for a container it ends, in KB: newer ones make a folder in it, which counts for the container. */
-const TO_END = 4 * 1024;
+/**
+ * What Podman and Linux may need to start or end a container, in KB and in files: both make folders in it, which count for the container.
+ * When Linux can't make its own, the container may start all the same, with everything in it read-only.
+ */
+const FOR_PODMAN = { kb: 4 * 1024, files: 100 };
 
 interface PodsDiskOptions {
   /** A folder on it. */
@@ -95,7 +98,7 @@ export class PodsDisk {
   }
 
   private async setLimits(machine: MachineCommand, limits: { id: number; kb: number }[]): Promise<void> {
-    // Podman also sets a soft limit, and Linux takes no hard one below that, without a word.
+    // Podman also sets a soft limit. Linux takes no hard one below that, without a word, and holds a container to it after a week.
     if (limits.length) await this.quota(machine, ...limits.map(({ id, kb }) => `limit -p bsoft=0 bhard=${kb}k ${id}`));
   }
 
@@ -118,17 +121,19 @@ export class PodsDisk {
       }
       this.settled = false;
       // XFS takes no limit of 0 for one.
-      await this.setLimits(machine, (await this.everybody(machine)).map(({ id, used }) => ({ id, kb: id > MAX_PEOPLE ? used + TO_END : Math.max(1, used) })));
+      await this.setLimits(machine, (await this.everybody(machine)).map(({ id, used }) => ({ id, kb: id > MAX_PEOPLE ? used + FOR_PODMAN.kb : Math.max(1, used) })));
       rmSync(this.reserve);
       this.opts.log(`the disk with ${this.opts.root} is full: nobody in a pod can write more there until somebody has made room`);
     });
   }
 
-  /** Before Podman stops, removes or replaces a container. Those that are at their limit get the little that it needs for that. */
-  letEnd(): Promise<void> {
+  /** Before Podman starts, stops, removes or replaces a container. Those that are at their limit get the little that this takes. */
+  letPodmanWork(): Promise<void> {
     return this.inTurn(async (machine) => {
-      const atLimit = (await this.everybody(machine)).filter(({ id, used, limit }) => id > MAX_PEOPLE && limit < used + TO_END);
-      await this.setLimits(machine, atLimit.map(({ id, used }) => ({ id, kb: used + TO_END })));
+      const atLimit = async (what: "b" | "i", more: number) => (await this.everybody(machine, what)).filter(({ id, used, limit }) => id > MAX_PEOPLE && limit < used + more);
+      await this.setLimits(machine, (await atLimit("b", FOR_PODMAN.kb)).map(({ id, used }) => ({ id, kb: used + FOR_PODMAN.kb })));
+      const files = (await atLimit("i", FOR_PODMAN.files)).map(({ id, used }) => `limit -p isoft=0 ihard=${used + FOR_PODMAN.files} ${id}`);
+      if (files.length) await this.quota(machine, ...files);
     });
   }
 

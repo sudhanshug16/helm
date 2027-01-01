@@ -229,7 +229,9 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   const makeRoom = () => disk.makeRoom().catch((err) => log(`could not make room on the pods' disk: ${errorText(err)}`));
   const containers = new Containers(async (args) => {
     await makeRoom();
-    if (["stop", "rm", "run"].includes(args[0]!)) await disk.letEnd().catch((err) => log(`could not give containers room to end: ${errorText(err)}`));
+    if (["start", "stop", "rm", "run"].includes(args[0]!)) {
+      await disk.letPodmanWork().catch((err) => log(`could not give containers room to start and end: ${errorText(err)}`));
+    }
     // Not an answer: that could be taken for a container that isn't there.
     if (closing) throw new Error("the agent is stopping");
     const command = (opts.podman ?? runPodman)(args);

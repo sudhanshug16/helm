@@ -185,10 +185,17 @@ async function main(): Promise<void> {
   await api(adminKey, "POST", `/api/admin/cloud/pods/${colleague.userId}/stop`, {});
   await $`sudo systemctl stop helm-cloud-agent`;
   check("pods go on without the agent", (await inspect(pod)).State.Running);
-  await $`sudo podman stop -t 20 ${pod} ${browser}`.quiet();
+  await fillSystem(me);
+  const { Id: full } = await inspect(pod);
+  // Newer Podmans end it, and then have no room to clear up after it.
+  await $`sudo podman stop -t 20 ${pod} ${browser}`.nothrow().quiet();
+  check("the pods don't run", !(await inspect(pod)).State.Running && !(await inspect(browser)).State.Running);
   await $`sudo systemctl start helm-cloud-agent`;
   await until("the pods that ran are started again", async () => (await inspect(pod)).State.Running && (await inspect(browser)).State.Running);
   check("and not the one that was stopped", !(await inspect(colleague.name)).State.Running);
+  // With no room for it, newer Podmans start a container in which everything is read-only, and older ones don't start it.
+  check("also one that its person has filled, which can be emptied then",
+    (await inPod("sudo rm -r /opt/full && echo x > /tmp/smoke && rm /tmp/smoke && echo ok")) === "ok" && (await inspect(pod)).Id === full);
   await kept("a start of the machine");
   const { Id: before, Image: oldImage } = await inspect(pod);
   // As a Chromium leaves it that was killed in a container of another name.
@@ -257,6 +264,9 @@ async function checkLimits(me: Pod, colleague: Pod, health: () => Promise<{ podI
   check("the other pods still have the same room", Math.abs((await free()) - room) < 1024, room);
 }
 
+/** Takes all that a pod may write outside of its person's files, to the last folder. */
+const fillSystem = ({ run }: Pod) => run("sudo sh -c 'mkdir /opt/full; cat /dev/zero > /opt/full/a; cat /dev/zero > /opt/full/b; for i in $(seq 200); do mkdir /opt/full/$i; done' 2>/dev/null; true");
+
 /** What is full can be emptied again, by whoever it belongs to. */
 async function checkFull(me: Member, colleague: Member, health: () => Promise<{ podId: string }>): Promise<void> {
   const restart = () => api(me.key, "POST", "/api/cloud/pod/restart", {});
@@ -264,7 +274,7 @@ async function checkFull(me: Member, colleague: Member, health: () => Promise<{ 
   await me.run("cat /dev/zero > /data/big 2>/dev/null; cat /dev/zero > /data/big2 2>/dev/null; true");
   await restart();
   check("somebody who has used up their own disk can start their pod, and make room", (await health()).podId === podId && (await me.run("rm /data/big /data/big2; echo ok")) === "ok");
-  await me.run("sudo sh -c 'mkdir /opt/full; cat /dev/zero > /opt/full/a; cat /dev/zero > /opt/full/b; for i in $(seq 200); do mkdir /opt/full/$i; done' 2>/dev/null; true");
+  await fillSystem(me);
   await restart();
   check("so can somebody who has filled the pod outside of their files", (await health()).podId === podId && (await me.run("sudo rm -r /opt/full; echo ok")) === "ok");
 
