@@ -55,7 +55,13 @@ interface PodOptions {
   script?: MockScript;
   dataDir?: string;
   timing?: Partial<RunTiming>;
+  /** Where the mock agent writes what it is asked. */
+  log?: string;
 }
+
+/** Every prompt in such a log. */
+const asked = (log: string): string[] => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { dir: string; m: { method?: string; params?: { prompt: { text?: string }[] } } })
+  .filter(({ dir, m }) => dir === "in" && m.method === "session/prompt").map(({ m }) => m.params!.prompt.map((b) => b.text ?? "").join("\n"));
 
 async function pod(name: string, opts: PodOptions = {}): Promise<TestDaemon> {
   let self = "";
@@ -78,7 +84,7 @@ async function pod(name: string, opts: PodOptions = {}): Promise<TestDaemon> {
     fetch: guarded,
     runTiming: { ...TIMING, ...opts.timing },
     // Never the real Cloud folder of whoever runs this.
-    env: { PATH: process.env.PATH, HOME: work, HELM_CLOUD_WORKSPACE_DIR: newCloudFolder() },
+    env: { PATH: process.env.PATH, HOME: work, HELM_CLOUD_WORKSPACE_DIR: newCloudFolder(), ...(opts.log && { MOCK_ACP_LOG: opts.log }) },
     config: { podName: name, ...(opts.dataDir && { dataDir: opts.dataDir, dbPath: join(opts.dataDir, "helm.db") }) },
   });
   self = t.url;
@@ -171,6 +177,13 @@ const toolThenText: MockScript = (_req, i) => (i === 0
 /** Makes the mock agent run a shell that writes a line every 50 ms. */
 const ticks = (count: number, file: string) => `SHELL:for i in $(seq ${count}); do echo x >> ${file}; sleep 0.05; done:END`;
 const lineCount = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0);
+
+/** The turn that went on was asked without the two messages that wait, and the next one with both, as what is new. */
+function inOrder([goesOn, next]: [string, string]): void {
+  expect([goesOn.includes("<helm-go-on>"), goesOn.includes("SECOND"), goesOn.includes("THIRD")]).toEqual([true, false, false]);
+  const [answer, second, third] = ["Went on and finished.", "SECOND", "THIRD"].map((text) => next.indexOf(text)) as [number, number, number];
+  expect([answer < second, second > 0, second < third]).toEqual([true, true, true]);
+}
 
 describe("a turn goes on on another computer", () => {
   test("the owner falls silent in the middle of a tool; once awake it learns this, writes nothing and shows the new work", async () => {
@@ -582,6 +595,21 @@ describe("a turn goes on on another computer", () => {
     expect(seen[1]).toContain("answer 1");
   }, 20_000);
 
+  test("messages that waited behind a turn are answered in their order after it has moved", async () => {
+    const log = join(work, "cloud-waiting.log");
+    const [laptop, cloud] = await pair({ model: ACP }, { log });
+    const { threadId, runId } = await say(laptop, ticks(40, join(work, "waiting")));
+    await until(atTool(cloud, runId));
+    const second = await laptop.rpc("threads.send", { threadId, content: "SECOND: post it to Slack" });
+    const third = await laptop.rpc("threads.send", { threadId, content: "THIRD: wait, do not post it" });
+    expect([second.runId === third.runId, runOn(laptop, second.runId)?.waiting?.length]).toEqual([true, 2]);
+    await until(() => inSync(laptop, cloud));
+    closeLid(laptop);
+    await until(() => runOn(cloud, second.runId)?.status === "completed", 10_000);
+    inOrder(asked(log) as [string, string]);
+    expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(cloud), epoch: 3 });
+  }, 20_000);
+
   test("another computer sees the turn live, also when it comes in the middle", async () => {
     const letters: string[] = [];
     const script: MockScript = async (req, i) => {
@@ -838,6 +866,45 @@ describe("a helmd that is started again", () => {
     expect(runOn(next, runId)).toMatchObject({ epoch: 2, podId: podId(next), summary: "Ada has it." });
     expect(plain(next, threadId).slice(1).map(({ text, tools }) => [text, tools.length])).toEqual([["Writing to Ada.", 0], ["", 1], ["Ada has it.", 0]]);
     expect(JSON.stringify(next.llm.requests.at(-1)!.messages)).toContain("Helm was restarted in the middle of it");
+  }, 20_000);
+
+  test("messages that waited behind its turn are answered in their order", async () => {
+    const dataDir = dir();
+    const log = join(work, "laptop-waiting.log");
+    const first = await pod("laptop", { dataDir, model: ACP });
+    const file = join(work, "waiting-here");
+    const { threadId, runId } = await say(first, ticks(40, file));
+    await until(() => lineCount(file) > 1);
+    await first.rpc("threads.send", { threadId, content: "SECOND: post it to Slack" });
+    const next = await first.rpc("threads.send", { threadId, content: "THIRD: wait, do not post it" });
+    running.splice(running.indexOf(first), 1);
+    await first.daemon.stop({ restarting: true });
+    const again = await pod("laptop", { dataDir, model: ACP, log });
+    await until(() => runOn(again, next.runId)?.status === "completed");
+    expect(runOn(again, runId)).toMatchObject({ status: "completed", epoch: 2 });
+    inOrder(asked(log) as [string, string]);
+  }, 20_000);
+
+  test("does not do a turn again of which it cannot tell what it did, as after the update from a Helm that kept nothing", async () => {
+    const dataDir = dir();
+    const letters: string[] = [];
+    const first = await pod("laptop", { dataDir, script: toolThenText });
+    slowTool(first, letters);
+    const { threadId, runId } = await say(first, "Write to Ada");
+    await until(() => letters.length === 1);
+    running.splice(running.indexOf(first), 1);
+    await first.daemon.stop({ restarting: true });
+    rmSync(join(dataDir, "runs", `${runId}.jsonl`));
+
+    const next = await pod("laptop", { dataDir, script: toolThenText });
+    slowTool(next, letters);
+    await until(() => runOn(next, runId)?.status === "failed");
+    expect(runOn(next, runId)).toMatchObject({ epoch: 1, error: expect.stringContaining("what it had done so far is not known") });
+    expect([letters, next.llm.callCount]).toEqual([["Ada"], 0]);
+    // The chat is not stuck.
+    next.llm.setScript([{ text: "I will look first." }]);
+    const { runId: later } = await next.rpc("threads.send", { threadId, content: "Did she get it?" });
+    await until(() => runOn(next, later)?.status === "completed");
   }, 20_000);
 
   test("gives up on a turn that was started too often", async () => {

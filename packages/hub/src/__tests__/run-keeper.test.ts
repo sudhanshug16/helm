@@ -32,7 +32,8 @@ function keeper() {
   const addUser = (email: string) => store.createUser({ email, name: "", role: "member", allowedProviders: [], monthlyTokenLimit: null }).id;
   const users = [addUser("alice@example.com"), addUser("bob@example.com")] as const;
   const time = { now: 1_000_000 };
-  let keepers = new RunKeepers(store, () => time.now);
+  const start = () => new RunKeepers(store, () => time.now, undefined, () => time.now);
+  let keepers = start();
   const beat = (over: Partial<RunBeatRequest> = {}, user: string = users[0]) => {
     const answer = keepers.beat(user, RunBeatRequest.parse({ podId: laptop, sentAt: ++sent, yields: true, have: {}, ...over }));
     if ("late" in answer) throw new Error(`late: ${answer.late}`);
@@ -46,7 +47,7 @@ function keeper() {
     get keepers() { return keepers; },
     learn: (ops: OpLogEntry[]) => keepers.learnFromOps(users[0], ops),
     /** Started again a moment ago, or `ms` ago. */
-    restart: (ms = 0) => { keepers = new RunKeepers(store, () => time.now); time.now += ms; },
+    restart: (ms = 0) => { time.now++; keepers = start(); time.now += ms; },
   };
   time.now += POD_SILENT_MS; // it has listened for a while
   return t;
@@ -147,7 +148,7 @@ describe("who gets a run", () => {
     expect(claim(runId, pods[0]!).ok).toBe(true);
   });
 
-  test("a claim outlives a restart of the Hub, until the op log says the same", () => {
+  test("a claim outlives a restart of the Hub, and so does who works on a run", () => {
     const { beat, claim, learn, restart } = keeper();
     const { runId } = checkpoint();
     const working = [{ runId, epoch: 1 }];
@@ -156,21 +157,69 @@ describe("who gets a run", () => {
     claim(runId, server);
     restart();
     expect(beat({ working }).lost).toEqual([{ runId, epoch: 3, podId: server, decided: false }]);
+    // One that is given back stays so.
+    beat({ podId: server });
+    restart();
+    expect(beat({ working }).lost).toEqual([]);
+    beat({ working, leaving: "sleep" });
+    expect(claim(runId, third).ok).toBe(true);
     // The claimer began, and the Hub is started again before the op is here.
-    beat({ podId: server, working: [{ runId, epoch: 3 }] });
+    beat({ podId: third, working: [{ runId, epoch: 3 }] });
     // What the old owner wrote before says nothing about it, however late it comes.
     learn([op(laptop, runId, "agent_runs", { epoch: 2, pod_id: laptop, status: "running" })]);
     restart();
-    expect(beat({ working }).lost).toMatchObject([{ epoch: 3, podId: server }]);
-    learn([op(server, runId, "agent_runs", { epoch: 3, pod_id: server, status: "queued" })]);
-    restart();
-    expect(beat({ working }).lost).toEqual([]); // whoever wakes reads the log
-    // One that is given back stays so.
+    expect(beat({ working }).lost).toEqual([{ runId, epoch: 3, podId: third, decided: true }]);
+  });
+
+  test("what a sleeping computer did, and that it left, outlives restarts of the Hub and more than a day", () => {
+    const { time, beat, claim, restart } = keeper();
+    const step = (id: string, rev: number, words = id) => ({ kind: "text" as const, id, rev, messageId: newId("message") as never, text: words });
+    const [b, a] = [step("b", 1), step("a", 2)];
+    const c = checkpoint({ rev: 2, steps: [b, a] });
+    const working = [{ runId: c.runId, epoch: 1 }];
+    const unsent = [{ path: "report.md", sizeBytes: 1, mtimeMs: 1 }];
+    beat({ checkpoints: [checkpoint({ ...c, rev: 1, steps: [b, step("gone", 1)] })], working });
+    beat({ checkpoints: [c], working });
+    const [more, d] = [{ ...b, rev: 3, text: "b and more" }, step("d", 3)];
+    beat({ checkpoints: [{ ...c, rev: 3, after: 2, steps: [more, d] }], working });
+    beat({ podName: "Laptop", working, leaving: "sleep", unsent });
+    for (const sleeps of [0, 25 * 3_600_000]) {
+      time.now += sleeps;
+      restart();
+      const seen = beat({ podId: server });
+      expect(seen.checkpoints).toEqual([{ ...c, rev: 3, steps: [more, a, d] }]);
+      expect(seen.pods.find((p) => p.podId === laptop)).toMatchObject({ name: "Laptop", leaving: true, unsent });
+    }
+    // The database may lack what the laptop said last before the Hub broke down: it is waited for, like one that is silent.
+    expect(claim(c.runId, server).ok).toBe(false);
+    time.now += POD_SILENT_MS;
+    expect(claim(c.runId, server).ok).toBe(true);
+  });
+
+  test("a computer that is back is no longer one that left, over a restart too", () => {
+    const { time, beat, claim, restart } = keeper();
+    const { runId } = checkpoint();
     beat({ leaving: "sleep" });
-    claim(runId, third, { epoch: 1, podId: laptop });
-    beat({ podId: third });
-    restart();
-    expect(beat({ working }).lost).toEqual([]);
+    beat();
+    restart(POD_SILENT_MS);
+    expect(beat({ podId: server }).pods.map((p) => p.podId)).toEqual([server]);
+    beat();
+    time.now += POD_SILENT_MS - 1;
+    expect(claim(runId, server).ok).toBe(false);
+  });
+
+  test("a run that ended is given to nobody after a restart, until the op log knows the end; then the database forgets it", () => {
+    const { store, beat, claim, learn, restart } = keeper();
+    const c = checkpoint({ steps: text(10) });
+    const rows = () => ["hub_runs", "hub_run_steps"].map((table) => (store.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
+    beat({ checkpoints: [c], working: [{ runId: c.runId, epoch: 1 }] });
+    expect(rows()).toEqual([1, 1]);
+    beat({ leaving: "sleep", ended: [{ runId: c.runId, epoch: 1, status: "completed" }] });
+    restart(POD_SILENT_MS);
+    expect(claim(c.runId, server).ok).toBe(false);
+    expect(rows()).toEqual([1, 0]);
+    learn([op(laptop, c.runId, "agent_runs", { epoch: 1, pod_id: laptop, status: "completed" })]);
+    expect([rows(), claim(c.runId, server).ok]).toEqual([[0, 0], false]);
   });
 
   test("a run that ended is given to nobody, also when the op is not here yet; only a cancellation counts from an old holder", () => {
@@ -222,14 +271,16 @@ describe("who stops without the Hub", () => {
     expect(claim(checkpoint().runId, server)).toMatchObject({ ok: false, keeps: true });
   });
 
-  test("a computer is told whether there are others, not before the Hub can know", () => {
+  test("a computer is told whether there are others, which were here within a week", () => {
     const { time, beat, restart } = keeper();
     expect(beat().others).toBe(false);
     beat({ podId: server, leaving: "sleep" });
     expect(beat().others).toBe(true);
     restart();
     expect(beat().others).toBe(true);
-    time.now += POD_SILENT_MS;
+    time.now += 6 * 24 * 3_600_000;
+    expect(beat().others).toBe(true);
+    time.now += 24 * 3_600_000;
     expect(beat().others).toBe(false);
   });
 });
@@ -305,17 +356,20 @@ describe("what the Hub keeps for each user", () => {
     expect(keepers.admit(users[0])).toBe(true);
   });
 
-  test("a disabled user's runs are dropped, and everybody's after a day of silence", () => {
-    const { store, users: [alice, bob], time, beat } = keeper();
+  test("a deleted user's runs are dropped, and everybody's after a week of silence, also of who never comes back", () => {
+    const { store, users: [alice, bob], time, beat, restart } = keeper();
     const see = (user: string) => beat({ podId: server }, user).checkpoints.length;
-    for (const user of [alice, bob]) beat({ checkpoints: [checkpoint()] }, user);
-    store.setUserDisabled(alice, true, null);
+    const rows = () => ["hub_runs", "hub_run_steps"].map((table) => (store.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
+    for (const user of [alice, bob]) beat({ checkpoints: [checkpoint({ steps: text(10) })] }, user);
+    store.deleteUser(alice);
     time.now += 60_000;
-    expect(see(bob)).toBe(1);
-    store.setUserDisabled(alice, false, null);
-    expect(see(alice)).toBe(0);
-    time.now += 25 * 3_600_000;
-    expect(see(bob)).toBe(0);
+    expect([see(bob), ...rows()]).toEqual([1, 1, 1]);
+    time.now += 7 * 24 * 3_600_000;
+    expect([see(bob), ...rows()]).toEqual([0, 0, 0]);
+    beat({ checkpoints: [checkpoint({ steps: text(10) })] }, bob);
+    time.now += 8 * 24 * 3_600_000;
+    restart();
+    expect(rows()).toEqual([0, 0]);
   });
 });
 

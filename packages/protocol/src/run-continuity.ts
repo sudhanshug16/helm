@@ -20,12 +20,14 @@ import { SecretRequest } from "./secret-requests";
  *    are, until the Hub has answered and the newest ops are here. That is before rule 1 lets anybody else go on. A run
  *    that another pod sent waits for an answer that knows of it, too. The owner of Helm may say "go on here" instead.
  * 3. A pod stops for the Hub (`yields`) only once the Hub named another computer of this user. Until then, and when it
- *    leaves this Hub, it works on without answers; the Hub knows, and gives none of its runs away. So a single computer
- *    and one without a Hub never wait, and their turns never move. The Hub remembers this over a restart. One that leaves
- *    a Hub which does not answer also says so in its op log: whoever hears of its later runs brings the Hub this as well.
+ *    leaves this Hub, it works on without answers; the Hub knows, and gives none of its runs away by silence. But who says
+ *    goodbye in the middle of a turn has stopped, so the turn is free for whoever comes, also one that the Hub never
+ *    heard of; that pod then waits for the Hub too, until it hears that it is still alone. A pod without a Hub never
+ *    waits, and its turns never move. One that leaves a Hub which does not answer also says so in its op log: whoever
+ *    hears of its later runs brings the Hub this as well.
  * 4. A claim is not a move: until the claimer works, the old owner is told to wait, not that it lost the run. A claimer
  *    that names the claim no longer in its next beat gives it back; one that falls silent is gone like any owner.
- *    The Hub remembers a claim over a restart until the move is in its op log.
+ *    What the Hub knows of pods and runs outlives a restart of it, for a pod that sleeps tells nothing again.
  * 5. A claim counts two epochs. What a pod does without asking counts one: "go on here", and sending its run to another
  *    pod. So when both happened apart, what the Hub gave stands above it.
  * 6. Every process that was stopped is continued or killed: it stays stopped only while one of its runs waits for rule 2.
@@ -172,7 +174,7 @@ export const RunBeatResponse = z.object({
   pods: z.array(PodWord),
   /** How long the Hub listens without a break. It can say nothing about the time before. */
   listeningMs: z.number().nonnegative(),
-  /** Rule 3: this user has other computers, or the Hub cannot tell yet. */
+  /** Rule 3: this user has other computers, which were there within the last week. */
   others: z.boolean(),
   /** Runs in `working` that somebody else has: stop them. Not `decided`: somebody claims it, so wait. */
   lost: z.array(RunHolder.extend({ decided: z.boolean() })),

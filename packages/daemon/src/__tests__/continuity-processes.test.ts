@@ -43,6 +43,19 @@ describe.skipIf(process.platform === "win32")("processes of a turn", () => {
     await until(() => pids.every((pid) => !state(pid) || state(pid).startsWith("Z")));
   });
 
+  test.skipIf(process.platform === "linux")("a process stays the same one when the computer goes to another time zone", async () => {
+    let marks: ProcessMark[] = [];
+    const signals = new ProcessSignals((all) => { marks = all; });
+    const [pid] = await harness();
+    signals.freeze([pid]);
+    const startedIn = (TZ: string) => Bun.spawnSync(["/bin/ps", "-o", "lstart=", "-p", String(pid)], { env: { LC_ALL: "C", TZ } }).stdout.toString().trim();
+    // Wherever this test runs: what is remembered does not go by the local time.
+    expect(startedIn("Asia/Kolkata")).not.toBe(startedIn("UTC"));
+    expect(marks.find((mark) => mark.pid === pid)?.started).toBe(startedIn("UTC"));
+    signals.kill([pid]);
+    await until(() => !state(pid) || state(pid).startsWith("Z"));
+  });
+
   test("the tool of a harness that died while both were stopped is killed, and nobody else", async () => {
     const signals = new ProcessSignals(() => undefined);
     const [pid, tool] = await harness();

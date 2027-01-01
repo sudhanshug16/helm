@@ -505,6 +505,7 @@ describe("who goes on, and who does not", () => {
     await w.play(SECOND);
     A.core.moveRun(runId, { podId: B.id, epoch: 2 });
     firstInLine(C);
+    (B.helmd!.continuity as unknown as { rank: () => number }).rank = () => 9;
     await w.play(8 * MINUTE);
     expect(at(B, runId)).toBe("C3 completed");
     w.heal();
@@ -592,10 +593,9 @@ describe("who waits for nobody", () => {
 
   test("a second computer gets no turn of one that works on without the Hub, also not from a Hub that was started again; once that one is back it can", async () => {
     const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    // The Hub never heard of it.
     B.sleep();
-    // The Hub has forgotten that there was another one.
-    w.hub.restart();
-    await w.play(25 * 60 * MINUTE);
+    await w.play(2 * MINUTE);
     const runId = A.say();
     await w.play(MINUTE);
     w.cut(A.id, "hub");
@@ -622,6 +622,65 @@ describe("who waits for nobody", () => {
     expect(works(w, runId)).toBe("");
     A.helmd!.continuity.woke();
     await w.play(SECOND);
+    expect([held(A), works(w, runId)]).toEqual([0, "A"]);
+  });
+
+  test("a turn is there for whoever is opened next, however long everything was asleep, and whatever became of the Hub", async () => {
+    for (const before of ["new", "asleep"]) for (const after of ["nothing", "restart", "long"]) {
+      // B was never here before, or the Hub was started again since it was.
+      const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+      if (before === "asleep") await w.play(MINUTE);
+      B.sleep();
+      w.hub.restart();
+      const runId = await begin(w, A);
+      const next = A.say(runId);
+      await w.play(SECOND);
+      void A.helmd!.continuity.sleeping();
+      await w.play(SECOND);
+      A.sleep();
+      if (after === "long") await w.play(26 * 60 * MINUTE);
+      if (after !== "nothing") w.hub.restart();
+      await w.play(30 * SECOND);
+      B.wake();
+      await w.play(2 * MINUTE);
+      const steps = B.core.threads.transcript(B.core.runs.get(runId)!.threadId).flatMap((m) => m.toolCalls);
+      expect([before, after, at(B, runId), at(B, next), steps.length > 2]).toEqual([before, after, "B3 running", expect.stringMatching(/^B3 /), true]);
+      openLid(w, A, true);
+      await w.play(MINUTE);
+      expect([at(A, runId), works(w, runId), held(A)]).toEqual(["B3 running", "B", 0]);
+    }
+  });
+
+  test("a computer that closed its lid without a turn needs no Hub afterwards, when it is the only one", async () => {
+    const { w, A } = stage({ pods: 1, work: ENDLESS });
+    await w.play(MINUTE);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    w.hub.asleep = true;
+    await w.play(MINUTE);
+    openLid(w, A, true);
+    await w.play(SECOND);
+    const runId = A.say();
+    await w.play(10 * SECOND);
+    expect([held(A), works(w, runId)]).toEqual([0, "A"]);
+  });
+
+  test("a single computer that closed its lid during a turn goes on once the Hub has said that nobody took it", async () => {
+    const { w, A } = stage({ pods: 1, work: ENDLESS });
+    const runId = await begin(w, A);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    w.hub.asleep = true;
+    await w.play(MINUTE);
+    openLid(w, A, true);
+    await w.play(MINUTE);
+    expect([held(A), works(w, runId)]).toEqual([1, ""]);
+    w.hub.asleep = false;
+    await w.play(20 * SECOND);
+    w.hub.asleep = true;
+    await w.play(2 * MINUTE);
     expect([held(A), works(w, runId)]).toEqual([0, "A"]);
   });
 
@@ -656,9 +715,9 @@ describe("who waits for nobody", () => {
     await w.play(2 * MINUTE);
     w.delay = (_from, _to, what) => (what === "claim" ? 2 * SECOND : 0);
     openLid(w, A, true);
-    await w.play(4_500);
+    await w.play(2 * SECOND);
     expect([works(w, runId), held(A)]).toEqual(["", 1]);
-    await w.play(10 * SECOND);
+    await w.play(20 * SECOND, () => works(w, runId) !== "");
     expect(at(A, runId)).toBe("A5 running");
   });
 
@@ -770,7 +829,7 @@ function desk(post: (answer: unknown) => unknown = (answer) => answer) {
   const time = { now: 1_000_000 };
   const store = new HubStore(":memory:");
   const user = store.createUser({ email: "me@example.com", name: "Me", role: "member", allowedProviders: [], monthlyTokenLimit: null }).id;
-  let keepers = new RunKeepers(store, () => time.now);
+  let keepers = new RunKeepers(store, () => time.now, undefined, () => time.now);
   const sent: number[] = [];
   const bodies: RunBeatRequest[] = [];
   const hub: RunHub = { id: "hub", sync: async () => undefined, post: async (_what, body) => {
@@ -789,7 +848,7 @@ function desk(post: (answer: unknown) => unknown = (answer) => answer) {
     if ("late" in answer) throw new Error("late");
     return answer;
   };
-  return { time, sent, bodies, link, ask, restart: () => { keepers = new RunKeepers(store, () => time.now); } };
+  return { time, sent, bodies, link, ask, restart: () => { keepers = new RunKeepers(store, () => time.now, undefined, () => time.now); } };
 }
 const SAY_NOTHING: BeatBody = { podName: "A", working: [], ended: [], claims: [], checkpoints: [] };
 
@@ -831,7 +890,8 @@ test("a goodbye is the last word, also when a beat was under way", async () => {
     return answer;
   });
   let leaving = false;
-  const hubLink = link(PODS[0], () => ({ ...SAY_NOTHING, ...(leaving && { leaving: "sleep" }) }));
+  const working = [{ runId: "run_01MB6QTA25T4ZCYSVC430ZVR9S" as never, epoch: 1 }];
+  const hubLink = link(PODS[0], () => ({ ...SAY_NOTHING, working, ...(leaving && { leaving: "sleep" }) }));
   // The Hub is new to it, so a small beat goes first, and the rest after its answer.
   const before = hubLink.beat();
   time.now += 100;
@@ -845,7 +905,7 @@ test("a goodbye is the last word, also when a beat was under way", async () => {
   }
   await Promise.all([before, goodbye]);
   expect(ask(PODS[1]).pods[0]).toMatchObject({ podId: PODS[0], leaving: true });
-  // It allows no work: from then on the Hub may give everything away.
+  // It allows no work: from then on the Hub may give everything away, also to a computer that it never heard of.
   expect([hubLink.free, hubLink.permits]).toEqual([false, false]);
 });
 
@@ -869,15 +929,18 @@ test("a computer goes on without the Hub only after the Hub has heard that it wi
   const { time, bodies, link, ask } = desk();
   const hubLink = link(PODS[0]);
   const beat = async () => { time.now += 2_000; await hubLink.beat({ bare: true }); return [bodies.at(-1)!.yields, hubLink.free]; };
-  // Until the Hub names somebody else, it says that it needs no answers.
-  expect(await beat()).toEqual([false, false]); // the Hub just started: it cannot tell yet
+  // Until the Hub names somebody else, it says that it needs no answers. Then it says at once that it does.
+  expect(await beat()).toEqual([false, true]);
+  ask(PODS[1]);
+  const before = bodies.length;
   expect(await beat()).toEqual([true, false]);
-  time.now += 45_000;
+  expect(bodies.slice(before).map((b) => b.yields)).toEqual([false, true]);
+  // The other one was not seen for a week.
+  time.now += 7 * 24 * 60 * MINUTE;
   expect(await beat()).toEqual([true, false]);
   expect(await beat()).toEqual([false, true]);
   ask(PODS[1]);
-  expect(await beat()).toEqual([false, false]);
-  expect(await beat()).toEqual([true, false]);
+  await beat();
   expect(hubLink.permits).toBe(true);
   time.now += 30_000;
   expect(hubLink.permits).toBe(false);

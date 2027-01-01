@@ -615,20 +615,33 @@ ALTER TABLE hub_users ADD COLUMN account_access TEXT NOT NULL DEFAULT 'any';
 `,
   },
   {
-    // Turns that go on on another computer (`run-keeper.ts`): the computers that stop when the Hub does not answer, and
-    // turns that were given away while the op that says so is not here yet.
+    // Turns that go on on another computer (`run-keeper.ts`): the computers, with the goodbye of those that left, and
+    // the turns with what each one did. Times are milliseconds since 1970.
     version: 18,
     sql: `
 CREATE TABLE hub_run_pods (
   user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
   pod_id TEXT NOT NULL,
+  yields INTEGER NOT NULL,
+  seen_at INTEGER NOT NULL,
+  goodbye_json TEXT,
   PRIMARY KEY (user_id, pod_id)
 );
-CREATE TABLE hub_run_claims (
+CREATE TABLE hub_runs (
   user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
   run_id TEXT NOT NULL,
-  claim_json TEXT NOT NULL,
+  run_json TEXT NOT NULL,
+  changed_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, run_id)
+);
+CREATE TABLE hub_run_steps (
+  n INTEGER PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  step_json TEXT NOT NULL,
+  UNIQUE (user_id, run_id, step_id),
+  FOREIGN KEY (user_id, run_id) REFERENCES hub_runs(user_id, run_id) ON DELETE CASCADE
 );
 `,
   },

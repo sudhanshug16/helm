@@ -286,9 +286,18 @@ export class RunContinuity {
     store.sweep(new Set(mine.map((run) => run.id)));
     for (const run of mine) {
       if (core.getThread(run.threadId)?.kind === "system_internal") core.updateRunStatus(run.id, "failed", { error: "Helm was restarted during this request" });
-      else this.hold(run, { go: () => (run.status === "queued" ? runtime().run(run.id) : this.startAgain(run)), quiet: true });
+      else this.hold(run, { go: () => (run.status === "queued" ? runtime().run(run.id) : this.goOnAfterRestart(run)), quiet: true });
     }
     this.settle();
+  }
+
+  /**
+   * What a turn does is on disk from its first moment. One without that began in a Helm that did not keep it, or the file
+   * is gone: nobody knows what it did, so it is not done again.
+   */
+  private goOnAfterRestart(run: AgentRun): void {
+    if (this.deps.store.load(run.id)?.epoch === run.epoch) return this.startAgain(run);
+    this.deps.core.updateRunStatus(run.id, "failed", { epoch: run.epoch, error: "Helm was restarted in the middle of this turn, and what it had done so far is not known. Look before you ask for it again." });
   }
 
   /* ------------------------------ for the runtime --------------------------- */
@@ -395,8 +404,9 @@ export class RunContinuity {
     return !this.waitsOrWorks(run) || (!!run.stays && run.status === "queued" && run.podId !== this.deps.core.podId);
   }
 
+  /** What waits behind a turn that goes on is wanted, however long that turn's computer was away. */
   private freshlyQueued(run: AgentRun): boolean {
-    return run.status === "queued" && this.now - idTime(run.id) < QUEUED_FRESH_MS;
+    return run.status === "queued" && (this.now - idTime(run.id) < QUEUED_FRESH_MS || !!this.runBefore(run));
   }
 
   /** Not a run that some pod left behind long ago: its pod is there, or another one will go on with it. */

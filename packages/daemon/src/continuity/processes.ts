@@ -17,7 +17,8 @@ interface Proc {
 
 /** Without those that ended and only wait for whoever started them. */
 const PS = ["/bin/ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="];
-const C_LOCALE = { env: { LC_ALL: "C" } };
+/** In UTC, for it prints local time: a process must stay the same one when the computer goes to another time zone. */
+const PS_ENV = { env: { LC_ALL: "C", TZ: "UTC" } };
 
 const parsePs = (text: string): Proc[] => text.split("\n").flatMap((line) => {
   const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+[^Z\s]\S*\s+(.*\S)\s*$/.exec(line);
@@ -35,11 +36,11 @@ const fromProc = (): Proc[] => readdirSync("/proc").filter((name) => /^\d+$/.tes
   }
 });
 
-const processTable = (): Proc[] => (process.platform === "linux" ? fromProc() : parsePs(Bun.spawnSync(PS, C_LOCALE).stdout.toString()));
+const processTable = (): Proc[] => (process.platform === "linux" ? fromProc() : parsePs(Bun.spawnSync(PS, PS_ENV).stdout.toString()));
 
 /** The same, without holding helmd up. */
 const processTableSoon = async (): Promise<Proc[]> =>
-  process.platform === "linux" ? fromProc() : parsePs(await new Response(Bun.spawn(PS, { ...C_LOCALE, stdin: "ignore", stderr: "ignore" }).stdout).text());
+  process.platform === "linux" ? fromProc() : parsePs(await new Response(Bun.spawn(PS, { ...PS_ENV, stdin: "ignore", stderr: "ignore" }).stdout).text());
 
 /** The roots, everything they started, and what is left in their groups. */
 function family(roots: readonly number[], table = processTable()): number[] {
@@ -125,7 +126,7 @@ export interface Signals {
 const WATCH_OVER = `
 started() {
   if [ -d /proc/self ]; then set -- $(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null); echo "\${20}"
-  else LC_ALL=C /bin/ps -o lstart= -p "$1" | sed 's/^ *//;s/ *$//'; fi
+  else LC_ALL=C TZ=UTC /bin/ps -o lstart= -p "$1" | sed 's/^ *//;s/ *$//'; fi
 }
 last=
 while IFS= read -r line; do last=$line; done

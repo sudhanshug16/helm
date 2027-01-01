@@ -204,7 +204,7 @@ export class Hub {
 
   restart(): void {
     this.life++;
-    this.keepers = new RunKeepers(this.store, () => this.world.now);
+    this.keepers = new RunKeepers(this.store, () => this.world.now, undefined, () => this.world.now);
   }
 
   /** The Hub's op log says that it ended, in that epoch or later. */

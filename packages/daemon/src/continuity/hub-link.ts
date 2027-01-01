@@ -187,8 +187,10 @@ export class HubLink {
       const { have, working, ended, ...rest } = this.deps.body();
       const at = this.now;
       const sentAt = this.stamp();
-      // Once the Hub named nobody else, it is asked whether this pod may go on without it.
-      const yields = this.bound && !this.parting && this.answer?.others !== false;
+      // Whoever leaves in the middle of a turn has stopped it, and whoever is opened next may have it. Else, once the Hub
+      // named nobody else, it is asked whether this pod may go on without it.
+      const yields = !this.parting && ((!!rest.leaving && working.length > 0) || (this.bound && this.answer?.others !== false));
+      if (yields && !this.bound) this.bind(true);
       if (yields) this.yieldedAt = sentAt;
       if (rest.leaving) this.okAt = Number.NEGATIVE_INFINITY;
       const raw = await hub.post("beat", {
@@ -210,7 +212,11 @@ export class HubLink {
       if (!rest.leaving) this.okAt = at;
       this.got = answer.got;
       this.answer = { ...answer, at: this.now };
-      if (answer.others && !this.bound) this.bind(true);
+      if (answer.others && !this.bound) {
+        this.bind(true);
+        // Said at once: until then nobody can go on with what runs here.
+        if (again) continue;
+      }
       // Not while a run of this pod is given away already: then it still has to hear what becomes of that.
       else if (!answer.others && !answer.lost.length && this.bound && !yields && sentAt > this.yieldedAt) this.bind(false);
       this.deps.heard(answer, at);
