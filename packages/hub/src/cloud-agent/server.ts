@@ -228,6 +228,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   const underWay = new Set<Promise<unknown>>();
   const containers = new Containers(async (args) => {
     await disk.makeRoom();
+    if (["stop", "rm", "run"].includes(args[0]!)) await disk.letEnd();
     // Not an answer: that could be taken for a container that isn't there.
     if (closing) throw new Error("the agent is stopping");
     const command = (opts.podman ?? runPodman)(args);

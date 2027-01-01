@@ -101,8 +101,13 @@ test("when the pods have filled the disk, room is kept for Podman that nobody in
   await Promise.all([disk.makeRoom(), disk.makeRoom()]);
   expect([existsSync(reserve), disk.full]).toEqual([false, true]);
   const limits = () => Object.fromEntries(Object.entries(projects).map(([id, { limit }]) => [id, limit]));
-  expect(limits()).toEqual({ 1: 30 * MIB, 2: 1, 1340001: 0, 1340002: 3000 });
+  expect(limits()).toEqual({ 1: 30 * MIB, 2: 1, 1340001: 0, 1340002: 3000 + 4096 });
   expect(said.join()).toContain("is full");
+
+  // What Podman needs to end a container is there too, also when its person has used it all.
+  projects[1340002]!.used += 4096;
+  await disk.letEnd();
+  expect(limits()).toEqual({ 1: 30 * MIB, 2: 1, 1340001: 0, 1340002: 3000 + 2 * 4096 });
 
   // A pod still starts, with what helmd needs for that, also in a new container.
   space.free = 4 * GIB;

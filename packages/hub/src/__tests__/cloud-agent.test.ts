@@ -400,6 +400,17 @@ test("a container whose start was cut off runs, but nobody reaches it: the agent
   expect((await call("GET", "/agent/proxy/u1/api/a")).status).toBe(200);
 });
 
+test("a pod that Podman could not clear up after is stopped all the same, and is made again in place of what is left", async () => {
+  const { podman, call } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  podman.untidy = POD;
+  expect((await call("POST", "/agent/pods/u1/stop", {})).status).toBe(200);
+  expect((await call("DELETE", "/agent/pods/u1")).status).toBe(500);
+  podman.untidy = "";
+  expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
+  expect(podman.containers.get(POD)!.running).toBe(true);
+});
+
 test("a container that Podman can't start again is made anew", async () => {
   const { podman, call } = setup();
   await call("POST", "/agent/pods/ensure", ENSURE);

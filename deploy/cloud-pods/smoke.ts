@@ -264,7 +264,9 @@ async function checkFull(me: Member, colleague: Member, health: () => Promise<{ 
   await me.run("cat /dev/zero > /data/big 2>/dev/null; cat /dev/zero > /data/big2 2>/dev/null; true");
   await restart();
   check("somebody who has used up their own disk can start their pod, and make room", (await health()).podId === podId && (await me.run("rm /data/big /data/big2; echo ok")) === "ok");
+  await me.run("sudo sh -c 'mkdir /opt/full; cat /dev/zero > /opt/full/a; cat /dev/zero > /opt/full/b; for i in $(seq 200); do mkdir /opt/full/$i; done' 2>/dev/null; true");
   await restart();
+  check("so can somebody who has filled the pod outside of their files", (await health()).podId === podId && (await me.run("sudo rm -r /opt/full; echo ok")) === "ok");
 
   await $`sudo sh -c ${"cd /srv/helm && fallocate -l $(($(df -B1 --output=avail . | tail -1) - 100000000)) filler; cat /dev/zero > filler2; true"}`.quiet();
   const free = async () => Number((await $`df -B1 --output=avail /srv/helm`.text()).split("\n")[1]);

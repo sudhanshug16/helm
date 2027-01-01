@@ -36,6 +36,9 @@ const MAX_PEOPLE = 100_000;
  */
 const TO_START = { kb: 64 * 1024, files: 1000, times: 16 };
 
+/** What Podman may need for a container it ends, in KB: newer ones make a folder in it, which counts for the container. */
+const TO_END = 4 * 1024;
+
 interface PodsDiskOptions {
   /** A folder on it. */
   root: string;
@@ -115,9 +118,17 @@ export class PodsDisk {
       }
       this.settled = false;
       // XFS takes no limit of 0 for one.
-      await this.setLimits(machine, (await this.everybody(machine)).map(({ id, used }) => ({ id, kb: Math.max(1, used) })));
+      await this.setLimits(machine, (await this.everybody(machine)).map(({ id, used }) => ({ id, kb: id > MAX_PEOPLE ? used + TO_END : Math.max(1, used) })));
       rmSync(this.reserve);
       this.opts.log(`the disk with ${this.opts.root} is full: nobody in a pod can write more there until somebody has made room`);
+    });
+  }
+
+  /** Before Podman stops, removes or replaces a container. Those that are at their limit get the little that it needs for that. */
+  letEnd(): Promise<void> {
+    return this.inTurn(async (machine) => {
+      const atLimit = (await this.everybody(machine)).filter(({ id, used, limit }) => id > MAX_PEOPLE && limit < used + TO_END);
+      await this.setLimits(machine, atLimit.map(({ id, used }) => ({ id, kb: used + TO_END })));
     });
   }
 

@@ -75,7 +75,8 @@ export class Containers {
     await spec.prepare?.();
     writeFileSync(spec.envFile, Object.entries(spec.env).map(([name, value]) => `${name}=${value.replace(/[\r\n]+/g, " ")}\n`).join(""), { mode: 0o600 });
     await this.must([
-      "run", "-d", "--pull", "never", "--name", spec.name, "--label", `${LABEL}=${fingerprint}`, ...spec.options, "--env-file", spec.envFile,
+      // `--replace` is for what is left of a container that Podman could not remove to the end. It shows that to nobody, and its name is taken.
+      "run", "-d", "--replace", "--pull", "never", "--name", spec.name, "--label", `${LABEL}=${fingerprint}`, ...spec.options, "--env-file", spec.envFile,
       spec.image,
     ]);
   }
@@ -98,7 +99,10 @@ export class Containers {
   }
 
   async stop(name: string): Promise<void> {
-    if ((await this.status(name)) === "running") await this.must(["stop", name]);
+    if ((await this.status(name)) !== "running") return;
+    const res = await this.podman(["stop", name]);
+    // Podman also fails when it can't clear up after a container that it has ended.
+    if (!res.ok && (await this.status(name)) === "running") throw new Error(`podman stop failed: ${res.stderr || res.stdout}`);
   }
 
   /** Stopped first, so that what runs in it can finish what it is writing. */

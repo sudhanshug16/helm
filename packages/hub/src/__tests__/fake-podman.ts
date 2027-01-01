@@ -14,6 +14,9 @@ export class FakePodman {
   broken = "";
   /** Containers that can't be started again. */
   stuck = "";
+  /** Containers that Podman ends, and then can't clear up after. */
+  untidy = "";
+  private readonly leftOvers = new Set<string>();
   /** Containers whose start was cut off in the middle: Podman says that they run, and they have no address. */
   readonly cutOff = new Set<string>();
   /** Called before each command, which waits for it. */
@@ -49,7 +52,9 @@ export class FakePodman {
         const value = (flag: string) => args[args.indexOf(flag) + 1]!;
         if (value("--pull") !== "never") return no("would download");
         if (this.broken && value("--name").endsWith(this.broken)) return no("run failed");
+        // `--replace` would end it without letting its work finish.
         if (this.containers.has(value("--name"))) return no("the name is in use");
+        if (this.leftOvers.delete(value("--name")) && !args.includes("--replace")) return no("the name is in use by an external entity");
         this.containers.set(value("--name"), { running: true, label: value("--label").split("=")[1]!, args, env: readFileSync(value("--env-file"), "utf8") });
         return ok();
       }
@@ -57,10 +62,11 @@ export class FakePodman {
       case "stop":
         if (!container || (args[0] === "start" && this.stuck === name)) return no("cannot start it");
         container.running = args[0] !== "stop";
-        return ok();
+        return args[0] === "stop" && this.untidy === name ? no("unmounting container: no space left on device") : ok();
       case "rm":
         this.cutOff.delete(name);
-        return this.containers.delete(name) ? ok() : no("No such container");
+        if (this.untidy === name) this.leftOvers.add(name);
+        return !this.containers.delete(name) ? no("No such container") : this.untidy === name ? no("removing container: no space left on device") : ok();
     }
     return no(`unexpected: podman ${args.join(" ")}`);
   };
