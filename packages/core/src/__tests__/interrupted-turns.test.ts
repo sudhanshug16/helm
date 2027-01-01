@@ -26,11 +26,19 @@ describe("a reply that takes its place before a message", () => {
       // The chat is as recent as its last change.
       expect(core.threads.require(thread).updatedAt).toBe("2026-12-30T10:01:05.000Z");
       expect(core.threads.transcriptAfter(thread, next.id, 10).map((m) => m.content)).toEqual(["Downloading."]);
-      // Nothing fits between two messages of one millisecond: it comes last, not before both.
-      const both = [say("one"), say("two")];
+      // Two messages written on this pod in the same millisecond still get distinct milliseconds, so a reply fits between them.
+      const burst = [say("one"), say("two")];
+      expect(burst[1]!.createdAt > burst[0]!.createdAt).toBe(true);
+      core.replyToThread(thread, { authorType: "agent", authorId: "a", content: "between", before: burst[1]!.id });
+      expect(core.threads.transcript(thread).map((m) => m.content).slice(3)).toEqual(["one", "between", "two"]);
+      // Nothing fits between two messages that truly share a millisecond (e.g. from two pods): it comes last, not before both.
+      const sameAt = "2026-12-30T10:02:00.000Z";
+      const both = [
+        core.replyToThread(thread, { authorType: "owner", authorId: "owner", content: "first", createdAt: sameAt }),
+        core.replyToThread(thread, { authorType: "owner", authorId: "owner", content: "second", createdAt: sameAt }),
+      ];
       core.replyToThread(thread, { authorType: "agent", authorId: "a", content: "late", before: both[1]!.id });
-      t.advance(1);
-      expect(core.threads.transcript(thread).map((m) => m.content).slice(3)).toEqual(["one", "two", "late"]);
+      expect(core.threads.transcript(thread).map((m) => m.content).slice(6)).toEqual(["first", "second", "late"]);
       core.close();
     });
   }

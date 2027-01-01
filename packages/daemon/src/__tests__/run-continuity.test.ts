@@ -121,8 +121,12 @@ const link = (t: TestDaemon) => (t.daemon.continuity as unknown as { link: { fre
 async function connect(a: TestDaemon, b: TestDaemon): Promise<void> {
   a.daemon.mesh.addPeer(b.url, "manual");
   b.daemon.mesh.addPeer(a.url, "manual");
-  await a.daemon.mesh.syncNow();
-  await until(() => inSync(a, b));
+  // Background continuity ticks can publish pod capability ops right after a single sync round;
+  // with `syncIntervalMs: 60_000` in tests, keep syncing until both cursors converge.
+  await until(async () => {
+    await a.daemon.mesh.syncNow();
+    return inSync(a, b);
+  });
 }
 
 /** What `t` knows of a turn of another computer. */
@@ -675,6 +679,8 @@ describe("a turn goes on on another computer", () => {
     await Bun.sleep(5);
     const second = await laptop.rpc("threads.send", { threadId, content: "Write to Ada" });
     await until(() => letters.length === 1);
+    // Ensure laptop's running turn has reached the Hub before cloud wakes and checks for newer active runs.
+    await laptop.daemon.hubSync.syncOps();
     openLid(cloud);
     await until(() => inSync(laptop, cloud) && runOn(laptop, first.runId));
     await Bun.sleep(1_000);
