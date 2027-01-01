@@ -385,22 +385,21 @@ END
 Compile-ResourceFile -RcPath $instRc -ResPath $instRes
 
 $stubExe = Join-Path $OutDir "helm-installer-stub.exe"
+$stubObjDir = Join-Path $OutDir "installer-obj"
+New-Item -ItemType Directory -Force -Path $stubObjDir | Out-Null
 $winNative = Join-Path $here "native\windows"
-& clang --target=x86_64-pc-windows-msvc -Os -Wall -Wextra -Werror -mguard=cf `
-    -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS `
-    "-I$winNative" `
+& cl.exe /nologo /O2 /MT /W4 /WX /guard:cf /external:anglebrackets /external:W0 `
+    /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS `
+    "/I$winNative" `
+    "/Fo$stubObjDir\" `
+    "/Fe:$stubExe" `
     (Join-Path $winNative "Installer.c") `
     (Join-Path $winNative "Zip.c") `
-    $instRes `
-    -luser32 -lshell32 -lgdi32 -ladvapi32 -lbcrypt -lole32 -lcomctl32 -luuid `
-    "-Wl,/SUBSYSTEM:WINDOWS" `
-    "-Wl,/GUARD:CF" `
-    "-Wl,/DYNAMICBASE" `
-    "-Wl,/HIGHENTROPYVA" `
-    "-Wl,/NXCOMPAT" `
-    "-Wl,/DEPENDENTLOADFLAG:0x800" `
-    -o $stubExe
-if ($LASTEXITCODE -ne 0) { throw "clang failed building Windows installer stub (exit $LASTEXITCODE)" }
+    /link $instRes `
+    user32.lib shell32.lib gdi32.lib advapi32.lib bcrypt.lib ole32.lib comctl32.lib uuid.lib `
+    /SUBSYSTEM:WINDOWS /GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /DEPENDENTLOADFLAG:0x800 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "cl.exe failed building Windows installer stub (exit $LASTEXITCODE)" }
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stubObjDir
 Remove-Item -Force -ErrorAction SilentlyContinue $instRc, $instRes, $instManifest
 
 # Ship Uninstall Helm.exe right inside the installed folder (and ZIP).
