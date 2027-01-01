@@ -26,11 +26,53 @@ SLICE=helmpods.slice # All the pods' containers (the same file).
 fail() { echo "ERROR: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
 # People write in it too, so it is read as systemd reads it: with quotes or without, and the last of two lines counts.
-saved() { if [[ -f $SETTINGS ]]; then sed -nE "s/^[[:space:]]*$1=[\"']?(([^\"']*[^\"'[:space:]])?)[\"']?[[:space:]]*\$/\1/p" "$SETTINGS" | tail -n 1; fi; }
+saved() {
+  [[ -f $SETTINGS ]] || return 0
+  local line key val found="" has=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z $line || $line == \#* || $line == \;* || $line != *=* ]] && continue
+    key="${line%%=*}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ $key == "$1" ]] || continue
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ $val == \"*\" && ${#val} -ge 2 ]]; then
+      val="${val:1:${#val}-2}"
+      val="${val//\\\"/\"}"
+      val="${val//\\\\/\\}"
+    elif [[ $val == \'*\' && ${#val} -ge 2 ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    found="$val"
+    has=1
+  done < "$SETTINGS"
+  (( has )) && printf '%s\n' "$found"
+  return 0
+}
 save() {
-  touch "$SETTINGS"
-  sed -i -e "/^[[:space:]]*$1=/d" -e '$a\' "$SETTINGS" # The second ends the last line, if it isn't.
-  echo "$1=\"$2\"" >> "$SETTINGS"
+  local esc="${2//\\/\\\\}" tmp line trimmed key
+  esc="${esc//\"/\\\"}"
+  tmp=$(mktemp "${SETTINGS}.XXXXXX")
+  if [[ -f $SETTINGS ]]; then
+    chmod --reference="$SETTINGS" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    while IFS= read -r line || [[ -n $line ]]; do
+      trimmed="${line%$'\r'}"
+      trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+      if [[ $trimmed == *=* && $trimmed != \#* && $trimmed != \;* ]]; then
+        key="${trimmed%%=*}"
+        key="${key%"${key##*[![:space:]]}"}"
+        [[ $key == "$1" ]] && continue
+      fi
+      printf '%s\n' "${line%$'\r'}"
+    done < "$SETTINGS" > "$tmp"
+  else
+    chmod 644 "$tmp"
+  fi
+  printf '%s="%s"\n' "$1" "$esc" >> "$tmp"
+  mv "$tmp" "$SETTINGS"
 }
 
 REGION=$(saved HELM_CLOUD_REGION)
@@ -42,7 +84,7 @@ DOMAIN=""
 VERSION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,18p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
+    -h|--help) sed -n '2,17p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
     --region) REGION="${2:?}" ;;
     --disk) DISK="${2:?}" ;;
     --hub) HUB="${2:?}" ;;
@@ -65,15 +107,22 @@ SYSTEM=$(. /etc/os-release && echo "$PRETTY_NAME")
 IP='([0-9]{1,3}\.){3}[0-9]{1,3}'
 [[ -z $HUB || $HUB =~ ^$IP:[0-9]+$ ]] || fail "--hub is an IPv4 address and a port, for example 100.101.102.103:443."
 [[ $DNS =~ ^$IP(\ $IP)*$ ]] || fail "--dns is one or more IPv4 addresses, for example \"1.1.1.1 9.9.9.9\"."
-[[ $WORKSPACES =~ ^/[A-Za-z0-9/_.-]+$ && $WORKSPACES != "$ROOT" && $WORKSPACES != "$ROOT/pods" ]] || fail "--workspaces is a full path, and not $ROOT or $ROOT/pods."
+WORKSPACES="${WORKSPACES%/}"
+[[ $WORKSPACES =~ ^/[A-Za-z0-9/_.-]+$ && ! $WORKSPACES =~ (^|/)\.\.?(/|$) && $WORKSPACES != "$ROOT" && $WORKSPACES != "$ROOT/pods" ]] || fail "--workspaces is a full path, and not $ROOT or $ROOT/pods."
 [[ -z $DOMAIN || $DOMAIN =~ ^[A-Za-z0-9.-]+$ ]] || fail "--domain is a name, for example office.example.com."
 # In the wrong place the pods would all start with an empty folder, or fill the system's disk, which has no limit per person.
-if findmnt --fstab "$WORKSPACES" >/dev/null && ! mountpoint -q "$WORKSPACES"; then fail "$WORKSPACES is not mounted."; fi
-if [[ $WORKSPACES/ != "$ROOT"/* ]]; then
-  there=$WORKSPACES
-  while [[ ! -e $there ]]; do there=$(dirname "$there"); done
-  [[ $(findmnt -no TARGET --target "$there") != / ]] || fail "$WORKSPACES is on the system's disk. Mount the disk for --workspaces first."
-fi
+check_workspaces() {
+  local p="$WORKSPACES" there="$WORKSPACES"
+  while [[ $p != / && $p != "$ROOT" ]]; do
+    if findmnt --fstab "$p" >/dev/null && ! mountpoint -q "$p"; then fail "$p is not mounted."; fi
+    p=$(dirname "$p")
+  done
+  if [[ $WORKSPACES/ != "$ROOT"/* ]]; then
+    while [[ ! -e $there ]]; do there=$(dirname "$there"); done
+    [[ $(findmnt -no TARGET --target "$there") != / ]] || fail "$WORKSPACES is on the system's disk. Mount the disk for --workspaces first."
+  fi
+}
+check_workspaces
 VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || saved HELM_CLOUD_VERSION)}"
 [[ -n $VERSION ]] || fail "Say which version of Helm this is, for example --version 0.2.18."
 

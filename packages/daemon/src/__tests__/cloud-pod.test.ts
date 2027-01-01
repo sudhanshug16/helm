@@ -135,7 +135,7 @@ test("whoever follows the commands gets a helmd that knows its version", () => {
 test("a machine that is set up again without a version keeps the one it has", () => {
   const dir = tempDir(), settings = join(dir, "helm-cloud.env"), setup = read("deploy/cloud-pods/setup-host.sh");
   writeFileSync(settings, 'HELM_CLOUD_VERSION="v0.2.18"\n');
-  const lines = [/^saved\(\).*$/m, /^VERSION="\$\{VERSION:-.*$/m].map((line) => setup.match(line)![0]);
+  const lines = [/^saved\(\) \{[\s\S]*?^\}/m, /^VERSION="\$\{VERSION:-.*$/m].map((line) => setup.match(line)![0]);
   const versionOf = (given: string) => Bun.spawnSync(["bash", "-euo", "pipefail", "-c", `SETTINGS=${settings}; VERSION="${given}"; ${lines.join("\n")}\necho "$VERSION"`], { cwd: dir }).stdout.toString().trim();
   expect([versionOf(""), versionOf("v0.3.0")]).toEqual(["v0.2.18", "v0.3.0"]);
   // Only what was built and started is in use.

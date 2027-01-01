@@ -1270,10 +1270,12 @@ function hubSetup(tool: CodingTool, opts: ToolConfigOptions): ToolKey | undefine
  * none, and Codex's model provider.
  */
 export function beforeHubSetup(opts: ToolConfigOptions): { claude?: Record<string, string>; codex?: string } {
-  const { claude, codex } = loadCliToolsState(opts).tools;
+  const home = resolveHomeDir(opts);
+  const state = loadCliToolsState(opts);
+  const { claude, codex } = state.tools;
   return {
-    ...(claude && hubSetup("claude", opts) && { claude: Object.fromEntries(CLAUDE_MANAGED_ENV_KEYS.map((name) => [name, claude.previousEnv[name] ?? ""])) }),
-    ...(codex && hubSetup("codex", opts) && { codex: codex.previousModelProvider ?? "openai" }),
+    ...(inspectClaudeConfig(home, state).configured && { claude: Object.fromEntries(CLAUDE_MANAGED_ENV_KEYS.map((name) => [name, claude?.previousEnv[name] ?? ""])) }),
+    ...(inspectCodexConfig(home, state).configured && { codex: codex?.previousModelProvider ?? "openai" }),
   };
 }
 

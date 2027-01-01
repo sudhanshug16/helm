@@ -172,3 +172,70 @@ test("a folder that somebody put back from a backup counts for its person again,
   await start(1);
   expect([folder.inherits, count.times]).toEqual([true, 4]);
 });
+
+test("a backup restored onto a fresh disk (no prior quota limit) still gets headroom when at its limit, and is not clamped when the disk is full", async () => {
+  const { disk, space, projects, folder, start } = setup();
+  // Fresh disk: project 1 has never had a limit set (limit === 0), while the restored folder already holds 50 GB.
+  Object.assign(folder, { project: 0, inherits: false, used: LIMIT });
+  await start(1);
+  expect(projects[1]).toMatchObject({ used: LIMIT, limit: LIMIT + 64 * 1024 });
+
+  // Also when the disk is already full (reserve gone) and a 10 GB user is restored onto a fresh project with limit === 0:
+  // their limit must be 10 GB + 64 MB, not 0 + 64 MB.
+  delete projects[1];
+  const tenGb = 10 * GIB / 1024;
+  Object.assign(folder, { project: 0, inherits: false, used: tenGb });
+  space.free = 0;
+  await start(1);
+  expect(projects[1]).toMatchObject({ used: tenGb, limit: tenGb + 64 * 1024 });
+});
+
+test("multiple folders on the pods' disk are each counted, and a cutoff on the second resumes cleanly", async () => {
+  const root = tempDir();
+  const dataDir = join(root, "u", "data");
+  const wsDir = join(root, "workspaces", "u", "workspace");
+  const state: Record<string, { project: number; inherits: boolean; used: number }> = {
+    [dataDir]: { project: 0, inherits: false, used: 100 },
+    [wsDir]: { project: 0, inherits: false, used: 200 },
+  };
+  const projects: Record<number, { used: number; limit: number; files: number; maxFiles: number }> = {};
+  let cutOffOn: string | undefined = wsDir;
+  const counted: string[] = [];
+  const machine: MachineCommand = async (...command) => {
+    if (command[0] === "lsattr") {
+      const f = state[command[2]!]!;
+      return `${String(f.project).padStart(5)}   -------------------${f.inherits ? "P" : "-"}-- ${command[2]}`;
+    }
+    if (command[0] !== "xfs_quota") return "";
+    return command.filter((_, i) => command[i - 1] === "-c").map((each) => {
+      const proj = /^project -s -p (\S+) (\d+)$/.exec(each);
+      if (proj) {
+        const [, dir, id] = proj;
+        counted.push(dir!);
+        Object.assign(state[dir!]!, { project: Number(id), inherits: true });
+        if (cutOffOn === dir) throw new Error("cut off");
+        (projects[Number(id)] ??= { used: 0, limit: 0, files: 0, maxFiles: 0 }).used += state[dir!]!.used;
+        return "";
+      }
+      const limit = /^limit -p(?: bsoft=0)? bhard=(\d+)k(?: ihard=(\d+))? (\d+)$/.exec(each);
+      if (limit) {
+        const p = (projects[Number(limit[3])] ??= { used: 0, limit: 0, files: 0, maxFiles: 0 });
+        p.limit = Number(limit[1]);
+        if (limit[2]) p.maxFiles = Number(limit[2]);
+        return "";
+      }
+      if (!each.startsWith("report")) return "";
+      const files = each.includes(" -i ");
+      return Object.entries(projects).map(([id, p]) => `#${id} ${files ? p.files : p.used} 0 ${files ? p.maxFiles : p.limit}`).join("\n");
+    }).join("\n");
+  };
+  const disk = new PodsDisk({ root, limits: { person: "50g", system: "20g" }, machine, space: () => ({ free: 400 * GIB, total: 500 * GIB }), log: () => {} });
+  const run = () => disk.prepareFolders({ dirs: [dataDir, wsDir], uid: process.getuid!(), id: 1 });
+  await expect(run()).rejects.toThrow("cut off");
+  cutOffOn = undefined;
+  await run();
+  expect(counted).toEqual([dataDir, wsDir, wsDir]);
+  expect(projects[1]?.used).toBe(300);
+  await run();
+  expect(counted).toEqual([dataDir, wsDir, wsDir]);
+});

@@ -605,6 +605,44 @@ describe("ClaudeCliRunner", () => {
     expect(calls().at(-1)!.stdin).toContain("- serve app\nNone of it is running any more");
   }, 20_000);
 
+  test("when the Hub provider changes after a turn hands off a background process, the next turn ends the old process instead of reusing the withdrawn provider", async () => {
+    let provider = "claude-a";
+    const h = harness({ MOCK_CLAUDE_MODE: "background" });
+    (h.runner as any).opts.access = {
+      launch: async () => ({
+        via: "hub",
+        login: `hub:https://hub.test/p/${provider}`,
+        key: "hk_1",
+        env: { ...h.env, ANTHROPIC_BASE_URL: `https://hub.test/p/${provider}`, ANTHROPIC_AUTH_TOKEN: "hk_1" },
+        args: [],
+      }),
+      afterRefusedLogin: async () => undefined,
+      afterHubFailure: async () => undefined,
+      explain: async (_harness: unknown, _login: unknown, error: unknown) => error,
+    };
+    h.say("serve it");
+    const stored: string[] = [];
+    const done = h.runner.runTurn({ ...h.turn(), store: (part) => void stored.push(part.text) });
+    await until(() => stored.length, 10_000);
+    const nextTurn = h.turn();
+    h.runner.passOn("thr_1");
+    expect(await done).toMatchObject({ stopReason: "end_turn", text: "", toolCalls: [] });
+    const oldPid = calls()[0]!.pid;
+    process.kill(oldPid, 0);
+
+    // Withdraw claude-a and switch to claude-b before the next turn starts.
+    provider = "claude-b";
+    h.env.MOCK_CLAUDE_MODE = "normal";
+    h.say("continue on new provider");
+    const res = await h.runner.runTurn(nextTurn);
+    expect(res.stopReason).toBe("end_turn");
+    // Old process was ended, and a fresh process started for the new provider.
+    await until(() => { try { process.kill(oldPid, 0); return false; } catch { return true; } });
+    expect(calls()).toHaveLength(2);
+    expect(calls()[1]!.pid).not.toBe(oldPid);
+    expect(res.toolCalls.map((call) => [call.id, call.status])).toEqual([["toolu_bg", "stopped"], ["toolu_1", "succeeded"]]);
+  }, 20_000);
+
   test("a run that takes a background process over leaves out progress text from before its tool calls", async () => {
     const h = harness({ MOCK_CLAUDE_MODE: "background", MOCK_CLAUDE_TOOL: "1" });
     h.say("serve it");

@@ -939,10 +939,14 @@ export class CodexAppServerRunner {
       return await this.turnOn(input, login, messageId);
     } catch (e) {
       const message = errorMessage(e);
-      const next = !(e instanceof StartedWorkError) && isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
+      const next = !(e instanceof StartedWorkError)
+        ? login.via === "hub"
+          ? await this.opts.access.afterHubFailure("codex-acp", login)
+          : isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined
+        : undefined;
       const foreign = !(e instanceof StartedWorkError) && resumed && isForeignHistoryError(message);
       if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e);
-      this.opts.logger.info(next ? "own Codex login refused; starting over on Helm Hub" : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
+      this.opts.logger.info(next ? (login.via === "hub" ? "Hub provider failed; starting over on new login" : "own Codex login refused; starting over on Helm Hub") : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
       if (next) login = next;
       this.dropSession(input.thread.id);
     }

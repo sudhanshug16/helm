@@ -7,7 +7,7 @@
  *
  * What `helm hub setup` or a Cloud Pod wrote there for terminals is the Hub's, not a login of the computer's own.
  */
-import type { AcpPreset, HubAgentMode, PodHarness } from "@helm/protocol";
+import { isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -156,6 +156,18 @@ export class HarnessAccess {
     return next;
   }
 
+  /** A Hub turn failed before doing any work: ask the Hub again, and switch if another login is ready now. */
+  async afterHubFailure(harness: Harness, launch: HarnessLaunch): Promise<HarnessLaunch | undefined> {
+    if (launch.via !== "hub") return undefined;
+    const type = HUB_TYPE[harness];
+    if (!type || !this.opts.hub) return undefined;
+    await this.opts.hub.agentProvider(type, 0);
+    const next = await this.launch(harness).catch(() => undefined);
+    if (!next || sameLaunch(next, launch)) return undefined;
+    this.opts.logger.info("Hub provider failed; switching login", { area: "harness", harness, from: launch.login, to: next.login });
+    return next;
+  }
+
   /** The error to show for a failed turn: the Hub's reason when the Hub stopped it, else the harness's own. */
   async explain(harness: AcpPreset | undefined, launch: HarnessLaunch, error: unknown): Promise<Error> {
     const own = error instanceof Error ? error : new Error(String(error));
@@ -254,7 +266,14 @@ export class HarnessAccess {
     launch.env = withoutHubExports(launch.env);
     const before = beforeHubSetup({ env: { ...this.opts.env, ...(this.opts.dataDir && { HELM_DATA_DIR: this.opts.dataDir }) } });
     // In a file, because it can have a key. `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` would hide the person's own login too.
-    if (harness === "claude-acp" && before.claude) launch.args = ["--settings", this.settingsFile("claude.json", { env: before.claude })];
+    if (harness === "claude-acp" && before.claude) {
+      // Preserve a real vendor key from the environment (Hub exports were already stripped above).
+      const claudeEnv = Object.fromEntries(Object.entries(before.claude).map(([name, val]) => [
+        name,
+        val || (launch.env[name] && !isHubKey(launch.env[name]) ? launch.env[name] : ""),
+      ]));
+      launch.args = ["--settings", this.settingsFile("claude.json", { env: claudeEnv })];
+    }
     if (harness === "codex-acp" && before.codex) launch.args = ["-c", `model_provider=${JSON.stringify(before.codex)}`];
     return launch;
   }

@@ -53,7 +53,7 @@ import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { killBeforeHelmd } from "../util/oom";
 import type { AcpStopReason } from "./client";
-import { isForeignHistoryError, isLoginError, type HarnessLaunch } from "./access";
+import { isForeignHistoryError, isLoginError, sameLaunch, type HarnessLaunch } from "./access";
 import { findExecutable, type Env } from "./presets";
 import { endedNotice, markSeen, newCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type SessionCursor, type VolatileCursor } from "./prompt";
 import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
@@ -338,6 +338,7 @@ type Attempt = { result?: Result; exit: string; stderr: string; resumeMissing: b
 interface Live {
   child: ChildProcess;
   turn: Turn;
+  login: HarnessLaunch;
   result?: Result;
   version?: string;
   /** Ends the attempt of `turn`. */
@@ -589,6 +590,7 @@ export class ClaudeCliRunner {
     const keyFor = (l: HarnessLaunch) => JSON.stringify([command, cwd, l.login, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
     const passed = this.passedOn.get(input.thread.id);
+    if (passed && !passed.ended && !sameLaunch(passed.login, login)) this.end(passed);
     const goOnIn = passed?.ended ? undefined : passed;
     // It ended between the two runs: say what ended with it, in the chat and to Claude.
     const ended = passed?.ended ? finalizeCancelledToolCalls([...passed.turn.toolCalls.values()].filter(isToolCallGoing)) : [];
@@ -633,7 +635,7 @@ export class ClaudeCliRunner {
     try {
       writeFileSync(mcpConfigPath, JSON.stringify(this.mcpConfig(input)), { mode: 0o600 });
       chmodSync(mcpConfigPath, 0o600);
-      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), loginArgs: login.args, key: keyFor(login), mcpConfigPath, config });
+      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), login, loginArgs: login.args, key: keyFor(login), mcpConfigPath, config });
       const startOver = (reason: string) => {
         this.opts.logger.info(`${reason}; starting a fresh claude session`, { threadId: input.thread.id });
         this.dropSession(input.thread.id);
@@ -652,10 +654,12 @@ export class ClaudeCliRunner {
       const refused = attemptError(attempt);
       // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
       if (refused && !turn.cancelled && !turn.toolCalls.size && turn.messageId === messageId) {
-        const next = isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
+        const next = login.via === "hub"
+          ? await this.opts.access.afterHubFailure("claude-acp", login)
+          : isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
         if (next) {
           login = next;
-          if (!turn.cancelled) attempt = await startOver("own Claude login refused");
+          if (!turn.cancelled) attempt = await startOver(next.via === "hub" ? "Hub provider changed" : "own Claude login refused");
         } else if (resumed && isForeignHistoryError(refused)) attempt = await startOver("claude session belongs to another login");
       }
       // The next run has the calls that go on.
@@ -759,7 +763,7 @@ export class ClaudeCliRunner {
   private attempt(
     turn: Turn,
     input: AcpTurnInput,
-    l: { command: string; cwd: string; env: Env; loginArgs: string[]; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
+    l: { command: string; cwd: string; env: Env; login: HarnessLaunch; loginArgs: string[]; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
   ): Promise<Attempt> {
     const existing = this.sessions.get(input.thread.id);
     const fresh = !existing;
@@ -776,7 +780,7 @@ export class ClaudeCliRunner {
     killBeforeHelmd(child.pid);
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
-    const live: Live = { child, turn, settle: () => {} };
+    const live: Live = { child, turn, login: l.login, settle: () => {} };
     let stderr = "";
     let sawInit = false;
     const recordSession = (sessionId: string) => {

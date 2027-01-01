@@ -72,32 +72,105 @@ test("a machine on AWS can have an elastic address, and is reached there", async
 
 test("the command that sets the machine up stops when its first start went wrong, and only then", async () => {
   const command = (await provision()).said.match(/git archive HEAD \| ssh .*/)![0];
-  const startEnded = async (status: number) => {
+  const startEnded = async (status: number, output = "") => {
     // Nothing but these is there to be run, or it would be this computer that is set up.
-    const fakes = programs({ git: "", "cloud-init": `exit ${status}`, rm: "", tar: "", sudo: "", ssh: `shift; exec ${BASH} -c "$*"` });
+    const fakes = programs({ git: "", "cloud-init": `${output ? `printf '%s\\n' ${JSON.stringify(output)}\n` : ""}exit ${status}`, rm: "", tar: "", sudo: "", ssh: `shift; exec ${BASH} -c "$*"` });
     const { exitCode } = await run([BASH, "-c", command], fakes.dir);
     return { exitCode, ran: fakes.ran() };
   };
-  const failed = await startEnded(1);
+  const failed = await startEnded(1, "status: error");
   expect(failed.exitCode).toBe(1);
   expect(failed.ran).not.toMatch(/^(rm|tar|sudo) /m);
-  // 2 is for something that cloud-init could do without.
-  for (const status of [0, 2]) {
-    const { exitCode, ran } = await startEnded(status);
+  // Exit 2 with scripts-user means our own user-data (e.g. mounting EFS) failed, so setup must stop.
+  const userDataFailed = await startEnded(2, "status: degraded done\nrecoverable_errors:\nERROR:\n  - ('scripts-user', ProcessExecutionError())");
+  expect(userDataFailed.exitCode).toBe(1);
+  expect(userDataFailed.ran).not.toMatch(/^(rm|tar|sudo) /m);
+  // 0, or 2 from an unrelated warning, proceeds.
+  for (const [status, out] of [[0, "status: done"], [2, "status: degraded done\nrecoverable_errors:\n  - ('cc_landscape', warning)"]] as const) {
+    const { exitCode, ran } = await startEnded(status, out);
     expect(exitCode).toBe(0);
     expect(ran).toMatch(/^sudo \/opt\/helm\/deploy\/cloud-pods\/setup-host\.sh .* --disk \/dev\/disk\/by-id\/nvme-Amazon_Elastic_Block_Store_vol0abc --workspaces \/mnt\/helm-efs$/m);
   }
 });
 
-test("setup-host.sh reads its settings as systemd does, also those that somebody wrote without quotes", async () => {
+function extractBashFn(script: string, name: string): string {
+  const match = new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m").exec(script);
+  if (!match) throw new Error(`missing function ${name}`);
+  return match[0];
+}
+
+test("setup-host.sh reads and saves settings as systemd does, including quotes, spaces and hand-written unquoted lines", async () => {
+  const script = readFileSync(join(SCRIPTS, "setup-host.sh"), "utf8");
+  const savedFn = extractBashFn(script, "saved");
+  const saveFn = extractBashFn(script, "save");
   const dir = tempDir(), settings = join(dir, "helm-cloud.env");
   writeFileSync(settings, [
-    `HELM_CLOUD_REGION=office`, `HELM_CLOUD_HUB="100.1.2.3:443"`, `HELM_CLOUD_HUB='100.1.2.4:443'`, `#HELM_CLOUD_HUB=1.1.1.1:1`,
-    `HELM_CLOUD_POD_DNS=10.0.0.1 10.0.0.2  `, `HELM_CLOUD_WORKSPACES_ROOT=""`, `  HELM_CLOUD_VERSION=1.2.3`,
-    "",
-  ].join("\n"));
-  const saved = readFileSync(join(SCRIPTS, "setup-host.sh"), "utf8").match(/^saved\(\) .*$/m)![0];
-  const read = async (name: string) => (await run([BASH, "-c", `SETTINGS='${settings}'\n${saved}\nsaved ${name}`], process.env.PATH!)).stdout;
-  expect(await Promise.all(["REGION", "HUB", "POD_DNS", "WORKSPACES_ROOT", "VERSION", "POD_DISK"].map((name) => read(`HELM_CLOUD_${name}`))))
-    .toEqual(["office\n", "100.1.2.4:443\n", "10.0.0.1 10.0.0.2\n", "\n", "1.2.3\n", ""]);
+    `HELM_CLOUD_REGION=office`, `HELM_CLOUD_HUB="100.1.2.3:443"`, `HELM_CLOUD_HUB='100.1.2.4:443'`, `#HELM_CLOUD_HUB=1.1.1.1:1`, `;HELM_CLOUD_HUB=2.2.2.2:2`,
+    `HELM_CLOUD_POD_DNS=10.0.0.1 10.0.0.2  `, `HELM_CLOUD_WORKSPACES_ROOT=""`, `  HELM_CLOUD_VERSION = 1.2.3\r`,
+    `WITH_SINGLE="a'b"`, `WITH_DOUBLE='a"b'`, `WITH_ESCAPED="a\\"b\\\\c"`, `WITH_TRAILING_SPACE="10.0.0.1 "`, `MISMATCH="bar'`,
+    `UNQUOTED_QUOTE=a'b`, `HAND_NO_NEWLINE=8g`,
+  ].join("\n")); // Intentionally no trailing newline.
+  const read = async (name: string) => (await run([BASH, "-c", `SETTINGS='${settings}'\n${savedFn}\nsaved ${name}`], process.env.PATH!)).stdout;
+  expect(await Promise.all([
+    "HELM_CLOUD_REGION", "HELM_CLOUD_HUB", "HELM_CLOUD_POD_DNS", "HELM_CLOUD_WORKSPACES_ROOT", "HELM_CLOUD_VERSION", "HELM_CLOUD_POD_DISK",
+    "WITH_SINGLE", "WITH_DOUBLE", "WITH_ESCAPED", "WITH_TRAILING_SPACE", "MISMATCH", "UNQUOTED_QUOTE", "HAND_NO_NEWLINE",
+  ].map(read))).toEqual([
+    "office\n", "100.1.2.4:443\n", "10.0.0.1 10.0.0.2\n", "\n", "1.2.3\n", "",
+    "a'b\n", 'a"b\n', 'a"b\\c\n', "10.0.0.1 \n", "\"bar'\n", "a'b\n", "8g\n",
+  ]);
+
+  // Saving updates only the target key, preserves hand-written unquoted lines (even without a trailing newline), and round-trips quotes/backslashes.
+  const res = await run([BASH, "-c", `SETTINGS='${settings}'\n${savedFn}\n${saveFn}\nsave HELM_CLOUD_REGION eu-west-1\nsave WITH_ESCAPED 'x"y\\z'\n`], process.env.PATH!);
+  expect(res.exitCode).toBe(0);
+  expect(await read("HELM_CLOUD_REGION")).toBe("eu-west-1\n");
+  expect(await read("WITH_ESCAPED")).toBe('x"y\\z\n');
+  expect(await read("HAND_NO_NEWLINE")).toBe("8g\n");
+  expect(readFileSync(settings, "utf8")).toContain("\nHAND_NO_NEWLINE=8g\n");
+});
+
+test("setup-host.sh refuses --workspaces on the system disk, unmounted fstab mounts, path traversals, and trailing-slash collisions", async () => {
+  const script = readFileSync(join(SCRIPTS, "setup-host.sh"), "utf8");
+  const checkFn = extractBashFn(script, "check_workspaces");
+  const validateLine = script.match(/^WORKSPACES=.*\n\[\[ \$WORKSPACES =~ .*$/m)![0];
+  const tryWorkspace = async (ws: string, opts: { fstab?: string[]; mounted?: string[]; target?: Record<string, string> } = {}) => {
+    const fstab = (opts.fstab ?? []).join(" ");
+    const mounted = (opts.mounted ?? []).join(" ");
+    const targetCases = Object.entries(opts.target ?? {}).map(([k, v]) => `    ${JSON.stringify(k)}) echo ${JSON.stringify(v)} ;;`).join("\n");
+    const fakes = programs({
+      findmnt: `if [[ $1 == --fstab ]]; then
+  for p in ${fstab}; do [[ $p == "$2" ]] && exit 0; done; exit 1
+fi
+case "$4" in
+${targetCases}
+  *) echo / ;;
+esac`,
+      mountpoint: `for p in ${mounted}; do [[ $p == "$2" ]] && exit 0; done; exit 1`,
+    });
+    const probe = `set -euo pipefail
+ROOT=/srv/helm
+WORKSPACES=${JSON.stringify(ws)}
+fail() { echo "ERROR: $*" >&2; exit 1; }
+${validateLine}
+${checkFn}
+check_workspaces
+echo OK:$WORKSPACES`;
+    return run([BASH, "-c", probe], `${fakes.dir}:${process.env.PATH}`);
+  };
+
+  // Path traversal bypassing $ROOT/* check, and trailing slashes colliding with $ROOT or $ROOT/pods.
+  expect((await tryWorkspace("/srv/helm/../mnt/helm-efs")).exitCode).toBe(1);
+  expect((await tryWorkspace("/srv/helm/")).exitCode).toBe(1);
+  expect((await tryWorkspace("/srv/helm/pods/")).exitCode).toBe(1);
+  // Unmounted EFS (not in fstab, on /).
+  expect(await tryWorkspace("/mnt/helm-efs")).toMatchObject({ exitCode: 1, stdout: expect.stringContaining("on the system's disk") });
+  // Subdirectory of an unmounted fstab mount, even if /mnt is its own partition.
+  expect(await tryWorkspace("/mnt/helm-efs/sub", { fstab: ["/mnt/helm-efs"], target: { "/mnt": "/mnt" } }))
+    .toMatchObject({ exitCode: 1, stdout: expect.stringContaining("/mnt/helm-efs is not mounted") });
+  // Mounted EFS succeeds (including trailing slash normalized).
+  const dir = tempDir();
+  expect(await tryWorkspace(`${dir}/`, { fstab: [dir], mounted: [dir], target: { [dir]: dir } }))
+    .toMatchObject({ exitCode: 0, stdout: `OK:${dir}\n` });
+  // Default /srv/helm/workspaces succeeds even if /srv/helm is in fstab and not mounted yet (setup-host.sh mounts $ROOT itself).
+  expect(await tryWorkspace("/srv/helm/workspaces", { fstab: ["/srv/helm"] }))
+    .toMatchObject({ exitCode: 0, stdout: "OK:/srv/helm/workspaces\n" });
 });

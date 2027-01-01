@@ -1222,6 +1222,16 @@ test("helm hub adds API keys, picks the kind used first and sets a user's accoun
   const { stdout: setup } = await makeCliRunner(home, { env: { HOME: home, HELM_HUB_URL: hub.ctx.publicUrl, HELM_HUB_API_KEY: await makeMember(hub, { email: "eve@example.com" }) } }).run(["setup", "codex", "--dry-run"]);
   expect(setup).toContain("(provider: codex-paid)");
 
+  // An admin with restricted allowedProviders must never get `helm hub setup` pointed at a disallowed provider.
+  const restrictedKey = await makeMember(hub, { email: "ops@example.com", name: "Ops", role: "admin" });
+  const restrictedAdmin = hub.store.getUserByEmail("ops@example.com")!;
+  hub.store.updateUser(restrictedAdmin.id, { allowedProviders: ["codex-paid"] });
+  const opsCli = makeCliRunner(home, { env: { HOME: home, HELM_HUB_URL: hub.ctx.publicUrl, HELM_HUB_API_KEY: restrictedKey } });
+  expect(await opsCli.run(["setup", "codex", "--provider", "codex", "--dry-run"])).toMatchObject({ code: 1, stderr: expect.stringContaining("not allowed for your account") });
+  hub.store.updateProvider("codex-paid", { enabled: false });
+  expect(await opsCli.run(["setup", "codex", "--dry-run"])).toMatchObject({ code: 1, stderr: expect.stringContaining("No enabled 'codex' provider") });
+  hub.store.updateProvider("codex-paid", { enabled: true });
+
   const stats = await run(["providers", "--stats"]);
   expect(stats.stdout).toContain("Company (API key) [active]");
   expect(stats.stdout).not.toContain(key);

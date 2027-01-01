@@ -319,6 +319,8 @@ export class HelmDaemon {
   private readonly unsubs: (() => void)[] = [];
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private harnessTimer?: ReturnType<typeof setInterval>;
+  private harnessChecking?: Promise<void>;
+  private harnessCheckAgain = false;
   private readonly toolFailures = new Map<string, string>();
   private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
@@ -1472,16 +1474,28 @@ export class HelmDaemon {
   }
 
   /** Look which harnesses can run here now, and put a change in this pod's record for the others. */
-  private async checkHarnesses(): Promise<void> {
-    if (!this.opts.probeHarnesses) return;
-    const tools = this.keepToolsOnHub();
-    const before = JSON.stringify(this.harnessAccess.list());
-    try {
-      if (JSON.stringify(await this.harnessAccess.refresh()) !== before) this.mesh.registerSelf();
-    } catch (e) {
-      this.logger.warn("harness check failed", { error: errorMessage(e) });
+  private checkHarnesses(): Promise<void> {
+    if (!this.opts.probeHarnesses) return Promise.resolve();
+    if (this.harnessChecking) {
+      this.harnessCheckAgain = true;
+      return this.harnessChecking;
     }
-    await tools;
+    const run = (async () => {
+      do {
+        this.harnessCheckAgain = false;
+        const tools = this.keepToolsOnHub();
+        const before = JSON.stringify(this.harnessAccess.list());
+        try {
+          if (JSON.stringify(await this.harnessAccess.refresh()) !== before) this.mesh.registerSelf();
+        } catch (e) {
+          this.logger.warn("harness check failed", { error: errorMessage(e) });
+        }
+        await tools;
+      } while (this.harnessCheckAgain && this.server);
+    })().finally(() => {
+      this.harnessChecking = undefined;
+    });
+    return (this.harnessChecking = run);
   }
 
   /** A CLI without the Hub is a nuisance, and no reason for helmd to stop. Said once, as this runs every few minutes. */

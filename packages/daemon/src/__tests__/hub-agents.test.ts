@@ -646,4 +646,82 @@ describe("the CLIs' own settings", () => {
     await until(() => readFileSync(join(s.home, ".zshrc"), "utf8").includes("/p/agy-team\""));
     expect(existsSync(join(s.home, ".bashrc"))).toBe(false);
   }, 30_000);
+
+  test("two providers of one type: withdrawing the allowed one switches chats, direct API and terminal settings without waiting for cache expiry", async () => {
+    const s = await setup({ accounts: [], inPod: true });
+    for (const slug of ["claude-a", "claude-b"]) s.provide("claude", slug);
+    for (const slug of ["codex-a", "codex-b"]) s.provide("codex", slug);
+    const allowed = (...allowedProviders: string[]) => s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders });
+    await allowed("claude-a", "codex-a");
+    await s.later();
+    await until(() => s.settings().claude === "claude-a" && s.settings().codex === "codex-a");
+    const claudeChat = s.thread("claude");
+    const codexChat = s.thread("codex");
+    expect(await s.say(claudeChat, "first")).toEqual(PAID);
+    expect(await s.say(codexChat, "first")).toEqual(PAID);
+
+    // Withdraw claude-a and codex-a and allow claude-b and codex-b WITHOUT refreshing the 10-second cache first.
+    await allowed("claude-b", "codex-b");
+    expect(await s.say(claudeChat, "second")).toEqual(PAID);
+    expect(await s.say(codexChat, "second")).toEqual(PAID);
+    // Direct API call (LlmRouter) with a stale cache switches to claude-b on retry too.
+    await allowed("claude-a", "codex-b");
+    await s.later();
+    await allowed("claude-b", "codex-b");
+    const router = new LlmRouter({ secrets: s.t.daemon.secrets, hub: s.t.daemon.hubClient });
+    const apiRes = await router.complete({
+      system: "Be brief.",
+      config: DEFAULT_FLAGSHIP_MODEL,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      tools: [],
+    });
+    expect(apiRes.content).toEqual([{ type: "text", text: "paid by subscription" }]);
+    // Refreshing providers during those turns also updated the terminal settings to claude-b / codex-b.
+    await until(() => s.settings().claude === "claude-b" && s.settings().codex === "codex-b");
+    expect(await s.typeClaude()).toBe("paid by subscription");
+  }, 30_000);
+
+  test("Hub settings in ~/.claude/settings.json or ~/.codex/config.toml without cli-tools-state.json are not treated as an own login, and a real vendor key in env survives", async () => {
+    const s = await setup({ accounts: ["claude", "codex"], probeHarnesses: true });
+    for (const cli of ["claude", "codex"] as const) s.provide(cli, `${cli}-exec`);
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["team-claude", "team-codex"] });
+    // Write Hub settings directly without any cli-tools-state.json (as after a changed HELM_DATA_DIR or manual edit).
+    mkdirSync(join(s.home, ".claude"), { recursive: true });
+    writeFileSync(join(s.home, ".claude/settings.json"), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: `${s.hub.ctx.publicUrl}/p/claude-exec`, ANTHROPIC_AUTH_TOKEN: s.key, ANTHROPIC_API_KEY: "" },
+    }));
+    mkdirSync(join(s.home, ".codex"), { recursive: true });
+    writeFileSync(join(s.home, ".codex/config.toml"), `model_provider = "helm"\n\n[model_providers.helm]\nbase_url = "${s.hub.ctx.publicUrl}/p/codex-exec/v1"\nexperimental_bearer_token = "${s.key}"\n`);
+    for (const cli of ["claude", "codex"] as const) expect(await s.say(s.thread(cli), "hi")).toEqual(PAID);
+
+    // Real vendor ANTHROPIC_API_KEY in env is not wiped out by --settings claude.json when own login is chosen.
+    const access = new HarnessAccess({
+      env: { HOME: s.home, PATH: "", ANTHROPIC_API_KEY: "sk-ant-vendor-real" },
+      clientVersion: "1",
+      logger: silentLogger,
+      hub: { agentMode: () => "own_first", agentProvider: async () => ({ ready: false, message: "none", absent: true }) },
+    });
+    const own = await access.launch("claude-acp");
+    const settingsIdx = own.args.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThanOrEqual(0);
+    const override = JSON.parse(readFileSync(own.args[settingsIdx + 1]!, "utf8")) as { env: Record<string, string> };
+    expect(override.env).toEqual({ ANTHROPIC_BASE_URL: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "sk-ant-vendor-real" });
+    access.stop();
+  }, 30_000);
+
+  test("overlapping provider changes serialize checkHarnesses and settle on the latest allowed provider", async () => {
+    const s = await setup({ accounts: [], inPod: true });
+    for (const slug of ["claude-a", "claude-b"]) s.provide("claude", slug);
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["claude-a"] });
+    await s.later();
+    await until(() => s.settings().claude === "claude-a");
+    // Fire two overlapping checks while switching claude-a -> claude-b.
+    const first = s.look();
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["claude-b"] });
+    await s.later();
+    const second = s.look();
+    await Promise.all([first, second]);
+    await until(() => s.settings().claude === "claude-b");
+    expect(s.settings().claude).toBe("claude-b");
+  }, 30_000);
 });

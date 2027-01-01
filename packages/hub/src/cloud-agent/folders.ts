@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 /** Runs a program of the machine's, for what it prints. Throws when that fails. */
 export type MachineCommand = (...command: string[]) => Promise<string>;
@@ -21,8 +21,9 @@ export const diskSpaceOf = (dir: string) => {
 
 /** Where the disk that the folder is on is mounted. */
 export const mountOf = (dir: string): string => {
-  const above = dirname(dir);
-  return above === dir || statSync(above).dev !== statSync(dir).dev ? dir : mountOf(above);
+  const full = resolve(dir);
+  const above = dirname(full);
+  return above === full || statSync(above).dev !== statSync(full).dev ? full : mountOf(above);
 };
 
 /** In whole bytes. */
@@ -96,10 +97,10 @@ export class PodsDisk {
     return machine("xfs_quota", "-x", ...commands.flatMap((command) => ["-c", command]), mountOf(this.opts.root));
   }
 
-  /** What each that has a limit has used, in KB or in files. */
-  private async everybody(machine: MachineCommand, what: "b" | "i" = "b"): Promise<{ id: number; used: number; limit: number }[]> {
+  /** What each that has a limit has used, in KB or in files. `all`: include projects with no limit set yet (e.g. restored onto a fresh disk). */
+  private async everybody(machine: MachineCommand, what: "b" | "i" = "b", all = false): Promise<{ id: number; used: number; limit: number }[]> {
     const lines = (await this.quota(machine, `report -p -${what} -n -N`)).split("\n").map((line) => /^#(\d+)\s+(\d+)\s+\d+\s+(\d+)/.exec(line.trim()));
-    return lines.flatMap((line) => (line && Number(line[3]) ? [{ id: Number(line[1]), used: Number(line[2]), limit: Number(line[3]) }] : []));
+    return lines.flatMap((line) => (line && (all || Number(line[3])) ? [{ id: Number(line[1]), used: Number(line[2]), limit: Number(line[3]) }] : []));
   }
 
   private async setLimits(machine: MachineCommand, limits: { id: number; kb: number }[]): Promise<void> {
@@ -170,9 +171,9 @@ export class PodsDisk {
       if (inside.length) await machine("chown", "-Rh", `${uid}:${uid}`, "--", ...inside);
       await machine("chown", `${uid}:${uid}`, dir); // Last, because it marks the folder as done.
     }
-    // After that, so that it knows what they have used.
+    // After that, so that it knows what they have used (also on a fresh disk where no limit is set yet).
     await this.inTurn(async (machine) => {
-      const used = async (what: "b" | "i") => (await this.everybody(machine, what)).find((each) => each.id === id)?.used ?? 0;
+      const used = async (what: "b" | "i") => (await this.everybody(machine, what, true)).find((each) => each.id === id)?.used ?? 0;
       const [kb, files] = [await used("b"), await used("i")];
       const allowed = (limit: number, used: number, more: number) => Math.max(limit, Math.min(used + more, limit + TO_START.times * more));
       const own = allowed(this.personKb, kb, TO_START.kb);
@@ -184,8 +185,8 @@ export class PodsDisk {
   /** Counts all in the folder for the project, and what comes into it. Backups know nothing of projects, so one put back is in none. */
   private async count(machine: MachineCommand, dir: string, id: number): Promise<void> {
     const unfinished = `${dir}.uncounted`; // The folder itself is done first, so it can't tell.
-    const [, project, flags] = /^\s*(\d+) (\S+) /.exec(await machine("lsattr", "-pd", dir)) ?? [];
-    if (Number(project) === id && flags!.includes("P") && !existsSync(unfinished)) return;
+    const [, project, flags] = /^\s*(\d+)\s+(\S+)\s/.exec(await machine("lsattr", "-pd", dir)) ?? [];
+    if (Number(project) === id && flags?.includes("P") && !existsSync(unfinished)) return;
     writeFileSync(unfinished, "");
     await this.quota(machine, `project -s -p ${dir} ${id}`);
     rmSync(unfinished);
