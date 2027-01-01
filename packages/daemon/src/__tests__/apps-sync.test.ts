@@ -403,20 +403,24 @@ class PlayedHub {
         if (user.appRole !== "admin" && user.appRole !== "editor") {
           return record(json({ error: "Only editors and admins can update company setup." }, 403));
         }
+        const itemId = parsedBody.id ?? parsedBody.itemId;
+        const whoObj = parsedBody.who && typeof parsedBody.who === "object" ? parsedBody.who : null;
+        const who = whoObj?.role ? "role" : (parsedBody.who ?? "everybody");
+        const role = whoObj?.role ?? parsedBody.role;
         const prevItems = structuredClone(this.setupReleases.at(-1)?.items ?? []);
-        const filtered = prevItems.filter((i) => !(i.kind === parsedBody.kind && i.itemId === parsedBody.itemId));
+        const filtered = prevItems.filter((i) => !(i.kind === parsedBody.kind && i.itemId === itemId));
         filtered.push({
           kind: parsedBody.kind,
-          itemId: parsedBody.itemId,
+          itemId,
           label: parsedBody.label,
-          who: parsedBody.who ?? "everybody",
-          ...(parsedBody.role ? { role: parsedBody.role } : {}),
+          who,
+          ...(role ? { role } : {}),
           must: Boolean(parsedBody.must),
           locked: Array.isArray(parsedBody.locked) ? parsedBody.locked : [],
-          data: parsedBody.item,
+          data: parsedBody.data ?? parsedBody.item,
         });
         const rel = this.publishSetupRelease({
-          words: parsedBody.words || `Added ${parsedBody.label || parsedBody.itemId}.`,
+          words: parsedBody.words || `Added ${parsedBody.label || itemId}.`,
           author: user.name,
           items: filtered,
         });

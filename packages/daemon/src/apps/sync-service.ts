@@ -537,6 +537,18 @@ export class AppSyncService {
     const updated: AppId[] = [];
     const conflicts: AppId[] = [];
 
+    // Check catalogue-level recalls once (on real Hub, non-admins get 403 on GET /api/apps/:id for recalled apps,
+    // while GET /api/apps returns `recalls` for installed apps that were recalled).
+    const recalledByHubId = new Map<string, { reason: string }>();
+    try {
+      const cat = await hubApps.listCatalogue(signal);
+      for (const r of cat.recalledApps) {
+        recalledByHubId.set(r.appId, { reason: r.reason });
+      }
+    } catch {
+      // Catalogue is optional when checking a single app or during partial Hub trouble.
+    }
+
     for (const app of allApps) {
       // Reconcile any unmerged multi-device tips before checking upstream.
       deps.core.apps.reconcileTips(app.id, deps.core.conflictAnswers);
@@ -548,6 +560,15 @@ export class AppSyncService {
 
       checked++;
       const errKey = `app:${current.id}`;
+      const catRecall = recalledByHubId.get(hubAppId);
+      if (catRecall) {
+        const reason = scrubPlainWords(catRecall.reason || "Your company took this app back.", 180);
+        deps.core.apps.delete(current.id);
+        setup.recordCompanyNews(current.origin?.release ?? 0, `Removed "${current.name}": ${reason} Your earlier versions are kept in history.`);
+        this.clearPendingShare(hubAppId);
+        updated.push(current.id);
+        continue;
+      }
       try {
         const detail = await hubApps.getAppDetail(hubAppId, signal);
 

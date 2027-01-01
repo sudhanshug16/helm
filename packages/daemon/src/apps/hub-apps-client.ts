@@ -284,23 +284,117 @@ export class HubAppsClient {
 
   /* ------------------------------ Catalogue & Apps ------------------------------ */
 
-  async listCatalogue(signal?: AbortSignal): Promise<{ items: HubCatalogueApp[]; role: HubUserRole | null }> {
-    const raw = await this.requestJson<{ items?: unknown; role?: unknown }>("/api/apps", { useEtag: true, signal });
+  async listCatalogue(signal?: AbortSignal): Promise<{
+    items: HubCatalogueApp[];
+    role: HubUserRole | null;
+    recalledApps: { appId: string; name: string; reason: string; updatedAt: string }[];
+  }> {
+    const raw = await this.requestJson<{ items?: unknown; role?: unknown; recalls?: unknown }>("/api/apps", { useEtag: true, signal });
     const list = Array.isArray(raw.items) ? raw.items : [];
     const items: HubCatalogueApp[] = [];
     for (const entry of list) {
       const parsed = HubCatalogueAppSchema.safeParse(entry);
       if (parsed.success) items.push(parsed.data);
     }
+    const rawRecalls = Array.isArray(raw.recalls) ? raw.recalls : [];
+    const recalledApps: { appId: string; name: string; reason: string; updatedAt: string }[] = [];
+    for (const r of rawRecalls) {
+      if (r && typeof r === "object" && typeof (r as { appId?: unknown }).appId === "string") {
+        const rec = r as { appId: string; name?: unknown; reason?: unknown; updatedAt?: unknown };
+        recalledApps.push({
+          appId: rec.appId,
+          name: typeof rec.name === "string" ? rec.name : rec.appId,
+          reason: typeof rec.reason === "string" ? rec.reason : "Removed by your company.",
+          updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
+        });
+      }
+    }
     return {
       items,
       role: normalizeHubRole(raw.role) ?? this.role,
+      recalledApps,
     };
+  }
+
+  private normalizeRecallSpecs(raw: unknown): unknown[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((entry) => {
+      if (!entry || typeof entry !== "object") return entry;
+      const obj = entry as Record<string, unknown>;
+      return {
+        targetId: obj.targetId,
+        kind: obj.kind ?? (typeof obj.targetId === "string" && obj.targetId.startsWith("pg_") ? "page" : "component"),
+        mode: obj.mode ?? "remove",
+        ...(obj.replacementId ? { replacementId: obj.replacementId } : {}),
+        reason: typeof obj.reason === "string" && obj.reason ? obj.reason : "Removed by your company.",
+      };
+    });
+  }
+
+  private normalizeAppRelease(raw: unknown): HubAppReleasePayload {
+    const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const recalled = obj.recalled === true || obj.state === "recalled";
+    const state = recalled ? "recalled" : (obj.state ?? "live");
+    const stateReason = typeof obj.stateReason === "string" && obj.stateReason ? obj.stateReason : undefined;
+    return HubAppReleasePayloadSchema.parse({
+      ...obj,
+      number: obj.number ?? obj.release,
+      author: obj.author ?? obj.authorName ?? "",
+      state,
+      recalls: this.normalizeRecallSpecs(obj.recalls),
+      ...(recalled ? { recallReason: obj.recallReason ?? stateReason } : {}),
+      ...(!recalled && state === "withdrawn" ? { withdrawnReason: obj.withdrawnReason ?? stateReason } : {}),
+    });
   }
 
   async getAppDetail(hubAppId: HubAppId, signal?: AbortSignal): Promise<HubAppDetailResponse> {
     const raw = await this.requestJson<unknown>(`/api/apps/${encodeURIComponent(hubAppId)}`, { useEtag: true, signal });
-    return HubAppDetailResponseSchema.parse(raw);
+    if (raw && typeof raw === "object" && "app" in raw) {
+      const wrapped = raw as { app: Record<string, unknown>; latestRelease?: unknown };
+      return HubAppDetailResponseSchema.parse({
+        app: wrapped.app,
+        ...(wrapped.latestRelease ? { latestRelease: this.normalizeAppRelease(wrapped.latestRelease) } : {}),
+      });
+    }
+    const flat = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const recalled = flat.recalled === true || flat.state === "recalled";
+    const state = recalled ? "recalled" : (flat.state ?? "live");
+    const stateReason = typeof flat.stateReason === "string" && flat.stateReason ? flat.stateReason : undefined;
+    const activeRecalls = this.normalizeRecallSpecs(flat.activeRecalls ?? flat.recalls);
+    return HubAppDetailResponseSchema.parse({
+      app: {
+        hubAppId: flat.hubAppId,
+        name: flat.name,
+        about: flat.about ?? "",
+        icon: flat.icon ?? "",
+        ownerName: flat.ownerName ?? "Company",
+        state,
+        release: flat.release ?? 0,
+        audience: flat.audience ?? "opt_in",
+        ...(flat.installedRelease !== undefined ? { installedRelease: flat.installedRelease } : {}),
+        updatedAt: flat.updatedAt ?? "",
+        ...(recalled ? { recallReason: flat.recallReason ?? stateReason } : {}),
+        ...(!recalled && state === "withdrawn" ? { withdrawnReason: flat.withdrawnReason ?? stateReason } : {}),
+        ...(activeRecalls.length > 0 ? { activeRecalls } : {}),
+      },
+      ...(typeof flat.latestHash === "string" && flat.latestHash
+        ? {
+            latestRelease: this.normalizeAppRelease({
+              hubAppId: flat.hubAppId,
+              number: flat.release ?? 0,
+              hash: flat.latestHash,
+              words: "",
+              author: flat.ownerName ?? "",
+              at: flat.updatedAt ?? "",
+              state,
+              recalled,
+              stateReason,
+              locks: Array.isArray(flat.locks) ? flat.locks : [],
+              recalls: flat.recalls ?? [],
+            }),
+          }
+        : {}),
+    });
   }
 
   async getAppRelease(hubAppId: HubAppId, release: number, signal?: AbortSignal): Promise<HubAppReleasePayload> {
@@ -308,7 +402,7 @@ export class HubAppsClient {
       `/api/apps/${encodeURIComponent(hubAppId)}/releases/${release}`,
       { immutable: true, signal },
     );
-    return HubAppReleasePayloadSchema.parse(raw);
+    return this.normalizeAppRelease(raw);
   }
 
   async shareApp(
@@ -333,9 +427,9 @@ export class HubAppsClient {
 
   async recordInstall(hubAppId: HubAppId, release: number, signal?: AbortSignal): Promise<void> {
     try {
-      await this.requestJson(`/api/apps/${encodeURIComponent(hubAppId)}/installs`, {
+      await this.requestJson(`/api/apps/${encodeURIComponent(hubAppId)}/install`, {
         method: "POST",
-        body: { release, ...(this.hub.deviceId ? { deviceId: this.hub.deviceId() } : {}) },
+        body: { release },
         signal,
         timeoutMs: 5_000,
       });
@@ -346,6 +440,35 @@ export class HubAppsClient {
 
   /* ------------------------------ Company Setup ------------------------------ */
 
+  private normalizeSetupPayload(raw: unknown): HubSetupReleasePayload {
+    const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const rawItems = Array.isArray(obj.items) ? obj.items : [];
+    const items = rawItems.map((entry) => {
+      if (!entry || typeof entry !== "object") return entry;
+      const item = entry as Record<string, unknown>;
+      const whoObj = item.who && typeof item.who === "object" ? (item.who as { role?: unknown }) : null;
+      const who = whoObj && typeof whoObj.role === "string" ? "role" : item.who === "role" ? "role" : "everybody";
+      const role = who === "role" ? (typeof whoObj?.role === "string" ? whoObj.role : typeof item.role === "string" ? item.role : undefined) : undefined;
+      return {
+        kind: item.kind,
+        itemId: item.itemId ?? item.id,
+        ...(typeof item.label === "string" ? { label: item.label } : {}),
+        who,
+        ...(role ? { role } : {}),
+        must: Boolean(item.must),
+        locked: Array.isArray(item.locked) ? item.locked : [],
+        data: item.data,
+      };
+    });
+    return HubSetupReleasePayloadSchema.parse({
+      ...obj,
+      at: typeof obj.at === "string" ? obj.at : "",
+      author: typeof obj.author === "string" ? obj.author : typeof obj.authorName === "string" ? obj.authorName : "",
+      words: typeof obj.words === "string" ? obj.words : "",
+      items,
+    });
+  }
+
   async getLatestSetup(signal?: AbortSignal): Promise<HubSetupReleasePayload | null> {
     try {
       const raw = await this.requestJson<unknown>("/api/setup", { useEtag: true, signal });
@@ -353,7 +476,9 @@ export class HubAppsClient {
       const body = typeof raw === "object" && raw !== null && "setup" in raw && (raw as { setup?: unknown }).setup
         ? (raw as { setup: unknown }).setup
         : raw;
-      return HubSetupReleasePayloadSchema.parse(body);
+      const payload = this.normalizeSetupPayload(body);
+      if (payload.release === 0 && payload.items.length === 0) return null;
+      return payload;
     } catch (e) {
       if (e instanceof HelmError && e.code === "not_found") return null;
       throw e;
@@ -365,7 +490,7 @@ export class HubAppsClient {
     const body = typeof raw === "object" && raw !== null && "setup" in raw && (raw as { setup?: unknown }).setup
       ? (raw as { setup: unknown }).setup
       : raw;
-    return HubSetupReleasePayloadSchema.parse(body);
+    return this.normalizeSetupPayload(body);
   }
 
   async listSetupReleases(limit = 25, signal?: AbortSignal): Promise<HubSetupReleaseSummary[]> {
@@ -375,8 +500,15 @@ export class HubAppsClient {
     });
     const list = Array.isArray(raw.releases) ? raw.releases : [];
     return list.flatMap((entry) => {
-      const parsed = HubSetupReleaseSummarySchema.safeParse(entry);
-      return parsed.success ? [parsed.data] : [];
+      if (entry && typeof entry === "object") {
+        const obj = entry as Record<string, unknown>;
+        const parsed = HubSetupReleaseSummarySchema.safeParse({
+          ...obj,
+          author: obj.author ?? obj.authorName ?? "",
+        });
+        return parsed.success ? [parsed.data] : [];
+      }
+      return [];
     });
   }
 
@@ -394,9 +526,25 @@ export class HubAppsClient {
     },
     signal?: AbortSignal,
   ): Promise<{ release: number; words: string }> {
+    const whoWire = input.who === "role"
+      ? { role: (input.role === "admin" || input.role === "editor" || input.role === "person" ? input.role : "editor") }
+      : "everybody";
+    const dataWire: Record<string, unknown> =
+      input.item && typeof input.item === "object" && !Array.isArray(input.item)
+        ? (input.item as Record<string, unknown>)
+        : { value: input.item };
     const raw = await this.requestJson<{ release: number; words?: string }>("/api/setup/give", {
       method: "POST",
-      body: input,
+      body: {
+        kind: input.kind,
+        id: input.itemId,
+        label: input.label,
+        who: whoWire,
+        must: input.must,
+        locked: input.locked,
+        data: dataWire,
+        ...(input.words ? { words: input.words } : {}),
+      },
       signal,
     });
     const parsed = z.object({ release: z.number().int().nonnegative(), words: z.string().default("") }).parse(raw);

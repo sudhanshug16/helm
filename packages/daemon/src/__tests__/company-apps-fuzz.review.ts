@@ -44,6 +44,8 @@ import { McpClientManager } from "../tools/mcp-client";
 import { McpOAuthManager } from "../tools/mcp-oauth";
 import { Triggers } from "../triggers";
 import { createLogger } from "../util/log";
+import { createHubServer, type HubServer } from "../../../hub/src/server";
+import { issueApiKey } from "../../../hub/src/auth";
 
 /* -------------------------------------------------------------------------- */
 /* Seeded PRNG                                                                */
@@ -100,7 +102,28 @@ interface FuzzHubApp {
   updatedAt: string;
 }
 
-class FuzzHub {
+interface FuzzHubDriver {
+  readonly url: string;
+  outage: boolean;
+  corruptNextReleaseFor?: string;
+  failAfterRequests: number | null;
+  provisionPerson(personName: string): Promise<[string, string]>;
+  revokePerson(personName: string, apiKey: string): Promise<void>;
+  publishApp(input: {
+    hubAppId: HubAppId;
+    doc: AppDoc;
+    words: string;
+    locks?: string[];
+    recalls?: HubAppRecallSpec[];
+  }): Promise<void>;
+  publishSetup(words: string, items: HubSetupItemSpec[], recalls?: HubSetupRecallSpec[]): Promise<void>;
+  latestAppReleaseNumber(hubAppId: HubAppId): number;
+  setupReleaseCount(): number;
+  createFetch(): typeof fetch;
+  close(): Promise<void>;
+}
+
+class FuzzHub implements FuzzHubDriver {
   readonly url = "https://hub.fuzz.test";
   readonly apps = new Map<string, FuzzHubApp>();
   readonly setupReleases: HubSetupReleasePayload[] = [];
@@ -111,13 +134,33 @@ class FuzzHub {
   failAfterRequests: number | null = null;
   private reqCount = 0;
 
-  publishApp(input: {
+  async provisionPerson(personName: string): Promise<[string, string]> {
+    return [`hk_${personName}_1`, `hk_${personName}_2`];
+  }
+
+  async revokePerson(_personName: string, apiKey: string): Promise<void> {
+    this.revokedKeys.add(apiKey);
+  }
+
+  latestAppReleaseNumber(hubAppId: HubAppId): number {
+    return this.apps.get(hubAppId)?.releases.length ?? 0;
+  }
+
+  setupReleaseCount(): number {
+    return this.setupReleases.length;
+  }
+
+  async close(): Promise<void> {
+    // nothing to close
+  }
+
+  async publishApp(input: {
     hubAppId: HubAppId;
     doc: AppDoc;
     words: string;
     locks?: string[];
     recalls?: HubAppRecallSpec[];
-  }): HubAppReleasePayload {
+  }): Promise<void> {
     const canon = canonicalAppDoc(input.doc);
     const existing = this.apps.get(input.hubAppId);
     const number = existing ? existing.releases.length + 1 : 1;
@@ -158,10 +201,9 @@ class FuzzHub {
         updatedAt: at,
       });
     }
-    return rel;
   }
 
-  publishSetup(words: string, items: HubSetupItemSpec[], recalls: HubSetupRecallSpec[] = []): HubSetupReleasePayload {
+  async publishSetup(words: string, items: HubSetupItemSpec[], recalls: HubSetupRecallSpec[] = []): Promise<void> {
     const release = this.setupReleases.length + 1;
     const payload: HubSetupReleasePayload = {
       release,
@@ -173,7 +215,6 @@ class FuzzHub {
       recalls: structuredClone(recalls),
     };
     this.setupReleases.push(payload);
-    return payload;
   }
 
   createFetch(): typeof fetch {
@@ -220,7 +261,7 @@ class FuzzHub {
           }));
         return json({ items, role: "person" });
       }
-      const appMatch = /^\/api\/apps\/([^/]+)(?:\/(releases\/(\d+)|installs))?$/.exec(u.pathname);
+      const appMatch = /^\/api\/apps\/([^/]+)(?:\/(releases\/(\d+)|installs?))?$/.exec(u.pathname);
       if (appMatch) {
         const hubAppId = decodeURIComponent(appMatch[1]!) as HubAppId;
         const app = this.apps.get(hubAppId);
@@ -235,7 +276,7 @@ class FuzzHub {
             doc: { schemaVersion: 1, id: "app_bad", name: "Broken", revision: 1, homePageId: "pg_missing", pages: {}, components: {}, queries: {} },
           });
         }
-        if (appMatch[2] === "installs") return json({ ok: true });
+        if (appMatch[2] === "install" || appMatch[2] === "installs") return json({ ok: true });
         if (appMatch[3]) {
           const rel = app.releases.find((r) => r.number === Number(appMatch[3]));
           return rel ? json(rel) : json({ error: "not found" }, 404);
@@ -261,7 +302,171 @@ class FuzzHub {
       }
       return json({ error: "not found" }, 404);
     };
+  return impl as unknown as typeof fetch;
+  }
+}
+
+/** Real A2a Hub (`createHubServer`, real SQLite + `/git/apps/*.git` + `/git/setup.git`). */
+class RealHubAdapter implements FuzzHubDriver {
+  readonly url = "http://real-hub.fuzz.test";
+  private readonly adminKey = "hka_fuzz_real_hub_admin_key_0123456789";
+  private readonly hub: HubServer;
+  private readonly userIds = new Map<string, string>();
+  private readonly appReleaseCounts = new Map<string, number>();
+  private setupCount = 0;
+  private reqCount = 0;
+  outage = false;
+  corruptNextReleaseFor?: string;
+  failAfterRequests: number | null = null;
+
+  constructor(rootDir: string) {
+    const hubDir = join(rootDir, "real-hub");
+    mkdirSync(hubDir, { recursive: true });
+    this.hub = createHubServer({
+      dataDir: hubDir,
+      adminKey: this.adminKey,
+      publicUrl: this.url,
+      log: () => {},
+    });
+  }
+
+  private async adminCall(method: string, path: string, body?: unknown): Promise<Response> {
+    return this.hub.app.fetch(
+      new Request(`${this.url}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${this.adminKey}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+  }
+
+  async provisionPerson(personName: string): Promise<[string, string]> {
+    const res = await this.adminCall("POST", "/api/admin/users", {
+      email: `${personName}@fuzz.test`,
+      name: personName[0]!.toUpperCase() + personName.slice(1),
+      role: "person",
+    });
+    if (!res.ok) throw new Error(`RealHub create user failed: ${res.status} ${await res.text()}`);
+    const body = (await res.json()) as { user: { id: string } };
+    this.userIds.set(personName, body.user.id);
+    const k1 = issueApiKey(this.hub.store, body.user.id, `${personName}-laptop`);
+    const k2 = issueApiKey(this.hub.store, body.user.id, `${personName}-desktop`);
+    return [k1.key, k2.key];
+  }
+
+  async revokePerson(personName: string): Promise<void> {
+    const uid = this.userIds.get(personName);
+    if (!uid) return;
+    const res = await this.adminCall("POST", `/api/admin/users/${encodeURIComponent(uid)}/disable`, {});
+    if (!res.ok) throw new Error(`RealHub disable failed: ${res.status} ${await res.text()}`);
+  }
+
+  async publishApp(input: {
+    hubAppId: HubAppId;
+    doc: AppDoc;
+    words: string;
+    locks?: string[];
+    recalls?: HubAppRecallSpec[];
+  }): Promise<void> {
+    const canon = canonicalAppDoc(input.doc);
+    const res = await this.adminCall("POST", "/api/apps/share", {
+      hubAppId: input.hubAppId,
+      name: canon.name,
+      about: canon.description ?? "",
+      icon: canon.icon ?? "box",
+      audience: "everybody",
+      words: input.words,
+      doc: canon,
+    });
+    if (!res.ok) throw new Error(`RealHub share failed: ${res.status} ${await res.text()}`);
+    const body = (await res.json()) as { release: number };
+    this.appReleaseCounts.set(input.hubAppId, body.release);
+
+    if (input.locks) {
+      const lRes = await this.adminCall("PUT", `/api/apps/${encodeURIComponent(input.hubAppId)}/locks`, {
+        locks: input.locks,
+      });
+      if (!lRes.ok) throw new Error(`RealHub locks failed: ${lRes.status} ${await lRes.text()}`);
+    }
+    if (input.recalls && input.recalls.length > 0) {
+      const partIds = input.recalls.map((r) => r.targetId);
+      const rRes = await this.adminCall("POST", `/api/apps/${encodeURIComponent(input.hubAppId)}/recall`, {
+        reason: input.recalls[0]!.reason,
+        partIds,
+      });
+      if (!rRes.ok) throw new Error(`RealHub recall failed: ${rRes.status} ${await rRes.text()}`);
+    }
+  }
+
+  async publishSetup(words: string, items: HubSetupItemSpec[]): Promise<void> {
+    const wireItems = items.map((i) => ({
+      kind: i.kind,
+      id: i.itemId,
+      label: i.label || i.itemId,
+      who: i.who === "role" ? { role: (i.role === "admin" || i.role === "editor" || i.role === "person" ? i.role : "editor") } : "everybody",
+      must: Boolean(i.must),
+      locked: i.locked ?? [],
+      data: (i.data && typeof i.data === "object" && !Array.isArray(i.data) ? i.data : { value: i.data }) as Record<string, unknown>,
+    }));
+    const res = await this.adminCall("PUT", "/api/setup", {
+      items: wireItems,
+      words,
+      confirmRemovals: true,
+    });
+    if (!res.ok) throw new Error(`RealHub PUT /api/setup failed: ${res.status} ${await res.text()}`);
+    const body = (await res.json()) as { release: number };
+    this.setupCount = body.release;
+  }
+
+  latestAppReleaseNumber(hubAppId: HubAppId): number {
+    return this.appReleaseCounts.get(hubAppId) ?? 0;
+  }
+
+  setupReleaseCount(): number {
+    return this.setupCount;
+  }
+
+  createFetch(): typeof fetch {
+    const impl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      this.reqCount++;
+      if (this.failAfterRequests !== null && this.reqCount >= this.failAfterRequests) {
+        this.failAfterRequests = null;
+        throw new Error("Simulated mid-apply process crash / network drop");
+      }
+      if (this.outage) {
+        return new Response(JSON.stringify({ error: "Service unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+      const appRel = /^\/api\/apps\/([^/]+)\/releases\/\d+$/.exec(u.pathname);
+      if (appRel && this.corruptNextReleaseFor === decodeURIComponent(appRel[1]!)) {
+        const hubAppId = decodeURIComponent(appRel[1]!);
+        this.corruptNextReleaseFor = undefined;
+        return new Response(
+          JSON.stringify({
+            hubAppId,
+            release: this.latestAppReleaseNumber(hubAppId as HubAppId),
+            hash: "badhash",
+            words: "Broken release",
+            doc: { schemaVersion: 1, id: "app_bad", name: "Broken", revision: 1, homePageId: "pg_missing", pages: {}, components: {}, queries: {} },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const req = input instanceof Request ? input : new Request(urlStr, init);
+      return this.hub.app.fetch(req);
+    };
     return impl as unknown as typeof fetch;
+  }
+
+  async close(): Promise<void> {
+    await this.hub.close();
   }
 }
 
@@ -291,7 +496,7 @@ class FuzzComputer {
     readonly personName: string,
     readonly deviceName: string,
     readonly apiKey: string,
-    private readonly hub: FuzzHub,
+    private readonly hub: FuzzHubDriver,
     parentDir: string,
   ) {
     this.dataDir = join(parentDir, `${personName}-${deviceName}`);
@@ -438,17 +643,17 @@ interface FuzzStats {
   offboardings: number;
 }
 
-async function runCompany(seed: number, rounds: number, verbose: boolean, stats: FuzzStats): Promise<void> {
+async function runCompany(seed: number, rounds: number, verbose: boolean, stats: FuzzStats, realHub: boolean): Promise<void> {
   const rng = new Rng(seed);
   const rootDir = mkdtempSync(join(tmpdir(), `helm-fuzz-co-${seed}-`));
   const computers: FuzzComputer[] = [];
+  const hub: FuzzHubDriver = realHub ? new RealHubAdapter(rootDir) : new FuzzHub();
 
   try {
-    const hub = new FuzzHub();
     const hubAppId = "laundry-ops" as HubAppId;
     let companyDoc = makeBaseCompanyApp(hubAppId, "Laundry Ops");
     const docHistory: AppDoc[] = [structuredClone(companyDoc)];
-    hub.publishApp({ hubAppId, doc: companyDoc, words: "Initial Laundry Ops." });
+    await hub.publishApp({ hubAppId, doc: companyDoc, words: "Initial Laundry Ops." });
 
     let setupItems: HubSetupItemSpec[] = [
       { kind: "app", itemId: hubAppId, label: "Laundry Ops", who: "everybody", must: false, locked: [], data: { hubAppId } },
@@ -461,13 +666,14 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
       { kind: "schedule", itemId: "daily_check", label: "Daily Check", who: "everybody", must: false, locked: [], data: { name: "Daily Check", when: { kind: "repeat", cron: "0 8 * * *", timezone: "UTC" }, say: "Check open orders.", enabled: true } },
     ];
     const setupHistory: HubSetupItemSpec[][] = [structuredClone(setupItems)];
-    hub.publishSetup("Company setup v1.", setupItems);
+    await hub.publishSetup("Company setup v1.", setupItems);
 
     const people = ["ada", "bob"];
     const byPerson = new Map<string, [FuzzComputer, FuzzComputer]>();
     for (const p of people) {
-      const c1 = new FuzzComputer(p, "laptop", `hk_${p}_1`, hub, rootDir);
-      const c2 = new FuzzComputer(p, "desktop", `hk_${p}_2`, hub, rootDir);
+      const [key1, key2] = await hub.provisionPerson(p);
+      const c1 = new FuzzComputer(p, "laptop", key1, hub, rootDir);
+      const c2 = new FuzzComputer(p, "desktop", key2, hub, rootDir);
       computers.push(c1, c2);
       byPerson.set(p, [c1, c2]);
       await c1.sync.setupSync({ agreed: [] });
@@ -512,7 +718,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
           }
           companyDoc.revision++;
           docHistory.push(structuredClone(companyDoc));
-          hub.publishApp({
+          await hub.publishApp({
             hubAppId,
             doc: companyDoc,
             words: `Renamed Orders page for release ${r}.`,
@@ -543,7 +749,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
           }
           companyDoc.revision++;
           docHistory.push(structuredClone(companyDoc));
-          hub.publishApp({ hubAppId, doc: companyDoc, words: `Updated table columns in release ${r}.` });
+          await hub.publishApp({ hubAppId, doc: companyDoc, words: `Updated table columns in release ${r}.` });
         } else if (kind === 3) {
           // Update code part (triggers 3-option `code_both` conflict when user also edited it!)
           companyDoc = structuredClone(companyDoc);
@@ -551,7 +757,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
           if (code?.type === "code") code.html = `<div>Company Map R${r}</div>`;
           companyDoc.revision++;
           docHistory.push(structuredClone(companyDoc));
-          hub.publishApp({ hubAppId, doc: companyDoc, words: `Improved Dispatch Map in release ${r}.` });
+          await hub.publishApp({ hubAppId, doc: companyDoc, words: `Improved Dispatch Map in release ${r}.` });
         } else if (kind === 4 && !recalledBtn && r > Math.floor(rounds / 3)) {
           // Recall old export button (`must go`)
           recalledBtn = true;
@@ -562,7 +768,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
           if (companyDoc.actions) delete companyDoc.actions.act_exp1;
           companyDoc.revision++;
           docHistory.push(structuredClone(companyDoc));
-          hub.publishApp({
+          await hub.publishApp({
             hubAppId,
             doc: companyDoc,
             words: "Removed old Export button for safety.",
@@ -579,7 +785,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
           prior.revision = companyDoc.revision + 1;
           companyDoc = prior;
           docHistory.push(structuredClone(companyDoc));
-          hub.publishApp({ hubAppId, doc: companyDoc, words: `Rolled back Laundry Ops in release ${r}.` });
+          await hub.publishApp({ hubAppId, doc: companyDoc, words: `Rolled back Laundry Ops in release ${r}.` });
         } else if (kind === 6 || kind === 8) {
           // Update skill / fact / word / must-have in company setup
           setupItems = structuredClone(setupItems);
@@ -604,7 +810,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
             });
           }
           setupHistory.push(structuredClone(setupItems));
-          hub.publishSetup(`Updated company guides in release ${r}.`, setupItems);
+          await hub.publishSetup(`Updated company guides in release ${r}.`, setupItems);
         } else {
           // Mistake removal or rollback of optional site in company setup
           setupItems = structuredClone(setupItems);
@@ -612,11 +818,11 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
           if (hasPortal) {
             setupItems = setupItems.filter((i) => !(i.kind === "site" && i.itemId === "portal"));
             setupHistory.push(structuredClone(setupItems));
-            hub.publishSetup(`Removed Ops Portal in release ${r}.`, setupItems);
+            await hub.publishSetup(`Removed Ops Portal in release ${r}.`, setupItems);
           } else {
             setupItems.push({ kind: "site", itemId: "portal", label: "Ops Portal", who: "everybody", must: false, locked: [], data: { id: "portal", name: "Ops Portal", url: "https://portal.fuzz.test" } });
             setupHistory.push(structuredClone(setupItems));
-            hub.publishSetup(`Restored Ops Portal in release ${r}.`, setupItems);
+            await hub.publishSetup(`Restored Ops Portal in release ${r}.`, setupItems);
           }
         }
       } else if (action <= 45) {
@@ -765,7 +971,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
           mkdirSync(cacheDir, { recursive: true });
           const cacheFile = join(cacheDir, "orders.json");
           writeFileSync(cacheFile, JSON.stringify({ secret: true }), { mode: 0o600 });
-          hub.revokedKeys.add(bobPair[0].apiKey);
+          await hub.revokePerson("bob", bobPair[0].apiKey);
           bobPair[0].leftCompany = true;
           await bobPair[0].sync.onLeaveCompany("You left the company.");
           assertInvariant(!existsSync(cacheFile), `seed=${seed} r=${r}: offboarding left cache file`);
@@ -829,7 +1035,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
     const dskCoApp = adaDsk.core.apps.list().find((a) => a.origin?.hubAppId === hubAppId);
     assertInvariant(lapCoApp && dskCoApp, `seed=${seed}: Ada missing company app after convergence`);
     assertInvariant(lapCoApp.id === dskCoApp.id, `seed=${seed}: Ada devices diverged on appId`);
-    const latestRelNum = hub.apps.get(hubAppId)!.releases.length;
+    const latestRelNum = hub.latestAppReleaseNumber(hubAppId);
     assertInvariant(lapCoApp.origin?.release === latestRelNum, `seed=${seed}: Laptop at ${lapCoApp.origin?.release}, expected ${latestRelNum}`);
     assertInvariant(dskCoApp.origin?.release === latestRelNum, `seed=${seed}: Desktop at ${dskCoApp.origin?.release}, expected ${latestRelNum}`);
 
@@ -849,12 +1055,13 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
     for (const n of finalStatus.news) assertPlain(n.words, `seed=${seed} company news`);
 
     if (verbose) {
-      console.log(`seed=${seed} OK (${rounds} rounds, latestAppRel=${latestRelNum}, setupRel=${hub.setupReleases.length})`);
+      console.log(`seed=${seed} OK (${rounds} rounds, latestAppRel=${latestRelNum}, setupRel=${hub.setupReleaseCount()})`);
     }
   } finally {
     for (const c of computers) {
       try { c.close(); } catch { /* ignore */ }
     }
+    try { await hub.close(); } catch { /* ignore */ }
     rmSync(rootDir, { recursive: true, force: true });
   }
 }
@@ -863,11 +1070,12 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
 /* CLI Entrypoint                                                             */
 /* -------------------------------------------------------------------------- */
 
-function parseArgs(argv: string[]): { totalRounds: number; startSeed: number; roundsPerCompany: number; verbose: boolean } {
+function parseArgs(argv: string[]): { totalRounds: number; startSeed: number; roundsPerCompany: number; verbose: boolean; realHub: boolean } {
   let totalRounds = 2500;
   let startSeed = 1001;
   let roundsPerCompany = 50;
   let verbose = false;
+  let realHub = false;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -878,12 +1086,13 @@ function parseArgs(argv: string[]): { totalRounds: number; startSeed: number; ro
     } else if (a === "--start" && argv[i + 1]) startSeed = Number(argv[++i]);
     else if (a === "--per-company" && argv[i + 1]) roundsPerCompany = Math.max(1, Number(argv[++i]));
     else if (a === "--verbose") verbose = true;
+    else if (a === "--real-hub") realHub = true;
   }
-  return { totalRounds, startSeed, roundsPerCompany, verbose };
+  return { totalRounds, startSeed, roundsPerCompany, verbose, realHub };
 }
 
 async function main(): Promise<void> {
-  const { totalRounds, startSeed, roundsPerCompany, verbose } = parseArgs(process.argv.slice(2));
+  const { totalRounds, startSeed, roundsPerCompany, verbose, realHub } = parseArgs(process.argv.slice(2));
   const started = performance.now();
   const stats: FuzzStats = {
     rounds: 0,
@@ -901,7 +1110,7 @@ async function main(): Promise<void> {
   let companies = 0;
   while (stats.rounds < totalRounds) {
     const batch = Math.min(roundsPerCompany, totalRounds - stats.rounds);
-    await runCompany(seed, batch, verbose, stats);
+    await runCompany(seed, batch, verbose, stats, realHub);
     companies++;
     seed++;
   }

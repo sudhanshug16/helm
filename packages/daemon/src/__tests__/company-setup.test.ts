@@ -114,18 +114,22 @@ class SetupTestHub {
       }
       if (u.pathname === "/api/setup/give" && method === "POST") {
         this.givenPayloads.push(body);
+        const itemId = body.id ?? body.itemId;
+        const whoObj = body.who && typeof body.who === "object" ? body.who : null;
+        const who = whoObj?.role ? "role" : (body.who ?? "everybody");
+        const role = whoObj?.role ?? body.role;
         const items = structuredClone(this.setupReleases.at(-1)?.items ?? []).filter(
-          (i) => !(i.kind === body.kind && i.itemId === body.itemId),
+          (i) => !(i.kind === body.kind && i.itemId === itemId),
         );
         items.push({
           kind: body.kind,
-          itemId: body.itemId,
+          itemId,
           label: body.label,
-          who: body.who ?? "everybody",
-          ...(body.role ? { role: body.role } : {}),
+          who,
+          ...(role ? { role } : {}),
           must: Boolean(body.must),
           locked: body.locked ?? [],
-          data: body.item,
+          data: body.data ?? body.item,
         });
         const rel = this.pushSetup(body.words || `Added ${body.label}`, items);
         return json({ release: rel.release, words: rel.words });
