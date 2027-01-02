@@ -25,7 +25,7 @@ import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
 import {
-  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError,
+  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, settingKeyOfOp,
   type HelmCoreOptions, type RpcContext,
 } from "@helm/core";
 import {
@@ -459,7 +459,7 @@ export class HelmDaemon {
           if (secretName && changed.has(secretName)) void this.checkHarnesses();
         });
         const unsubOplog = this.core.oplog.subscribe((entry) => {
-          if (entry.payload.table === "settings" && (entry.payload.fields as { key?: string } | undefined)?.key === HUB_SETTING_KEY) {
+          if (settingKeyOfOp(entry) === HUB_SETTING_KEY) {
             onChange();
           }
         });
@@ -728,31 +728,31 @@ export class HelmDaemon {
     });
     // Personal Automations replicated by peers land in pod-local stores (Apps replicate natively via SQLite tables).
     this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
-      if (origin !== "remote" || entry.payload.table !== "settings") return;
-      const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
-      if (key.startsWith(AUTOMATIONS_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("automations");
+      if (origin !== "remote") return;
+      const key = settingKeyOfOp(entry);
+      if (key?.startsWith(AUTOMATIONS_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("automations");
     }));
     this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
-      if (origin === "remote" && entry.payload.table === "settings" && /^updates\.(autoUpdate|repo)$/.test(String((entry.payload.fields as { key?: string } | undefined)?.key))) {
+      if (origin !== "remote") return;
+      const key = settingKeyOfOp(entry);
+      if (!key) return;
+      if (/^updates\.(autoUpdate|repo)$/.test(key)) {
         queueMicrotask(() => {
           if (this.server) this.updates.configChanged();
         });
       }
-      if (origin === "remote" && entry.payload.table === "settings") {
-        const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
-        if (key.startsWith(REPLICATED_REVOKED_PREFIX)) {
-          const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
-          if (revokedDeviceId) {
-            if (this.pairingStore.isLocalUnrevokedLegacyDevice(revokedDeviceId)) {
-              try {
-                this.rotateOwnerTokenForLegacySignOut();
-              } catch (e) {
-                this.logger.warn("failed to rotate main key for replicated old-pairing sign-out", { error: errorMessage(e) });
-              }
-            } else {
-              this.pairingStore.applyReplicatedRevocation(revokedDeviceId);
-              this.closeDeviceConnections(revokedDeviceId);
+      if (entry.kind !== "delete" && key.startsWith(REPLICATED_REVOKED_PREFIX)) {
+        const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
+        if (revokedDeviceId) {
+          if (this.pairingStore.isLocalUnrevokedLegacyDevice(revokedDeviceId)) {
+            try {
+              this.rotateOwnerTokenForLegacySignOut();
+            } catch (e) {
+              this.logger.warn("failed to rotate main key for replicated old-pairing sign-out", { error: errorMessage(e) });
             }
+          } else {
+            this.pairingStore.applyReplicatedRevocation(revokedDeviceId);
+            this.closeDeviceConnections(revokedDeviceId);
           }
         }
       }
