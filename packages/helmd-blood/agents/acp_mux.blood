@@ -1,0 +1,1026 @@
+namespace helmd_agents
+
+// ============================================================================
+// Shared-Process ACP Multiplexer (`AcpMuxHost` / `AcpMuxHandle`).
+// Mirrors TypeScript `packages/daemon/src/acp/runner.ts` (`AcpClient` sharing
+// one OS subprocess per `(command, args, cwd, preset)` across many concurrent
+// `session/new` sessions, so 50 concurrent agents share 1 ACP child process
+// instead of spawning 50 subprocesses).
+// ============================================================================
+
+pub enum AcpMuxSessionMsg {
+    Update(str),
+    AgentRequest { id_raw: str, method: str, line: str },
+    ProcessDied(str),
+}
+
+priv struct AcpMuxBus {
+    outbox: Vec<str>
+    rpc_replies: Map<i64, str>
+    session_queues: Map<str, Vec<AcpMuxSessionMsg>>
+    death_msg: Option<str>
+    shutdown: bool
+}
+
+priv fn acp_mux_bus_new() -> AcpMuxBus {
+    AcpMuxBus {
+        outbox: [],
+        rpc_replies: Map.new(),
+        session_queues: Map.new(),
+        death_msg: .None,
+        shutdown: false,
+    }
+}
+
+/// Shareable handle to a single shared ACP child process.
+/// Multiple worker threads can clone this handle via `.share()` and run concurrent
+/// `open_session` / `run_turn_live` calls over the SAME OS subprocess.
+pub linear struct AcpMuxHandle {
+    pub pid: u64
+    pub preset: str
+    pub supports_http_mcp: bool
+    pub supports_steering_ext: bool
+    pub agent_name: str
+    pub turn_timeout_ms: u64
+    pub cancel_grace_ms: u64
+    priv alive: std.sync.Shared<std.sync.Atomic<u64>>
+    priv next_rpc_id: std.sync.Shared<std.sync.Atomic<u64>>
+    priv bus: std.sync.Shared<std.sync.Mutex<AcpMuxBus>>
+}
+
+/// Owner of a shared ACP process and its single router thread.
+pub linear struct AcpMuxHost {
+    pub handle: AcpMuxHandle
+    priv router: std.sys.Thread<u64>
+}
+
+pub fn AcpMuxHandle.share(h: view AcpMuxHandle) -> AcpMuxHandle {
+    AcpMuxHandle {
+        pid: h.pid,
+        preset: h.preset.clone(),
+        supports_http_mcp: h.supports_http_mcp,
+        supports_steering_ext: h.supports_steering_ext,
+        agent_name: h.agent_name.clone(),
+        turn_timeout_ms: h.turn_timeout_ms,
+        cancel_grace_ms: h.cancel_grace_ms,
+        alive: std.sync.Shared.share(h.alive),
+        next_rpc_id: std.sync.Shared.share(h.next_rpc_id),
+        bus: std.sync.Shared.share(h.bus),
+    }
+}
+
+pub fn AcpMuxHandle.is_alive(h: view AcpMuxHandle) -> bool {
+    std.sync.Shared.with(h.alive, |a| a.load(.Acquire)) != 0u64
+}
+
+pub fn AcpMuxHandle.release(move h: AcpMuxHandle) {
+    let AcpMuxHandle { alive, next_rpc_id, bus, .. } = move h
+    std.sync.Shared.release_mutex(move bus)
+    std.sync.Shared.release_atomic(move next_rpc_id)
+    std.sync.Shared.release_atomic(move alive)
+}
+
+pub fn AcpMuxHandle.alloc_rpc_id(h: view AcpMuxHandle) -> i64 {
+    std.sync.Shared.with(h.next_rpc_id, |a| a.fetch_add(1u64, .AcqRel)).to_i64()
+}
+
+pub fn AcpMuxHandle.send_line(h: view AcpMuxHandle, line: str) {
+    std.sync.Shared.with(h.bus, |m| {
+        std.sync.Mutex.with(m) { mut b =>
+            b.outbox.push(line.clone())
+        }
+    })
+}
+
+pub fn AcpMuxHost.share_handle(host: view AcpMuxHost) -> AcpMuxHandle {
+    host.handle.share()
+}
+
+pub fn AcpMuxHost.is_alive(host: view AcpMuxHost) -> bool {
+    host.handle.is_alive()
+}
+
+pub fn AcpMuxHost.shutdown(move host: AcpMuxHost) needs { std.sys.Threads } {
+    let AcpMuxHost { handle, router } = move host
+    std.sync.Shared.with(handle.bus, |m| {
+        std.sync.Mutex.with(m) { mut b =>
+            b.shutdown = true
+        }
+    })
+    let _ = std.sys.Thread.join(move router)
+    handle.release()
+}
+
+priv linear struct AcpMuxRouterArgs {
+    proc: ManagedProcess
+    alive: std.sync.Shared<std.sync.Atomic<u64>>
+    bus: std.sync.Shared<std.sync.Mutex<AcpMuxBus>>
+}
+
+priv fn mux_parse_i64_raw(raw: str) -> Option<i64> {
+    let tr = raw.trim().clone()
+    if tr.len() == 0u64 { return .None }
+    let tb = std.bytes.of_str(tr)
+    let bv = tb.view_of()
+    let neg = false
+    let i: u64 = 0u64
+    if bv[0u64] == 45u8 { neg = true; i = 1u64 }
+    if i >= bv.len() { return .None }
+    let acc: i64 = 0i64
+    while i < bv.len() {
+        let c = bv[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+        i += 1u64
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn mux_tail_utf8(s: str, max_bytes: u64) -> str {
+    let sb = std.bytes.of_str(s.clone())
+    if sb.len() <= max_bytes { return s.clone() }
+    let start = sb.len() - max_bytes
+    std.text.from_utf8_slice(sb.view_of()[start..sb.len()]) ?? s.clone()
+}
+
+priv fn mux_auto_handle_orphan_request(mut proc: ManagedProcess, id_raw: str, method: str, params_cur: std.json.Cursor) needs { std.sys.Fs } {
+    if method == "session/request_permission" {
+        let allow_once: Option<str> = .None
+        let allow_always: Option<str> = .None
+        if (try params_cur.opt_field("options")) is .Ok(.Some(oc)) {
+            let it = oc
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        let oid = match (try el.opt_str("optionId")) { .Ok(.Some(v)) => v, _ => "" }
+                        let okind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
+                        if oid.len() > 0u64 {
+                            if okind == "allow_once" && (allow_once is .None) { allow_once = .Some(oid) }
+                            else if okind == "allow_always" && (allow_always is .None) { allow_always = .Some(oid) }
+                        }
+                    },
+                    _ => break,
+                }
+            }
+        }
+        let chosen: Option<str> = match allow_once { .Some(v) => Option.Some(v), .None => allow_always }
+        match chosen {
+            .Some(oid) => {
+                let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(oid)}}}}")
+            },
+            .None => {
+                let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}")
+            },
+        }
+        return
+    }
+    if method == "fs/read_text_file" {
+        let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
+        if !path.starts_with("/") {
+            let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
+            return
+        }
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+        match txt_opt {
+            .Some(content) => {
+                let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"content\":${std.json.encode(content)}}}")
+            },
+            .None => {
+                let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32000,\"message\":\"read failed\"}}")
+            },
+        }
+        return
+    }
+    if method == "fs/write_text_file" {
+        let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
+        let content = match (try params_cur.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
+        if !path.starts_with("/") {
+            let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
+            return
+        }
+        if (try std.path.parent(path.clone())) is .Ok(dir) {
+            let _ = try std.sys.Fs.make_dir_all(dir)
+        }
+        match (try std.sys.Fs.write(path, std.bytes.of_str(content))) {
+            .Ok(_) => {
+                let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":null}")
+            },
+            .Err(e) => {
+                let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32000,\"message\":${std.json.encode("write failed: ${std.text.show(e.kind)}")}}}")
+            },
+        }
+        return
+    }
+    let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32601,\"message\":${std.json.encode("Method not supported: ${method}")}}}")
+}
+
+priv fn run_acp_mux_router(move args: AcpMuxRouterArgs) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let AcpMuxRouterArgs { proc, alive, bus } = move args
+    let running = true
+    let death_msg = "ACP agent exited"
+
+    while running {
+        // 1. Drain outbox & check shutdown flag
+        let (to_send, do_stop) = std.sync.Shared.with(bus, |m| {
+            std.sync.Mutex.with(m) { mut b =>
+                let lines = b.outbox.clone()
+                b.outbox = []
+                (lines, b.shutdown)
+            }
+        })
+        if do_stop {
+            death_msg = "ACP mux shutdown"
+            running = false
+            break
+        }
+        for i in 0u64..to_send.len() {
+            if proc.write_line(to_send[i].clone()) is .Err(e) {
+                death_msg = e
+                running = false
+                break
+            }
+        }
+        if !running { break }
+
+        // Check for interactive Gemini sign-in prompt buffered without newline
+        let peek = proc.peek_buffered_stdout()
+        if peek.len() > 0u64 && is_gemini_signin_prompt(peek) {
+            death_msg = "ACP session/prompt: Not logged in"
+            running = false
+            break
+        }
+
+        // 2. Read next stdout line (2ms poll when idle so outbox drains fast; 0ms when streaming)
+        match proc.read_line_within(2_000_000u64) {
+            .TimedOut => continue,
+            .Eof => {
+                let tail = proc.stderr_tail()
+                death_msg = if tail.len() > 0u64 { "ACP agent exited: ${mux_tail_utf8(tail, 800u64)}" } else { "ACP agent exited" }
+                running = false
+                break
+            },
+            .LimitExceeded(msg) => { death_msg = msg; running = false; break },
+            .IoErr(msg) => { death_msg = msg; running = false; break },
+            .Line(line) => {
+                let tr = line.trim().clone()
+                if !tr.starts_with("{") { continue }
+                let tb = std.bytes.of_str(tr.clone())
+                let cur = std.json.Cursor.new(tb.view_of())
+                let method_opt: Option<str> = match (try cur.opt_str("method")) { .Ok(v) => v, _ => .None }
+                let id_raw_opt = extract_raw_json_field(cur, "id")
+
+                if method_opt is .Some(m) {
+                    let pc = match (try cur.opt_field("params")) { .Ok(.Some(v)) => v, _ => cur }
+                    if id_raw_opt is .Some(ir) {
+                        if ir != "null" {
+                            let sid_opt: Option<str> = match (try pc.opt_str("sessionId")) { .Ok(v) => v, _ => .None }
+                            let routed = false
+                            if sid_opt is .Some(sid) {
+                                routed = std.sync.Shared.with(bus, |mu| {
+                                    std.sync.Mutex.with(mu) { mut b =>
+                                        if b.session_queues.contains(sid.clone()) {
+                                            let q = b.session_queues.lookup(sid.clone()) ?? []
+                                            q.push(AcpMuxSessionMsg.AgentRequest { id_raw: ir.clone(), method: m.clone(), line: tr.clone() })
+                                            b.session_queues.insert(sid.clone(), q)
+                                            true
+                                        } else { false }
+                                    }
+                                })
+                            }
+                            if !routed {
+                                mux_auto_handle_orphan_request(mut proc, ir, m, pc)
+                            }
+                            continue
+                        }
+                    }
+                    if m == "session/update" {
+                        if (try pc.opt_str("sessionId")) is .Ok(.Some(sid)) {
+                            std.sync.Shared.with(bus, |mu| {
+                                std.sync.Mutex.with(mu) { mut b =>
+                                    if b.session_queues.contains(sid.clone()) {
+                                        let q = b.session_queues.lookup(sid.clone()) ?? []
+                                        q.push(AcpMuxSessionMsg.Update(tr.clone()))
+                                        b.session_queues.insert(sid.clone(), q)
+                                    }
+                                }
+                            })
+                        }
+                    }
+                    continue
+                }
+
+                // RPC response (no method, numeric id)
+                if id_raw_opt is .Some(ir) {
+                    if mux_parse_i64_raw(ir) is .Some(rid) {
+                        std.sync.Shared.with(bus, |mu| {
+                            std.sync.Mutex.with(mu) { mut b =>
+                                b.rpc_replies.insert(rid, tr.clone())
+                            }
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    // Mark dead and notify all active sessions
+    std.sync.Shared.with(alive, |a| a.store(0u64, .Release))
+    std.sync.Shared.with(bus, |mu| {
+        std.sync.Mutex.with(mu) { mut b =>
+            b.death_msg = .Some(death_msg.clone())
+            let ks = b.session_queues.keys()
+            for i in 0u64..ks.len() {
+                let sid = ks[i].clone()
+                let q = b.session_queues.lookup(sid.clone()) ?? []
+                q.push(AcpMuxSessionMsg.ProcessDied(death_msg.clone()))
+                b.session_queues.insert(sid, q)
+            }
+        }
+    })
+    proc.kill_and_close()
+    std.sync.Shared.release_mutex(move bus)
+    std.sync.Shared.release_atomic(move alive)
+    0u64
+}
+
+priv fn mux_send_rpc_wait(
+    h: view AcpMuxHandle,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> Result<(bool, str, i64, str), str> needs { std.sys.Clock } {
+    if !h.is_alive() { return .Err("ACP mux process is not alive") }
+    let rid = h.alloc_rpc_id()
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(rid)},\"method\":${std.json.encode(method)},\"params\":${params_json}}"
+    h.send_line(line)
+
+    let deadline = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+    while true {
+        let (reply_opt, died_opt) = std.sync.Shared.with(h.bus, |mu| {
+            std.sync.Mutex.with(mu) { mut b =>
+                if b.rpc_replies.contains(rid) {
+                    let v = b.rpc_replies.lookup(rid)
+                    let _ = b.rpc_replies.remove(rid)
+                    (v, b.death_msg.clone())
+                } else {
+                    let none_s: Option<str> = .None
+                    (none_s, b.death_msg.clone())
+                }
+            }
+        })
+        if reply_opt is .Some(reply_line) {
+            let rb = std.bytes.of_str(reply_line)
+            let rc = std.json.Cursor.new(rb.view_of())
+            if (try rc.opt_field("error")) is .Ok(.Some(ec)) {
+                let ecode = match (try ec.opt_i64("code")) { .Ok(.Some(c)) => c, _ => -1i64 }
+                let emsg = match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "ACP error" }
+                return .Ok((false, "", ecode, emsg))
+            }
+            let rj = extract_raw_json_field(rc, "result") ?? "{}"
+            return .Ok((true, rj, 0i64, ""))
+        }
+        if died_opt is .Some(dm) {
+            return .Err(dm)
+        }
+        if !h.is_alive() {
+            return .Err("ACP agent exited")
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .Err("ACP ${method} timed out")
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+    .Err("ACP ${method} timed out")
+}
+
+priv fn mux_is_login_err(code: i64, msg: str) -> bool {
+    if code == ACP_ERR_AUTH_REQUIRED { return true }
+    let low = std.text.ascii_lower_str(msg)
+    low.contains("auth") || low.contains("login") || low.contains("logged in")
+        || low.contains("sign in") || low.contains("unauthorized")
+        || low.contains("not authenticated") || low.contains("credentials")
+}
+
+/// Spawn ONE shared ACP subprocess, run `initialize` once, and return an `AcpMuxHost`.
+pub fn AcpMuxHost.connect_with_env(
+    cfg: AcpConfig,
+    base_env: view Vec<EnvEntry>,
+) -> Result<AcpMuxHost, (str, bool)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let eff_env = match cfg.env.clone() {
+        .Some(e) => e,
+        .None => build_safe_child_env_from(base_env, [], [], [], .None, cfg.command.clone()),
+    }
+    let pcfg = ProcessConfig {
+        command: cfg.command.clone(),
+        args: cfg.args.clone(),
+        cwd: cfg.cwd.clone(),
+        env: .Some(eff_env),
+        own_group: true,
+        max_line_bytes: cfg.max_line_bytes,
+        max_output_bytes: cfg.max_output_bytes,
+        max_stderr_lines: DEFAULT_STDERR_MAX_LINES,
+    }
+    let proc = match ManagedProcess.spawn(pcfg) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err((e, false)),
+    }
+    let pid = proc.pid
+    let alive = std.sync.Shared.new_atomic(1u64)
+    let next_rpc_id = std.sync.Shared.new_atomic(1u64)
+    let bus = std.sync.Shared.new_mutex(acp_mux_bus_new())
+
+    let rargs = AcpMuxRouterArgs {
+        proc: move proc,
+        alive: std.sync.Shared.share(alive),
+        bus: std.sync.Shared.share(bus),
+    }
+    let router = match std.sys.Thread.spawn(move rargs, std.sys.Thread.Options {}, |move a| run_acp_mux_router(move a)) {
+        .Ok(th) => move th,
+        .Err(se) => {
+            let AcpMuxRouterArgs { proc: op, alive: oa, bus: ob } = move se.arg
+            op.kill_and_close()
+            std.sync.Shared.release_mutex(move ob)
+            std.sync.Shared.release_atomic(move oa)
+            std.sync.Shared.release_mutex(move bus)
+            std.sync.Shared.release_atomic(move next_rpc_id)
+            std.sync.Shared.release_atomic(move alive)
+            return .Err(("failed to spawn ACP mux router thread", false))
+        },
+    }
+
+    let handle = AcpMuxHandle {
+        pid,
+        preset: cfg.preset.clone(),
+        supports_http_mcp: false,
+        supports_steering_ext: false,
+        agent_name: "",
+        turn_timeout_ms: cfg.turn_timeout_ms,
+        cancel_grace_ms: cfg.cancel_grace_ms,
+        alive: move alive,
+        next_rpc_id: move next_rpc_id,
+        bus: move bus,
+    }
+
+    let host = AcpMuxHost { handle: move handle, router: move router }
+
+    // Run `initialize` ONCE on the shared process
+    let init_params = "{\"protocolVersion\":${std.text.show(ACP_PROTOCOL_VERSION)},\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},\"clientInfo\":{\"name\":\"helm\",\"version\":${std.json.encode(cfg.client_version)}}}"
+    match mux_send_rpc_wait(host.handle, "initialize", init_params, cfg.init_timeout_ms) {
+        .Err(e) => {
+            let is_l = mux_is_login_err(0i64, e.clone())
+            host.shutdown()
+            return .Err(("ACP initialize: ${e}", is_l))
+        },
+        .Ok((false, _, code, msg)) => {
+            let is_l = mux_is_login_err(code, msg.clone())
+            host.shutdown()
+            return .Err(("ACP initialize: ${msg}", is_l))
+        },
+        .Ok((true, res_j, _, _)) => {
+            let rb = std.bytes.of_str(res_j)
+            let rc = std.json.Cursor.new(rb.view_of())
+            if (try rc.opt_field("agentCapabilities")) is .Ok(.Some(ac)) {
+                if (try ac.opt_field("mcpCapabilities")) is .Ok(.Some(mc)) {
+                    if (try mc.opt_bool("http")) is .Ok(.Some(true)) { host.handle.supports_http_mcp = true }
+                }
+                if (try ac.opt_field("_meta")) is .Ok(.Some(meta)) {
+                    if (try meta.opt_bool("steering")) is .Ok(.Some(true)) { host.handle.supports_steering_ext = true }
+                }
+            }
+            if (try rc.opt_field("agentInfo")) is .Ok(.Some(ai)) {
+                if (try ai.opt_str("name")) is .Ok(.Some(nm)) { host.handle.agent_name = nm }
+            }
+        },
+    }
+
+    .Ok(move host)
+}
+
+/// Open a new logical ACP session on an already-initialized shared `AcpMuxHandle`.
+pub fn AcpMuxHandle.open_session(
+    h: view AcpMuxHandle,
+    cwd: str,
+    mcp_url: str,
+    owner_token: str,
+    helm_thread_id: str,
+    timeout_ms: u64,
+) -> Result<str, (str, bool)> needs { std.sys.Clock } {
+    let eff_cwd = if cwd.len() > 0u64 { cwd } else { "/tmp" }
+    let mcp_arr = if h.supports_http_mcp && mcp_url.len() > 0u64 {
+        let hdrs = std.bytes.Bytes.with_capacity(128u64)
+        hdrs.push_byte(91u8)
+        let first = true
+        if owner_token.len() > 0u64 {
+            hdrs.push_str("{\"name\":\"Authorization\",\"value\":${std.json.encode("Bearer ${owner_token}")}}")
+            first = false
+        }
+        if helm_thread_id.len() > 0u64 {
+            if !first { hdrs.push_byte(44u8) }
+            hdrs.push_str("{\"name\":\"X-Helm-Thread\",\"value\":${std.json.encode(helm_thread_id)}}")
+        }
+        hdrs.push_byte(93u8)
+        "[{\"type\":\"http\",\"name\":\"helm\",\"url\":${std.json.encode(mcp_url)},\"headers\":${helmd_oplog.bytes_to_str(hdrs)}}]"
+    } else {
+        "[]"
+    }
+    let params = "{\"cwd\":${std.json.encode(eff_cwd)},\"mcpServers\":${mcp_arr}}"
+    match mux_send_rpc_wait(h, "session/new", params, timeout_ms) {
+        .Err(e) => .Err(("ACP session/new: ${e}", mux_is_login_err(0i64, e))),
+        .Ok((false, _, code, msg)) => .Err(("ACP session/new: ${msg}", mux_is_login_err(code, msg))),
+        .Ok((true, res_j, _, _)) => {
+            let rb = std.bytes.of_str(res_j)
+            let rc = std.json.Cursor.new(rb.view_of())
+            let sid = match (try rc.opt_str("sessionId")) { .Ok(.Some(v)) => v, _ => "" }
+            if sid.len() == 0u64 {
+                return .Err(("ACP session/new returned empty sessionId", false))
+            }
+            .Ok(sid)
+        },
+    }
+}
+
+priv fn mux_map_tool_status(st: str) -> str {
+    if st == "completed" { return "succeeded" }
+    if st == "failed" { return "failed" }
+    if st == "in_progress" { return "running" }
+    "pending"
+}
+
+priv fn mux_is_helm_mcp_tool(title: str, raw_input_json: Option<str>) -> bool {
+    let tr = title.trim().clone()
+    if tr.starts_with("mcp__helm__") || tr.starts_with("Run mcp__helm__") || tr.starts_with("Run mcp_helm_") {
+        return true
+    }
+    if raw_input_json is .Some(rj) {
+        let rb = std.bytes.of_str(rj)
+        let rc = std.json.Cursor.new(rb.view_of())
+        let srv = match (try rc.opt_str("ServerName")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try rc.opt_str("serverName")) {
+                .Ok(.Some(v)) => v,
+                _ => match (try rc.opt_str("server")) { .Ok(.Some(v)) => v, _ => "" },
+            },
+        }
+        if std.text.ascii_lower_str(srv.trim().clone()) == "helm" { return true }
+    }
+    false
+}
+
+priv fn mux_handle_session_request(
+    h: view AcpMuxHandle,
+    id_raw: str,
+    method: str,
+    params_cur: std.json.Cursor,
+    cancelled: bool,
+    mut tool_map: Map<str, ToolCallRecord>,
+    mut tool_order: Vec<str>,
+    mut order: OrderTracker,
+    msg_id: str,
+    mut events: Vec<TurnEvent>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if method == "session/request_permission" {
+        if cancelled {
+            h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}")
+            return
+        }
+        if (try params_cur.opt_field("toolCall")) is .Ok(.Some(tc)) {
+            let tcid = match (try tc.opt_str("toolCallId")) { .Ok(.Some(v)) => v, _ => "" }
+            let kind = match (try tc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "other" }
+            let title = match (try tc.opt_str("title")) { .Ok(.Some(v)) => v, _ => kind.clone() }
+            let raw_in = extract_raw_json_field(tc, "rawInput")
+            if tcid.len() > 0u64 && !mux_is_helm_mcp_tool(title.clone(), raw_in.clone()) {
+                if !tool_map.contains(tcid.clone()) {
+                    tool_order.push(tcid.clone())
+                    let inp_j = match raw_in {
+                        .Some(ri) => "{\"title\":${std.json.encode(title)},\"input\":${preview_json(ri)}}",
+                        .None => "{\"title\":${std.json.encode(title)}}",
+                    }
+                    let rec = ToolCallRecord {
+                        id: tcid.clone(),
+                        tool: "acp.${kind}",
+                        input_json: inp_j,
+                        status: "pending",
+                        started_at: agents_now_iso(),
+                    }
+                    tool_map.insert(tcid.clone(), rec.clone())
+                    let place = order.add_tool(tcid)
+                    emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                }
+            }
+        }
+        let allow_once: Option<str> = .None
+        let allow_always: Option<str> = .None
+        if (try params_cur.opt_field("options")) is .Ok(.Some(oc)) {
+            let it = oc
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        let oid = match (try el.opt_str("optionId")) { .Ok(.Some(v)) => v, _ => "" }
+                        let okind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
+                        if oid.len() > 0u64 {
+                            if okind == "allow_once" && (allow_once is .None) { allow_once = .Some(oid) }
+                            else if okind == "allow_always" && (allow_always is .None) { allow_always = .Some(oid) }
+                        }
+                    },
+                    _ => break,
+                }
+            }
+        }
+        let chosen: Option<str> = match allow_once { .Some(v) => Option.Some(v), .None => allow_always }
+        match chosen {
+            .Some(oid) => {
+                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(oid)}}}}")
+            },
+            .None => {
+                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}")
+            },
+        }
+        return
+    }
+    if method == "fs/read_text_file" {
+        let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
+        if !path.starts_with("/") {
+            h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
+            return
+        }
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+        match txt_opt {
+            .Some(content) => {
+                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"content\":${std.json.encode(content)}}}")
+            },
+            .None => {
+                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32000,\"message\":\"read failed\"}}")
+            },
+        }
+        return
+    }
+    if method == "fs/write_text_file" {
+        let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
+        let content = match (try params_cur.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
+        if !path.starts_with("/") {
+            h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
+            return
+        }
+        if (try std.path.parent(path.clone())) is .Ok(dir) {
+            let _ = try std.sys.Fs.make_dir_all(dir)
+        }
+        match (try std.sys.Fs.write(path, std.bytes.of_str(content))) {
+            .Ok(_) => {
+                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":null}")
+            },
+            .Err(e) => {
+                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32000,\"message\":${std.json.encode("write failed: ${std.text.show(e.kind)}")}}}")
+            },
+        }
+        return
+    }
+    h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32601,\"message\":${std.json.encode("Method not supported: ${method}")}}}")
+}
+
+/// Run a full live ACP turn on `session_id` multiplexed over the shared `AcpMuxHandle`.
+/// Multiple threads may call `run_turn_live` concurrently on different `session_id`s over the SAME handle!
+pub fn AcpMuxHandle.run_turn_live(
+    h: view AcpMuxHandle,
+    session_id: str,
+    prompt_text: str,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    steer_after_first: Option<str>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg_id = agents_new_id("msg")
+    let order = OrderTracker.new()
+    let raw_text = std.bytes.Bytes.with_capacity(256u64)
+    let tool_map: Map<str, ToolCallRecord> = Map.new()
+    let tool_meta_kind: Map<str, str> = Map.new()
+    let tool_meta_title: Map<str, str> = Map.new()
+    let tool_order: Vec<str> = []
+    let events: Vec<TurnEvent> = []
+    let had_tool_since_text = false
+    let started_work = false
+    let cancelled = false
+    let cancel_sent = false
+    let stop_reason = "end_turn"
+    let limit_err: Option<str> = .None
+    let err_code_opt: Option<i64> = .None
+    let in_toks: i64 = 0i64
+    let out_toks: i64 = 0i64
+    let cached_toks: i64 = 0i64
+    let cost_usd: f64 = 0.0f64
+    let steer_pending = steer_after_first.clone()
+
+    if !h.is_alive() {
+        return TurnOutcome {
+            ok: false, text: "", message_id: msg_id, tool_calls: [], order_json: "[]",
+            stop_reason: "error", session_id: .Some(session_id.clone()), input_tokens: 0i64, output_tokens: 0i64, cached_tokens: 0i64,
+            cost_usd: 0.0f64, error: .Some("ACP mux process is not alive"), is_login_err: false, is_foreign_history: false, started_work: false, events: [],
+        }
+    }
+
+    // Register session queue BEFORE sending `session/prompt`
+    std.sync.Shared.with(h.bus, |mu| {
+        std.sync.Mutex.with(mu) { mut b =>
+            b.session_queues.insert(session_id.clone(), [])
+        }
+    })
+
+    let prompt_rid = h.alloc_rpc_id()
+    let prompt_params = "{\"sessionId\":${std.json.encode(session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt_text)}}]}"
+    h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(prompt_rid)},\"method\":\"session/prompt\",\"params\":${prompt_params}}")
+
+    let steer_rid_opt: Option<i64> = .None
+    let primary_done = false
+    let deadline = std.sys.Clock.now() + (h.turn_timeout_ms * 1_000_000u64)
+
+    while true {
+        if !cancelled {
+            if cancel_flag_opt is .Some(cf) {
+                if std.sync.Shared.with(cf, |a| a.load(.Acquire)) != 0u64 { cancelled = true }
+            }
+        }
+        if cancelled && !cancel_sent {
+            cancel_sent = true
+            h.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session_id.clone())}}}")
+        }
+
+        // Handle live steering from `steer_rx`
+        if !cancelled {
+            if steer_rx is .Some(srx) {
+                while true {
+                    match srx.try_recv() {
+                        .Ok(st_text) => {
+                            let sent_steer = false
+                            let sp = "{\"sessionId\":${std.json.encode(session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)}}]}"
+                            if h.supports_steering_ext {
+                                let sid_r = h.alloc_rpc_id()
+                                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(sid_r)},\"method\":\"_session/steering\",\"params\":${sp}}")
+                                sent_steer = true
+                            } else if h.preset == "antigravity-acp" {
+                                let sid_r = h.alloc_rpc_id()
+                                steer_rid_opt = .Some(sid_r)
+                                h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(sid_r)},\"method\":\"session/prompt\",\"params\":${sp}}")
+                                sent_steer = true
+                            }
+                            if sent_steer && raw_text.len() > 0u64 {
+                                let cut_raw = helmd_oplog.bytes_to_str(raw_text)
+                                let (cut_txt, cut_ord) = order.finalize(cut_raw, [])
+                                emit_turn_ev(mut events, live_tx, .ReplyCut {
+                                    message_id: msg_id.clone(),
+                                    text: cut_txt,
+                                    tool_calls: [],
+                                    order_json: cut_ord,
+                                })
+                                raw_text = std.bytes.Bytes.with_capacity(256u64)
+                                order = OrderTracker.new()
+                                msg_id = agents_new_id("msg")
+                                had_tool_since_text = false
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        // Pop all queued session messages + check primary/steer RPC replies in ONE mutex lock
+        let (batch, primary_reply, steer_reply, died_opt) = std.sync.Shared.with(h.bus, |mu| {
+            std.sync.Mutex.with(mu) { mut b =>
+                let q = b.session_queues.lookup(session_id.clone()) ?? []
+                if q.len() > 0u64 {
+                    b.session_queues.insert(session_id.clone(), [])
+                }
+                let pr: Option<str> = if !primary_done && b.rpc_replies.contains(prompt_rid) {
+                    let v = b.rpc_replies.lookup(prompt_rid)
+                    let _ = b.rpc_replies.remove(prompt_rid)
+                    v
+                } else { .None }
+                let sr: Option<str> = match steer_rid_opt {
+                    .Some(srid) => {
+                        if b.rpc_replies.contains(srid) {
+                            let v = b.rpc_replies.lookup(srid)
+                            let _ = b.rpc_replies.remove(srid)
+                            v
+                        } else { .None }
+                    },
+                    .None => .None,
+                }
+                (q, pr, sr, b.death_msg.clone())
+            }
+        })
+
+        let died = false
+        for bi in 0u64..batch.len() {
+            match batch[bi].clone() {
+                .ProcessDied(msg) => {
+                    limit_err = .Some(msg)
+                    died = true
+                    break
+                },
+                .AgentRequest { id_raw, method, line } => {
+                    let lb = std.bytes.of_str(line)
+                    let lc = std.json.Cursor.new(lb.view_of())
+                    let pc = match (try lc.opt_field("params")) { .Ok(.Some(v)) => v, _ => lc }
+                    mux_handle_session_request(h, id_raw, method, pc, cancelled, mut tool_map, mut tool_order, mut order, msg_id.clone(), mut events, live_tx)
+                },
+                .Update(line) => {
+                    let lb = std.bytes.of_str(line)
+                    let lc = std.json.Cursor.new(lb.view_of())
+                    let .Ok(.Some(pc)) = (try lc.opt_field("params")) else { continue }
+                    let .Ok(.Some(u)) = (try pc.opt_field("update")) else { continue }
+                    let utype = match (try u.opt_str("sessionUpdate")) { .Ok(.Some(v)) => v, _ => "" }
+                    if utype == "agent_message_chunk" {
+                        let tx = match (try u.opt_field("content")) {
+                            .Ok(.Some(cc)) => {
+                                let ct = match (try cc.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+                                if ct == "text" { match (try cc.opt_str("text")) { .Ok(.Some(v)) => v, _ => "" } } else { "" }
+                            },
+                            _ => "",
+                        }
+                        if tx.len() > 0u64 {
+                            started_work = true
+                            let out_d = if had_tool_since_text && raw_text.len() > 0u64 && raw_text.view_of()[raw_text.len() - 1u64] != 10u8 && !tx.starts_with("\n") {
+                                "\n\n${tx}"
+                            } else { tx.clone() }
+                            had_tool_since_text = false
+                            let (off, pi) = order.add_text(out_d.clone())
+                            raw_text.push_str(out_d.clone())
+                            emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            if steer_pending.clone() is .Some(st_text) {
+                                steer_pending = .None
+                                let sp = "{\"sessionId\":${std.json.encode(session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)}}]}"
+                                if h.supports_steering_ext {
+                                    let sid_r = h.alloc_rpc_id()
+                                    h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(sid_r)},\"method\":\"_session/steering\",\"params\":${sp}}")
+                                } else if h.preset == "antigravity-acp" {
+                                    let sid_r = h.alloc_rpc_id()
+                                    steer_rid_opt = .Some(sid_r)
+                                    h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(sid_r)},\"method\":\"session/prompt\",\"params\":${sp}}")
+                                }
+                            }
+                        }
+                    } else if utype == "agent_thought_chunk" {
+                        emit_turn_ev(mut events, live_tx, .Summary("Thinking…"))
+                    } else if utype == "usage_update" {
+                        if (try u.opt_field("cost")) is .Ok(.Some(cc)) {
+                            if (try cc.opt_f64("amount")) is .Ok(.Some(amt)) { cost_usd = amt }
+                        }
+                    } else if utype == "tool_call" || utype == "tool_call_update" {
+                        started_work = true
+                        if utype == "tool_call" && raw_text.len() > 0u64 { had_tool_since_text = true }
+                        let tcid = match (try u.opt_str("toolCallId")) { .Ok(.Some(v)) => v, _ => "" }
+                        if tcid.len() == 0u64 { continue }
+                        let kind = match (try u.opt_str("kind")) {
+                            .Ok(.Some(v)) => v,
+                            _ => tool_meta_kind.lookup(tcid.clone()) ?? "other",
+                        }
+                        let title = match (try u.opt_str("title")) {
+                            .Ok(.Some(v)) => v,
+                            _ => tool_meta_title.lookup(tcid.clone()) ?? kind.clone(),
+                        }
+                        tool_meta_kind.insert(tcid.clone(), kind.clone())
+                        tool_meta_title.insert(tcid.clone(), title.clone())
+                        let raw_in = extract_raw_json_field(u, "rawInput")
+                        let raw_out = extract_raw_json_field(u, "rawOutput")
+                        let prev_st: Option<str> = match tool_map.lookup(tcid.clone()) {
+                            .Some(pr) => .Some(pr.status),
+                            .None => .None,
+                        }
+                        let reported_st = match (try u.opt_str("status")) {
+                            .Ok(.Some(st)) => mux_map_tool_status(st),
+                            _ => prev_st.clone() ?? "pending",
+                        }
+                        let eff_st = if cancelled { status_after_cancel(reported_st, prev_st) } else { reported_st }
+                        let done_tc = eff_st == "succeeded" || eff_st == "failed" || eff_st == "stopped"
+                        let now_iso = agents_now_iso()
+                        if !tool_map.contains(tcid.clone()) { tool_order.push(tcid.clone()) }
+                        let prev_rec = tool_map.lookup(tcid.clone())
+                        let inp_j = match raw_in {
+                            .Some(ri) => "{\"title\":${std.json.encode(title.clone())},\"input\":${preview_json(ri)}}",
+                            .None => match prev_rec.clone() {
+                                .Some(pr) => pr.input_json,
+                                .None => "{\"title\":${std.json.encode(title.clone())}}",
+                            },
+                        }
+                        let out_j: Option<str> = match raw_out {
+                            .Some(ro) => .Some(preview_json(ro)),
+                            .None => match prev_rec.clone() {
+                                .Some(pr) => pr.output_json,
+                                .None => .None,
+                            },
+                        }
+                        let rec = ToolCallRecord {
+                            id: tcid.clone(),
+                            tool: "acp.${kind}",
+                            input_json: inp_j,
+                            output_json: out_j,
+                            error: if eff_st == "failed" { .Some(title.clone()) } else { .None },
+                            status: eff_st,
+                            started_at: match prev_rec { .Some(pr) => pr.started_at, .None => now_iso.clone() },
+                            finished_at: if done_tc { .Some(now_iso) } else { .None },
+                        }
+                        tool_map.insert(tcid.clone(), rec.clone())
+                        let place = order.add_tool(tcid)
+                        emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    }
+                },
+            }
+        }
+        if died { break }
+
+        if primary_reply is .Some(reply_line) {
+            let rb = std.bytes.of_str(reply_line)
+            let rc = std.json.Cursor.new(rb.view_of())
+            if (try rc.opt_field("error")) is .Ok(.Some(ec)) {
+                let ecode = match (try ec.opt_i64("code")) { .Ok(.Some(c)) => c, _ => -1i64 }
+                let emsg = match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "ACP session/prompt error" }
+                err_code_opt = .Some(ecode)
+                limit_err = .Some("ACP session/prompt: ${emsg}")
+                break
+            }
+            if (try rc.opt_field("result")) is .Ok(.Some(res)) {
+                if (try res.opt_str("stopReason")) is .Ok(.Some(sr)) { stop_reason = sr }
+                if (try res.opt_field("usage")) is .Ok(.Some(ug)) {
+                    if (try ug.opt_i64("inputTokens")) is .Ok(.Some(v)) { in_toks += v }
+                    if (try ug.opt_i64("outputTokens")) is .Ok(.Some(v)) { out_toks += v }
+                    if (try ug.opt_i64("cachedReadTokens")) is .Ok(.Some(v)) { cached_toks += v }
+                }
+            }
+            primary_done = true
+            if steer_rid_opt is .None { break }
+        }
+
+        if steer_reply is .Some(reply_line) {
+            let rb = std.bytes.of_str(reply_line)
+            let rc = std.json.Cursor.new(rb.view_of())
+            if (try rc.opt_field("result")) is .Ok(.Some(res)) {
+                if (try res.opt_str("stopReason")) is .Ok(.Some(sr)) { stop_reason = sr }
+                if (try res.opt_field("usage")) is .Ok(.Some(ug)) {
+                    if (try ug.opt_i64("inputTokens")) is .Ok(.Some(v)) { in_toks += v }
+                    if (try ug.opt_i64("outputTokens")) is .Ok(.Some(v)) { out_toks += v }
+                    if (try ug.opt_i64("cachedReadTokens")) is .Ok(.Some(v)) { cached_toks += v }
+                }
+            }
+            steer_rid_opt = .None
+            if primary_done { break }
+        }
+
+        if died_opt is .Some(dm) {
+            limit_err = .Some(dm)
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            limit_err = .Some("ACP turn timed out")
+            break
+        }
+        if batch.len() == 0u64 {
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+    }
+
+    // Unregister session queue
+    std.sync.Shared.with(h.bus, |mu| {
+        std.sync.Mutex.with(mu) { mut b =>
+            let _ = b.session_queues.remove(session_id.clone())
+        }
+    })
+
+    let raw_str = helmd_oplog.bytes_to_str(raw_text)
+    let tool_calls: Vec<ToolCallRecord> = []
+    for i in 0u64..tool_order.len() {
+        if tool_map.lookup(tool_order[i].clone()) is .Some(rec) {
+            tool_calls.push(rec)
+        }
+    }
+    let finalized_calls = if cancelled { finalize_cancelled_tool_calls(tool_calls, agents_now_iso()) } else { tool_calls }
+    let kept_ids: Vec<str> = []
+    for i in 0u64..finalized_calls.len() { kept_ids.push(finalized_calls[i].id.clone()) }
+    let (final_text, order_json) = order.finalize(raw_str, kept_ids)
+
+    let is_login = match (err_code_opt, limit_err.clone()) {
+        (.Some(c), .Some(m)) => mux_is_login_err(c, m),
+        (.None, .Some(m)) => mux_is_login_err(0i64, m),
+        _ => false,
+    }
+    let ok = (limit_err is .None) || cancelled
+    let final_stop = if cancelled { "cancelled" } else if !ok { "error" } else { stop_reason }
+
+    TurnOutcome {
+        ok,
+        text: final_text,
+        message_id: msg_id,
+        tool_calls: finalized_calls,
+        order_json,
+        stop_reason: final_stop,
+        session_id: .Some(session_id.clone()),
+        input_tokens: in_toks,
+        output_tokens: out_toks,
+        cached_tokens: cached_toks,
+        cost_usd,
+        error: if cancelled { .None } else { limit_err },
+        is_login_err: is_login,
+        is_foreign_history: false,
+        started_work,
+        events,
+    }
+}

@@ -471,6 +471,12 @@ priv linear struct WarmSession {
     session_key: str
     acp: Option<helmd_agents.AcpSession>
     codex: Option<helmd_agents.CodexSession>
+    mux_session_id: Option<str>
+}
+
+priv linear struct MuxHostSlot {
+    mux_key: str
+    host: helmd_agents.AcpMuxHost
 }
 
 priv fn close_warm_session(move ws: WarmSession) needs { std.sys.Fs, std.sys.Process } {
@@ -511,6 +517,7 @@ priv linear struct AgentRunWorkerArgs {
     base_env: Vec<helmd_agents.EnvEntry>
     tmp_dir: str
     warm_in: Option<WarmSession>
+    mux_handle: Option<helmd_agents.AcpMuxHandle>
     writer: AloneWriter
     events: AloneEventPublisher
     flusher_tx: std.sync.Sink<FlusherCmd>
@@ -968,7 +975,7 @@ priv fn execute_direct_api_tool_loop(
 }
 
 priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
-    let AgentRunWorkerArgs { run_id, agent_id, thread_id, epoch, owner_token, base_env, tmp_dir, warm_in, writer, events, flusher_tx, done_tx, cancel_flag, steer_rx } = move args
+    let AgentRunWorkerArgs { run_id, agent_id, thread_id, epoch, owner_token, base_env, tmp_dir, warm_in, mux_handle, writer, events, flusher_tx, done_tx, cancel_flag, steer_rx } = move args
     let pod_id = writer.pod_id.clone()
     let mcp_url = "http://127.0.0.1:${writer.public_port}/mcp"
 
@@ -985,6 +992,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
 
     let .Some(role) = role_opt else {
         close_warm_opt(move warm_in)
+        if move mux_handle is .Some(mh) { mh.release() }
         let now = alone_now_iso()
         let pf = "{\"status\":\"failed\",\"pod_id\":${std.json.encode(pod_id)},\"epoch\":${std.text.show(epoch)},\"finished_at\":${std.json.encode(now)},\"error\":\"run role no longer exists\"}"
         let _ = writer.commit("agent_runs", run_id.clone(), "patch", pf, false, .None, .None)
@@ -1050,6 +1058,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
     let (outcome, warm_out): (helmd_agents.TurnOutcome, Option<WarmSession>) = if provider == "acp" {
         if acp_preset == "claude-acp" {
             close_warm_opt(move warm_in)
+            if move mux_handle is .Some(mh) { mh.release() }
             let cmd = if acp_cmd.len() > 0u64 { acp_cmd.clone() } else { "claude" }
             let cfg = helmd_agents.ClaudeCliConfig {
                 command: cmd,
@@ -1064,6 +1073,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
             }
             (helmd_agents.run_claude_turn_live_with_env(cfg, full_prompt_text, 0.0f64, .Some(cancel_flag), [], .Some(ev_tx), .Some(steer_rx), base_env, tmp_dir), .None)
         } else if acp_preset == "codex-acp" {
+            if move mux_handle is .Some(mh) { mh.release() }
             let reused_codex: Option<helmd_agents.CodexSession> = match move warm_in {
                 .Some(ws) => {
                     let WarmSession { session_key: wk, acp: wa, codex: wc, .. } = move ws
@@ -1082,7 +1092,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                     let s = move sess
                     let res = s.run_turn_live(latest_prompt_text, model, effort, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
                     if res.ok && res.stop_reason != "cancelled" {
-                        (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .None, codex: .Some(move s) }))
+                        (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .None, codex: .Some(move s), mux_session_id: .None }))
                     } else {
                         s.close()
                         (res, .None)
@@ -1105,7 +1115,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                                 .Ok(_) => {
                                     let res = s.run_turn_live(full_prompt_text, model, effort, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
                                     if res.ok && res.stop_reason != "cancelled" {
-                                        (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .None, codex: .Some(move s) }))
+                                        (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .None, codex: .Some(move s), mux_session_id: .None }))
                                     } else {
                                         s.close()
                                         (res, .None)
@@ -1131,50 +1141,34 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
             }
         } else {
             // Generic ACP (custom acpCommand, antigravity-acp, gemini-acp, opencode)
-            let reused_acp: Option<helmd_agents.AcpSession> = match move warm_in {
+            // Prefer shared-process multiplexed ACP (`AcpMuxHandle`) so N concurrent threads share ONE subprocess!
+            let (reused_acp, reused_mux_sid): (Option<helmd_agents.AcpSession>, Option<str>) = match move warm_in {
                 .Some(ws) => {
-                    let WarmSession { session_key: wk, acp: wa, codex: wc, .. } = move ws
+                    let WarmSession { session_key: wk, acp: wa, codex: wc, mux_session_id: wms, .. } = move ws
                     if move wc is .Some(c) { c.close() }
                     if wk == session_key {
-                        move wa
+                        (move wa, wms)
                     } else {
                         if move wa is .Some(a) { a.close() }
-                        .None
+                        (.None, .None)
                     }
                 },
-                .None => .None,
+                .None => (.None, .None),
             }
-            match move reused_acp {
-                .Some(sess) => {
-                    let s = move sess
-                    let res = s.run_turn_live(latest_prompt_text, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
-                    if res.ok && res.stop_reason != "cancelled" {
-                        (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .Some(move s), codex: .None }))
-                    } else {
-                        s.close()
-                        (res, .None)
+            match move mux_handle {
+                .Some(mh) => {
+                    if move reused_acp is .Some(a) { a.close() }
+                    let (sid_res, is_reused): (Result<str, (str, bool)>, bool) = match reused_mux_sid {
+                        .Some(existing_sid) => if mh.is_alive() { (.Ok(existing_sid), true) } else { (.Err(("ACP mux died", false)), false) },
+                        .None => (mh.open_session(acp_cwd.clone(), mcp_url.clone(), owner_token.clone(), thread_id.clone(), 60_000u64), false),
                     }
-                },
-                .None => {
-                    let cmd = if acp_cmd.len() > 0u64 { acp_cmd } else if acp_preset == "antigravity-acp" { "agy" } else if acp_preset == "gemini-acp" { "gemini" } else if acp_preset == "opencode" { "opencode" } else { "acp" }
-                    let eff_args: Vec<str> = if acp_args.len() > 0u64 { acp_args } else if acp_preset == "antigravity-acp" { ["acp"] } else if acp_preset == "gemini-acp" { ["--experimental-acp"] } else if acp_preset == "opencode" { ["acp"] } else { [] }
-                    let cfg = helmd_agents.AcpConfig {
-                        command: cmd,
-                        args: eff_args,
-                        cwd: acp_cwd,
-                        preset: acp_preset,
-                        mcp_url: mcp_url.clone(),
-                        owner_token: owner_token.clone(),
-                        helm_thread_id: thread_id.clone(),
-                    }
-                    match helmd_agents.AcpSession.connect_with_env(cfg, base_env) {
-                        .Ok(sess) => {
-                            let s = move sess
-                            let res = s.run_turn_live(full_prompt_text, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
-                            if res.ok && res.stop_reason != "cancelled" {
-                                (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .Some(move s), codex: .None }))
+                    let (out_m, warm_m): (helmd_agents.TurnOutcome, Option<WarmSession>) = match sid_res {
+                        .Ok(sid) => {
+                            let ptxt = if is_reused { latest_prompt_text } else { full_prompt_text }
+                            let res = mh.run_turn_live(sid.clone(), ptxt, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
+                            if res.ok && res.stop_reason != "cancelled" && mh.is_alive() {
+                                (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .None, codex: .None, mux_session_id: .Some(sid) }))
                             } else {
-                                s.close()
                                 (res, .None)
                             }
                         },
@@ -1184,11 +1178,58 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                             cost_usd: 0.0f64, error: .Some(e), is_login_err: is_login, is_foreign_history: false, started_work: false, events: [],
                         }, .None),
                     }
+                    mh.release()
+                    (out_m, move warm_m)
+                },
+                .None => {
+                    match move reused_acp {
+                        .Some(sess) => {
+                            let s = move sess
+                            let res = s.run_turn_live(latest_prompt_text, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
+                            if res.ok && res.stop_reason != "cancelled" {
+                                (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .Some(move s), codex: .None, mux_session_id: .None }))
+                            } else {
+                                s.close()
+                                (res, .None)
+                            }
+                        },
+                        .None => {
+                            let cmd = if acp_cmd.len() > 0u64 { acp_cmd } else if acp_preset == "antigravity-acp" { "agy" } else if acp_preset == "gemini-acp" { "gemini" } else if acp_preset == "opencode" { "opencode" } else { "acp" }
+                            let eff_args: Vec<str> = if acp_args.len() > 0u64 { acp_args } else if acp_preset == "antigravity-acp" { ["acp"] } else if acp_preset == "gemini-acp" { ["--experimental-acp"] } else if acp_preset == "opencode" { ["acp"] } else { [] }
+                            let cfg = helmd_agents.AcpConfig {
+                                command: cmd,
+                                args: eff_args,
+                                cwd: acp_cwd,
+                                preset: acp_preset,
+                                mcp_url: mcp_url.clone(),
+                                owner_token: owner_token.clone(),
+                                helm_thread_id: thread_id.clone(),
+                            }
+                            match helmd_agents.AcpSession.connect_with_env(cfg, base_env) {
+                                .Ok(sess) => {
+                                    let s = move sess
+                                    let res = s.run_turn_live(full_prompt_text, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
+                                    if res.ok && res.stop_reason != "cancelled" {
+                                        (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .Some(move s), codex: .None, mux_session_id: .None }))
+                                    } else {
+                                        s.close()
+                                        (res, .None)
+                                    }
+                                },
+                                .Err((e, is_login)) => (helmd_agents.TurnOutcome {
+                                    ok: false, text: "", message_id: helmd_agents.agents_new_id("msg"), tool_calls: [], order_json: "[]",
+                                    stop_reason: "error", session_id: .None, input_tokens: 0i64, output_tokens: 0i64, cached_tokens: 0i64,
+                                    cost_usd: 0.0f64, error: .Some(e), is_login_err: is_login, is_foreign_history: false, started_work: false, events: [],
+                                }, .None),
+                            }
+                        },
+                    }
                 },
             }
         }
     } else {
         close_warm_opt(move warm_in)
+        if move mux_handle is .Some(mh) { mh.release() }
         // Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) over native TLS + Hub routing
         let base_url = match (try mcc.opt_str("baseUrl")) { .Ok(.Some(v)) => v, _ => "" }
         let api_key_inline = match (try mcc.opt_str("apiKey")) { .Ok(.Some(v)) => v, _ => "" }
@@ -1434,6 +1475,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
 
     let active: Vec<ActiveWorkerSlot> = []
     let warm_pool: Vec<WarmSession> = []
+    let mux_hosts: Vec<MuxHostSlot> = []
     let last_sig_id: i64 = 0i64
     let running = true
 
@@ -1601,6 +1643,74 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
             let (warm_in, rem_warm) = pop_warm_session(move warm_pool, tid.clone())
             warm_pool = move rem_warm
 
+            // Acquire or spawn a shared ACP mux process if this role uses generic ACP
+            let mux_handle: Option<helmd_agents.AcpMuxHandle> = match writer.open_readonly_db() {
+                .Ok(ro) => {
+                    let role_opt_c = load_role_from_db(ro, aid.clone())
+                    helmd_sqlite.Db.close(ro)
+                    match role_opt_c {
+                        .Some(rl) => {
+                            let mcb = std.bytes.of_str(rl.model_config_json)
+                            let mcc = std.json.Cursor.new(mcb.view_of())
+                            let prov = match (try mcc.opt_str("provider")) { .Ok(.Some(v)) => v, _ => "anthropic" }
+                            let preset = match (try mcc.opt_str("acpPreset")) { .Ok(.Some(v)) => v, _ => "custom" }
+                            if prov == "acp" && preset != "claude-acp" && preset != "codex-acp" {
+                                let acp_cmd = match (try mcc.opt_str("acpCommand")) { .Ok(.Some(v)) => v, _ => "" }
+                                let acp_args = parse_str_array_field(mcc, "acpArgs")
+                                let acp_cwd = match (try mcc.opt_str("acpCwd")) { .Ok(.Some(v)) => v, _ => "" }
+                                let cmd = if acp_cmd.len() > 0u64 { acp_cmd } else if preset == "antigravity-acp" { "agy" } else if preset == "gemini-acp" { "gemini" } else if preset == "opencode" { "opencode" } else { "acp" }
+                                let eff_args: Vec<str> = if acp_args.len() > 0u64 { acp_args } else if preset == "antigravity-acp" { ["acp"] } else if preset == "gemini-acp" { ["--experimental-acp"] } else if preset == "opencode" { ["acp"] } else { [] }
+                                let mkey = "${cmd}|${std.text.join(eff_args.clone(), "\u{1f}")}|${acp_cwd}|${preset}"
+
+                                // Prune dead mux hosts and look up existing alive host for `mkey`
+                                let kept_mux: Vec<MuxHostSlot> = []
+                                let found_h: Option<helmd_agents.AcpMuxHandle> = .None
+                                for ms in move mux_hosts {
+                                    if !ms.host.is_alive() {
+                                        let MuxHostSlot { host: dead_h, .. } = move ms
+                                        dead_h.shutdown()
+                                    } else {
+                                        if ms.mux_key == mkey {
+                                            found_h = match move found_h {
+                                                .None => .Some(ms.host.share_handle()),
+                                                .Some(prev) => .Some(move prev),
+                                            }
+                                        }
+                                        kept_mux.push(move ms)
+                                    }
+                                }
+                                mux_hosts = move kept_mux
+
+                                match move found_h {
+                                    .Some(h) => .Some(move h),
+                                    .None => {
+                                        let mcfg = helmd_agents.AcpConfig {
+                                            command: cmd,
+                                            args: eff_args,
+                                            cwd: acp_cwd,
+                                            preset,
+                                            mcp_url: "http://127.0.0.1:${writer.public_port}/mcp",
+                                            owner_token: owner_token.clone(),
+                                            helm_thread_id: tid.clone(),
+                                        }
+                                        match helmd_agents.AcpMuxHost.connect_with_env(mcfg, base_env) {
+                                            .Ok(new_host) => {
+                                                let sh = new_host.share_handle()
+                                                mux_hosts.push(MuxHostSlot { mux_key: mkey, host: move new_host })
+                                                .Some(move sh)
+                                            },
+                                            .Err(_) => .None,
+                                        }
+                                    },
+                                }
+                            } else { .None }
+                        },
+                        .None => .None,
+                    }
+                },
+                .Err(_) => .None,
+            }
+
             let cf = std.sync.Shared.new_atomic(0u64)
             let cf_w = std.sync.Shared.share(cf)
             let st_ch = std.sync.Channel.unbounded<str>()
@@ -1615,6 +1725,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                 base_env: base_env.clone(),
                 tmp_dir: tmp_dir.clone(),
                 warm_in: move warm_in,
+                mux_handle: move mux_handle,
                 writer: writer.share(),
                 events: share_events_pub(events),
                 flusher_tx: std.sync.Sink.share(fl_tx),
@@ -1636,8 +1747,9 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                     })
                 },
                 .Err(se) => {
-                    let AgentRunWorkerArgs { warm_in: ows, writer: ow, events: oe, flusher_tx: oft, done_tx: odt, cancel_flag: ocf, steer_rx: osrx, .. } = move se.arg
+                    let AgentRunWorkerArgs { warm_in: ows, mux_handle: omh, writer: ow, events: oe, flusher_tx: oft, done_tx: odt, cancel_flag: ocf, steer_rx: osrx, .. } = move se.arg
                     close_warm_opt(move ows)
+                    if move omh is .Some(mh) { mh.release() }
                     std.sync.Receiver.release(move osrx)
                     std.sync.Shared.release_atomic(move ocf)
                     std.sync.Sink.release(move odt)
@@ -1670,6 +1782,10 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
     }
     for item in move warm_pool {
         close_warm_session(move item)
+    }
+    for ms in move mux_hosts {
+        let MuxHostSlot { host: mh, .. } = move ms
+        mh.shutdown()
     }
 
     let _ = fl_tx.send(FlusherCmd.Shutdown)

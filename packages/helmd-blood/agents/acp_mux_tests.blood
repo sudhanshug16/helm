@@ -1,0 +1,157 @@
+namespace helmd_agents
+
+// ============================================================================
+// Shared-Process ACP Multiplexer Tests (`acp_mux.blood`)
+// Proves:
+//   1. 10 concurrent sessions share ONE ACP subprocess (same PID, zero cross-talk)
+//   2. Killing the shared process marks `is_alive() == false` and unblocks waiters cleanly
+// ============================================================================
+
+priv linear struct MuxWorkerArgs {
+    handle: AcpMuxHandle
+    idx: u64
+    cwd: str
+    res_tx: std.sync.Sink<(u64, bool, str, str)>
+}
+
+test "acp_mux concurrent sessions share one subprocess without cross-talk" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let bun = resolve_bun_bin()
+        let fix = resolve_fixtures_dir()
+        let home = make_throwaway_home("mux-conc")
+        defer remove_dir_rf(home.clone())
+        let child_env = make_fixture_env(home.clone(), [], bun.clone())
+        let cfg = AcpConfig {
+            command: bun,
+            args: ["${fix}/mock-acp-agent.ts"],
+            cwd: home.clone(),
+            env: .Some(child_env),
+            preset: "antigravity-acp",
+            mcp_url: "",
+            owner_token: "",
+            helm_thread_id: "",
+            init_timeout_ms: 15_000u64,
+            turn_timeout_ms: 15_000u64,
+        }
+        let host = match AcpMuxHost.connect_with_env(cfg, []) {
+            .Ok(h) => move h,
+            .Err((_, _)) => {
+                assert(false)
+                return
+            },
+        }
+        assert(host.handle.pid > 1u64)
+        assert(host.is_alive())
+
+        let ch = std.sync.Channel.unbounded<(u64, bool, str, str)>()
+        let rx = std.sync.Channel.with_receiver(ch) { r => r.share() }
+        let threads: Vec<std.sys.Thread<u64>> = []
+        let n_sess: u64 = 10u64
+
+        for i in 0u64..n_sess {
+            let args = MuxWorkerArgs {
+                handle: host.share_handle(),
+                idx: i,
+                cwd: home.clone(),
+                res_tx: ch.sink(),
+            }
+            match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, |move a| {
+                let MuxWorkerArgs { handle: mh, idx, cwd, res_tx } = move a
+                match mh.open_session(cwd, "", "", "thr-mux-${std.text.show(idx)}", 10_000u64) {
+                    .Ok(sid) => {
+                        let out = mh.run_turn_live(sid.clone(), "hello from session-${std.text.show(idx)}", .None, .None, .None, .None)
+                        let _ = res_tx.send((idx, out.ok && out.input_tokens == 10i64 && out.output_tokens == 5i64, sid, out.text))
+                    },
+                    .Err((e, _)) => {
+                        let _ = res_tx.send((idx, false, "", e))
+                    },
+                }
+                mh.release()
+                std.sync.Sink.release(move res_tx)
+                0u64
+            }) {
+                .Ok(th) => threads.push(move th),
+                .Err(se) => {
+                    let MuxWorkerArgs { handle: mh, res_tx, .. } = move se.arg
+                    mh.release()
+                    std.sync.Sink.release(move res_tx)
+                },
+            }
+        }
+
+        for th in move threads {
+            let _ = std.sys.Thread.join(move th)
+        }
+
+        let ok_count: u64 = 0u64
+        let seen_txt: Map<u64, str> = Map.new()
+        let seen_sid: Map<u64, str> = Map.new()
+        for _k in 0u64..n_sess {
+            match rx.try_recv() {
+                .Ok((idx, ok, sid, text)) => {
+                    if ok { ok_count += 1u64 }
+                    seen_sid.insert(idx, sid)
+                    seen_txt.insert(idx, text)
+                },
+                .Err(_) => (),
+            }
+        }
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move ch)
+
+        assert(host.is_alive())
+        host.shutdown()
+
+        assert(ok_count == n_sess)
+        for i in 0u64..n_sess {
+            let sid = seen_sid.lookup(i) ?? ""
+            let txt = seen_txt.lookup(i) ?? ""
+            assert(sid.len() > 0u64)
+            assert(txt.contains("Hello from mock ACP"))
+            assert(txt.contains("session ${sid}"))
+        }
+    }
+}
+
+test "acp_mux child crash flips is_alive false and unblocks cleanly" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let bun = resolve_bun_bin()
+        let fix = resolve_fixtures_dir()
+        let home = make_throwaway_home("mux-crash")
+        defer remove_dir_rf(home.clone())
+        let child_env = make_fixture_env(home.clone(), [], bun.clone())
+        let cfg = AcpConfig {
+            command: bun,
+            args: ["${fix}/mock-acp-agent.ts"],
+            cwd: home.clone(),
+            env: .Some(child_env),
+            preset: "antigravity-acp",
+            init_timeout_ms: 15_000u64,
+            turn_timeout_ms: 10_000u64,
+        }
+        let host = match AcpMuxHost.connect_with_env(cfg, []) {
+            .Ok(h) => move h,
+            .Err((_, _)) => {
+                assert(false)
+                return
+            },
+        }
+        let sid = match host.handle.open_session(home.clone(), "", "", "thr-crash", 10_000u64) {
+            .Ok(s) => s,
+            .Err((_, _)) => {
+                host.shutdown()
+                assert(false)
+                return
+            },
+        }
+        kill_trees([host.handle.pid])
+        for _i in 0u64..100u64 {
+            if !host.is_alive() { break }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        assert(!host.is_alive())
+        let out = host.handle.run_turn_live(sid, "after crash", .None, .None, .None, .None)
+        assert(!out.ok)
+        host.shutdown()
+    }
+}
