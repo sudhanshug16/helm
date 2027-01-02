@@ -17,8 +17,6 @@ import {
   type ChatUi, type MessageDelivery, type PodId, type ThreadId, type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { FakeSocket, healthFixture, installRpc, messageFixture, runFixture, secretFixture, threadFixture } from "./helpers/fixtures";
-import { openSql } from "./helpers/sql";
-import { ChatStore } from "../lib/chat-store";
 
 setDefaultTimeout(30_000);
 
