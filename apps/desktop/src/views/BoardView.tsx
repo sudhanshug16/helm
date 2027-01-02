@@ -103,10 +103,10 @@ const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps
   return <div data-task={task.id} data-waiting={blocked || undefined} onClick={() => onOpen(task.id)}
     className={cx("group relative flex w-full cursor-pointer flex-col rounded-lg border text-left shadow-card transition-[border-color,background,transform] duration-100 hover:bg-raised active:scale-[0.995]",
       blocked ? "border-warn/50 bg-surface hover:border-warn/70" : "border-line bg-surface hover:border-line-2")}>
-    <TaskStatusMenu task={task} size={13} className="absolute top-2 left-2 z-10" />
+    <TaskStatusMenu task={task} size={13} className="absolute top-[3px] left-[4px] z-10" />
     <button type="button" data-task-open={task.id} onClick={(event) => { event.stopPropagation(); onOpen(task.id); }}
       className="flex w-full min-w-0 flex-col gap-1.5 rounded-lg p-2.5 text-left">
-      <span className="flex min-w-0 items-center gap-1.5 pl-5">
+      <span className="flex h-[14px] min-w-0 items-center gap-1.5 pl-5">
         <span className="shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
         {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
         <span className="ml-auto flex min-w-0 items-center gap-1">
@@ -135,7 +135,7 @@ const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) 
     className={cx("group flex h-10 w-full cursor-pointer items-center gap-2 border-b border-line px-5 text-left transition-colors hover:bg-hover",
       blocked && "bg-warn/5 shadow-[inset_2px_0_0_var(--c-warn)]")}>
     <PriorityIcon priority={task.priority} size={13} />
-    <TaskStatusMenu task={task} size={13} />
+    <TaskStatusMenu task={task} size={13} className="-mx-1.5" />
     <button type="button" data-task-open={task.id} onClick={(event) => { event.stopPropagation(); onOpen(task.id); }}
       className="flex h-full min-w-0 flex-1 items-center gap-3 rounded-md text-left">
       <span className="w-[62px] shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
