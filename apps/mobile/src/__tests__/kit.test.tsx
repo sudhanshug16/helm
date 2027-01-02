@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { openScreen } from "./helpers/screen";
 import { hapticCalls, platform, resetNative } from "./helpers/native-mocks";
-import {
+
+const {
   darkColors,
   fontWeight,
   lightColors,
@@ -9,10 +10,10 @@ import {
   radius,
   space,
   typeScale,
-} from "../lib/theme";
-import { plainError, plainErrorText } from "../lib/plain-error";
-import { hapticSelection, hapticSend, hapticSuccess, hapticWarning } from "../lib/haptics";
-import {
+} = await import("../lib/theme");
+const { plainError, plainErrorText } = await import("../lib/plain-error");
+const { hapticSelection, hapticSend, hapticSuccess, hapticWarning } = await import("../lib/haptics");
+const {
   Button,
   DelayedSpinner,
   EmptyState,
@@ -30,7 +31,7 @@ import {
   TaskPriorityIcon,
   TaskStatusIcon,
   Text,
-} from "../components/kit";
+} = await import("../components/kit");
 
 afterEach(() => {
   resetNative();

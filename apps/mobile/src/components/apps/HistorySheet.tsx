@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import type { AppDoc, AppId, AppVersionId, AppVersionSummaryDto } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Banner, Button, Chip, EmptyState, Feedback, ModalSheet, useUi, type Tone } from "../ui";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, DelayedSpinner, EmptyState, ErrorLine, Row, Sheet, StatusDot, Text } from "../kit";
 import { shortClockTime, timeAgo } from "./types";
 
-function authorLabel(by: AppVersionSummaryDto["by"]): { label: string; tone: Tone } {
+function authorLabel(by: AppVersionSummaryDto["by"]): string {
   switch (by) {
-    case "company": return { label: "Company", tone: "accent" };
-    case "helm": return { label: "Helm", tone: "violet" };
-    default: return { label: "You", tone: "green" };
+    case "company": return "Company";
+    case "helm": return "Helm";
+    default: return "You";
   }
 }
 
@@ -40,16 +40,14 @@ export function HistorySheet({
   onUndo: () => Promise<void>;
   onClose: () => void;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const [items, setItems] = useState<AppVersionSummaryDto[]>();
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<unknown>();
   const [preview, setPreview] = useState<{ version: AppVersionSummaryDto; doc: AppDoc }>();
   const [previewLoading, setPreviewLoading] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
-  // The page behind makes a new function each time it draws. Only what is shown may start this over, or what the person has open goes away.
   const load = useRef(loadHistory);
   load.current = loadHistory;
   const refresh = useCallback(async () => {
@@ -59,7 +57,7 @@ export function HistorySheet({
     try {
       setItems(await load.current(appId));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Couldn't load history.");
+      setError(cause);
     } finally {
       setLoading(false);
     }
@@ -79,7 +77,7 @@ export function HistorySheet({
     try {
       setPreview(await loadVersion(appId, version.id));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Couldn't preview that version.");
+      setError(cause);
     } finally {
       setPreviewLoading(false);
     }
@@ -93,7 +91,7 @@ export function HistorySheet({
       await onGoBack(version.id, `Went back to: ${version.words}`);
       onClose();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Couldn't go back to that version.");
+      setError(cause);
     } finally {
       setRestoring(false);
     }
@@ -107,7 +105,7 @@ export function HistorySheet({
       await onUndo();
       onClose();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Nothing to undo.");
+      setError(cause);
     } finally {
       setRestoring(false);
     }
@@ -116,14 +114,14 @@ export function HistorySheet({
   const previewPages = preview ? Object.values(preview.doc.pages) : [];
 
   return (
-    <ModalSheet
-      visible={visible}
+    <Sheet
+      open={visible}
       onClose={onClose}
       title={preview ? "Look at this version" : "History"}
       footer={
         preview ? (
-          <View style={[s.actions, { justifyContent: "space-between" }]}>
-            <Button label="‹ Back to list" disabled={restoring} onPress={() => setPreview(undefined)} />
+          <View style={styles.footerBetween}>
+            <Button label="‹ Back to list" tone="ghost" disabled={restoring} onPress={() => setPreview(undefined)} />
             {preview.version.id !== currentVersionId ? (
               <Button
                 tone="primary"
@@ -133,13 +131,17 @@ export function HistorySheet({
                 onPress={() => void restore(preview.version)}
               />
             ) : (
-              <Chip label="Current version" tone="green" selected />
+              <View style={styles.nowTag}>
+                <StatusDot tone="ok" size={7} />
+                <Text variant="meta" weight="medium" tone="ok">Current version</Text>
+              </View>
             )}
           </View>
         ) : items && items.length > 1 ? (
-          <View style={[s.actions, { justifyContent: "flex-end" }]}>
+          <View style={styles.footerEnd}>
             <Button
               label="Undo last change"
+              tone="secondary"
               loading={restoring}
               disabled={offline}
               onPress={() => void undoLast()}
@@ -149,86 +151,96 @@ export function HistorySheet({
       }
     >
       {offline ? (
-        <Banner tone="gold" title="You're offline" body="History and going back need your computer online." />
+        <View style={[styles.warnBox, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+          <Text variant="meta" weight="medium" tone="warn">You&apos;re offline</Text>
+          <Text variant="caption" tone="muted">History and going back need your computer online.</Text>
+        </View>
       ) : null}
-      <Feedback text={error} error />
+
+      <ErrorLine error={error} />
 
       {preview ? (
-        <View style={{ gap: 12 }}>
-          <View style={[s.panelClear, { padding: 14, gap: 6 }]}>
-            <View style={s.spread}>
-              <Chip {...authorLabel(preview.version.by)} selected />
-              <Text style={s.muted}>{shortClockTime(preview.version.at)}</Text>
-            </View>
-            <Text style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{preview.version.words || "Saved change"}</Text>
-            <Text style={s.muted}>
+        <View style={styles.previewWrap}>
+          <View style={[styles.summaryBox, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+            <Text variant="caption" tone="subtle">
+              {authorLabel(preview.version.by)} · {shortClockTime(preview.version.at)}
+            </Text>
+            <Text variant="row" weight="semibold">
+              {preview.version.words || "Saved change"}
+            </Text>
+            <Text variant="meta" tone="muted">
               {preview.doc.name} · {previewPages.length} {previewPages.length === 1 ? "page" : "pages"} · {Object.keys(preview.doc.components).length} parts
             </Text>
           </View>
 
-          <View style={{ gap: 8 }}>
-            <Text style={s.label}>Pages in this version</Text>
+          <View style={styles.pagesList}>
+            <Text variant="meta" weight="medium" tone="subtle">Pages in this version</Text>
             {previewPages.map((pg, idx) => (
-              <View key={idx} style={[s.panelClear, { padding: 12, gap: 4 }]}>
-                <Text style={s.label}>{pg.name}</Text>
-                <Text style={s.muted}>
-                  {pg.components.length} {pg.components.length === 1 ? "part" : "parts"}
-                </Text>
-              </View>
+              <Row
+                key={idx}
+                inset={false}
+                title={pg.name}
+                value={`${pg.components.length} ${pg.components.length === 1 ? "part" : "parts"}`}
+              />
             ))}
           </View>
         </View>
       ) : loading || previewLoading ? (
-        <View style={[s.row, { paddingVertical: 16, justifyContent: "center" }]}>
-          <ActivityIndicator color={c.accent} />
-          <Text style={s.muted}>{previewLoading ? "Opening version…" : "Loading history…"}</Text>
-        </View>
+        <DelayedSpinner label={previewLoading ? "Opening version…" : "Loading history…"} />
       ) : !items || items.length === 0 ? (
-        <EmptyState title="No history yet" body="Changes to this app will show up here so you can always go back." />
+        <EmptyState title="No history yet" body="Changes to this app show up here so you can always go back." />
       ) : (
-        <View style={{ gap: 8 }}>
+        <View>
           {items.map((entry) => {
             const current = entry.id === currentVersionId;
-            const who = authorLabel(entry.by);
             return (
-              <Pressable
+              <Row
                 key={entry.id}
-                accessibilityRole="button"
-                accessibilityLabel={entry.words || "Saved version"}
+                inset={false}
+                title={entry.words || "Saved change"}
+                subtitle={`${authorLabel(entry.by)}${current ? " · Now" : ""}`}
+                meta={timeAgo(entry.at)}
+                leading={current ? <StatusDot tone="ok" size={8} /> : <StatusDot tone="neutral" size={6} />}
+                selected={current}
+                chevron
                 onPress={() => void inspect(entry)}
-              >
-                {({ pressed }) => (
-                  <View
-                    style={[
-                      s.panelClear,
-                      {
-                        padding: 12,
-                        gap: 6,
-                        backgroundColor: pressed ? c.panelAlt : current ? c.accentSoft : c.bg,
-                        borderColor: current ? c.accent + "66" : c.line,
-                      },
-                    ]}
-                  >
-                    <View style={s.spread}>
-                      <View style={s.row}>
-                        <Chip label={who.label} tone={who.tone} selected />
-                        {current ? <Chip label="Now" tone="green" selected /> : null}
-                      </View>
-                      <Text style={s.muted}>{timeAgo(entry.at)}</Text>
-                    </View>
-                    <View style={s.spread}>
-                      <Text style={[s.body, { flex: 1, fontSize: 14 }]} numberOfLines={2}>
-                        {entry.words || "Saved change"}
-                      </Text>
-                      <Text style={{ color: c.muted, fontSize: 18 }}>›</Text>
-                    </View>
-                  </View>
-                )}
-              </Pressable>
+              />
             );
           })}
         </View>
       )}
-    </ModalSheet>
+    </Sheet>
   );
 }
+
+const styles = StyleSheet.create({
+  footerBetween: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  footerEnd: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+  },
+  nowTag: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  warnBox: {
+    padding: space.md,
+    gap: 2,
+  },
+  previewWrap: {
+    gap: space.md,
+  },
+  summaryBox: {
+    padding: space.md,
+    gap: space.xxs,
+  },
+  pagesList: {
+    gap: space.xs,
+  },
+});
