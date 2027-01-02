@@ -11,30 +11,33 @@ namespace helmd_agents
 pub enum AcpMuxSessionMsg {
     Update(str),
     AgentRequest { id_raw: str, method: str, line: str },
+    RpcReply { rid: i64, line: str },
     ProcessDied(str),
 }
 
-priv struct AcpMuxBus {
-    outbox: Vec<str>
-    rpc_replies: Map<i64, str>
-    session_queues: Map<str, Vec<AcpMuxSessionMsg>>
-    death_msg: Option<str>
-    shutdown: bool
+priv linear enum AcpMuxCtrl {
+    SendLine(str),
+    RegisterRpc { rid: i64, tx: std.sync.Sink<str> },
+    UnregisterRpc(i64),
+    RegisterSession { session_id: str, tx: std.sync.Sink<AcpMuxSessionMsg> },
+    RegisterSessionRpc { rid: i64, session_id: str },
+    UnregisterSession(str),
+    Shutdown,
 }
 
-priv fn acp_mux_bus_new() -> AcpMuxBus {
-    AcpMuxBus {
-        outbox: [],
-        rpc_replies: Map.new(),
-        session_queues: Map.new(),
-        death_msg: .None,
-        shutdown: false,
-    }
+priv linear struct MuxRpcWaiter {
+    rid: i64
+    tx: std.sync.Sink<str>
+}
+
+priv linear struct MuxSessionSink {
+    session_id: str
+    tx: std.sync.Sink<AcpMuxSessionMsg>
 }
 
 /// Shareable handle to a single shared ACP child process.
 /// Multiple worker threads can clone this handle via `.share()` and run concurrent
-/// `open_session` / `run_turn_live` calls over the SAME OS subprocess.
+/// `open_session` / `run_turn_live` calls over the SAME OS subprocess with zero polling.
 pub linear struct AcpMuxHandle {
     pub pid: u64
     pub preset: str
@@ -45,12 +48,14 @@ pub linear struct AcpMuxHandle {
     pub cancel_grace_ms: u64
     priv alive: std.sync.Shared<std.sync.Atomic<u64>>
     priv next_rpc_id: std.sync.Shared<std.sync.Atomic<u64>>
-    priv bus: std.sync.Shared<std.sync.Mutex<AcpMuxBus>>
+    priv ctrl_tx: std.sync.Sink<AcpMuxCtrl>
+    priv death_reason: std.sync.Shared<std.sync.Mutex<Option<str>>>
 }
 
 /// Owner of a shared ACP process and its single router thread.
 pub linear struct AcpMuxHost {
     pub handle: AcpMuxHandle
+    priv ctrl_ch: std.sync.Channel<AcpMuxCtrl>
     priv router: std.sys.Thread<u64>
 }
 
@@ -65,7 +70,8 @@ pub fn AcpMuxHandle.share(h: view AcpMuxHandle) -> AcpMuxHandle {
         cancel_grace_ms: h.cancel_grace_ms,
         alive: std.sync.Shared.share(h.alive),
         next_rpc_id: std.sync.Shared.share(h.next_rpc_id),
-        bus: std.sync.Shared.share(h.bus),
+        ctrl_tx: std.sync.Sink.share(h.ctrl_tx),
+        death_reason: std.sync.Shared.share(h.death_reason),
     }
 }
 
@@ -74,8 +80,9 @@ pub fn AcpMuxHandle.is_alive(h: view AcpMuxHandle) -> bool {
 }
 
 pub fn AcpMuxHandle.release(move h: AcpMuxHandle) {
-    let AcpMuxHandle { alive, next_rpc_id, bus, .. } = move h
-    std.sync.Shared.release_mutex(move bus)
+    let AcpMuxHandle { alive, next_rpc_id, ctrl_tx, death_reason, .. } = move h
+    std.sync.Shared.release_mutex(move death_reason)
+    std.sync.Sink.release(move ctrl_tx)
     std.sync.Shared.release_atomic(move next_rpc_id)
     std.sync.Shared.release_atomic(move alive)
 }
@@ -84,12 +91,30 @@ pub fn AcpMuxHandle.alloc_rpc_id(h: view AcpMuxHandle) -> i64 {
     std.sync.Shared.with(h.next_rpc_id, |a| a.fetch_add(1u64, .AcqRel)).to_i64()
 }
 
+priv fn drop_acp_mux_ctrl(move cmd: AcpMuxCtrl) {
+    match move cmd {
+        .RegisterRpc { tx, .. } => std.sync.Sink.release(move tx),
+        .RegisterSession { tx, .. } => std.sync.Sink.release(move tx),
+        .SendLine(_) => (),
+        .UnregisterRpc(_) => (),
+        .RegisterSessionRpc { .. } => (),
+        .UnregisterSession(_) => (),
+        .Shutdown => (),
+    }
+}
+
+priv fn mux_ctrl_send(tx: view std.sync.Sink<AcpMuxCtrl>, move cmd: AcpMuxCtrl) {
+    match tx.send(move cmd) {
+        .Ok(_) => (),
+        .Err(se) => match move se {
+            .Full { item } => drop_acp_mux_ctrl(move item),
+            .Closed { item } => drop_acp_mux_ctrl(move item),
+        },
+    }
+}
+
 pub fn AcpMuxHandle.send_line(h: view AcpMuxHandle, line: str) {
-    std.sync.Shared.with(h.bus, |m| {
-        std.sync.Mutex.with(m) { mut b =>
-            b.outbox.push(line.clone())
-        }
-    })
+    mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.SendLine(line.clone()))
 }
 
 pub fn AcpMuxHost.share_handle(host: view AcpMuxHost) -> AcpMuxHandle {
@@ -101,20 +126,18 @@ pub fn AcpMuxHost.is_alive(host: view AcpMuxHost) -> bool {
 }
 
 pub fn AcpMuxHost.shutdown(move host: AcpMuxHost) needs { std.sys.Threads } {
-    let AcpMuxHost { handle, router } = move host
-    std.sync.Shared.with(handle.bus, |m| {
-        std.sync.Mutex.with(m) { mut b =>
-            b.shutdown = true
-        }
-    })
+    let AcpMuxHost { handle, ctrl_ch, router } = move host
+    mux_ctrl_send(handle.ctrl_tx, AcpMuxCtrl.Shutdown)
     let _ = std.sys.Thread.join(move router)
     handle.release()
+    std.sync.Channel.close_drain(move ctrl_ch, |move c| drop_acp_mux_ctrl(move c))
 }
 
 priv linear struct AcpMuxRouterArgs {
     proc: ManagedProcess
     alive: std.sync.Shared<std.sync.Atomic<u64>>
-    bus: std.sync.Shared<std.sync.Mutex<AcpMuxBus>>
+    ctrl_rx: std.sync.Receiver<AcpMuxCtrl>
+    death_reason: std.sync.Shared<std.sync.Mutex<Option<str>>>
 }
 
 priv fn mux_parse_i64_raw(raw: str) -> Option<i64> {
@@ -215,29 +238,75 @@ priv fn mux_auto_handle_orphan_request(mut proc: ManagedProcess, id_raw: str, me
 }
 
 priv fn run_acp_mux_router(move args: AcpMuxRouterArgs) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let AcpMuxRouterArgs { proc, alive, bus } = move args
+    let AcpMuxRouterArgs { proc, alive, ctrl_rx, death_reason } = move args
     let running = true
     let death_msg = "ACP agent exited"
+    let rpc_waiters: Vec<MuxRpcWaiter> = []
+    let session_sinks: Vec<MuxSessionSink> = []
+    let session_rpc_map: Map<i64, str> = Map.new()
 
     while running {
-        // 1. Drain outbox & check shutdown flag
-        let (to_send, do_stop) = std.sync.Shared.with(bus, |m| {
-            std.sync.Mutex.with(m) { mut b =>
-                let lines = b.outbox.clone()
-                b.outbox = []
-                (lines, b.shutdown)
-            }
-        })
-        if do_stop {
-            death_msg = "ACP mux shutdown"
-            running = false
-            break
-        }
-        for i in 0u64..to_send.len() {
-            if proc.write_line(to_send[i].clone()) is .Err(e) {
-                death_msg = e
-                running = false
-                break
+        // 1. Drain control commands (registrations, outbound JSON-RPC lines, shutdown)
+        while true {
+            match ctrl_rx.try_recv() {
+                .Ok(cmd) => match move cmd {
+                    .Shutdown => {
+                        death_msg = "ACP mux shutdown"
+                        running = false
+                        break
+                    },
+                    .SendLine(line) => {
+                        if proc.write_line(line) is .Err(e) {
+                            death_msg = e
+                            running = false
+                            break
+                        }
+                    },
+                    .RegisterRpc { rid, tx } => {
+                        rpc_waiters.push(MuxRpcWaiter { rid, tx: move tx })
+                    },
+                    .UnregisterRpc(rid) => {
+                        let kept: Vec<MuxRpcWaiter> = []
+                        for w in move rpc_waiters {
+                            if w.rid == rid {
+                                let MuxRpcWaiter { tx, .. } = move w
+                                std.sync.Sink.release(move tx)
+                            } else {
+                                kept.push(move w)
+                            }
+                        }
+                        rpc_waiters = move kept
+                    },
+                    .RegisterSession { session_id, tx } => {
+                        let kept: Vec<MuxSessionSink> = []
+                        for s in move session_sinks {
+                            if s.session_id == session_id {
+                                let MuxSessionSink { tx: old_tx, .. } = move s
+                                std.sync.Sink.release(move old_tx)
+                            } else {
+                                kept.push(move s)
+                            }
+                        }
+                        kept.push(MuxSessionSink { session_id, tx: move tx })
+                        session_sinks = move kept
+                    },
+                    .RegisterSessionRpc { rid, session_id } => {
+                        session_rpc_map.insert(rid, session_id)
+                    },
+                    .UnregisterSession(sid) => {
+                        let kept: Vec<MuxSessionSink> = []
+                        for s in move session_sinks {
+                            if s.session_id == sid {
+                                let MuxSessionSink { tx: old_tx, .. } = move s
+                                std.sync.Sink.release(move old_tx)
+                            } else {
+                                kept.push(move s)
+                            }
+                        }
+                        session_sinks = move kept
+                    },
+                },
+                .Err(_) => break,
             }
         }
         if !running { break }
@@ -250,7 +319,7 @@ priv fn run_acp_mux_router(move args: AcpMuxRouterArgs) -> u64 needs { std.sys.F
             break
         }
 
-        // 2. Read next stdout line (2ms poll when idle so outbox drains fast; 0ms when streaming)
+        // 2. Read next stdout line (returns immediately on data via OS kqueue/poll; 2ms max idle check for ctrl_rx)
         match proc.read_line_within(2_000_000u64) {
             .TimedOut => continue,
             .Eof => {
@@ -276,16 +345,13 @@ priv fn run_acp_mux_router(move args: AcpMuxRouterArgs) -> u64 needs { std.sys.F
                             let sid_opt: Option<str> = match (try pc.opt_str("sessionId")) { .Ok(v) => v, _ => .None }
                             let routed = false
                             if sid_opt is .Some(sid) {
-                                routed = std.sync.Shared.with(bus, |mu| {
-                                    std.sync.Mutex.with(mu) { mut b =>
-                                        if b.session_queues.contains(sid.clone()) {
-                                            let q = b.session_queues.lookup(sid.clone()) ?? []
-                                            q.push(AcpMuxSessionMsg.AgentRequest { id_raw: ir.clone(), method: m.clone(), line: tr.clone() })
-                                            b.session_queues.insert(sid.clone(), q)
-                                            true
-                                        } else { false }
+                                for si in 0u64..session_sinks.len() {
+                                    if session_sinks[si].session_id == sid {
+                                        let _ = session_sinks[si].tx.send(AcpMuxSessionMsg.AgentRequest { id_raw: ir.clone(), method: m.clone(), line: tr.clone() })
+                                        routed = true
+                                        break
                                     }
-                                })
+                                }
                             }
                             if !routed {
                                 mux_auto_handle_orphan_request(mut proc, ir, m, pc)
@@ -295,50 +361,67 @@ priv fn run_acp_mux_router(move args: AcpMuxRouterArgs) -> u64 needs { std.sys.F
                     }
                     if m == "session/update" {
                         if (try pc.opt_str("sessionId")) is .Ok(.Some(sid)) {
-                            std.sync.Shared.with(bus, |mu| {
-                                std.sync.Mutex.with(mu) { mut b =>
-                                    if b.session_queues.contains(sid.clone()) {
-                                        let q = b.session_queues.lookup(sid.clone()) ?? []
-                                        q.push(AcpMuxSessionMsg.Update(tr.clone()))
-                                        b.session_queues.insert(sid.clone(), q)
-                                    }
+                            for si in 0u64..session_sinks.len() {
+                                if session_sinks[si].session_id == sid {
+                                    let _ = session_sinks[si].tx.send(AcpMuxSessionMsg.Update(tr.clone()))
+                                    break
                                 }
-                            })
+                            }
                         }
                     }
                     continue
                 }
 
-                // RPC response (no method, numeric id)
+                // RPC response (no method, numeric id) -> wake waiting session or one-shot RPC immediately!
                 if id_raw_opt is .Some(ir) {
                     if mux_parse_i64_raw(ir) is .Some(rid) {
-                        std.sync.Shared.with(bus, |mu| {
-                            std.sync.Mutex.with(mu) { mut b =>
-                                b.rpc_replies.insert(rid, tr.clone())
+                        if session_rpc_map.lookup(rid) is .Some(sid) {
+                            let _ = session_rpc_map.remove(rid)
+                            for si in 0u64..session_sinks.len() {
+                                if session_sinks[si].session_id == sid {
+                                    let _ = session_sinks[si].tx.send(AcpMuxSessionMsg.RpcReply { rid, line: tr.clone() })
+                                    break
+                                }
                             }
-                        })
+                        } else {
+                            let kept_w: Vec<MuxRpcWaiter> = []
+                            for w in move rpc_waiters {
+                                if w.rid == rid {
+                                    let MuxRpcWaiter { tx, .. } = move w
+                                    let _ = tx.send(tr.clone())
+                                    tx.close()
+                                    std.sync.Sink.release(move tx)
+                                } else {
+                                    kept_w.push(move w)
+                                }
+                            }
+                            rpc_waiters = move kept_w
+                        }
                     }
                 }
             },
         }
     }
 
-    // Mark dead and notify all active sessions
-    std.sync.Shared.with(alive, |a| a.store(0u64, .Release))
-    std.sync.Shared.with(bus, |mu| {
-        std.sync.Mutex.with(mu) { mut b =>
-            b.death_msg = .Some(death_msg.clone())
-            let ks = b.session_queues.keys()
-            for i in 0u64..ks.len() {
-                let sid = ks[i].clone()
-                let q = b.session_queues.lookup(sid.clone()) ?? []
-                q.push(AcpMuxSessionMsg.ProcessDied(death_msg.clone()))
-                b.session_queues.insert(sid, q)
-            }
-        }
+    // Mark dead and immediately wake all waiting sessions & RPC callers
+    std.sync.Shared.with(death_reason, |mu| {
+        std.sync.Mutex.with(mu) { mut dr => dr = .Some(death_msg.clone()) }
     })
+    std.sync.Shared.with(alive, |a| a.store(0u64, .Release))
+    for s in move session_sinks {
+        let MuxSessionSink { tx, .. } = move s
+        let _ = tx.send(AcpMuxSessionMsg.ProcessDied(death_msg.clone()))
+        tx.close()
+        std.sync.Sink.release(move tx)
+    }
+    for w in move rpc_waiters {
+        let MuxRpcWaiter { tx, .. } = move w
+        tx.close()
+        std.sync.Sink.release(move tx)
+    }
     proc.kill_and_close()
-    std.sync.Shared.release_mutex(move bus)
+    std.sync.Shared.release_mutex(move death_reason)
+    std.sync.Receiver.release(move ctrl_rx)
     std.sync.Shared.release_atomic(move alive)
     0u64
 }
@@ -351,46 +434,40 @@ priv fn mux_send_rpc_wait(
 ) -> Result<(bool, str, i64, str), str> needs { std.sys.Clock } {
     if !h.is_alive() { return .Err("ACP mux process is not alive") }
     let rid = h.alloc_rpc_id()
+    let ch = std.sync.Channel.unbounded<str>()
+    let tx = ch.sink()
+    let rx = std.sync.Channel.with_receiver(ch) { r => r.share() }
+    mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.RegisterRpc { rid, tx: move tx })
     let line = "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(rid)},\"method\":${std.json.encode(method)},\"params\":${params_json}}"
     h.send_line(line)
 
-    let deadline = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
-    while true {
-        let (reply_opt, died_opt) = std.sync.Shared.with(h.bus, |mu| {
-            std.sync.Mutex.with(mu) { mut b =>
-                if b.rpc_replies.contains(rid) {
-                    let v = b.rpc_replies.lookup(rid)
-                    let _ = b.rpc_replies.remove(rid)
-                    (v, b.death_msg.clone())
-                } else {
-                    let none_s: Option<str> = .None
-                    (none_s, b.death_msg.clone())
-                }
-            }
-        })
-        if reply_opt is .Some(reply_line) {
+    let out: Result<(bool, str, i64, str), str> = match rx.recv_timeout(timeout_ms * 1_000_000u64) {
+        .Ok(reply_line) => {
             let rb = std.bytes.of_str(reply_line)
             let rc = std.json.Cursor.new(rb.view_of())
             if (try rc.opt_field("error")) is .Ok(.Some(ec)) {
                 let ecode = match (try ec.opt_i64("code")) { .Ok(.Some(c)) => c, _ => -1i64 }
                 let emsg = match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "ACP error" }
-                return .Ok((false, "", ecode, emsg))
+                .Ok((false, "", ecode, emsg))
+            } else {
+                let rj = extract_raw_json_field(rc, "result") ?? "{}"
+                .Ok((true, rj, 0i64, ""))
             }
-            let rj = extract_raw_json_field(rc, "result") ?? "{}"
-            return .Ok((true, rj, 0i64, ""))
-        }
-        if died_opt is .Some(dm) {
-            return .Err(dm)
-        }
-        if !h.is_alive() {
-            return .Err("ACP agent exited")
-        }
-        if std.sys.Clock.now() >= deadline {
-            return .Err("ACP ${method} timed out")
-        }
-        std.sys.Clock.sleep(std.time.millis(2i64))
+        },
+        .Err(te) => match te {
+            .Closed => {
+                let dm = std.sync.Shared.with(h.death_reason, |mu| std.sync.Mutex.with(mu) { dr => dr.clone() })
+                .Err(dm ?? "ACP agent exited")
+            },
+            .Timeout => {
+                mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.UnregisterRpc(rid))
+                .Err("ACP ${method} timed out")
+            },
+        },
     }
-    .Err("ACP ${method} timed out")
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move ch)
+    out
 }
 
 priv fn mux_is_login_err(code: i64, msg: str) -> bool {
@@ -427,21 +504,32 @@ pub fn AcpMuxHost.connect_with_env(
     let pid = proc.pid
     let alive = std.sync.Shared.new_atomic(1u64)
     let next_rpc_id = std.sync.Shared.new_atomic(1u64)
-    let bus = std.sync.Shared.new_mutex(acp_mux_bus_new())
+    let death_reason: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex(Option.None)
+    let ctrl_ch = std.sync.Channel.unbounded<AcpMuxCtrl>()
+    let ctrl_tx = ctrl_ch.sink()
+    let ctrl_rx = std.sync.Channel.with_receiver(ctrl_ch) { r => r.share() }
 
     let rargs = AcpMuxRouterArgs {
         proc: move proc,
         alive: std.sync.Shared.share(alive),
-        bus: std.sync.Shared.share(bus),
+        ctrl_rx: move ctrl_rx,
+        death_reason: std.sync.Shared.share(death_reason),
     }
-    let router = match std.sys.Thread.spawn(move rargs, std.sys.Thread.Options {}, |move a| run_acp_mux_router(move a)) {
+    let router = match std.sys.Thread.spawn(
+        move rargs,
+        std.sys.Thread.Options { name: .Some("acp-mux"), stack_bytes: .Some(512u64 * 1024u64) },
+        |move a| run_acp_mux_router(move a),
+    ) {
         .Ok(th) => move th,
         .Err(se) => {
-            let AcpMuxRouterArgs { proc: op, alive: oa, bus: ob } = move se.arg
+            let AcpMuxRouterArgs { proc: op, alive: oa, ctrl_rx: orx, death_reason: odr } = move se.arg
             op.kill_and_close()
-            std.sync.Shared.release_mutex(move ob)
+            std.sync.Shared.release_mutex(move odr)
+            std.sync.Receiver.release(move orx)
             std.sync.Shared.release_atomic(move oa)
-            std.sync.Shared.release_mutex(move bus)
+            std.sync.Sink.release(move ctrl_tx)
+            std.sync.Channel.close_drain(move ctrl_ch, |move c| drop_acp_mux_ctrl(move c))
+            std.sync.Shared.release_mutex(move death_reason)
             std.sync.Shared.release_atomic(move next_rpc_id)
             std.sync.Shared.release_atomic(move alive)
             return .Err(("failed to spawn ACP mux router thread", false))
@@ -458,10 +546,11 @@ pub fn AcpMuxHost.connect_with_env(
         cancel_grace_ms: cfg.cancel_grace_ms,
         alive: move alive,
         next_rpc_id: move next_rpc_id,
-        bus: move bus,
+        ctrl_tx: move ctrl_tx,
+        death_reason: move death_reason,
     }
 
-    let host = AcpMuxHost { handle: move handle, router: move router }
+    let host = AcpMuxHost { handle: move handle, ctrl_ch: move ctrl_ch, router: move router }
 
     // Run `initialize` ONCE on the shared process
     let init_params = "{\"protocolVersion\":${std.text.show(ACP_PROTOCOL_VERSION)},\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},\"clientInfo\":{\"name\":\"helm\",\"version\":${std.json.encode(cfg.client_version)}}}"
@@ -723,14 +812,14 @@ pub fn AcpMuxHandle.run_turn_live(
         }
     }
 
-    // Register session queue BEFORE sending `session/prompt`
-    std.sync.Shared.with(h.bus, |mu| {
-        std.sync.Mutex.with(mu) { mut b =>
-            b.session_queues.insert(session_id.clone(), [])
-        }
-    })
-
+    // Register dedicated session push channel BEFORE sending `session/prompt` (zero polling!)
+    let sess_ch = std.sync.Channel.unbounded<AcpMuxSessionMsg>()
+    let sess_tx = sess_ch.sink()
+    let sess_rx = std.sync.Channel.with_receiver(sess_ch) { r => r.share() }
     let prompt_rid = h.alloc_rpc_id()
+    mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.RegisterSession { session_id: session_id.clone(), tx: move sess_tx })
+    mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.RegisterSessionRpc { rid: prompt_rid, session_id: session_id.clone() })
+
     let prompt_params = "{\"sessionId\":${std.json.encode(session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt_text)}}]}"
     h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(prompt_rid)},\"method\":\"session/prompt\",\"params\":${prompt_params}}")
 
@@ -764,6 +853,7 @@ pub fn AcpMuxHandle.run_turn_live(
                             } else if h.preset == "antigravity-acp" {
                                 let sid_r = h.alloc_rpc_id()
                                 steer_rid_opt = .Some(sid_r)
+                                mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.RegisterSessionRpc { rid: sid_r, session_id: session_id.clone() })
                                 h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(sid_r)},\"method\":\"session/prompt\",\"params\":${sp}}")
                                 sent_steer = true
                             }
@@ -788,32 +878,37 @@ pub fn AcpMuxHandle.run_turn_live(
             }
         }
 
-        // Pop all queued session messages + check primary/steer RPC replies in ONE mutex lock
-        let (batch, primary_reply, steer_reply, died_opt) = std.sync.Shared.with(h.bus, |mu| {
-            std.sync.Mutex.with(mu) { mut b =>
-                let q = b.session_queues.lookup(session_id.clone()) ?? []
-                if q.len() > 0u64 {
-                    b.session_queues.insert(session_id.clone(), [])
+        // Block on the session's push channel (wakes in microseconds on word arrival; 15ms cap only for cancel/steer check!)
+        let batch: Vec<AcpMuxSessionMsg> = []
+        let now_before = std.sys.Clock.now()
+        if now_before >= deadline {
+            limit_err = .Some("ACP turn timed out")
+            break
+        }
+        let rem_ns = deadline - now_before
+        let wait_ns = if rem_ns < 15_000_000u64 { rem_ns } else { 15_000_000u64 }
+        match sess_rx.recv_timeout(wait_ns) {
+            .Ok(first_msg) => {
+                batch.push(first_msg)
+                while true {
+                    match sess_rx.try_recv() {
+                        .Ok(m) => batch.push(m),
+                        .Err(_) => break,
+                    }
                 }
-                let pr: Option<str> = if !primary_done && b.rpc_replies.contains(prompt_rid) {
-                    let v = b.rpc_replies.lookup(prompt_rid)
-                    let _ = b.rpc_replies.remove(prompt_rid)
-                    v
-                } else { .None }
-                let sr: Option<str> = match steer_rid_opt {
-                    .Some(srid) => {
-                        if b.rpc_replies.contains(srid) {
-                            let v = b.rpc_replies.lookup(srid)
-                            let _ = b.rpc_replies.remove(srid)
-                            v
-                        } else { .None }
-                    },
-                    .None => .None,
-                }
-                (q, pr, sr, b.death_msg.clone())
-            }
-        })
+            },
+            .Err(te) => match te {
+                .Closed => {
+                    let dm = std.sync.Shared.with(h.death_reason, |mu| std.sync.Mutex.with(mu) { dr => dr.clone() })
+                    limit_err = .Some(dm ?? "ACP agent exited")
+                    break
+                },
+                .Timeout => (),
+            },
+        }
 
+        let primary_reply: Option<str> = .None
+        let steer_reply: Option<str> = .None
         let died = false
         for bi in 0u64..batch.len() {
             match batch[bi].clone() {
@@ -821,6 +916,13 @@ pub fn AcpMuxHandle.run_turn_live(
                     limit_err = .Some(msg)
                     died = true
                     break
+                },
+                .RpcReply { rid, line } => {
+                    if !primary_done && rid == prompt_rid {
+                        primary_reply = .Some(line)
+                    } else if steer_rid_opt is .Some(srid) {
+                        if rid == srid { steer_reply = .Some(line) }
+                    }
                 },
                 .AgentRequest { id_raw, method, line } => {
                     let lb = std.bytes.of_str(line)
@@ -860,6 +962,7 @@ pub fn AcpMuxHandle.run_turn_live(
                                 } else if h.preset == "antigravity-acp" {
                                     let sid_r = h.alloc_rpc_id()
                                     steer_rid_opt = .Some(sid_r)
+                                    mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.RegisterSessionRpc { rid: sid_r, session_id: session_id.clone() })
                                     h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(sid_r)},\"method\":\"session/prompt\",\"params\":${sp}}")
                                 }
                             }
@@ -977,26 +1080,12 @@ pub fn AcpMuxHandle.run_turn_live(
             steer_rid_opt = .None
             if primary_done { break }
         }
-
-        if died_opt is .Some(dm) {
-            limit_err = .Some(dm)
-            break
-        }
-        if std.sys.Clock.now() >= deadline {
-            limit_err = .Some("ACP turn timed out")
-            break
-        }
-        if batch.len() == 0u64 {
-            std.sys.Clock.sleep(std.time.millis(2i64))
-        }
     }
 
-    // Unregister session queue
-    std.sync.Shared.with(h.bus, |mu| {
-        std.sync.Mutex.with(mu) { mut b =>
-            let _ = b.session_queues.remove(session_id.clone())
-        }
-    })
+    // Unregister session channel & release linear handles
+    mux_ctrl_send(h.ctrl_tx, AcpMuxCtrl.UnregisterSession(session_id.clone()))
+    std.sync.Receiver.release(move sess_rx)
+    std.sync.Channel.release(move sess_ch)
 
     let raw_str = helmd_oplog.bytes_to_str(raw_text)
     let tool_calls: Vec<ToolCallRecord> = []

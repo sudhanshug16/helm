@@ -131,17 +131,65 @@ priv struct RunFlusherMeta {
     epoch: i64
 }
 
+priv struct LivePersistState {
+    thread_id: str
+    run_id: str
+    pod_id: str
+    epoch: i64
+    message_id: str
+    full_text: str
+    unflushed_delta: str
+    last_cp_ns: u64
+    trace_written: bool
+}
+
+priv const LIVE_CP_INTERVAL_NS: u64 = 250_000_000u64
+
+priv fn flush_live_persist_for_run(
+    writer: view AloneWriter,
+    mut live_states: Map<str, LivePersistState>,
+    run_id: str,
+    force: bool,
+    now_ns: u64,
+) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ks = live_states.keys_view()
+    let matching: Vec<str> = []
+    let prefix = "${run_id}|"
+    for i in 0u64..ks.len() {
+        if ks[i].starts_with(prefix.clone()) { matching.push(ks[i].clone()) }
+    }
+    for i in 0u64..matching.len() {
+        let lk = matching[i].clone()
+        if live_states.lookup(lk.clone()) is .Some(st0) {
+            let st = st0
+            let due = force || !st.trace_written || (st.unflushed_delta.len() > 0u64 && now_ns >= st.last_cp_ns + LIVE_CP_INTERVAL_NS)
+            if due {
+                if !st.trace_written || force || now_ns >= st.last_cp_ns + LIVE_CP_INTERVAL_NS {
+                    live_trace_upsert(writer, st.run_id.clone(), st.message_id.clone(), st.thread_id.clone(), st.full_text.clone(), "[]", "[]")
+                    st.trace_written = true
+                }
+                if st.unflushed_delta.len() > 0u64 && (force || now_ns >= st.last_cp_ns + LIVE_CP_INTERVAL_NS) {
+                    continuity_append_live_delta(writer.data_dir.clone(), st.run_id.clone(), st.thread_id.clone(), st.pod_id.clone(), st.epoch, st.message_id.clone(), st.unflushed_delta.clone())
+                    st.unflushed_delta = ""
+                    st.last_cp_ns = now_ns
+                }
+                live_states.insert(lk, st)
+            }
+        }
+    }
+}
+
 priv fn publish_coalesced_delta(
     writer: view AloneWriter,
     events: view AloneEventPublisher,
-    mut live_texts: Map<str, str>,
+    mut live_states: Map<str, LivePersistState>,
     thread_id: str,
     run_id: str,
     pod_id: str,
     epoch: i64,
     d: helmd_agents.CoalescedDelta,
 ) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    continuity_append_live_delta(writer.data_dir.clone(), run_id.clone(), thread_id.clone(), pod_id, epoch, d.message_id.clone(), d.delta.clone())
+    // Emit `/ws` `message.delta` FIRST with zero disk I/O and zero SQLite lock on the hot path!
     let ev = std.bytes.Bytes.with_capacity(d.delta.len() + 192u64)
     ev.push_str("{\"type\":\"message.delta\",\"threadId\":")
     ev.push_str(std.json.encode(thread_id.clone()))
@@ -157,17 +205,50 @@ priv fn publish_coalesced_delta(
     ev.push_u64(d.part_index)
     ev.push_byte(125u8)
     let _ = events.publish("threads", "message.delta", helmd_oplog.bytes_to_str(ev))
+
+    // Update live state AFTER publishing; throttle SQLite trace & disk checkpoint to 250ms (plus first delta for reconnect).
+    let now_ns = std.sys.Clock.now()
     let lkey = "${run_id}|${d.message_id}"
-    let cur = live_texts.lookup(lkey.clone()) ?? ""
-    let next = "${cur}${d.delta}"
-    live_texts.insert(lkey, next.clone())
-    live_trace_upsert(writer, run_id, d.message_id, thread_id, next, "[]", "[]")
+    let st = match live_states.lookup(lkey.clone()) {
+        .Some(prev) => LivePersistState {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            pod_id: pod_id.clone(),
+            epoch,
+            message_id: d.message_id.clone(),
+            full_text: "${prev.full_text}${d.delta}",
+            unflushed_delta: "${prev.unflushed_delta}${d.delta}",
+            last_cp_ns: prev.last_cp_ns,
+            trace_written: prev.trace_written,
+        },
+        .None => LivePersistState {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            pod_id: pod_id.clone(),
+            epoch,
+            message_id: d.message_id.clone(),
+            full_text: d.delta.clone(),
+            unflushed_delta: d.delta.clone(),
+            last_cp_ns: now_ns,
+            trace_written: false,
+        },
+    }
+    if !st.trace_written || now_ns >= st.last_cp_ns + LIVE_CP_INTERVAL_NS {
+        live_trace_upsert(writer, run_id.clone(), d.message_id.clone(), thread_id.clone(), st.full_text.clone(), "[]", "[]")
+        st.trace_written = true
+        if now_ns >= st.last_cp_ns + LIVE_CP_INTERVAL_NS && st.unflushed_delta.len() > 0u64 {
+            continuity_append_live_delta(writer.data_dir.clone(), run_id, thread_id, pod_id, epoch, d.message_id, st.unflushed_delta.clone())
+            st.unflushed_delta = ""
+            st.last_cp_ns = now_ns
+        }
+    }
+    live_states.insert(lkey, st)
 }
 
 priv fn flush_run_coalescer(
     writer: view AloneWriter,
     mut coalescers: Map<str, helmd_agents.DeltaCoalescer>,
-    mut live_texts: Map<str, str>,
+    mut live_states: Map<str, LivePersistState>,
     run_meta: view Map<str, RunFlusherMeta>,
     events: view AloneEventPublisher,
     run_id: str,
@@ -179,16 +260,126 @@ priv fn flush_run_coalescer(
                 .Some(rm) => (rm.thread_id, rm.pod_id, rm.epoch),
                 .None => ("", "", 1i64),
             }
-            publish_coalesced_delta(writer, events, mut live_texts, tid, run_id.clone(), pid, ep, d)
+            publish_coalesced_delta(writer, events, mut live_states, tid, run_id.clone(), pid, ep, d)
         }
         coalescers.insert(run_id.clone(), c)
     }
+    flush_live_persist_for_run(writer, mut live_states, run_id, true, std.sys.Clock.now())
+}
+
+priv fn handle_flusher_cmd(
+    cmd: FlusherCmd,
+    writer: view AloneWriter,
+    events: view AloneEventPublisher,
+    flushed_ack: view std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    batch_ns: u64,
+    mut coalescers: Map<str, helmd_agents.DeltaCoalescer>,
+    mut live_states: Map<str, LivePersistState>,
+    mut run_meta: Map<str, RunFlusherMeta>,
+    mut last_summary_text: Map<str, str>,
+) -> bool needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match cmd {
+        .Shutdown => {
+            let ks = coalescers.keys_view()
+            let klist: Vec<str> = []
+            for i in 0u64..ks.len() { klist.push(ks[i].clone()) }
+            for i in 0u64..klist.len() {
+                flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, klist[i].clone())
+            }
+            return false
+        },
+        .FlushRun { run_id, seq } => {
+            flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, run_id.clone())
+            let _ = coalescers.remove(run_id.clone())
+            let _ = run_meta.remove(run_id.clone())
+            let _ = last_summary_text.remove(run_id.clone())
+            let lks = live_states.keys_view()
+            let del_lks: Vec<str> = []
+            let pfx = "${run_id}|"
+            for i in 0u64..lks.len() {
+                if lks[i].starts_with(pfx.clone()) { del_lks.push(lks[i].clone()) }
+            }
+            for i in 0u64..del_lks.len() { let _ = live_states.remove(del_lks[i].clone()) }
+            std.sync.Shared.with(flushed_ack, |m| {
+                std.sync.Mutex.with(m) { mut mp => mp.insert(run_id.clone(), seq) }
+            })
+        },
+        .Event(item) => {
+            run_meta.insert(item.run_id.clone(), RunFlusherMeta {
+                thread_id: item.thread_id.clone(),
+                pod_id: item.pod_id.clone(),
+                epoch: item.epoch,
+            })
+            match item.ev {
+                .Delta { message_id, delta, offset, part_index, arrived_ns } => {
+                    let c = coalescers.lookup(item.run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
+                    if c.push(message_id, delta, offset, part_index, arrived_ns) is .Some(d) {
+                        publish_coalesced_delta(writer, events, mut live_states, item.thread_id.clone(), item.run_id.clone(), item.pod_id.clone(), item.epoch, d)
+                    }
+                    coalescers.insert(item.run_id.clone(), c)
+                },
+                .ToolCall { message_id, tool_call, at, part_index } => {
+                    flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, item.run_id.clone())
+                    let ev = std.bytes.Bytes.with_capacity(512u64)
+                    ev.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
+                    ev.push_str(std.json.encode(item.thread_id.clone()))
+                    ev.push_str(",\"runId\":")
+                    ev.push_str(std.json.encode(item.run_id.clone()))
+                    ev.push_str(",\"messageId\":")
+                    ev.push_str(std.json.encode(message_id.clone()))
+                    ev.push_str(",\"toolCall\":")
+                    ev.push_str(tool_call.to_json(true))
+                    ev.push_str(",\"at\":")
+                    ev.push_u64(at)
+                    ev.push_str(",\"partIndex\":")
+                    ev.push_u64(part_index)
+                    ev.push_byte(125u8)
+                    let _ = events.publish("threads", "message.tool_call", helmd_oplog.bytes_to_str(ev))
+                    continuity_append_live_tool(writer.data_dir.clone(), item.run_id.clone(), item.thread_id.clone(), item.pod_id.clone(), item.epoch, message_id, tool_call)
+                },
+                .Summary(sum_raw) => {
+                    let sum = helmd_agents.truncate_utf8(sum_raw, 280u64)
+                    let prev = last_summary_text.lookup(item.run_id.clone()) ?? ""
+                    if sum.len() > 0u64 && sum != prev {
+                        last_summary_text.insert(item.run_id.clone(), sum.clone())
+                        let pf = "{\"status\":\"running\",\"pod_id\":${std.json.encode(item.pod_id.clone())},\"epoch\":${std.text.show(item.epoch)},\"summary\":${std.json.encode(sum)}}"
+                        if writer.commit("agent_runs", item.run_id.clone(), "patch", pf, false, .None, .None) is .Ok(_) {
+                            if writer.open_readonly_db() is .Ok(ro) {
+                                if format_full_run_row_by_id(ro, item.run_id.clone()) is .Some(rj) {
+                                    let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
+                                }
+                                helmd_sqlite.Db.close(ro)
+                            }
+                        }
+                    }
+                },
+                .ReplyCut { message_id, text, tool_calls, order_json } => {
+                    flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, item.run_id.clone())
+                    let now = alone_now_iso()
+                    let tc_json = helmd_agents.tool_calls_to_json(tool_calls)
+                    let f = std.bytes.Bytes.with_capacity(text.len() + tc_json.len() + 256u64)
+                    f.push_str("{\"id\":${std.json.encode(message_id.clone())},\"thread_id\":${std.json.encode(item.thread_id.clone())},\"author_type\":\"agent\",\"author_id\":${std.json.encode(item.role_id.clone())},\"author_name\":${std.json.encode(item.role_name.clone())},\"content\":${std.json.encode(text.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":${std.json.encode(tc_json.clone())}")
+                    if order_json.len() > 2u64 && order_json != "[]" {
+                        f.push_str(",\"order_json\":${std.json.encode(order_json.clone())}")
+                    }
+                    f.push_str(",\"run_id\":${std.json.encode(item.run_id.clone())},\"from_outside\":0,\"pod_id\":${std.json.encode(item.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}")
+                    if writer.commit("thread_messages", message_id.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) is .Ok(_) {
+                        let mj = format_thread_msg_json(message_id, item.thread_id.clone(), "agent", item.role_id.clone(), item.role_name.clone(), text, "[]", tc_json, .Some(order_json.clone()), .Some(item.run_id.clone()), now, item.pod_id.clone())
+                        let _ = events.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
+                    }
+                },
+                .Tokens { .. } => (),
+                .Waits => (),
+            }
+        },
+    }
+    true
 }
 
 priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let FlusherArgs { rx, writer, events, flushed_ack, batch_ns } = move args
     let coalescers: Map<str, helmd_agents.DeltaCoalescer> = Map.new()
-    let live_texts: Map<str, str> = Map.new()
+    let live_states: Map<str, LivePersistState> = Map.new()
     let run_meta: Map<str, RunFlusherMeta> = Map.new()
     let last_summary_text: Map<str, str> = Map.new()
     let running = true
@@ -199,96 +390,9 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
             match rx.try_recv() {
                 .Ok(cmd) => {
                     processed += 1u64
-                    match cmd {
-                        .Shutdown => {
-                            // Flush all pending deltas
-                            let ks = coalescers.keys_view()
-                            let klist: Vec<str> = []
-                            for i in 0u64..ks.len() { klist.push(ks[i].clone()) }
-                            for i in 0u64..klist.len() {
-                                flush_run_coalescer(writer, mut coalescers, mut live_texts, run_meta, events, klist[i].clone())
-                            }
-                            running = false
-                            break
-                        },
-                        .FlushRun { run_id, seq } => {
-                            flush_run_coalescer(writer, mut coalescers, mut live_texts, run_meta, events, run_id.clone())
-                            let _ = coalescers.remove(run_id.clone())
-                            let _ = run_meta.remove(run_id.clone())
-                            let _ = last_summary_text.remove(run_id.clone())
-                            std.sync.Shared.with(flushed_ack, |m| {
-                                std.sync.Mutex.with(m) { mut mp => mp.insert(run_id.clone(), seq) }
-                            })
-                        },
-                        .Event(item) => {
-                            run_meta.insert(item.run_id.clone(), RunFlusherMeta {
-                                thread_id: item.thread_id.clone(),
-                                pod_id: item.pod_id.clone(),
-                                epoch: item.epoch,
-                            })
-                            match item.ev {
-                                .Delta { message_id, delta, offset, part_index, arrived_ns } => {
-                                    let c = coalescers.lookup(item.run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
-                                    if c.push(message_id, delta, offset, part_index, arrived_ns) is .Some(d) {
-                                        publish_coalesced_delta(writer, events, mut live_texts, item.thread_id.clone(), item.run_id.clone(), item.pod_id.clone(), item.epoch, d)
-                                    }
-                                    coalescers.insert(item.run_id.clone(), c)
-                                },
-                                .ToolCall { message_id, tool_call, at, part_index } => {
-                                    // Flush pending text deltas before tool_call so stream order matches OrderTracker
-                                    flush_run_coalescer(writer, mut coalescers, mut live_texts, run_meta, events, item.run_id.clone())
-                                    continuity_append_live_tool(writer.data_dir.clone(), item.run_id.clone(), item.thread_id.clone(), item.pod_id.clone(), item.epoch, message_id.clone(), tool_call.clone())
-                                    let ev = std.bytes.Bytes.with_capacity(512u64)
-                                    ev.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
-                                    ev.push_str(std.json.encode(item.thread_id.clone()))
-                                    ev.push_str(",\"runId\":")
-                                    ev.push_str(std.json.encode(item.run_id.clone()))
-                                    ev.push_str(",\"messageId\":")
-                                    ev.push_str(std.json.encode(message_id))
-                                    ev.push_str(",\"toolCall\":")
-                                    ev.push_str(tool_call.to_json(true))
-                                    ev.push_str(",\"at\":")
-                                    ev.push_u64(at)
-                                    ev.push_str(",\"partIndex\":")
-                                    ev.push_u64(part_index)
-                                    ev.push_byte(125u8)
-                                    let _ = events.publish("threads", "message.tool_call", helmd_oplog.bytes_to_str(ev))
-                                },
-                                .Summary(sum_raw) => {
-                                    let sum = helmd_agents.truncate_utf8(sum_raw, 280u64)
-                                    let prev = last_summary_text.lookup(item.run_id.clone()) ?? ""
-                                    if sum.len() > 0u64 && sum != prev {
-                                        last_summary_text.insert(item.run_id.clone(), sum.clone())
-                                        let pf = "{\"status\":\"running\",\"pod_id\":${std.json.encode(item.pod_id.clone())},\"epoch\":${std.text.show(item.epoch)},\"summary\":${std.json.encode(sum)}}"
-                                        if writer.commit("agent_runs", item.run_id.clone(), "patch", pf, false, .None, .None) is .Ok(_) {
-                                            if writer.open_readonly_db() is .Ok(ro) {
-                                                if format_full_run_row_by_id(ro, item.run_id.clone()) is .Some(rj) {
-                                                    let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
-                                                }
-                                                helmd_sqlite.Db.close(ro)
-                                            }
-                                        }
-                                    }
-                                },
-                                .ReplyCut { message_id, text, tool_calls, order_json } => {
-                                    flush_run_coalescer(writer, mut coalescers, mut live_texts, run_meta, events, item.run_id.clone())
-                                    let now = alone_now_iso()
-                                    let tc_json = helmd_agents.tool_calls_to_json(tool_calls)
-                                    let f = std.bytes.Bytes.with_capacity(text.len() + tc_json.len() + 256u64)
-                                    f.push_str("{\"id\":${std.json.encode(message_id.clone())},\"thread_id\":${std.json.encode(item.thread_id.clone())},\"author_type\":\"agent\",\"author_id\":${std.json.encode(item.role_id.clone())},\"author_name\":${std.json.encode(item.role_name.clone())},\"content\":${std.json.encode(text.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":${std.json.encode(tc_json.clone())}")
-                                    if order_json.len() > 2u64 && order_json != "[]" {
-                                        f.push_str(",\"order_json\":${std.json.encode(order_json.clone())}")
-                                    }
-                                    f.push_str(",\"run_id\":${std.json.encode(item.run_id.clone())},\"from_outside\":0,\"pod_id\":${std.json.encode(item.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}")
-                                    if writer.commit("thread_messages", message_id.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) is .Ok(_) {
-                                        let mj = format_thread_msg_json(message_id, item.thread_id.clone(), "agent", item.role_id.clone(), item.role_name.clone(), text, "[]", tc_json, .Some(order_json), .Some(item.run_id.clone()), now, item.pod_id.clone())
-                                        let _ = events.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
-                                    }
-                                },
-                                .Tokens { .. } => (),
-                                .Waits => (),
-                            }
-                        },
+                    if !handle_flusher_cmd(cmd, writer, events, flushed_ack, batch_ns, mut coalescers, mut live_states, mut run_meta, mut last_summary_text) {
+                        running = false
+                        break
                     }
                 },
                 .Err(_) => break,
@@ -296,9 +400,9 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
         }
         if !running { break }
 
-        // Check due coalesced deltas (50 ms window) & track whether any coalescer still holds buffered text
+        // Check due coalesced deltas (50 ms window) & compute exact next deadline (zero polling!)
         let now_ns = std.sys.Clock.now()
-        let has_pending = false
+        let earliest_due_opt: Option<u64> = .None
         let ks = coalescers.keys_view()
         let klist: Vec<str> = []
         for i in 0u64..ks.len() { klist.push(ks[i].clone()) }
@@ -311,102 +415,45 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                         .Some(rm) => (rm.thread_id, rm.pod_id, rm.epoch),
                         .None => ("", "", 1i64),
                     }
-                    publish_coalesced_delta(writer, events, mut live_texts, tid, rid.clone(), pid, ep, d)
+                    publish_coalesced_delta(writer, events, mut live_states, tid, rid.clone(), pid, ep, d)
                 }
-                if c.pending is .Some(_) { has_pending = true }
+                if c.pending.clone() is .Some(pend) {
+                    let due = pend.first_arrived_ns + c.window_ns
+                    earliest_due_opt = match earliest_due_opt {
+                        .Some(prev_due) => .Some(if due < prev_due { due } else { prev_due }),
+                        .None => .Some(due),
+                    }
+                }
                 coalescers.insert(rid, c)
             }
         }
         if processed == 0u64 {
-            if has_pending {
-                std.sys.Clock.sleep(std.time.millis(1i64))
-            } else {
-                // Zero-polling wakeup: block until next event arrives (< 0.05 ms wakeup!)
-                match (try rx.recv()) {
-                    .Ok(cmd) => {
-                        match cmd {
-                            .Shutdown => { running = false },
-                            .FlushRun { run_id, seq } => {
-                                flush_run_coalescer(writer, mut coalescers, mut live_texts, run_meta, events, run_id.clone())
-                                let _ = coalescers.remove(run_id.clone())
-                                let _ = run_meta.remove(run_id.clone())
-                                let _ = last_summary_text.remove(run_id.clone())
-                                std.sync.Shared.with(flushed_ack, |m| {
-                                    std.sync.Mutex.with(m) { mut mp => mp.insert(run_id.clone(), seq) }
-                                })
-                            },
-                            .Event(item) => {
-                                run_meta.insert(item.run_id.clone(), RunFlusherMeta {
-                                    thread_id: item.thread_id.clone(),
-                                    pod_id: item.pod_id.clone(),
-                                    epoch: item.epoch,
-                                })
-                                match item.ev {
-                                    .Delta { message_id, delta, offset, part_index, arrived_ns } => {
-                                        let c = coalescers.lookup(item.run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
-                                        if c.push(message_id, delta, offset, part_index, arrived_ns) is .Some(d) {
-                                            publish_coalesced_delta(writer, events, mut live_texts, item.thread_id.clone(), item.run_id.clone(), item.pod_id.clone(), item.epoch, d)
-                                        }
-                                        coalescers.insert(item.run_id.clone(), c)
-                                    },
-                                    .ToolCall { message_id, tool_call, at, part_index } => {
-                                        flush_run_coalescer(writer, mut coalescers, mut live_texts, run_meta, events, item.run_id.clone())
-                                        continuity_append_live_tool(writer.data_dir.clone(), item.run_id.clone(), item.thread_id.clone(), item.pod_id.clone(), item.epoch, message_id.clone(), tool_call.clone())
-                                        let ev = std.bytes.Bytes.with_capacity(512u64)
-                                        ev.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
-                                        ev.push_str(std.json.encode(item.thread_id.clone()))
-                                        ev.push_str(",\"runId\":")
-                                        ev.push_str(std.json.encode(item.run_id.clone()))
-                                        ev.push_str(",\"messageId\":")
-                                        ev.push_str(std.json.encode(message_id))
-                                        ev.push_str(",\"toolCall\":")
-                                        ev.push_str(tool_call.to_json(true))
-                                        ev.push_str(",\"at\":")
-                                        ev.push_u64(at)
-                                        ev.push_str(",\"partIndex\":")
-                                        ev.push_u64(part_index)
-                                        ev.push_byte(125u8)
-                                        let _ = events.publish("threads", "message.tool_call", helmd_oplog.bytes_to_str(ev))
-                                    },
-                                    .Summary(sum_raw) => {
-                                        let sum = helmd_agents.truncate_utf8(sum_raw, 280u64)
-                                        let prev = last_summary_text.lookup(item.run_id.clone()) ?? ""
-                                        if sum.len() > 0u64 && sum != prev {
-                                            last_summary_text.insert(item.run_id.clone(), sum.clone())
-                                            let pf = "{\"status\":\"running\",\"pod_id\":${std.json.encode(item.pod_id.clone())},\"epoch\":${std.text.show(item.epoch)},\"summary\":${std.json.encode(sum)}}"
-                                            if writer.commit("agent_runs", item.run_id.clone(), "patch", pf, false, .None, .None) is .Ok(_) {
-                                                if writer.open_readonly_db() is .Ok(ro) {
-                                                    if format_full_run_row_by_id(ro, item.run_id.clone()) is .Some(rj) {
-                                                        let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
-                                                    }
-                                                    helmd_sqlite.Db.close(ro)
-                                                }
-                                            }
-                                        }
-                                    },
-                                    .ReplyCut { message_id, text, tool_calls, order_json } => {
-                                        flush_run_coalescer(writer, mut coalescers, mut live_texts, run_meta, events, item.run_id.clone())
-                                        let now = alone_now_iso()
-                                        let tc_json = helmd_agents.tool_calls_to_json(tool_calls)
-                                        let f = std.bytes.Bytes.with_capacity(text.len() + tc_json.len() + 256u64)
-                                        f.push_str("{\"id\":${std.json.encode(message_id.clone())},\"thread_id\":${std.json.encode(item.thread_id.clone())},\"author_type\":\"agent\",\"author_id\":${std.json.encode(item.role_id.clone())},\"author_name\":${std.json.encode(item.role_name.clone())},\"content\":${std.json.encode(text.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":${std.json.encode(tc_json.clone())}")
-                                        if order_json.len() > 2u64 && order_json != "[]" {
-                                            f.push_str(",\"order_json\":${std.json.encode(order_json.clone())}")
-                                        }
-                                        f.push_str(",\"run_id\":${std.json.encode(item.run_id.clone())},\"from_outside\":0,\"pod_id\":${std.json.encode(item.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}")
-                                        if writer.commit("thread_messages", message_id.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) is .Ok(_) {
-                                            let mj = format_thread_msg_json(message_id, item.thread_id.clone(), "agent", item.role_id.clone(), item.role_name.clone(), text, "[]", tc_json, .Some(order_json), .Some(item.run_id.clone()), now, item.pod_id.clone())
-                                            let _ = events.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
-                                        }
-                                    },
-                                    .Tokens { .. } => (),
-                                    .Waits => (),
-                                }
-                            },
-                        }
-                    },
-                    .Err(_) => { running = false },
-                }
+            match earliest_due_opt {
+                .Some(due_ns) => {
+                    let now2 = std.sys.Clock.now()
+                    let wait_ns = if due_ns > now2 { due_ns - now2 } else { 1u64 }
+                    match rx.recv_timeout(wait_ns) {
+                        .Ok(cmd) => {
+                            if !handle_flusher_cmd(cmd, writer, events, flushed_ack, batch_ns, mut coalescers, mut live_states, mut run_meta, mut last_summary_text) {
+                                running = false
+                            }
+                        },
+                        .Err(te) => {
+                            if te is .Closed { running = false }
+                        },
+                    }
+                },
+                .None => {
+                    // Zero-polling wakeup: block until next event arrives (< 0.05 ms wakeup!)
+                    match (try rx.recv()) {
+                        .Ok(cmd) => {
+                            if !handle_flusher_cmd(cmd, writer, events, flushed_ack, batch_ns, mut coalescers, mut live_states, mut run_meta, mut last_summary_text) {
+                                running = false
+                            }
+                        },
+                        .Err(_) => { running = false },
+                    }
+                },
             }
         }
     }
