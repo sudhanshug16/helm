@@ -2,6 +2,9 @@ import { useMemo } from "react";
 import { DarkTheme, DefaultTheme, ThemeProvider as NavigationThemeProvider, type Theme } from "@react-navigation/native";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
+import { StyleSheet } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
+import { KeyboardProvider } from "react-native-keyboard-controller";
 import { HelmSession } from "../src/lib/helm";
 import { useTheme } from "../src/lib/theme";
 
@@ -38,8 +41,12 @@ function ThemedNavigation() {
 
 export default function RootLayout() {
   return (
-    <HelmSession>
-      <ThemedNavigation />
-    </HelmSession>
+    <GestureHandlerRootView style={StyleSheet.absoluteFill}>
+      <KeyboardProvider>
+        <HelmSession>
+          <ThemedNavigation />
+        </HelmSession>
+      </KeyboardProvider>
+    </GestureHandlerRootView>
   );
 }
