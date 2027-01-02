@@ -413,10 +413,7 @@ export function ThreadConversation({
     let targetThreadId = threadId;
     if (!targetThreadId) {
       if (!onCreateThread) return;
-      if (!online) {
-        setActionError("You're offline. Connect to start a new chat.");
-        return;
-      }
+      if (!online) return; // The line above the composer says why, and the arrow is off.
       creatingThreadRef.current = true;
       try {
         targetThreadId = await onCreateThread(choice);
@@ -1404,7 +1401,9 @@ export function ThreadConversation({
                 <Text variant="caption" tone="muted" numberOfLines={2} style={{ flex: 1 }}>
                   {podState === "unpaired"
                     ? "Connect a computer to chat."
-                    : "Messages wait on this phone and are sent when Helm reconnects."}
+                    : threadId
+                      ? "Messages wait on this phone and are sent when Helm reconnects."
+                      : "You can start a new chat when Helm reconnects. What you write stays here."}
                 </Text>
               </View>
             ) : null}
@@ -1439,6 +1438,7 @@ export function ThreadConversation({
               cancelling={cancelling}
               disabled={readOnly || podState === "unpaired"}
               offline={!online}
+              sendBlocked={!online && !threadId}
               running={Boolean(activeRun) && !activePause}
               placeholder={composerPlaceholder}
               files={files}

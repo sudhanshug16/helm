@@ -89,3 +89,9 @@ test("a chat whose pod is away says that messages wait on the phone", async () =
   screen = await openScreen(<ThreadConversation threadId={newId("thread")} />);
   await shows("Messages wait on this phone and are sent when Helm reconnects.");
 });
+
+test("a new chat cannot wait on the phone: it says so once, and the arrow is off", async () => {
+  screen = await openScreen(<ThreadConversation onCreateThread={async () => newId("thread")} />);
+  await shows("You can start a new chat when Helm reconnects. What you write stays here.");
+  expect(screen.text()).not.toContain("are sent when Helm reconnects");
+});

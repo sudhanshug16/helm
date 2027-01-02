@@ -28,6 +28,7 @@ export function VoiceComposer({
   cancelling = false,
   placeholder = "Message Helm…",
   disabled = false,
+  sendBlocked = false,
   offline = false,
   running = false,
   files = [],
@@ -53,6 +54,8 @@ export function VoiceComposer({
   disabled?: boolean;
   /** Dictation needs a pod; writing and sending do not. */
   offline?: boolean;
+  /** Writing works, sending does not yet: a new chat with nobody to start it. */
+  sendBlocked?: boolean;
   /** True while a turn is active: empty field shows Stop, non-empty shows Send (long-press for Wait). */
   running?: boolean;
   files?: readonly LocalFile[];
@@ -112,7 +115,7 @@ export function VoiceComposer({
   }
 
   const hasContent = Boolean(value.trim() || files.length);
-  const canSend = hasContent && !disabled && !recording && !working;
+  const canSend = hasContent && !disabled && !sendBlocked && !recording && !working;
   const showStop = running && !hasContent && Boolean(onStop) && !recording && !working;
   const noMic = disabled || offline || working || otherBusy;
 
