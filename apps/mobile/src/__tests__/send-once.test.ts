@@ -147,11 +147,16 @@ test("Run on: the chat is kept on the chosen computer before the message goes, a
   streamStore.start();
   try {
     await open();
-    await until(() => screen!.labelled("Run on: Auto").length === 1);
+    const openRunOn = async (expectedLabel: string) => {
+      await until(() => screen!.labelled("More options").length === 1);
+      screen!.labelled("More options")[0]!.press!();
+      await until(() => screen!.labelled(expectedLabel).length === 1);
+      screen!.labelled(expectedLabel)[0]!.press!();
+    };
     await write("anywhere");
     press();
     await until(() => stored.size === 1);
-    screen!.labelled("Run on: Auto")[0]!.press!();
+    await openRunOn("Run on: Auto");
     await until(() => screen!.labelled("Studio").length === 1);
     expect(screen!.text()).toContain("Offline. The chat waits for this computer.");
     screen!.labelled("Auto")[0]!.press!();
@@ -160,10 +165,9 @@ test("Run on: the chat is kept on the chosen computer before the message goes, a
     await pod.refreshHealth();
     await shows("Messages wait on this phone and are sent when Helm reconnects.");
     // The machines stay known while the pod is away.
-    screen!.labelled("Run on: Auto")[0]!.press!();
+    await openRunOn("Run on: Auto");
     await until(() => screen!.labelled("Studio").length === 1);
     screen!.labelled("Studio")[0]!.press!();
-    await until(() => screen!.labelled("Run on: Studio").length === 1);
     await write("there");
     press();
     await shows("Waiting to send");
@@ -173,12 +177,12 @@ test("Run on: the chat is kept on the chosen computer before the message goes, a
     expect(pins).toEqual([pods[1]!.id]);
     expect(rpc.calls.map((call) => call.method).filter((method) => method === "threads.setPod" || method === "threads.send")).toEqual(["threads.send", "threads.setPod", "threads.send"]);
     // The chat stays there, so the next message has nothing to say about it.
-    await until(() => outbox.getEntries().length === 0 && screen!.labelled("Run on: Studio").length === 1);
+    await until(() => outbox.getEntries().length === 0);
     await write("there too");
     press();
     await until(() => stored.size === 3);
     expect(pins).toHaveLength(1);
-    screen!.labelled("Run on: Studio")[0]!.press!();
+    await openRunOn("Run on: Studio");
     await until(() => screen!.labelled("Auto").length === 1);
     screen!.labelled("Auto")[0]!.press!();
     await write("anywhere again");

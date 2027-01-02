@@ -276,6 +276,8 @@ export interface PhoneWay {
   through: string;
   /** Pod id of the computer for direct pairings. */
   podId?: string;
+  /** Name of the device that made this Hub key (or its invite), when made by another device. */
+  createdByLabel?: string;
   lastUsedAt?: string;
   legacyFullAccess?: true;
   pendingRemoval?: true;
@@ -296,6 +298,7 @@ export interface OtherSignIn {
   id: string;
   label: string;
   through: string;
+  createdByLabel?: string;
   lastUsedAt?: string;
 }
 
@@ -368,6 +371,7 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
           kind: "hub",
           id: device.id,
           through: hubThrough,
+          ...(device.createdByLabel ? { createdByLabel: device.createdByLabel } : {}),
           ...(device.lastUsedAt ? { lastUsedAt: device.lastUsedAt } : {}),
         },
       });
@@ -376,6 +380,7 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
         id: device.id,
         label: device.label.trim() || "Unnamed",
         through: hubThrough,
+        ...(device.createdByLabel ? { createdByLabel: device.createdByLabel } : {}),
         ...(device.lastUsedAt ? { lastUsedAt: device.lastUsedAt } : {}),
       });
     }

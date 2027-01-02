@@ -9,12 +9,12 @@ import { createElement, Fragment, type ReactNode } from "react";
 type Props = Record<string, unknown> & { children?: ReactNode | ((state: { pressed: boolean }) => ReactNode) };
 // These fakes stay in place for test files that run later in the same process, so they must do all that `native-mocks` does.
 /** Keeps the handlers readable on the element (see `press`) but away from React DOM, which rejects native styles. */
-const view = (name: string) => ({ children, accessibilityLabel, onPress, onChangeText, onSubmitEditing, value, accessibilityState }: Props) => createElement("div", {
+const view = (name: string) => ({ children, accessibilityLabel, onPress, onLongPress, onChangeText, onSubmitEditing, value, accessibilityState }: Props) => createElement("div", {
   "data-view": name, "aria-label": accessibilityLabel as string, "aria-expanded": (accessibilityState as { expanded?: boolean })?.expanded, "data-busy": (accessibilityState as { busy?: boolean })?.busy,
   "data-value": value as string | undefined,
-  ref: (node: Pressable | null) => { if (node) Object.assign(node, { press: onPress, type: onChangeText, submit: (text?: string) => (onSubmitEditing as ((e: { nativeEvent: { text: string } }) => void) | undefined)?.({ nativeEvent: { text: text ?? String(value ?? "") } }) }); },
+  ref: (node: Pressable | null) => { if (node) Object.assign(node, { press: onPress, longPress: onLongPress, type: onChangeText, submit: (text?: string) => (onSubmitEditing as ((e: { nativeEvent: { text: string } }) => void) | undefined)?.({ nativeEvent: { text: text ?? String(value ?? "") } }) }); },
 }, typeof children === "function" ? children({ pressed: false }) : children);
-interface Pressable extends HTMLElement { press?: () => void; type?: (text: string) => void; submit?: (text?: string) => void }
+interface Pressable extends HTMLElement { press?: () => void; longPress?: () => void; type?: (text: string) => void; submit?: (text?: string) => void }
 
 interface ListProps {
   data: unknown[];

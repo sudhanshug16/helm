@@ -594,6 +594,7 @@ export function PodsPanel() {
             {phones.map((phone) => {
               const lastSeen = phone.lastUsedAt ? formatRelativeTime(phone.lastUsedAt, now) : "";
               const waysText = phone.ways.map((way) => `through ${way.through}`).join(" · ");
+              const madeBy = phone.ways.find((way) => way.createdByLabel)?.createdByLabel;
               const hasEditable = phone.ways.some((way) => !way.legacyFullAccess);
               const allPending = phone.ways.length > 0 && phone.ways.every((way) => way.pendingRemoval);
               const legacyComputers = [...new Set(phone.ways.filter((way) => way.legacyFullAccess).map((way) => way.through))];
@@ -635,6 +636,7 @@ export function PodsPanel() {
                     )}
                     <p className="mt-0.5 text-2xs text-fg-3">
                       <span>{waysText}</span>
+                      {madeBy && <span> · made by {madeBy}</span>}
                       <span> · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Paired"}</span>
                     </p>
                     {phone.pendingComputers.length > 0 && (
@@ -759,7 +761,7 @@ export function PodsPanel() {
               <div className="min-w-[180px] flex-1">
                 <span className="truncate text-sm font-medium text-fg">{item.label}</span>
                 <p className="mt-0.5 text-2xs text-fg-3">
-                  through {item.through} · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Never used"}
+                  through {item.through}{item.createdByLabel ? ` · made by ${item.createdByLabel}` : ""} · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Never used"}
                 </p>
               </div>
               <div className="ml-auto flex shrink-0 items-center">

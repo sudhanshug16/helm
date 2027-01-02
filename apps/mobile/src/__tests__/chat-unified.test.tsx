@@ -226,7 +226,7 @@ test("renders rich conversation via chat-view: chips, citations, GFM, folded ste
   expect(rendered).not.toContain("| --- |");
   expect(rendered).not.toContain("tool call");
 
-  // Context chips, citation, table, tasks, UiPart stub, moved note, handoff event, usage pill.
+  // Context chips, citation, table, tasks, UiPart stub, moved note, handoff event.
   expect(rendered).toContain("Billing Dashboard");
   expect(rendered).toContain("Pointed at");
   expect(rendered).toContain("Three invoices show a $420 fee delta");
@@ -237,7 +237,13 @@ test("renders rich conversation via chat-view: chips, citations, GFM, folded ste
   expect(rendered).toContain("Total drift:");
   expect(rendered).toContain("Went on on cloud-pod after desk-mac went offline");
   expect(rendered).toContain("Stripe payout verification finished");
-  expect(rendered).toContain("14.2k tok");
+  // Token count lives in the long-press menu rather than cluttering every message row.
+  expect(rendered).not.toContain("14.2k tok");
+  const lastAssistant = screen.labelled("Assistant message:", "")[1] ?? [...document.querySelectorAll<HTMLElement & { longPress?: () => void }>("[aria-label]")].find((el) => el.getAttribute("aria-label")?.includes("Continued on backup machine"));
+  expect(lastAssistant?.longPress).toBeDefined();
+  lastAssistant!.longPress!();
+  await until(() => screen!.text().includes("14.2k tokens"), "token usage in long-press menu");
+  expect(screen.text()).toContain("cloud-pod");
 
   // Folded steps summary (5 non-UI steps: read + 2x search + shell exit 2 + blocked refund).
   expect(rendered).toContain("5 steps · 1 not allowed · 1 exited with an error");
@@ -255,7 +261,7 @@ test("renders rich conversation via chat-view: chips, citations, GFM, folded ste
   expect(screen.labelled("Show Restricted key")).toHaveLength(1);
 });
 
-test("composer offers Send now (steer) and Wait (followup) while a turn is running", async () => {
+test("composer shows Stop when empty during a run, Send now when typing, and Wait until done on long-press", async () => {
   const threadId = newId("thread") as ThreadId;
   const activeRun = runFixture({ threadId, status: "running" });
   const sentDeliveries: (MessageDelivery | undefined)[] = [];
@@ -282,22 +288,22 @@ test("composer offers Send now (steer) and Wait (followup) while a turn is runni
   streamStore.handle({ type: "run.started", run: activeRun });
 
   screen = await openScreen(createElement(ThreadConversation, { threadId, roleName: "Helm" }));
-  await until(() => screen!.labelled("Wait until this turn finishes").length === 1, "delivery toggle");
+  await until(() => screen!.labelled("Stop").length >= 1, "stop button while running with empty field");
 
-  // Default sends with delivery: "steer".
+  // Typing replaces Stop with Send now (delivery: "steer").
   const input = document.querySelector<HTMLElement & { type?: (v: string) => void }>('[data-view="TextInput"]')!;
   input.type!("Steer now");
-  await until(() => input.dataset.value === "Steer now", "first draft");
+  await until(() => input.dataset.value === "Steer now" && screen!.labelled("Send now").length === 1, "first draft");
   screen.labelled("Send now")[0]!.press!();
   await until(() => sentDeliveries.length === 1, "first send");
   expect(sentDeliveries[0]).toBe("steer");
 
-  // Switch to Wait -> sends with delivery: "followup".
-  screen.labelled("Wait until this turn finishes")[0]!.press!();
-  await until(() => screen!.labelled("Queue message to wait").length === 1, "wait mode");
+  // Long-press Send now opens menu with "Wait until done" -> sends with delivery: "followup".
   input.type!("Wait after");
-  await until(() => input.dataset.value === "Wait after", "second draft");
-  screen.labelled("Queue message to wait")[0]!.press!();
+  await until(() => input.dataset.value === "Wait after" && screen!.labelled("Send now").length === 1, "second draft");
+  screen.labelled("Send now")[0]!.longPress!();
+  await until(() => screen!.labelled("Wait until done").length === 1, "wait menu item");
+  screen.labelled("Wait until done")[0]!.press!();
   await until(() => sentDeliveries.length === 2, "second send");
   expect(sentDeliveries[1]).toBe("followup");
 });

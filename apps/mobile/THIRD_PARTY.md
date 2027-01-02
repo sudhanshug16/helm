@@ -4,9 +4,14 @@ This app includes patterns and small utilities adapted from the following open-s
 
 ## T3 Code (MIT License)
 
-Portions derived from T3 Code (scroll-anchoring and swipeable scroll-gating utilities):
+Parts of the mobile chat feed scroll stabilization, end-following, disclosure anchoring,
+history auto-loading, list scroll-anchoring, and swipeable scroll-gating patterns in
+`src/components/chat/` and `src/components/home/` are adapted from T3 Code
+(`apps/mobile`), licensed under the MIT License:
 
 ```text
+MIT License
+
 Copyright (c) 2026 T3 Tools Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

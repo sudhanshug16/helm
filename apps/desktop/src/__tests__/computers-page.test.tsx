@@ -206,6 +206,7 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
         deviceKind: "phone",
         clientId: "mob_1",
         clientProofHash: oneplusProofHash,
+        createdByLabel: "MacBook Air",
         prefix: "hk_phn",
         createdAt: "2027-01-01T09:00:00.000Z",
         lastUsedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
@@ -253,6 +254,7 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
     expect(phoneRows).toHaveLength(3);
     expect(phoneRows[0]!.textContent).toContain("OnePlus 13");
     expect(phoneRows[0]!.textContent).toContain("through hub.acme.test · through MacBook Air");
+    expect(phoneRows[0]!.textContent).toContain("made by MacBook Air");
 
     // Old pairing shows the exact warning, Pair again, and Sign out with plain confirmation.
     const legacyRow = phoneRows.find((el) => el.textContent?.includes("Phone (old pairing)"))!;

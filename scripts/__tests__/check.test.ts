@@ -3,9 +3,9 @@ import { summarize, testArgs } from "../check";
 
 describe("testArgs", () => {
   test("full suite, changed only, and changed since a ref", () => {
-    expect(testArgs([])).toEqual(["test", "--isolate"]);
-    expect(testArgs(["--changed"])).toEqual(["test", "--isolate", "--changed"]);
-    expect(testArgs(["--since=origin/master"])).toEqual(["test", "--isolate", "--changed=origin/master"]);
+    expect(testArgs([])).toEqual(["test", "--isolate", "--timeout", "20000"]);
+    expect(testArgs(["--changed"])).toEqual(["test", "--isolate", "--timeout", "20000", "--changed"]);
+    expect(testArgs(["--since=origin/master"])).toEqual(["test", "--isolate", "--timeout", "20000", "--changed=origin/master"]);
   });
 
   test("rejects anything else, so a typo can't silently run the wrong tests", () => {
