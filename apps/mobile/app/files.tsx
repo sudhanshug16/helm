@@ -265,10 +265,8 @@ export default function CloudFilesScreen() {
           online ? (
             <>
               <IconButton icon="refresh" accessibilityLabel="Sync now" loading={busy === "sync"} onPress={() => void syncNow()} />
-              <Button
-                size="sm"
-                tone="secondary"
-                label="New note"
+              <IconButton
+                icon="edit"
                 accessibilityLabel="+ New note"
                 onPress={() => {
                   setNameInput("");
@@ -277,7 +275,7 @@ export default function CloudFilesScreen() {
                   setCreating("file");
                 }}
               />
-              <IconButton icon="plus" accessibilityLabel="More upload options" onPress={() => setAddMenu(true)} />
+              <IconButton icon="plus" accessibilityLabel="Add file or folder" onPress={() => setAddMenu(true)} />
             </>
           ) : undefined
         }
@@ -315,7 +313,7 @@ export default function CloudFilesScreen() {
             <>
               {fleetStatus && fleetStatus.activeTransfers.length > 0 ? (
                 <View style={[styles.syncStrip, { backgroundColor: c.accentSoft, borderRadius: radius.sm }]}>
-                  <Text variant="meta" weight="medium" tone="accent">Fleet sync in progress</Text>
+                  <Text variant="meta" weight="medium" tone="accent">Syncing files</Text>
                   <Text variant="caption" tone="muted">
                     {fleetStatus.activeTransfers.map((t) => `${t.podName} ${t.direction === "upload" ? "uploading" : "downloading"} ${t.path}`).join(" · ")}
                   </Text>
@@ -358,7 +356,7 @@ export default function CloudFilesScreen() {
                 <EmptyState
                   icon="files"
                   title="No files in this folder yet"
-                  body="Drop files in ~/Helm/Cloud on your computer or add one above."
+                  body="Add a note or folder above, or drop files in Helm Cloud on your computer."
                 />
               ) : (
                 <Section detail={`${entries.length} item${entries.length === 1 ? "" : "s"}`}>
@@ -450,7 +448,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: space.xxl,
-    paddingTop: space.xs,
+    paddingTop: space.md,
   },
   inner: {
     width: "100%",

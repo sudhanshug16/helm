@@ -160,11 +160,9 @@ export default function MemoryScreen() {
                 selected={includeArchived}
                 onPress={() => setFilterMenu(true)}
               />
-              <Button
-                size="sm"
-                tone="primary"
-                label="New"
+              <IconButton
                 icon="plus"
+                accessibilityLabel="New memory"
                 onPress={() => {
                   setSheetError(undefined);
                   setNewMatter({ title: "", summary: "", body: "" });
@@ -257,8 +255,8 @@ export default function MemoryScreen() {
                 ) : matters.length === 0 ? (
                   <EmptyState
                     icon="memory"
-                    title="No matters yet"
-                    body="Helm remembers ongoing things — deals, trips, projects — as matters with a timeline."
+                    title="Nothing remembered yet"
+                    body="Helm remembers decisions, people, and notes from your chats."
                   />
                 ) : (
                   <Section>
@@ -288,7 +286,7 @@ export default function MemoryScreen() {
             <View style={styles.metaLine}>
               <StatusDot tone={matter.archivedAt ? "warn" : "ok"} size={7} />
               <Text variant="caption" tone="muted">
-                {matter.archivedAt ? "Archived" : "Active"} · {when(matter.firstOccurredAt)} → {when(matter.lastOccurredAt)} · {matter.eventCount} event{matter.eventCount === 1 ? "" : "s"}
+                {matter.archivedAt ? "Archived" : "Active"} · {when(matter.firstOccurredAt)} → {when(matter.lastOccurredAt)} · {matter.eventCount} {matter.eventCount === 1 ? "entry" : "entries"}
               </Text>
             </View>
             {matter.summary ? <Text variant="body" selectable>{matter.summary}</Text> : null}
@@ -300,18 +298,18 @@ export default function MemoryScreen() {
 
             <View style={[styles.dividerSection, { borderTopColor: c.line }]}>
               <Field
-                label="Append note"
+                label="Add a note"
                 value={note}
                 onChangeText={setNote}
                 multiline
-                placeholder="What happened? Helm adds it to the timeline."
+                placeholder="Write a note to add to this memory."
                 accessibilityLabel="Note"
               />
               <View style={styles.sheetActions}>
                 <Button
                   size="sm"
                   tone="primary"
-                  label="Append note"
+                  label="Add note"
                   loading={sheetBusy}
                   disabled={!note.trim() || matterLoading}
                   onPress={() => void sheetTask(async () => {
@@ -339,7 +337,7 @@ export default function MemoryScreen() {
                     if (!includeArchived && result.matter.archivedAt) {
                       setMatters((items) => items?.filter((entry) => entry.id !== result.matter.id));
                     }
-                    setNotice(result.matter.archivedAt ? "Matter archived." : "Matter restored.");
+                    setNotice(result.matter.archivedAt ? "Memory archived." : "Memory restored.");
                   })}
                 />
               </View>
@@ -347,7 +345,7 @@ export default function MemoryScreen() {
             </View>
 
             <View style={[styles.dividerSection, { borderTopColor: c.line }]}>
-              <Text variant="meta" weight="medium" tone="subtle">Evidence timeline</Text>
+              <Text variant="meta" weight="medium" tone="subtle">History</Text>
               {matterLoading ? <DelayedSpinner /> : null}
               {matter.events.map((event) => (
                 <View key={event.id} style={styles.eventRow}>
@@ -365,21 +363,21 @@ export default function MemoryScreen() {
                 </View>
               ))}
               {matter.omittedEvents ? (
-                <Text variant="caption" tone="subtle">{matter.omittedEvents} more events not shown</Text>
+                <Text variant="caption" tone="subtle">{matter.omittedEvents} more entries not shown</Text>
               ) : null}
               {!matterLoading && matter.events.length === 0 ? (
-                <Text variant="meta" tone="muted">No evidence yet.</Text>
+                <Text variant="meta" tone="muted">No notes yet.</Text>
               ) : null}
             </View>
           </>
         ) : null}
       </Sheet>
 
-      {/* New Matter sheet */}
+      {/* New memory sheet */}
       <Sheet
         open={creatingMatter}
         onClose={() => setCreatingMatter(false)}
-        title="New matter"
+        title="New memory"
         footer={
           <View style={styles.footerRow}>
             <Button label="Cancel" tone="ghost" onPress={() => setCreatingMatter(false)} />
@@ -436,7 +434,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: space.xxl,
-    paddingTop: space.xs,
+    paddingTop: space.md,
   },
   inner: {
     width: "100%",

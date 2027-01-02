@@ -808,7 +808,7 @@ export default function AppInUseScreen() {
           gap: space.xxs,
           paddingLeft: space.xs,
           paddingRight: space.xs,
-          paddingVertical: space.xxs,
+          paddingVertical: space.xs,
           borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: c.line,
           backgroundColor: c.canvas,

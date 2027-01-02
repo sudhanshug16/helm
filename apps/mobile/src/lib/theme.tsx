@@ -195,7 +195,7 @@ export const layout = {
   minHit: 44,
   rowMinHeight: 48,
   chatRowHeight: 62,
-  headerHeight: 52,
+  headerHeight: 56,
   tabBarHeight: 54,
   maxContentWidth: 640,
 } as const;

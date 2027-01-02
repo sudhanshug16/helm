@@ -53,7 +53,7 @@ describe("system prompt progressive disclosure", () => {
       expect(system).toContain("- s2b-vendor-payments: Pay vendors through the S2B portal");
       expect(system).toContain("- slack-browser-login: Slack browser login — Open the Slack web app and sign in with SSO.");
       // Built-in worker skills are listed too; archived skills and bodies are not.
-      expect(system).toContain("- browser: Browser-only worker");
+      expect(system).toContain("- browser: Reads or uses web pages in your browser");
       expect(system).toContain("- builder: ");
       expect(system).not.toContain("old-runbook");
       expect(system).not.toContain("ARCHIVED_SKILL_MARKER");

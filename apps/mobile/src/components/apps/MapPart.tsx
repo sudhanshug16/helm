@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react";
-import { Linking, Pressable, Text, View } from "react-native";
+import { Linking, Pressable, StyleSheet, View } from "react-native";
 import { studioMapLocations, type ComponentId, type StudioMapWidget, type StudioPinIcon } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Button, Chip, EmptyState, useUi } from "../ui";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, Text } from "../kit";
+import { AppOptionPill } from "./AppPrimitives";
 import { PartErrorCard } from "./PartErrorCard";
 import { sourceRows, type MobileAppHost } from "./types";
 
@@ -18,10 +19,10 @@ const PIN_GLYPH: Record<StudioPinIcon, string> = {
 };
 
 /**
- * Mobile Map part:
- * - Visual coordinate map canvas plotting pins in relative geographic position with tap-to-focus.
- * - Category filter chips when multiple categories exist.
- * - Pin cards with open-record link, "Map ↗", and "Open route ↗" Google Maps directions.
+ * Flat mobile Map part:
+ * - Relative coordinate map canvas with tap-to-focus stops.
+ * - Optional category filter pills when multiple categories exist.
+ * - Clean stop rows with open-record link, "Map ↗", and "Open route ↗" Google Maps directions.
  */
 export function MapPart({
   host,
@@ -32,7 +33,6 @@ export function MapPart({
   cid: ComponentId;
   widget: StudioMapWidget;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const state = widget.query ? host.pageData?.sources[widget.query] : undefined;
   const rows = sourceRows(state);
@@ -54,7 +54,6 @@ export function MapPart({
     [categoryFilter, pins],
   );
 
-  // Normalize lat/lng onto a clean visual 2D map preview box.
   const plotted = useMemo(() => {
     if (visiblePins.length === 0) return [];
     const lats = visiblePins.map((p) => p.lat);
@@ -82,9 +81,9 @@ export function MapPart({
       return <PartErrorCard host={host} state={state} queryId={widget.query} componentId={cid} noun={widget.label} />;
     }
     return (
-      <View style={s.panel}>
-        <Text style={s.label}>{widget.label}</Text>
-        <Text style={s.muted}>
+      <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+        <Text variant="row" weight="semibold">{widget.label}</Text>
+        <Text variant="meta" tone="muted">
           {host.loading
             ? "Loading map…"
             : host.offline
@@ -107,11 +106,11 @@ export function MapPart({
       : undefined;
 
   return (
-    <View style={[s.panel, { padding: 14, gap: 10 }]}>
-      <View style={s.spread}>
-        <View style={{ flex: 1 }}>
-          <Text style={[s.label, { fontSize: 15 }]}>{widget.label}</Text>
-          <Text style={s.muted}>
+    <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+      <View style={styles.spread}>
+        <View style={styles.flex1}>
+          <Text variant="row" weight="semibold">{widget.label}</Text>
+          <Text variant="meta" tone="muted">
             {visiblePins.length} {visiblePins.length === 1 ? "stop" : "stops"}
             {widget.route === "directions" ? ` · ${widget.travelMode ?? "driving"}` : ""}
           </Text>
@@ -126,10 +125,10 @@ export function MapPart({
       ) : null}
 
       {categories.length > 1 ? (
-        <View style={s.actions}>
-          <Chip label="All" selected={!categoryFilter} onPress={() => setCategoryFilter(undefined)} />
+        <View style={styles.wrapRow}>
+          <AppOptionPill label="All" selected={!categoryFilter} onPress={() => setCategoryFilter(undefined)} />
           {categories.map((cat) => (
-            <Chip
+            <AppOptionPill
               key={cat}
               label={cat}
               selected={categoryFilter === cat}
@@ -140,33 +139,30 @@ export function MapPart({
       ) : null}
 
       {visiblePins.length === 0 ? (
-        <EmptyState title="No locations" body="Nothing with a map address right now." />
+        <Text variant="meta" tone="muted">Nothing with a map address right now.</Text>
       ) : (
         <>
-          {/* Visual map canvas with subtle grid and interactive pins */}
           <View
             accessibilityLabel={`${widget.label} map with ${visiblePins.length} pins`}
-            style={{
-              height: Math.min(220, Math.max(150, widget.height ? Math.round(widget.height * 0.55) : 170)),
-              borderRadius: 14,
-              backgroundColor: c.panelAlt,
-              borderWidth: 1,
-              borderColor: c.line,
-              overflow: "hidden",
-              position: "relative",
-            }}
+            style={[
+              styles.canvas,
+              {
+                height: Math.min(220, Math.max(150, widget.height ? Math.round(widget.height * 0.55) : 170)),
+                backgroundColor: c.canvas,
+                borderRadius: radius.sm,
+              },
+            ]}
           >
-            {/* Subtle map grid lines */}
             {[25, 50, 75].map((pct) => (
               <View
                 key={`h-${pct}`}
-                style={{ position: "absolute", left: 0, right: 0, top: `${pct}%`, height: 1, backgroundColor: c.line + "55" }}
+                style={{ position: "absolute", left: 0, right: 0, top: `${pct}%`, height: StyleSheet.hairlineWidth, backgroundColor: c.line }}
               />
             ))}
             {[25, 50, 75].map((pct) => (
               <View
                 key={`v-${pct}`}
-                style={{ position: "absolute", top: 0, bottom: 0, left: `${pct}%`, width: 1, backgroundColor: c.line + "55" }}
+                style={{ position: "absolute", top: 0, bottom: 0, left: `${pct}%`, width: StyleSheet.hairlineWidth, backgroundColor: c.line }}
               />
             ))}
 
@@ -179,22 +175,17 @@ export function MapPart({
                   accessibilityRole="button"
                   accessibilityLabel={pin.label}
                   onPress={() => setFocusedIndex(active ? undefined : idx)}
-                  style={{
-                    position: "absolute",
-                    left: `${xPct}%`,
-                    top: `${yPct}%`,
-                    transform: [{ translateX: -14 }, { translateY: -14 }],
-                    width: 28,
-                    height: 28,
-                    borderRadius: 14,
-                    backgroundColor: active ? c.primary : color,
-                    borderWidth: 2,
-                    borderColor: c.panel,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
+                  style={[
+                    styles.pinMarker,
+                    {
+                      left: `${xPct}%`,
+                      top: `${yPct}%`,
+                      backgroundColor: active ? c.primary : color,
+                      borderColor: c.surface,
+                    },
+                  ]}
                 >
-                  <Text style={{ color: active ? c.primaryInk : "#ffffff", fontSize: 12, fontWeight: "900" }}>
+                  <Text variant="caption" weight="semibold" style={{ color: active ? c.primaryInk : "#ffffff" }}>
                     {widget.route && widget.route !== "none" ? String(idx + 1) : PIN_GLYPH[pin.icon ?? "pin"]}
                   </Text>
                 </Pressable>
@@ -202,45 +193,35 @@ export function MapPart({
             })}
           </View>
 
-          {/* Pin list */}
-          <View style={{ gap: 8 }}>
+          <View style={styles.pinList}>
             {visiblePins.map((pin, idx) => {
               const active = focusedIndex === idx;
               return (
                 <View
                   key={`${pin.label}-${idx}`}
                   style={[
-                    s.spread,
-                    idx > 0 ? s.divider : null,
-                    active ? { backgroundColor: c.accentSoft, borderRadius: 10, padding: 8 } : null,
+                    styles.pinRow,
+                    idx > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line, paddingTop: space.sm } : null,
+                    active ? { backgroundColor: c.accentSoft, borderRadius: radius.sm, padding: space.sm } : null,
                   ]}
                 >
-                  <View style={[s.row, { flex: 1, minWidth: 0 }]}>
-                    <View
-                      style={{
-                        width: 24,
-                        height: 24,
-                        borderRadius: 12,
-                        backgroundColor: pin.color ?? c.accent,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "800" }}>
+                  <View style={styles.pinLead}>
+                    <View style={[styles.pinBadge, { backgroundColor: pin.color ?? c.accent }]}>
+                      <Text variant="caption" weight="semibold" style={{ color: "#ffffff" }}>
                         {widget.route && widget.route !== "none" ? idx + 1 : PIN_GLYPH[pin.icon ?? "pin"]}
                       </Text>
                     </View>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={s.label} numberOfLines={1}>{pin.label}</Text>
-                      <Text style={s.muted} numberOfLines={1}>
+                    <View style={styles.flex1}>
+                      <Text variant="body" weight="medium" numberOfLines={1}>{pin.label}</Text>
+                      <Text variant="caption" tone="muted" numberOfLines={1} tabular>
                         {pin.category ? `${pin.category} · ` : ""}
                         {pin.lat.toFixed(4)}, {pin.lng.toFixed(4)}
                       </Text>
                     </View>
                   </View>
-                  <View style={s.row}>
+                  <View style={styles.pinActions}>
                     {widget.link && pin.row ? (
-                      <Button size="sm" label="Open" onPress={() => host.follow(widget.link!, pin.row)} />
+                      <Button size="sm" tone="secondary" label="Open" onPress={() => host.follow(widget.link!, pin.row)} />
                     ) : null}
                     <Button
                       size="sm"
@@ -255,7 +236,7 @@ export function MapPart({
           </View>
 
           {invalidRows > 0 || overflowRows > 0 ? (
-            <Text style={s.muted}>
+            <Text variant="caption" tone="muted">
               {invalidRows > 0 ? `${invalidRows} item${invalidRows === 1 ? "" : "s"} had no valid address. ` : ""}
               {overflowRows > 0 ? `Showing first ${visiblePins.length} stops.` : ""}
             </Text>
@@ -265,3 +246,68 @@ export function MapPart({
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  surface: {
+    padding: space.gutter,
+    gap: space.md,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  wrapRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.xs,
+  },
+  canvas: {
+    overflow: "hidden",
+    position: "relative",
+  },
+  pinMarker: {
+    position: "absolute",
+    transform: [{ translateX: -14 }, { translateY: -14 }],
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 2,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pinList: {
+    gap: space.sm,
+  },
+  pinRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  pinLead: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  pinBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pinActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xxs,
+    flexShrink: 0,
+  },
+});

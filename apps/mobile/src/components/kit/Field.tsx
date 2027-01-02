@@ -12,6 +12,7 @@ export interface FieldProps extends TextInputProps {
   trailing?: ReactNode;
   onClear?: () => void;
   containerStyle?: StyleProp<ViewStyle>;
+  inputContainerStyle?: StyleProp<ViewStyle>;
 }
 
 /**
@@ -25,6 +26,7 @@ export function Field({
   trailing,
   onClear,
   containerStyle,
+  inputContainerStyle,
   style,
   onFocus,
   onBlur,
@@ -53,6 +55,7 @@ export function Field({
             minHeight: multiline ? 88 : layout.minHit,
             alignItems: multiline ? "flex-start" : "center",
           },
+          inputContainerStyle,
         ]}
       >
         {leading ? <View style={styles.adornment}>{leading}</View> : null}

@@ -136,7 +136,7 @@ export default function Board() {
       ? ` · waiting for ${pods.find((saved) => saved.url === entry.podUrl)?.name ?? entry.podUrl}`
       : "";
   const failedQueued = queued.filter((entry) => entry.state === "failed").length;
-  const activeFilterLabel = filter === "all" ? undefined : filter === "global" ? "Global" : projectById.get(filter)?.name;
+  const activeFilterLabel = filter === "all" ? undefined : filter === "global" ? "No project" : projectById.get(filter)?.name;
 
   async function onRefresh() {
     setRefreshing(true);
@@ -162,8 +162,8 @@ export default function Board() {
       setDraft("");
       setTaskSheet(false);
       if (!created) setNotice("Queued until your computer reconnects.");
-      else if (created.dispatchError) setLoadError(`${created.task.key} created, but dispatch failed: ${created.dispatchError}`);
-      else setNotice(created.dispatched ? `${created.task.key} dispatched` : `${created.task.key} added to backlog`);
+      else if (created.dispatchError) setLoadError(`${created.task.key} created, but could not start: ${created.dispatchError}`);
+      else setNotice(created.dispatched ? `${created.task.key} started` : `${created.task.key} saved for later`);
       if (created) setReload((count) => count + 1);
     } catch (error) {
       setAddError(error);
@@ -198,7 +198,7 @@ export default function Board() {
 
   const filterMenuItems: MenuItem[] = [
     { key: "all", label: "All projects", selected: filter === "all", onPress: () => setFilter("all") },
-    { key: "global", label: "Global", selected: filter === "global", onPress: () => setFilter("global") },
+    { key: "global", label: "No project", selected: filter === "global", onPress: () => setFilter("global") },
     ...projects.map((project) => ({
       key: project.id,
       label: project.name,
@@ -245,11 +245,9 @@ export default function Board() {
               selected={filter !== "all"}
               onPress={() => setFilterMenu(true)}
             />
-            <Button
-              label="New task"
-              tone="primary"
-              size="sm"
+            <IconButton
               icon="plus"
+              accessibilityLabel="New task"
               onPress={() => {
                 setAddError(undefined);
                 setTaskSheet(true);
@@ -351,7 +349,7 @@ export default function Board() {
             <EmptyState
               icon="board"
               title={segment === "needs" ? "Nothing needs you" : "No tasks here"}
-              body={segment === "active" ? "Add a task and dispatch it to an agent." : undefined}
+              body={segment === "active" ? "Add a task and Helm can get started right away." : undefined}
               actionLabel={segment === "active" || segment === "backlog" ? "New task" : undefined}
               onAction={segment === "active" || segment === "backlog" ? () => setTaskSheet(true) : undefined}
             />
@@ -380,7 +378,7 @@ export default function Board() {
         title="New task"
         footer={
           <Button
-            label={dispatchNow ? "Add and dispatch" : "Add to backlog"}
+            label={dispatchNow ? "Add and start" : "Save for later"}
             tone="primary"
             fullWidth
             loading={adding}
@@ -423,8 +421,8 @@ export default function Board() {
           </Text>
           <FilterStrip
             options={[
-              { value: "dispatch", label: "Dispatch now" },
-              { value: "backlog", label: "Backlog only" },
+              { value: "dispatch", label: "Start now" },
+              { value: "backlog", label: "Save for later" },
             ]}
             value={dispatchNow ? "dispatch" : "backlog"}
             onChange={(next) => setDispatchNow(next === "dispatch")}
@@ -500,6 +498,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   stripWrap: {
+    paddingTop: space.md,
     paddingBottom: space.sm,
   },
   scrollContent: {

@@ -181,7 +181,7 @@ export default function TaskDetail() {
       setTab("thread");
       void pod.rpc("threads.list", { taskId, limit: 10 }).then(({ items }) => setThreads(items)).catch(() => undefined);
     }
-    setNotice(result.runId ? "Dispatched to an agent." : "Started.");
+    setNotice(result.runId ? "Helm started working on this." : "Started.");
   });
 
   const pickTaskRunOn = (next: RunOn | null) => {
@@ -270,7 +270,7 @@ export default function TaskDetail() {
   const actionMenuItems: MenuItem[] = [
     { key: "edit", label: "Edit task", icon: "edit", disabled: !live, onPress: openEdit },
     { key: "refresh", label: "Refresh", icon: "refresh", disabled: !live || loading, onPress: () => void load() },
-    ...(!activeRun ? [{ key: "dispatch", label: "Dispatch to agent", icon: "play" as IconName, disabled: !live || Boolean(busy), onPress: () => void dispatch() }] : []),
+    ...(!activeRun ? [{ key: "dispatch", label: "Ask Helm to do it", icon: "play" as IconName, disabled: !live || Boolean(busy), onPress: () => void dispatch() }] : []),
     ...transitions.map((status) => ({
       key: `move:${status}`,
       label: TRANSITION_LABEL[status],
@@ -320,7 +320,7 @@ export default function TaskDetail() {
         />
         <Row
           title="Project"
-          value={project?.name ?? "Global"}
+          value={project?.name ?? "No project"}
           leading={project ? <StatusDot color={project.color} size={8} /> : <Icon name="board" size={16} color={c.subtle} />}
           chevron={live}
           disabled={!live}
@@ -359,14 +359,15 @@ export default function TaskDetail() {
           <View style={styles.workingRow}>
             <StatusDot tone="accent" size={7} />
             <Text variant="meta" tone="muted">
-              Agent working on this task
+              Helm is working on this
             </Text>
           </View>
         ) : (
           <Button
-            label="Dispatch to agent"
+            label="Ask Helm to do it"
             tone="primary"
             icon="play"
+            style={styles.selfStart}
             loading={busy === "dispatch"}
             disabled={!live || Boolean(busy)}
             onPress={() => void dispatch()}
@@ -408,8 +409,8 @@ export default function TaskDetail() {
       <View style={styles.tabsWrap}>
         <FilterStrip
           options={[
-            { value: "thread", label: "Thread" },
-            { value: "timeline", label: "Timeline", count: timeline.length },
+            { value: "thread", label: "Chat" },
+            { value: "timeline", label: "Activity", count: timeline.length },
           ]}
           value={tab}
           onChange={setTab}
@@ -430,19 +431,29 @@ export default function TaskDetail() {
           ) : tab === "thread" ? (
             <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.scrollContent}>
               {overview}
-              <EmptyState
-                icon="chats"
-                title="No task chat yet"
-                body="Start a chat to talk with the agent about this task, or dispatch it above."
-                action={<Button label="Start task chat" tone="secondary" loading={busy === "thread"} disabled={!live || Boolean(busy)} onPress={() => void startThread()} />}
-              />
+              <Section title="Chat">
+                <View style={styles.quietEmpty}>
+                  <Text variant="meta" tone="muted">No chat yet.</Text>
+                  <Button
+                    size="sm"
+                    label="Start chat"
+                    tone="secondary"
+                    style={styles.selfStart}
+                    loading={busy === "thread"}
+                    disabled={!live || Boolean(busy)}
+                    onPress={() => void startThread()}
+                  />
+                </View>
+              </Section>
             </ScrollView>
           ) : (
             <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.scrollContent}>
               {overview}
               <Section title="Activity" detail={timeline.length ? String(timeline.length) : undefined}>
                 {timeline.length === 0 ? (
-                  <EmptyState title="No activity yet" />
+                  <View style={styles.gutterPad}>
+                    <Text variant="meta" tone="muted">No activity yet.</Text>
+                  </View>
                 ) : (
                   <View style={styles.timeline}>
                     {timeline.map((crumb, index) => {
@@ -532,7 +543,7 @@ export default function TaskDetail() {
           <FilterStrip
             scrollable
             options={[
-              { value: "__global__", label: "Global" },
+              { value: "__global__", label: "No project" },
               ...projects.map((entry) => ({ value: entry.id, label: entry.name })),
             ]}
             value={editProject ?? "__global__"}
@@ -553,6 +564,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   tabsWrap: {
+    paddingTop: space.md,
     paddingBottom: space.sm,
   },
   inner: {
@@ -630,5 +642,12 @@ const styles = StyleSheet.create({
   },
   noPad: {
     paddingHorizontal: 0,
+  },
+  selfStart: {
+    alignSelf: "flex-start",
+  },
+  quietEmpty: {
+    paddingHorizontal: space.gutter,
+    gap: space.sm,
   },
 });

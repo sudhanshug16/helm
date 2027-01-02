@@ -73,7 +73,7 @@ export function Button({
             paddingHorizontal: small ? 12 : 16,
             borderRadius: radius.sm,
             backgroundColor: pal.bg,
-            ...(fullWidth ? { width: "100%" } : { alignSelf: "flex-start" }),
+            ...(fullWidth ? { width: "100%" } : null),
             ...(disabled ? { opacity: 0.45 } : null),
           },
           style,

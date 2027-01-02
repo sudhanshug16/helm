@@ -10,7 +10,7 @@ import { QuestionsCard } from "../src/components/apps/NewsAndConflicts";
 import { loadCompanyStatusCache, saveCompanyStatusCache } from "../src/components/apps/offline-cache";
 import { formatUpdateDate, isRealUpdateWords, shortClockTime, timeAgo } from "../src/components/apps/types";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Icon, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Icon, IconButton, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
 } from "../src/components/kit";
 import { purgeCompanyDataOnPhone, useHelm } from "../src/lib/helm";
 import { layout, radius, space, useThemeColors } from "../src/lib/theme";
@@ -282,10 +282,9 @@ export default function CompanySettingsScreen() {
         subtitle={status?.connected ? roleLabel(status.role) : undefined}
         left={companyAvatar}
         right={
-          <Button
-            size="sm"
-            tone="primary"
-            label="Check updates"
+          <IconButton
+            icon="refresh"
+            accessibilityLabel="Check updates"
             loading={syncing}
             disabled={!online || syncing}
             onPress={() => void syncNow()}
@@ -335,14 +334,14 @@ export default function CompanySettingsScreen() {
           ) : !status ? (
             <EmptyState
               icon="company"
-              title="No company info saved yet"
-              body={online ? "Tap Check updates to load your company setup." : "Connect to your computer once to load your company setup."}
+              title="No company info yet"
+              body={online ? "Tap refresh above to load your company setup." : "Connect to your computer once to load your company setup."}
             />
           ) : !status.connected ? (
             <EmptyState
               icon="company"
               title="Not part of a company yet"
-              body="You can use and build personal apps without joining a company. Join on your computer to get shared apps, tools, and updates."
+              body="Use and build personal apps any time. Join on your computer to get shared company apps."
             />
           ) : (
             <View style={styles.sections}>
@@ -531,7 +530,9 @@ export default function CompanySettingsScreen() {
                 detail={String(status.items.length)}
               >
                 {groupedItems.length === 0 ? (
-                  <EmptyState title="Nothing from the company yet" body="Shared apps, connections, and skills appear here." />
+                  <View style={styles.gutterPad}>
+                    <Text variant="meta" tone="muted">Nothing shared from your company yet.</Text>
+                  </View>
                 ) : (
                   groupedItems.map(([kind, items]) => (
                     <View key={kind} style={styles.kindGroup}>
@@ -630,7 +631,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: space.xxl,
-    paddingTop: space.xs,
+    paddingTop: space.md,
   },
   inner: {
     width: "100%",
