@@ -578,3 +578,18 @@ test("a health check replaces the snapshot only when something in it changed, in
   expect(await replaced()).toBe(true);
   expect(pod.getSnapshot()).toMatchObject({ state: "online", error: undefined });
 });
+
+test("native WebSocket sends empty Origin alongside Authorization so helmd accepts Tailscale upgrades", async () => {
+  const rpc = installRpc({ "system.health": () => healthFixture() });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  await pod.addPod("http://100.64.0.10:5259", "tok-ts");
+  pod.start();
+  await waitFor(() => FakeSocket.instances.length > 0);
+  const socket = FakeSocket.instances[0]!;
+  expect(socket.url).toBe("ws://100.64.0.10:5259/ws");
+  expect(socket.options?.headers).toEqual({
+    Authorization: "Bearer tok-ts",
+    Origin: "",
+  });
+});

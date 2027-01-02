@@ -3,16 +3,19 @@ import "./helpers/native-mocks";
 import { messageFixture } from "./helpers/fixtures";
 import {
   clearThreadScrollPositions,
+  FIXED_ROW_HEIGHTS,
   getThreadScrollPosition,
   HISTORY_MAX_CONSECUTIVE_AUTO_LOADS,
   INITIAL_HISTORY_AUTO_LOAD_STATE,
   resolveAnchoredEndSpace,
+  resolveChatFixedItemSize,
   resolveChatReflowAnchor,
   resolveHistoryPrefetchDistance,
   resolveSubmissionAnchor,
   resolveThreadInitialScroll,
   sameMessages,
   saveThreadScrollPosition,
+  sliceInitialFeedRows,
   transitionHistoryAutoLoad,
   type HistoryAutoLoadBoundary,
 } from "../components/chat/feed-scroll";
@@ -229,5 +232,35 @@ describe("sameMessages", () => {
     const c = [{ ...a[0]!, content: "changed" }];
     expect(sameMessages(a, b)).toBe(true);
     expect(sameMessages(a, c)).toBe(false);
+  });
+});
+
+describe("first-screen progressive windowing & fixed row sizes", () => {
+  test("sliceInitialFeedRows mounts only the newest window while opening at end and expands afterward", () => {
+    const rows = Array.from({ length: 40 }, (_, i) => ({ key: `r${i}` }));
+    const initial = sliceInitialFeedRows(rows, false, true, 10);
+    expect(initial).toHaveLength(10);
+    expect(initial[0]!.key).toBe("r30");
+    expect(initial[9]!.key).toBe("r39");
+    expect(sliceInitialFeedRows(rows, true, true, 10)).toBe(rows);
+    expect(sliceInitialFeedRows(rows, false, false, 10)).toBe(rows);
+  });
+
+  test("resolveChatFixedItemSize returns fixed heights for folded tool and one-line rows at 1x font scale", () => {
+    const expanded = new Set<string>(["tools:open"]);
+    expect(resolveChatFixedItemSize({ kind: "tools", key: "tools:closed", group: { live: false } }, expanded, 1)).toBe(
+      FIXED_ROW_HEIGHTS.foldedTools,
+    );
+    expect(resolveChatFixedItemSize({ kind: "tools", key: "tools:open", group: { live: false } }, expanded, 1)).toBeUndefined();
+    expect(resolveChatFixedItemSize({ kind: "tools", key: "tools:live", group: { live: true } }, expanded, 1)).toBeUndefined();
+    expect(resolveChatFixedItemSize({ kind: "settled_handoff", key: "h1" }, expanded, 1)).toBe(
+      FIXED_ROW_HEIGHTS.settledHandoff,
+    );
+    expect(resolveChatFixedItemSize({ kind: "waiting_note", key: "w1" }, expanded, 1)).toBe(
+      FIXED_ROW_HEIGHTS.waitingNote,
+    );
+    expect(resolveChatFixedItemSize({ kind: "message", key: "m1" }, expanded, 1)).toBeUndefined();
+    // Dynamic text scaling > 1 disables fixed sizes so rows never clip.
+    expect(resolveChatFixedItemSize({ kind: "tools", key: "tools:closed", group: { live: false } }, expanded, 1.3)).toBeUndefined();
   });
 });

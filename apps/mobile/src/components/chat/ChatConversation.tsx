@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ActivityIndicator, AppState, Platform, Pressable, StyleSheet, TextInput, View,
+  ActivityIndicator, AppState, InteractionManager, Keyboard, PixelRatio, Platform, Pressable, StyleSheet, TextInput, View,
   type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { KeyboardAwareLegendList, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
 import type { LegendListRef } from "@legendapp/list/react-native";
-import { KeyboardController, KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
-import Animated, { useSharedValue } from "react-native-reanimated";
+import { KeyboardController, KeyboardStickyView } from "react-native-keyboard-controller";
+import Animated, { measure, runOnUI, useAnimatedRef, useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import {
@@ -38,10 +38,12 @@ import {
   getThreadScrollPosition,
   INITIAL_HISTORY_AUTO_LOAD_STATE,
   resolveAnchoredEndSpace,
+  resolveChatFixedItemSize,
   resolveChatReflowAnchor,
   resolveSubmissionAnchor,
   resolveThreadInitialScroll,
   saveThreadScrollPosition,
+  sliceInitialFeedRows,
   transitionHistoryAutoLoad,
   type ChatReflowAnchor,
   type HistoryAutoLoadState,
@@ -100,12 +102,9 @@ export function ThreadConversation({
   const c = useThemeColors();
   const reducedMotion = useReducedMotion();
   const insets = useSafeAreaInsets();
-  const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
-  // Freeze bottom inset while keyboard is transitioning/visible so the composer never bounces on close.
-  const frozenBottomInsetRef = useRef(insets.bottom);
-  if (!isKeyboardVisible) frozenBottomInsetRef.current = insets.bottom;
-  const bottomInset = isKeyboardVisible ? frozenBottomInsetRef.current : insets.bottom;
+  const bottomInset = insets.bottom;
   // Android background IME-hide bug guard (T3 Code): avoid stale keyboardHeight trapping the composer on resume.
+  // Never subscribes to useKeyboardState so keyboard open/close triggers ZERO React re-renders.
   const composerFocusedRef = useRef(false);
   const [keyboardStateSuspect, setKeyboardStateSuspect] = useState(false);
   useEffect(() => {
@@ -120,8 +119,14 @@ export function ThreadConversation({
     return () => sub.remove();
   }, []);
   useEffect(() => {
-    if (keyboardStateSuspect && !isKeyboardVisible) setKeyboardStateSuspect(false);
-  }, [isKeyboardVisible, keyboardStateSuspect]);
+    if (!keyboardStateSuspect || !Keyboard?.addListener) return;
+    if (!KeyboardController.isVisible()) {
+      setKeyboardStateSuspect(false);
+      return;
+    }
+    const sub = Keyboard.addListener("keyboardDidHide", () => setKeyboardStateSuspect(false));
+    return () => sub.remove();
+  }, [keyboardStateSuspect]);
   const keyboardStickyEnabled = Platform.OS !== "android" || !keyboardStateSuspect;
 
   const online = useOnline();
@@ -153,8 +158,15 @@ export function ThreadConversation({
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [choice, setChoice] = useState<RunOn | null>();
   const [runOnSheetOpen, setRunOnSheetOpen] = useState(false);
-  const [composerOverlayHeight, setComposerOverlayHeight] = useState(ESTIMATED_COMPOSER_HEIGHT);
-  const contentInsetEndAdjustment = useSharedValue(ESTIMATED_COMPOSER_HEIGHT + FEED_END_GAP);
+  const [composerOverlayHeight, setComposerOverlayHeight] = useState(ESTIMATED_COMPOSER_HEIGHT + bottomInset);
+  const contentInsetEndAdjustment = useSharedValue(ESTIMATED_COMPOSER_HEIGHT + bottomInset + FEED_END_GAP);
+  const composerOverlayRef = useAnimatedRef<Animated.View>();
+  const measureComposerOverlay = () => {
+    "worklet";
+    const overlay = measure(composerOverlayRef);
+    if (overlay === null || overlay.height <= 0) return;
+    contentInsetEndAdjustment.set(overlay.height + FEED_END_GAP);
+  };
   const pendingEntry = threadOutboxAll.findLast(
     (entry) => entry.state !== "failed" && (entry.runOn !== undefined || entry.pinnedPodId !== undefined),
   );
@@ -174,12 +186,11 @@ export function ThreadConversation({
   const [viewportHeight, setViewportHeight] = useState(0);
   const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
   const [landedListKey, setLandedListKey] = useState<string | null>(null);
+  const [fullHistoryReadyKey, setFullHistoryReadyKey] = useState<string | null>(null);
   const [anchorMessageId, setAnchorMessageId] = useState<string | null>(null);
   const [sendingWithKeyboard, setSendingWithKeyboard] = useState(false);
   const composerFadeId = `composer-fade-${useId().replaceAll(":", "")}`;
-  if (sendingWithKeyboard && !isKeyboardVisible) {
-    setSendingWithKeyboard(false);
-  }
+  const expandedToolKeysRef = useRef<Set<string>>(new Set());
 
   const listRef = useRef<LegendListRef | null>(null);
   const { freeze, scrollMessageToEnd } = useKeyboardScrollToEnd({ listRef });
@@ -240,6 +251,7 @@ export function ThreadConversation({
     setDismissedRunId(undefined);
     setAnchorMessageId(null);
     setSendingWithKeyboard(false);
+    expandedToolKeysRef.current = new Set();
     if (landingFallbackRef.current !== null) {
       clearTimeout(landingFallbackRef.current);
       landingFallbackRef.current = null;
@@ -352,10 +364,12 @@ export function ThreadConversation({
           if (threadIdRef.current !== targetThreadId) return;
           void KeyboardController.dismiss()
             .then(() => {
+              if (useIosKeyboardHandshake) setSendingWithKeyboard(false);
               if (threadIdRef.current !== targetThreadId) return;
               return scrollMessageToEnd({ animated: !reducedMotion, closeKeyboard: false });
             })
             .catch(() => {
+              if (useIosKeyboardHandshake) setSendingWithKeyboard(false);
               freeze.set(false);
             });
         });
@@ -503,6 +517,33 @@ export function ThreadConversation({
     [feedDataKey, savedScrollForThread],
   );
 
+  // On native route transitions opening at the end, mount only the newest first-screen window on frame 1
+  // so the slide transition stays smooth; prepend remaining cached rows right after the transition settles.
+  const canStageHistory = Platform.OS !== "web" && typeof InteractionManager?.runAfterInteractions === "function";
+  const fullHistoryReady = !canStageHistory || fullHistoryReadyKey === threadId || !initialScroll.initialScrollAtEnd;
+  const visibleRows = useMemo(
+    () => sliceInitialFeedRows(rows, fullHistoryReady, initialScroll.initialScrollAtEnd),
+    [fullHistoryReady, initialScroll.initialScrollAtEnd, rows],
+  );
+  rowsRef.current = visibleRows as TranscriptItem[];
+
+  useEffect(() => {
+    if (fullHistoryReady || rows.length === 0) return;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      setFullHistoryReadyKey(threadId);
+    };
+    const handle = InteractionManager.runAfterInteractions(finish);
+    const timer = setTimeout(finish, 360);
+    return () => {
+      done = true;
+      handle.cancel();
+      clearTimeout(timer);
+    };
+  }, [fullHistoryReady, rows.length, threadId]);
+
   const reportMetrics = useCallback((ready: boolean) => {
     const state = listRef.current?.getState();
     if (!state) return;
@@ -549,6 +590,7 @@ export function ThreadConversation({
   const historyLeadingItemId = rows[0]?.key ?? null;
   const historyAutoLoadSuppressed =
     settling ||
+    !fullHistoryReady ||
     loadedListKey !== feedDataKey ||
     anchoredEndSpace !== undefined ||
     reflowAnchorRef.current !== null ||
@@ -819,6 +861,15 @@ export function ThreadConversation({
   );
   const cancelSecret = useCallback((id: string) => streamStore.cancelSecret(id), []);
 
+  const handleToolExpandedChange = useCallback((key: string, expanded: boolean) => {
+    if (expanded) expandedToolKeysRef.current.add(key);
+    else expandedToolKeysRef.current.delete(key);
+  }, []);
+
+  const getFixedItemSize = useCallback((item: TranscriptItem) => {
+    return resolveChatFixedItemSize(item, expandedToolKeysRef.current, PixelRatio.getFontScale());
+  }, []);
+
   const callbacks = useMemo<TranscriptRowCallbacks>(() => ({
     roleName,
     commandsRunning,
@@ -830,6 +881,7 @@ export function ThreadConversation({
     retryLabelFor,
     onLoadDetails: loadDetails,
     onPreservePosition: preserveDisclosurePosition,
+    onToolExpandedChange: handleToolExpandedChange,
     onRetryRun: () => void retry(),
     onRunMissed: (run) => void runMissed(run),
     onDismissRun: setDismissedRunId,
@@ -841,7 +893,7 @@ export function ThreadConversation({
     onJumpToMessage: jumpToMessage,
     onDraftMessage: draftFromView,
   }), [
-    cancelSecret, commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, lastAssistantKey, loadDetails,
+    cancelSecret, commandsRunning, discardOutbox, dismissedRunId, draftFromView, handleToolExpandedChange, jumpToMessage, lastAssistantKey, loadDetails,
     machineLabelFor, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, storedUis, submitSecret,
   ]);
 
@@ -905,9 +957,15 @@ export function ThreadConversation({
   const handleComposerOverlayLayout = useCallback((event: LayoutChangeEvent) => {
     const height = Math.round(event.nativeEvent.layout.height);
     if (height <= 0) return;
-    // The overlay container already includes `paddingBottom: bottomInset`, so `height` is the full bottom inset.
-    contentInsetEndAdjustment.set(height + FEED_END_GAP);
-    setComposerOverlayHeight((current) => (Math.abs(current - height) > 1 ? height : current));
+    if (Platform.OS !== "web") {
+      // Measure on the UI thread via Reanimated so composer growth/keyboard transitions never re-render this screen.
+      runOnUI(measureComposerOverlay)();
+    } else {
+      contentInsetEndAdjustment.set(height + FEED_END_GAP);
+    }
+    if (Platform.OS === "web" || rowsRef.current.length === 0) {
+      setComposerOverlayHeight((current) => (Math.abs(current - height) > 1 ? height : current));
+    }
   }, [contentInsetEndAdjustment]);
 
   const attachList = useCallback((list: LegendListRef | null) => {
@@ -937,11 +995,12 @@ export function ThreadConversation({
           ref={attachList}
           dataKey={feedDataKey}
           style={settling ? { flex: 1, opacity: 0 } : { flex: 1 }}
-          data={rows}
+          data={visibleRows as TranscriptItem[]}
           extraData={callbacks}
           keyExtractor={keyExtractor}
           renderItem={renderItem}
           getItemType={getTranscriptItemType}
+          getFixedItemSize={getFixedItemSize}
           applyWorkaroundForContentInsetHitTestBug
           contentInsetAdjustmentBehavior="never"
           contentInsetEndAdjustment={contentInsetEndAdjustment}
@@ -1097,7 +1156,8 @@ export function ThreadConversation({
             </Svg>
           </View>
 
-          <View
+          <Animated.View
+            ref={composerOverlayRef}
             onLayout={handleComposerOverlayLayout}
             style={{ backgroundColor: c.canvas, paddingBottom: bottomInset }}
           >
@@ -1171,7 +1231,7 @@ export function ThreadConversation({
               runOn={runOn ? `${machineLabelFor(runOn.podId) ?? runOn.podId}${runOn.only ? "" : " (first)"}` : "Auto"}
               onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setRunOnSheetOpen(true) : undefined}
             />
-          </View>
+          </Animated.View>
         </Animated.View>
       </KeyboardStickyView>
 

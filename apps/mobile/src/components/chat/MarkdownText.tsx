@@ -1089,19 +1089,95 @@ const MarkdownDocView = memo(function MarkdownDocView({
   );
 });
 
-export const MarkdownText = memo(function MarkdownText({
-  text,
-  cached = false,
-  streaming = false,
-  onOpenLink,
-}: {
+/**
+ * Sanitizes Markdown for the native C++ `md4c` renderer (`react-native-enriched-markdown`):
+ * - Preserves fenced code blocks and inline code spans verbatim.
+ * - Escapes raw HTML tags outside code (`<tag>` → `&lt;tag>`) so HTML/video/img tags never render.
+ * - Rewrites any Markdown image whose URL fails `safeImageUrl()` to plain `[alt]` text so the
+ *   native layer never attempts to request a disallowed URL.
+ */
+export function prepareNativeMarkdown(source: string): string {
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let fenceMarker: string | null = null;
+
+  const sanitizeProseSegment = (seg: string): string => {
+    // 1. Rewrite Markdown images with disallowed URLs to plain `[alt]` text.
+    const safeImgs = seg.replace(
+      /!\[([^\]\n]*)\]\(\s*<?((?:[^()\s>]|\([^()\s>]*\))+)>?((?:\s+"[^"]*")?)\s*\)/g,
+      (match, alt: string, url: string) => {
+        if (safeImageUrl(url) !== null) return match;
+        const label = alt.trim() || "Image";
+        return `[${label}]`;
+      },
+    );
+    // 2. Escape raw HTML tags/comments (`<tag`, `</tag`, `<!--`, `<!`) outside code.
+    return safeImgs.replace(/<(?=[A-Za-z/!?])/g, "&lt;");
+  };
+
+  const sanitizeLineOutsideCode = (line: string): string => {
+    if (!line.includes("<") && !line.includes("![")) return line;
+    let result = "";
+    let i = 0;
+    let segStart = 0;
+    while (i < line.length) {
+      if (line[i] === "`") {
+        let ticks = 1;
+        while (line[i + ticks] === "`") ticks++;
+        const close = line.indexOf("`".repeat(ticks), i + ticks);
+        if (close !== -1) {
+          result += sanitizeProseSegment(line.slice(segStart, i));
+          result += line.slice(i, close + ticks);
+          i = close + ticks;
+          segStart = i;
+          continue;
+        }
+      }
+      i++;
+    }
+    result += sanitizeProseSegment(line.slice(segStart));
+    return result;
+  };
+
+  for (const line of lines) {
+    if (fenceMarker !== null) {
+      out.push(line);
+      if (
+        line.trim().startsWith(fenceMarker[0]!.repeat(fenceMarker.length)) &&
+        /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)
+      ) {
+        fenceMarker = null;
+      }
+      continue;
+    }
+    const fence = FENCE.exec(line);
+    if (fence) {
+      fenceMarker = fence[1]!;
+      out.push(line);
+      continue;
+    }
+    out.push(sanitizeLineOutsideCode(line));
+  }
+  return out.join("\n");
+}
+
+export interface MarkdownTextProps {
   text: string;
   /** Set true for settled messages so scrolling/streaming never re-parses history. */
   cached?: boolean;
   /** Set true while actively streaming so finished blocks parse once and incomplete tails never flicker. */
   streaming?: boolean;
   onOpenLink?: (url: string) => void;
-}) {
+  /** Optional callback exposed in the native text-selection context menu ("Message details"). */
+  onOpenMenu?: () => void;
+}
+
+export const MarkdownText = memo(function MarkdownText({
+  text,
+  cached = false,
+  streaming = false,
+  onOpenLink,
+}: MarkdownTextProps) {
   const handleLink = useCallback(
     (url: string) => {
       if (onOpenLink) onOpenLink(url);

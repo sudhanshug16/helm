@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import "./helpers/native-mocks";
 
 const { parseInline, parseMarkdownBlocks, safeImageUrl, safeLinkUrl } = await import("../components/chat");
+const { prepareNativeMarkdown } = await import("../components/chat/MarkdownText");
 
 test("parses headings, paragraphs, quotes, lists, tasks, tables, images and rules", () => {
   const blocks = parseMarkdownBlocks([
@@ -111,4 +112,22 @@ test("safeImageUrl permits data:image/*, pod attachment paths and http(s) URLs o
   expect(safeImageUrl("/api/attachments/../secret")).toBeNull();
   expect(safeImageUrl("data:text/html;base64,PHNjcmlwdD4=")).toBeNull();
   expect(safeImageUrl("javascript:alert(1)")).toBeNull();
+});
+
+test("prepareNativeMarkdown escapes raw HTML and strips unsafe images while keeping code intact", () => {
+  const input = [
+    "Hello <script>alert(1)</script> and <img src=\"https://evil.test/x.png\"> and <video src=\"x\">",
+    "Inline `<div class=\"ok\">` stays verbatim.",
+    "![bad](javascript:alert(1)) and ![traversal](/api/attachments/../secret) and ![ok](/api/attachments/att_1)",
+    "```html",
+    "<div class=\"code\"><img src=\"x\"></div>",
+    "```",
+  ].join("\n");
+  const out = prepareNativeMarkdown(input);
+  expect(out).toContain("&lt;script>alert(1)&lt;/script>");
+  expect(out).toContain("&lt;img src=\"https://evil.test/x.png\">");
+  expect(out).toContain("&lt;video src=\"x\">");
+  expect(out).toContain("`<div class=\"ok\">`");
+  expect(out).toContain("[bad] and [traversal] and ![ok](/api/attachments/att_1)");
+  expect(out).toContain("<div class=\"code\"><img src=\"x\"></div>");
 });

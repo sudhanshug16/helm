@@ -54,6 +54,68 @@ export interface ThreadInitialScrollProps {
   readonly initialScrollOffset?: number;
 }
 
+export const INITIAL_FEED_WINDOW_ROWS = 5;
+
+/**
+ * Slices a feed to its newest `windowSize` rows during the initial route transition so
+ * header, composer, and the visible first screen mount on frame 1; remaining cached history
+ * prepends smoothly after the transition with `maintainVisibleContentPosition`.
+ */
+export function sliceInitialFeedRows<Row>(
+  rows: readonly Row[],
+  fullHistoryReady: boolean,
+  openingAtEnd: boolean,
+  windowSize = INITIAL_FEED_WINDOW_ROWS,
+): readonly Row[] {
+  if (fullHistoryReady || !openingAtEnd || rows.length <= windowSize) {
+    return rows;
+  }
+  return rows.slice(rows.length - windowSize);
+}
+
+/** Deterministic row heights (including the 14 px bottom row gap) for one-line & folded rows. */
+export const FIXED_ROW_HEIGHTS = {
+  foldedTools: 44,
+  settledHandoff: 44,
+  settledT3: 40,
+  moved: 34,
+  waitingNote: 34,
+} as const;
+
+export function resolveChatFixedItemSize(
+  item:
+    | { readonly kind: "tools"; readonly key: string; readonly cutShort?: string; readonly group: { readonly live: boolean } }
+    | { readonly kind: "settled_handoff" | "settled_t3" | "moved" | "waiting_note"; readonly key: string }
+    | { readonly kind: string; readonly key: string },
+  expandedToolKeys: ReadonlySet<string>,
+  fontScale: number,
+): number | undefined {
+  if (fontScale > 1.01) return undefined;
+  switch (item.kind) {
+    case "tools": {
+      const toolRow = item as {
+        readonly key: string;
+        readonly cutShort?: string;
+        readonly group: { readonly live: boolean };
+      };
+      if (toolRow.group.live || toolRow.cutShort || expandedToolKeys.has(toolRow.key)) {
+        return undefined;
+      }
+      return FIXED_ROW_HEIGHTS.foldedTools;
+    }
+    case "settled_handoff":
+      return FIXED_ROW_HEIGHTS.settledHandoff;
+    case "settled_t3":
+      return FIXED_ROW_HEIGHTS.settledT3;
+    case "moved":
+      return FIXED_ROW_HEIGHTS.moved;
+    case "waiting_note":
+      return FIXED_ROW_HEIGHTS.waitingNote;
+    default:
+      return undefined;
+  }
+}
+
 export function resolveThreadInitialScroll(
   rows: ReadonlyArray<{ readonly key: string }>,
   saved: SavedThreadScrollPosition | undefined,

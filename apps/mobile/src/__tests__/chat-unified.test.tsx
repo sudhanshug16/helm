@@ -237,12 +237,12 @@ test("renders rich conversation via chat-view: chips, citations, GFM, folded ste
   expect(rendered).toContain("Total drift:");
   expect(rendered).toContain("Went on on cloud-pod after desk-mac went offline");
   expect(rendered).toContain("Stripe payout verification finished");
-  // Token count lives in the long-press menu rather than cluttering every message row.
+  // Token count lives in the message actions menu ("...") rather than cluttering every message row.
   expect(rendered).not.toContain("14.2k tok");
-  const lastAssistant = screen.labelled("Assistant message:", "")[1] ?? [...document.querySelectorAll<HTMLElement & { longPress?: () => void }>("[aria-label]")].find((el) => el.getAttribute("aria-label")?.includes("Continued on backup machine"));
-  expect(lastAssistant?.longPress).toBeDefined();
-  lastAssistant!.longPress!();
-  await until(() => screen!.text().includes("14.2k tokens"), "token usage in long-press menu");
+  const moreBtn = screen.labelled("Message actions")[0];
+  expect(moreBtn?.press).toBeDefined();
+  moreBtn!.press!();
+  await until(() => screen!.text().includes("14.2k tokens"), "token usage in message actions menu");
   expect(screen.text()).toContain("cloud-pod");
 
   // Folded steps summary (5 non-UI steps: read + 2x search + shell exit 2 + blocked refund).

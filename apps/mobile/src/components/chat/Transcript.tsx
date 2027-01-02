@@ -14,7 +14,8 @@ import { Button, Icon, Menu, StatusDot, Text, type MenuItem } from "../kit";
 import { RunFailedBanner, RunMissedBanner } from "./ActiveRunBar";
 import { AttachmentList, CitationCard, ContextChips } from "./ContextParts";
 import { formatTime, formatTokenCount, runTokenUsage } from "./format";
-import { MarkdownText, safeLinkUrl } from "./MarkdownText";
+import { safeLinkUrl } from "./MarkdownText";
+import { NativeMarkdownText } from "./NativeMarkdownText";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { ToolGroup } from "./ToolGroup";
 import { UiPart } from "./UiPart";
@@ -170,7 +171,9 @@ function RenderMessageBlocks({
   rowKey,
   onLoadDetails,
   onPreservePosition,
+  onToolExpandedChange,
   onOpenLink,
+  onOpenMenu,
   onJumpToMessage,
   onDraftMessage,
 }: {
@@ -180,7 +183,9 @@ function RenderMessageBlocks({
   rowKey?: string;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
+  onToolExpandedChange?: (anchorKey: string, expanded: boolean) => void;
   onOpenLink?: (url: string) => void;
+  onOpenMenu?: () => void;
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
 }) {
@@ -207,6 +212,7 @@ function RenderMessageBlocks({
           onLoadDetails={onLoadDetails}
           anchorKey={rowKey}
           onBeforeToggle={onPreservePosition}
+          onExpandedChange={onToolExpandedChange}
         />,
       );
       return;
@@ -215,12 +221,13 @@ function RenderMessageBlocks({
     switch (part.kind) {
       case "text":
         elements.push(
-          <MarkdownText
+          <NativeMarkdownText
             key={`text-${index}`}
             text={part.markdown}
             cached={cached}
             streaming={streaming && index === blocks.length - 1}
             onOpenLink={onOpenLink}
+            onOpenMenu={streaming ? undefined : onOpenMenu}
           />,
         );
         break;
@@ -344,14 +351,14 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
                   <CitationCard key={citation.id ?? index} citation={citation} onJumpToMessage={onJumpToMessage} />
                 ))}
                 {texts.map((text, index) => (
-                  <MarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
+                  <NativeMarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
                 ))}
               </View>
             </CollapsibleOwnerBody>
           ) : (
             <View style={{ gap: 8 }}>
               {texts.map((text, index) => (
-                <MarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
+                <NativeMarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
               ))}
             </View>
           )}
@@ -460,17 +467,15 @@ const AgentMessageRow = memo(function AgentMessageRow({
     return items;
   }, [copyBody, onRetryRun, retrying, tokenSummary]);
 
+  const openMenu = () => {
+    hapticSelection();
+    onPreservePosition?.(row.key, true);
+    setMenuOpen(true);
+  };
+
   return (
     <View style={{ alignSelf: "stretch", gap: 6 }}>
-      <Pressable
-        accessibilityHint="Long press for message details and actions"
-        accessibilityLabel={`Assistant message: ${copyBody.slice(0, 80)}`}
-        onLongPress={() => {
-          hapticSelection();
-          onPreservePosition?.(row.key, true);
-          setMenuOpen(true);
-        }}
-      >
+      <View accessibilityLabel={`Assistant message: ${copyBody.slice(0, 80)}`}>
         <RenderMessageBlocks
           blocks={row.blocks}
           cached
@@ -478,12 +483,13 @@ const AgentMessageRow = memo(function AgentMessageRow({
           onLoadDetails={onLoadDetails}
           onPreservePosition={onPreservePosition}
           onOpenLink={onOpenLink}
+          onOpenMenu={openMenu}
           onJumpToMessage={onJumpToMessage}
           onDraftMessage={onDraftMessage}
         />
-      </Pressable>
+      </View>
 
-      {isLastAssistant && (copyBody || onRetryRun) ? (
+      {isLastAssistant && (copyBody || onRetryRun || metaTitle || tokenSummary) ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginLeft: -8, marginTop: -2 }}>
           {copyBody ? (
             <Pressable
@@ -521,6 +527,21 @@ const AgentMessageRow = memo(function AgentMessageRow({
               <Icon name="retry" size={15} color={c.subtle} />
             </Pressable>
           ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Message actions"
+            onPress={openMenu}
+            style={({ pressed }) => ({
+              width: 34,
+              height: 34,
+              borderRadius: 17,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? c.press : "transparent",
+            })}
+          >
+            <Icon name="more" size={15} color={c.subtle} />
+          </Pressable>
         </View>
       ) : null}
 
@@ -688,7 +709,7 @@ const EventRow = memo(function EventRow({
             borderLeftColor: c.lineStrong,
           }}
         >
-          <MarkdownText text={event.detail} cached onOpenLink={onOpenLink} />
+          <NativeMarkdownText text={event.detail} cached onOpenLink={onOpenLink} />
         </View>
       ) : null}
     </View>
@@ -794,7 +815,7 @@ const UnsentRow = memo(function UnsentRow({
             opacity: failed ? 0.8 : 0.9,
           }}
         >
-          <MarkdownText text={entry.content} cached onOpenLink={onOpenLink} />
+          <NativeMarkdownText text={entry.content} cached onOpenLink={onOpenLink} />
         </View>
       ) : null}
       {attachments.length > 0 ? <AttachmentList attachments={attachments} align="end" /> : null}
@@ -820,6 +841,7 @@ export interface TranscriptRowCallbacks {
   retryLabelFor: (entry: OutboxEntry) => string | undefined;
   onLoadDetails: (messageId: MessageId) => Promise<void>;
   onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
+  onToolExpandedChange?: (anchorKey: string, expanded: boolean) => void;
   onRetryRun: () => void;
   onRunMissed: (run: AgentRun) => void;
   onDismissRun: (runId: string) => void;
@@ -880,6 +902,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
             onLoadDetails={callbacks.onLoadDetails}
             anchorKey={item.key}
             onBeforeToggle={callbacks.onPreservePosition}
+            onExpandedChange={callbacks.onToolExpandedChange}
           />
           {item.cutShort ? <MessageNote text={item.cutShort} /> : null}
         </View>
