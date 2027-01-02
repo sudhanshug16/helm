@@ -822,10 +822,10 @@ async function runSingleWalk(
       };
     });
 
-    // 2. Read up in the long chat.
+    // 2. Read up in the long chat (scroll up = viewport moves toward older messages).
     await recordStep("read_up", async () => {
       for (let i = 0; i < 2; i++) {
-        dev.scroll("down", 0.72, 160);
+        dev.scroll("up", 0.72, 160);
         await sleep(250);
       }
       const nodes = dev.snapshot("02-read-up");
@@ -834,8 +834,8 @@ async function runSingleWalk(
 
     // 3. Load older messages: scroll near top, record anchor, load older, check anchor stayed within <= 2 px.
     await recordStep("older_load", async () => {
-      for (let i = 0; i < 4; i++) {
-        dev.scroll("down", 0.8, 90);
+      for (let i = 0; i < 5; i++) {
+        dev.scroll("up", 0.8, 90);
         await sleep(160);
       }
       await sleep(400);
@@ -846,7 +846,7 @@ async function runSingleWalk(
         dev.ad("press", loadBtn.ref);
         await sleep(1800);
       } else {
-        dev.scroll("down", 0.25, 160);
+        dev.scroll("up", 0.3, 160);
         await sleep(1500);
       }
       const afterNodes = dev.snapshot("03-older-after");
@@ -898,7 +898,7 @@ async function runSingleWalk(
         await dev.fillAndSend(streamAtEndNodes, "give me another detailed list", "06-retrigger", false);
         await sleep(900);
       }
-      dev.scroll("down", 0.55, 200);
+      dev.scroll("up", 0.55, 200);
       await sleep(300);
       const beforeNodes = dev.snapshot("06-stream-reading-before");
       const activeBefore = isWorkingNodes(beforeNodes);
@@ -944,13 +944,13 @@ async function runSingleWalk(
       return { rawJsonError: findRawJsonError(nodes) };
     });
 
-    // 9. Fling the 120-chat list while streaming runs in the background.
+    // 9. Fling the 120-chat list while streaming runs in the background (down = further down list, up = back to top).
     await recordStep("list_while_streaming", async () => {
-      dev.scroll("up", 0.75, 130);
-      await sleep(500);
-      dev.scroll("up", 0.75, 130);
+      dev.scroll("down", 0.75, 130);
       await sleep(500);
       dev.scroll("down", 0.75, 130);
+      await sleep(500);
+      dev.scroll("up", 0.75, 130);
       await sleep(500);
       const nodes = dev.snapshot("09-list-after-fling");
       if (opts.screenshots) dev.screenshot("09-list-after-fling");
