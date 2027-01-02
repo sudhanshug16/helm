@@ -320,9 +320,21 @@ export class HubSyncCloudStore {
 
   listMeshPeers(userId: string): HubMeshPeer[] {
     const rows = this.db
-      .query("SELECT * FROM hub_mesh_peers WHERE user_id = ? ORDER BY last_seen_at DESC, pod_id ASC")
-      .all(userId) as MeshPeerRow[];
-    return rows.map(toMeshPeer);
+      .query(
+        `SELECT p.*, k.kind AS key_kind FROM hub_mesh_peers p
+         LEFT JOIN hub_api_keys k ON k.id = p.key_id AND k.user_id = p.user_id
+         WHERE p.user_id = ?
+         ORDER BY p.last_seen_at DESC, p.pod_id ASC`,
+      )
+      .all(userId) as (MeshPeerRow & { key_kind: string | null })[];
+    return rows.map((row) => {
+      const peer = toMeshPeer(row);
+      // Only a genuine `kind = 'cloud'` key may claim `alwaysOn: true`.
+      if (row.key_kind !== "cloud" && peer.alwaysOn) {
+        return { ...peer, alwaysOn: false };
+      }
+      return peer;
+    });
   }
 
   /** Map `key_id` → `pod_id` for computers that have announced themselves in `hub_mesh_peers`. */
@@ -337,13 +349,13 @@ export class HubSyncCloudStore {
     return map;
   }
 
-  /** Latest `hub_mesh_peers` record announced by this user's cloud container (if any). */
+  /** Latest `hub_mesh_peers` record announced by this user's own cloud container key (`kind = 'cloud'`). */
   findCloudMeshPeer(userId: string): HubMeshPeer | null {
     const row = this.db
       .query(
         `SELECT p.* FROM hub_mesh_peers p
-         LEFT JOIN hub_api_keys k ON k.id = p.key_id AND k.user_id = p.user_id
-         WHERE p.user_id = ? AND (k.kind = 'cloud' OR p.always_on = 1)
+         INNER JOIN hub_api_keys k ON k.id = p.key_id AND k.user_id = p.user_id
+         WHERE p.user_id = ? AND k.kind = 'cloud' AND k.revoked_at IS NULL
          ORDER BY p.last_seen_at DESC LIMIT 1`,
       )
       .get(userId) as MeshPeerRow | null;

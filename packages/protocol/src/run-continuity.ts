@@ -271,10 +271,16 @@ export const RUN_CHECKING_TEXT = "Waiting for Helm Hub…";
 export const RUN_CHECKING_WHY = "While it does not answer, another computer may have gone on with this.";
 export const runWaitingText = (computer: string): string => `Waiting for ${computer}`;
 export function runWaitingForComputer(
-  config?: Pick<ModelConfig, "provider" | "acpPreset" | "acpCommand" | "acpCwd">,
+  config?: Pick<ModelConfig, "provider" | "acpPreset" | "acpCommand" | "acpCwd" | "acpArgs" | "baseUrl" | "apiKeyEnvOrRef">,
 ): { text: string; why: string } {
   const label = config ? modelConfigLabel(config) : undefined;
-  const custom = config?.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom");
+  const noStandIn = Boolean(
+    config && (
+      (config.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom" || Boolean(config.acpArgs?.length)))
+      || config.provider === "openai-compatible"
+      || Boolean(config.baseUrl)
+    ),
+  );
   if (label && config?.acpCwd) {
     return {
       text: `Waits for a computer with ${label} and its folder`,
@@ -284,7 +290,7 @@ export function runWaitingForComputer(
   if (label) {
     return {
       text: `Waits for a computer with ${label}`,
-      why: custom
+      why: noStandIn
         ? `No online computer has ${label} ready to run.`
         : `No online computer has ${label} or another signed-in AI ready to run.`,
     };
@@ -294,5 +300,38 @@ export function runWaitingForComputer(
     why: "No online computer with a signed-in AI is available yet.",
   };
 }
+/** Maximum length for a computer, phone, or person display name used in notes and prompts. */
+export const MAX_DISPLAY_NAME_CHARS = 60;
+
+/**
+ * Sanitize untrusted display names (computer, phone, or person) as single-line plain data:
+ * replaces line breaks/tabs with spaces, strips ASCII/C1 control characters and Unicode line separators,
+ * collapses runs of whitespace, and clamps to `maxChars` (default 60).
+ */
+export function sanitizeDisplayName(raw: string | undefined, maxChars = MAX_DISPLAY_NAME_CHARS): string {
+  if (!raw) return "";
+  const cleaned = raw
+    .replace(/[\r\n\t\u0085\u2028\u2029]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars).trimEnd() : cleaned;
+}
+
+/**
+ * Sanitize an external error string for human display only (single line, no control characters, bounded).
+ * Never interpolate Hub or vendor error text into an LLM prompt.
+ */
+export function sanitizeInlineError(raw: string | undefined, maxChars = 200): string {
+  return sanitizeDisplayName(raw, maxChars);
+}
+
+/**
+ * Fixed Helm-authored sentence shown to later models in place of `helm-continuity` display notes,
+ * so untrusted computer names and Hub/vendor error text never enter a prompt.
+ */
+export const CONTINUITY_MODEL_NOTE =
+  "An earlier turn in this chat was answered by another computer or stand-in AI because the usual one was unavailable.";
+
 export const runMovedText = ({ from, to, back }: { from?: string; to?: string; back: boolean }): string =>
   back ? `Back on ${to}` : `Went on on ${to} after ${from} went offline. Something may be left over on ${from}.`;

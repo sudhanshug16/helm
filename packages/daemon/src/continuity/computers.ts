@@ -2,6 +2,7 @@ import type { HelmCore } from "@helm/core";
 import {
   ACP_DEFAULT_MODEL,
   ACP_PRESETS,
+  DEFAULT_FLAGSHIP_MODEL,
   DIRECT_PROVIDER_MODELS,
   HARNESS_LABEL,
   modelConfigLabel,
@@ -13,8 +14,9 @@ import {
   type ModelConfig,
   type PodHarness,
 } from "@helm/protocol";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { Harness } from "../acp/access";
 import { findExecutable, type Env } from "../acp/presets";
@@ -39,6 +41,15 @@ type Computer = z.infer<typeof Computer>;
 export const harnessKey = (config: ModelConfig): string =>
   config.provider !== "acp" ? `api:${config.provider}` : config.acpCommand ? `command:${config.acpCommand}` : (config.acpPreset ?? "custom");
 
+/** Canonical key for one `(computer, AI)` attempt recorded on `AgentRun.tried`. */
+export const triedPair = (podId: string, key: string): string => `${podId}:${key}`;
+
+const toTriedSet = (tried?: Iterable<string>): ReadonlySet<string> | undefined => {
+  if (!tried) return undefined;
+  const set = tried instanceof Set ? tried : new Set(tried);
+  return set.size ? set : undefined;
+};
+
 /** Model family shared between harnesses and direct APIs, so stand-ins stay in the same family first. */
 const FAMILY: Readonly<Record<string, "gemini" | "anthropic" | "openai">> = {
   "antigravity-acp": "gemini",
@@ -53,12 +64,24 @@ const FAMILY: Readonly<Record<string, "gemini" | "anthropic" | "openai">> = {
 const FAMILY_ORDER: Readonly<Record<string, readonly string[]>> = {
   "antigravity-acp": ["gemini-acp", "api:gemini"],
   "gemini-acp": ["antigravity-acp", "api:gemini"],
-  "api:gemini": ["gemini-acp", "antigravity-acp"],
   "claude-acp": ["api:anthropic"],
-  "api:anthropic": ["claude-acp"],
   "codex-acp": ["api:openai"],
-  "api:openai": ["codex-acp"],
 };
+
+const ACP_STAND_IN_KEYS: ReadonlySet<string> = new Set([
+  "claude-acp",
+  "codex-acp",
+  "gemini-acp",
+  "antigravity-acp",
+  "opencode",
+]);
+
+const API_STAND_IN_KEYS: ReadonlySet<string> = new Set([
+  "api:anthropic",
+  "api:openai",
+  "api:gemini",
+  "api:openrouter",
+]);
 
 const GENERAL_STAND_IN_ORDER: readonly string[] = [
   "claude-acp",
@@ -72,16 +95,76 @@ const GENERAL_STAND_IN_ORDER: readonly string[] = [
   "api:openrouter",
 ];
 
-/** Custom ACP commands get no stand-in: they wait for a computer that has that command. */
-export const allowsStandIn = (config: ModelConfig): boolean =>
-  !(config.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom"));
+/** Extra context evaluated by {@link canStandInFor} on both the handing-over and taking computers. */
+export interface StandInContext {
+  /** Whether `config.acpCwd` (when set) is verified present on the candidate computer. Omitted / false = unknown. */
+  folderAvailable?: boolean;
+  /** True when the turn carries outside-event taint (`fromOutside`). */
+  fromOutside?: boolean;
+}
 
-/** Stand-in harness keys for `config`, best first: same model family, then claude-acp, codex-acp, opencode, other ACP, then api:* providers. */
-export function standInOrder(config: ModelConfig): string[] {
+/** True only for Helm's auto-seeded default flagship config (not a credential/endpoint pinned by hand). */
+const isSeededDefaultFlagship = (config: ModelConfig): boolean =>
+  config.provider === DEFAULT_FLAGSHIP_MODEL.provider
+  && config.model === DEFAULT_FLAGSHIP_MODEL.model
+  && config.apiKeyEnvOrRef === DEFAULT_FLAGSHIP_MODEL.apiKeyEnvOrRef
+  && !config.baseUrl;
+
+/**
+ * Whether `config` permits a stand-in AI when its exact harness/provider is unavailable.
+ * Custom ACP commands/args, `openai-compatible`/local models, any custom `baseUrl`, and any
+ * hand-pinned direct-API credential ref get no stand-in: they stay on their configured endpoint.
+ */
+export const allowsStandIn = (config: ModelConfig): boolean => {
+  if (config.provider === "acp") {
+    return !(Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom" || Boolean(config.acpArgs?.length));
+  }
+  if (config.provider === "openai-compatible") return false;
+  if (config.baseUrl) return false;
+  if (config.apiKeyEnvOrRef && !isSeededDefaultFlagship(config)) return false;
+  return true;
+};
+
+/**
+ * Single pure least-privilege predicate: may `candidateKey` stand in for `original`?
+ * Used by BOTH the handing-over computer (routing) and the taking computer (`resolveStandIn`).
+ *
+ * A stand-in never has more rights than the original:
+ * - Direct-API roles (`api:*`) are stood in for ONLY by another Direct-API provider (`api:*`),
+ *   keeping the exact same `allowedTools`, `allowedMcpServers`, `fromOutside` mark, `maxTokens`,
+ *   and `temperature`. They NEVER escalate to a local ACP CLI with shell/filesystem access.
+ * - Custom ACP commands, custom presets, and custom `acpArgs` (which may encode sandbox or
+ *   permission flags) get no stand-in.
+ * - An ACP role with `acpCwd` may only be stood in for by another built-in ACP CLI on a computer
+ *   where that folder is verified available (never by `api:*`, and never when the folder is unknown).
+ * - Full-access ACP roles without `acpCwd` or custom `acpArgs` may be stood in for by other
+ *   built-in ACP CLIs (same full-access mode + Helm MCP enforcement) or by `api:*` (fewer rights).
+ */
+export function canStandInFor(
+  original: ModelConfig | Pick<AgentRole, "modelConfig" | "allowedTools" | "allowedMcpServers">,
+  candidateKey: string,
+  ctx: StandInContext = {},
+): boolean {
+  const config = "modelConfig" in original ? original.modelConfig : original;
+  if (!allowsStandIn(config)) return false;
+  const exact = harnessKey(config);
+  if (candidateKey === exact) return false;
+  const candIsApi = API_STAND_IN_KEYS.has(candidateKey);
+  const candIsAcp = ACP_STAND_IN_KEYS.has(candidateKey);
+  if (!candIsApi && !candIsAcp) return false;
+
+  if (config.provider !== "acp") return candIsApi;
+  if (config.acpArgs?.length) return false;
+  if (config.acpCwd) return candIsAcp && ctx.folderAvailable === true;
+  return true;
+}
+
+/** Stand-in harness keys for `config`, best first: same model family, then claude-acp, codex-acp, opencode, other ACP, then api:* providers (filtered by {@link canStandInFor}). */
+export function standInOrder(config: ModelConfig, ctx: StandInContext = { folderAvailable: !config.acpCwd }): string[] {
   if (!allowsStandIn(config)) return [];
   const exact = harnessKey(config);
   const family = FAMILY_ORDER[exact] ?? [];
-  return [...new Set([...family, ...GENERAL_STAND_IN_ORDER])].filter((key) => key !== exact);
+  return [...new Set([...family, ...GENERAL_STAND_IN_ORDER])].filter((key) => canStandInFor(config, key, ctx));
 }
 
 /** Plain-English label for a `harnessKey` (from the canonical label tables). */
@@ -112,6 +195,9 @@ export function standInConfig(
   key: string,
   knownModels?: (preset: Harness) => readonly string[] | undefined,
 ): ModelConfig {
+  if (original.baseUrl || !canStandInFor(original, key, { folderAvailable: true })) {
+    throw new Error(`refused stand-in ${key} for ${harnessKey(original)}`);
+  }
   const exact = harnessKey(original);
   const sameFamily = FAMILY[exact] !== undefined && FAMILY[exact] === FAMILY[key];
   if (key.startsWith("api:")) {
@@ -125,6 +211,7 @@ export function standInConfig(
       model,
       ...(effort && { effort }),
       ...(original.maxTokens && { maxTokens: original.maxTokens }),
+      ...(original.temperature !== undefined && { temperature: original.temperature }),
     } as ModelConfig;
   }
   const preset = key as Harness;
@@ -142,8 +229,139 @@ export function standInConfig(
     acpPreset: preset,
     model: keepModel ? original.model : ACP_DEFAULT_MODEL,
     ...(original.effort && { effort: original.effort }),
+    ...(original.maxTokens && { maxTokens: original.maxTokens }),
+    ...(original.temperature !== undefined && { temperature: original.temperature }),
     ...(original.acpCwd && { acpCwd: original.acpCwd }),
   } as ModelConfig;
+}
+
+/** Top-level system/user parent directories that may never be treated as a synced Cloud folder root. */
+const FORBIDDEN_TOP_LEVEL_DIRS = new Set([
+  "users", "home", "root", "tmp", "var", "etc", "opt", "usr", "bin", "sbin", "lib",
+  "private", "system", "library", "applications", "volumes", "mnt", "proc", "sys", "dev",
+]);
+
+/**
+ * Validate a Cloud folder root path:
+ * - Must be absolute, normalized, no NUL bytes, no `..` traversal segments.
+ * - Never `/`, any top-level system/user parent (`/Users`, `/home`, `/tmp`, `/var`, `/etc`, …),
+ *   any user home directory (`/Users/<user>`, `/home/<user>`, `C:/Users/<user>`, or `homeDir`),
+ *   or any ancestor of `homeDir`.
+ */
+export function isValidCloudRoot(rawPath: string | undefined, homeDir = homedir()): string | undefined {
+  if (!rawPath || rawPath.includes("\0")) return undefined;
+  const slash = rawPath.replaceAll("\\", "/");
+  const isPosixAbs = slash.startsWith("/");
+  const isWinAbs = /^[a-zA-Z]:\//.test(slash);
+  if (!isPosixAbs && !isWinAbs) return undefined;
+  if (slash.split("/").includes("..")) return undefined;
+
+  const normalized = isPosixAbs
+    ? posix.resolve(slash).replace(/\/+$/, "") || "/"
+    : `${slash.slice(0, 2).toUpperCase()}${posix.resolve(slash.slice(2)).replace(/\/+$/, "")}`;
+  const body = isWinAbs ? normalized.slice(2) : normalized;
+  const parts = body.split("/").filter(Boolean);
+  if (parts.length < 2) return undefined;
+  const first = parts[0]!.toLowerCase();
+  const second = parts[1]!.toLowerCase();
+  if ((first === "users" || first === "home") && parts.length === 2) return undefined;
+  if (first === "private" && parts.length === 2 && FORBIDDEN_TOP_LEVEL_DIRS.has(second)) return undefined;
+
+  const homeRoots = new Set<string>();
+  const addHome = (p: string) => {
+    const hSlash = p.replaceAll("\\", "/");
+    const hNorm = hSlash.startsWith("/")
+      ? posix.resolve(hSlash).replace(/\/+$/, "") || "/"
+      : /^[a-zA-Z]:\//.test(hSlash)
+        ? `${hSlash.slice(0, 2).toUpperCase()}${posix.resolve(hSlash.slice(2)).replace(/\/+$/, "")}`
+        : undefined;
+    if (hNorm) homeRoots.add(hNorm);
+  };
+  addHome(homeDir);
+  try {
+    if (existsSync(homeDir)) addHome(realpathSync(homeDir));
+  } catch {
+    // ignore unreadable homeDir
+  }
+  const candSet = new Set<string>([normalized]);
+  try {
+    if (isPosixAbs && existsSync(normalized)) {
+      candSet.add(realpathSync(normalized).replaceAll("\\", "/").replace(/\/+$/, "") || "/");
+    }
+  } catch {
+    // ignore unreadable candidate
+  }
+  for (const h of homeRoots) {
+    for (const c of candSet) {
+      if (c === h || h.startsWith(`${c}/`)) return undefined;
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Resolve a relative path strictly inside `localCloudRoot`, refusing `..` traversal and any
+ * symlink (intermediate, leaf, or dangling) that escapes `localCloudRoot`.
+ */
+export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, homeDir = homedir()): string | undefined {
+  const validRoot = isValidCloudRoot(localCloudRoot, homeDir);
+  if (!validRoot || !existsSync(validRoot)) return undefined;
+  if (rel.includes("\0")) return undefined;
+  const parts = rel ? rel.replaceAll("\\", "/").split("/") : [];
+  if (parts.some((p) => !p || p === "." || p === "..")) return undefined;
+
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(validRoot);
+  } catch {
+    return undefined;
+  }
+  const target = parts.length ? resolve(validRoot, ...parts) : validRoot;
+  if (target !== validRoot && !target.startsWith(`${validRoot}${sep}`)) return undefined;
+
+  let cur = validRoot;
+  for (const part of parts) {
+    cur = join(cur, part);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        const realCur = realpathSync(cur);
+        if (realCur !== realRoot && !realCur.startsWith(`${realRoot}${sep}`)) return undefined;
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+        try {
+          if (lstatSync(cur).isSymbolicLink()) return undefined;
+        } catch {
+          // genuinely absent path component
+        }
+        break;
+      }
+      return undefined;
+    }
+  }
+  if (existsSync(target)) {
+    try {
+      const realTarget = realpathSync(target);
+      if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${sep}`)) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return target;
+}
+
+/** Normalize an absolute folder path for cloud-root comparison; returns `undefined` if relative, NUL, or contains `..`. */
+function normalizeAbsoluteFolder(folder: string): string | undefined {
+  if (!folder || folder.includes("\0")) return undefined;
+  const slash = folder.replaceAll("\\", "/");
+  const isPosixAbs = slash.startsWith("/");
+  const isWinAbs = /^[a-zA-Z]:\//.test(slash);
+  if (!isPosixAbs && !isWinAbs) return undefined;
+  if (slash.split("/").includes("..")) return undefined;
+  return isPosixAbs
+    ? posix.resolve(slash).replace(/\/+$/, "") || "/"
+    : `${slash.slice(0, 2).toUpperCase()}${posix.resolve(slash.slice(2)).replace(/\/+$/, "")}`;
 }
 
 /** A stand-in selected for one turn on this computer (never written back to the role). */
@@ -169,6 +387,8 @@ export class Computers {
     knownModels?: (preset: Harness) => readonly string[] | undefined;
     /** This pod's Cloud folder, while it is synced. */
     cloudFolder: () => string | undefined;
+    /** Whether `podId` is a known computer (Hub peer list / continuity / mesh). Unknown pods' `run_pod.*` rows count for nothing. */
+    knownPod?: (podId: string) => boolean;
     /** This pod is a container in the cloud. */
     alwaysOn: boolean;
   }) {}
@@ -187,46 +407,59 @@ export class Computers {
     return ids.filter((podId) => this.computer(podId)?.alwaysOn);
   }
 
-  /** The owner lets the pod run agents, and it has the exact harness of `role` and its folder. */
-  canRun(podId: string, role: AgentRole): boolean {
+  /** The owner lets the pod run agents, and it has the exact harness of `role` and its folder (and has not already failed this pair). */
+  canRun(podId: string, role: AgentRole, tried?: Iterable<string>): boolean {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return false;
     const config = configOn(podId, role);
+    const triedSet = toTriedSet(tried);
+    if (triedSet?.has(triedPair(podId, harnessKey(config)))) return false;
     return this.hasFolder(podId, config) && this.podHasExact(podId, config);
   }
 
-  /** The best stand-in harness key `podId` can run for `role`, or `undefined` when off, missing its folder, custom command, or no signed-in AI. */
-  standInKeyFor(podId: string, role: AgentRole): string | undefined {
+  /** The best untried stand-in harness key `podId` can run for `role`, or `undefined` when off, missing its folder, disallowed, or no signed-in AI. */
+  standInKeyFor(podId: string, role: AgentRole, tried?: Iterable<string>): string | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
-    if (!allowsStandIn(config) || !this.hasFolder(podId, config)) return undefined;
-    return standInOrder(config).find((key) => this.podHasKey(podId, config, key));
+    const folderAvailable = this.hasFolder(podId, config);
+    if (!allowsStandIn(config) || !folderAvailable) return undefined;
+    const triedSet = toTriedSet(tried);
+    const effective = { ...role, modelConfig: config };
+    return standInOrder(config, { folderAvailable }).find(
+      (key) => !triedSet?.has(triedPair(podId, key)) && canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+    );
   }
 
   /**
-   * How well `podId` matches `role`: `0` for the exact harness, `1..N` for its best stand-in in preference order,
-   * or `undefined` when it cannot run `role` at all (off, missing folder, custom command without exact binary, or no signed-in AI).
+   * How well `podId` matches `role`: `0` for the exact harness, `1..N` for its best untried stand-in in preference order,
+   * or `undefined` when it cannot run `role` at all (off, missing folder, custom command without exact binary, all pairs tried, or no signed-in AI).
    */
-  tierOf(podId: string, role: AgentRole): number | undefined {
+  tierOf(podId: string, role: AgentRole, tried?: Iterable<string>): number | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
-    if (!this.hasFolder(podId, config)) return undefined;
-    if (this.podHasExact(podId, config)) return 0;
+    const folderAvailable = this.hasFolder(podId, config);
+    if (!folderAvailable) return undefined;
+    const triedSet = toTriedSet(tried);
+    if (!triedSet?.has(triedPair(podId, harnessKey(config))) && this.podHasExact(podId, config)) return 0;
     if (!allowsStandIn(config)) return undefined;
-    const idx = standInOrder(config).findIndex((key) => this.podHasKey(podId, config, key));
+    const effective = { ...role, modelConfig: config };
+    const idx = standInOrder(config, { folderAvailable }).findIndex(
+      (key) => !triedSet?.has(triedPair(podId, key)) && canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+    );
     return idx >= 0 ? idx + 1 : undefined;
   }
 
   /** True when `podId` can run `role` either directly or through a stand-in. */
-  canRunAny(podId: string, role: AgentRole): boolean {
-    return this.tierOf(podId, role) !== undefined;
+  canRunAny(podId: string, role: AgentRole, tried?: Iterable<string>): boolean {
+    return this.tierOf(podId, role, tried) !== undefined;
   }
 
   /** Among `podIds`, all pods achieving the best (lowest) tier for `role`. */
-  bestCandidates(podIds: readonly string[], role: AgentRole): { tier: number; podIds: string[] } | undefined {
+  bestCandidates(podIds: readonly string[], role: AgentRole, tried?: Iterable<string>): { tier: number; podIds: string[] } | undefined {
+    const triedSet = toTriedSet(tried);
     let bestTier: number | undefined;
     let best: string[] = [];
     for (const podId of podIds) {
-      const tier = this.tierOf(podId, role);
+      const tier = this.tierOf(podId, role, triedSet);
       if (tier === undefined) continue;
       if (bestTier === undefined || tier < bestTier) {
         bestTier = tier;
@@ -238,15 +471,20 @@ export class Computers {
     return bestTier === undefined ? undefined : { tier: bestTier, podIds: best };
   }
 
-  /** Among `podIds`, all pods achieving the best stand-in tier for `role` (ignoring the exact harness). */
-  bestStandInCandidates(podIds: readonly string[], role: AgentRole): { tier: number; podIds: string[] } | undefined {
+  /** Among `podIds`, all pods achieving the best untried stand-in tier for `role` (ignoring the exact harness). */
+  bestStandInCandidates(podIds: readonly string[], role: AgentRole, tried?: Iterable<string>): { tier: number; podIds: string[] } | undefined {
+    const triedSet = toTriedSet(tried);
     let bestTier: number | undefined;
     let best: string[] = [];
     for (const podId of podIds) {
       if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) continue;
       const config = configOn(podId, role);
-      if (!allowsStandIn(config) || !this.hasFolder(podId, config)) continue;
-      const idx = standInOrder(config).findIndex((key) => this.podHasKey(podId, config, key));
+      const folderAvailable = this.hasFolder(podId, config);
+      if (!allowsStandIn(config) || !folderAvailable) continue;
+      const effective = { ...role, modelConfig: config };
+      const idx = standInOrder(config, { folderAvailable }).findIndex(
+        (key) => !triedSet?.has(triedPair(podId, key)) && canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+      );
       if (idx < 0) continue;
       const tier = idx + 1;
       if (bestTier === undefined || tier < bestTier) {
@@ -259,14 +497,21 @@ export class Computers {
     return bestTier === undefined ? undefined : { tier: bestTier, podIds: best };
   }
 
-  /** Stand-in config for running `role` on `podId` when `podId` lacks the exact harness. Undefined when exact runs or no stand-in applies. */
-  resolveStandIn(podId: string, role: AgentRole): StandIn | undefined {
-    if (this.canRun(podId, role)) return undefined;
-    const key = this.standInKeyFor(podId, role);
+  /**
+   * Stand-in config for running `role` on `podId` when `podId` lacks the exact harness (or already failed it for this turn).
+   * Re-verifies {@link canStandInFor} independently on the taking computer with its own folder check.
+   */
+  resolveStandIn(podId: string, role: AgentRole, tried?: Iterable<string>): StandIn | undefined {
+    const triedSet = toTriedSet(tried);
+    if (this.canRun(podId, role, triedSet)) return undefined;
+    const key = this.standInKeyFor(podId, role, triedSet);
     if (!key) return undefined;
     const base = configOn(podId, role);
     const cwd = base.acpCwd && podId === this.deps.core.podId ? this.folderHere(base.acpCwd) : base.acpCwd;
-    const config = standInConfig({ ...base, ...(cwd ? { acpCwd: cwd } : {}) }, key, this.deps.knownModels);
+    const folderAvailable = !base.acpCwd || (podId === this.deps.core.podId ? Boolean(cwd) : this.hasFolder(podId, base));
+    const effective = { ...role, modelConfig: { ...base, ...(cwd ? { acpCwd: cwd } : {}) } };
+    if (!canStandInFor(effective, key, { folderAvailable })) return undefined;
+    const config = standInConfig(effective.modelConfig, key, this.deps.knownModels);
     return {
       key,
       config,
@@ -301,7 +546,9 @@ export class Computers {
     if (!config.acpCwd) return true;
     if (podId === this.deps.core.podId) return !!this.folderHere(config.acpCwd);
     const computer = this.computer(podId);
-    return !!computer && (computer.folders.includes(config.acpCwd) || (!!computer.cloudFolder && this.inCloud(config.acpCwd) !== undefined));
+    if (!computer) return false;
+    if (computer.folders.includes(config.acpCwd)) return true;
+    return Boolean(isValidCloudRoot(computer.cloudFolder) && this.inCloud(config.acpCwd) !== undefined);
   }
 
   private podHasExact(podId: string, config: ModelConfig): boolean {
@@ -318,30 +565,52 @@ export class Computers {
   }
 
   private folderHere(folder: string): string | undefined {
+    const normalized = normalizeAbsoluteFolder(folder);
+    if (!normalized) return undefined;
     if (existsSync(folder)) return folder;
-    const cloud = this.deps.cloudFolder();
-    const inside = this.inCloud(folder);
-    return cloud && inside !== undefined ? join(cloud, inside) : undefined;
+    const cloud = isValidCloudRoot(this.deps.cloudFolder());
+    if (!cloud) return undefined;
+    const inside = this.inCloud(normalized);
+    return inside !== undefined ? resolveInsideCloudRoot(cloud, inside) : undefined;
   }
 
-  /** The path of `folder` inside the Cloud folder of whichever pod it belongs to. */
+  /**
+   * Relative path of `folder` inside a known, self-authored peer's valid Cloud folder.
+   * Only matches when BOTH computers declare valid Cloud roots by their own word.
+   */
   private inCloud(folder: string): string | undefined {
-    const path = folder.replaceAll("\\", "/");
-    for (const id of Object.keys(this.deps.core.settings.list(COMPUTER_PREFIX))) {
-      const root = this.computer(id.slice(COMPUTER_PREFIX.length))?.cloudFolder?.replaceAll("\\", "/").replace(/\/+$/, "");
-      if (root && (path === root || path.startsWith(`${root}/`))) return path.slice(root.length + 1);
+    const path = normalizeAbsoluteFolder(folder);
+    if (!path) return undefined;
+    for (const key of Object.keys(this.deps.core.settings.list(COMPUTER_PREFIX))) {
+      const podId = key.slice(COMPUTER_PREFIX.length);
+      const root = isValidCloudRoot(this.computer(podId)?.cloudFolder);
+      if (!root) continue;
+      if (path === root) return "";
+      if (path.startsWith(`${root}/`)) {
+        const rel = path.slice(root.length + 1);
+        if (!rel.split("/").some((p) => !p || p === "." || p === "..")) return rel;
+      }
     }
     return undefined;
   }
 
+  private isKnownPod(podId: string): boolean {
+    if (podId === this.deps.core.podId) return true;
+    if (this.deps.core.mesh.listPods().pods.some((p) => p.id === podId)) return true;
+    return this.deps.knownPod?.(podId) === true;
+  }
+
   private computer(podId: string): Computer | undefined {
-    return Computer.safeParse(this.deps.core.settings.get(COMPUTER_PREFIX + podId, undefined)).data;
+    if (!this.isKnownPod(podId)) return undefined;
+    const key = COMPUTER_PREFIX + podId;
+    if (this.deps.core.settings.authorOf(key) !== podId) return undefined;
+    return Computer.safeParse(this.deps.core.settings.get(key, undefined)).data;
   }
 
   private own(): Computer {
     const { core, canRun, canPublish = canRun, cloudFolder, alwaysOn } = this.deps;
     const configs = core.listRoles().map((role) => configOn(core.podId, role));
-    const cloud = cloudFolder();
+    const cloud = isValidCloudRoot(cloudFolder());
     return {
       harnesses: [...new Set([...COMMON_HARNESSES, ...configs].filter(canPublish).map(harnessKey))].sort(),
       ...(cloud && { cloudFolder: cloud }),

@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { resetNative } from "./helpers/native-mocks";
 import { PROTOCOL_VERSION } from "@helm/protocol";
-import { friendlyPhoneName, getPhoneDeviceName, looksLikeModelCode, resetPhoneClientIdForTests, setDeviceInfoForTests } from "../lib/device-name";
-import { HubJoin } from "../lib/hub-join";
-import { PodClient } from "../lib/pod-client";
+
+const { friendlyPhoneName, getPhoneDeviceName, looksLikeModelCode, resetPhoneClientIdForTests, setDeviceInfoForTests } = await import("../lib/device-name");
+const { HubJoin } = await import("../lib/hub-join");
+const { PodClient } = await import("../lib/pod-client");
 
 const originalFetch = globalThis.fetch;
 
@@ -20,14 +21,14 @@ describe("friendlyPhoneName", () => {
     expect(friendlyPhoneName({ deviceName: "Work Pixel", brand: "google", modelName: "Pixel 9" })).toBe("Work Pixel");
   });
 
-  test("replaces bare model codes like CPH2745 or SM-S928B with maker and model in words", () => {
-    expect(looksLikeModelCode("CPH2745")).toBe(true);
+  test("replaces bare model codes like CPH2581 or SM-S928B with maker and model in words", () => {
+    expect(looksLikeModelCode("CPH2581")).toBe(true);
     expect(looksLikeModelCode("SM-S928B")).toBe(true);
     expect(looksLikeModelCode("iPhone17,1")).toBe(true);
     expect(looksLikeModelCode("Pixel 9")).toBe(false);
 
-    expect(friendlyPhoneName({ deviceName: "CPH2745", brand: "OnePlus", modelName: "OnePlus 13" })).toBe("OnePlus 13");
-    expect(friendlyPhoneName({ deviceName: "CPH2745", manufacturer: "OnePlus", modelName: "CPH2745" })).toBe("OnePlus CPH2745");
+    expect(friendlyPhoneName({ deviceName: "CPH2581", brand: "OnePlus", modelName: "OnePlus 13" })).toBe("OnePlus 13");
+    expect(friendlyPhoneName({ deviceName: "CPH2581", manufacturer: "OnePlus", modelName: "CPH2581" })).toBe("OnePlus CPH2581");
     expect(friendlyPhoneName({ deviceName: "SM-S928B", manufacturer: "samsung", modelName: "Galaxy S24 Ultra" })).toBe("Samsung Galaxy S24 Ultra");
   });
 
@@ -51,16 +52,17 @@ describe("HubJoin and startup self-report for previously joined phones", () => {
     }) as unknown as typeof fetch;
 
     const join = new HubJoin("https://hub.example.com/join#tok_01234567890123456789");
-    await join.join("OnePlus 13", { clientId: "mob_test_1" });
+    const proof = "a".repeat(64);
+    await join.join("OnePlus 13", { clientId: "mob_test_1", clientProof: proof });
     expect(sent[0]).toMatchObject({
       url: "https://hub.example.com/api/invites/accept",
-      body: { token: "tok_01234567890123456789", deviceName: "OnePlus 13", kind: "phone", clientId: "mob_test_1" },
+      body: { token: "tok_01234567890123456789", deviceName: "OnePlus 13", kind: "phone", clientId: "mob_test_1", clientProof: proof },
     });
   });
 
   test("previously Hub-joined phone reports kind: 'phone' and recognisable name on its next start", async () => {
     setDeviceInfoForTests(() => ({
-      deviceName: "CPH2745",
+      deviceName: "CPH2581",
       brand: "OnePlus",
       manufacturer: "OnePlus",
       modelName: "OnePlus 13",
@@ -105,6 +107,7 @@ describe("HubJoin and startup self-report for previously joined phones", () => {
         body: { kind: "phone", label: "OnePlus 13", auto: true },
       });
       expect(typeof (patches[0]!.body as { clientId?: unknown }).clientId).toBe("string");
+      expect((patches[0]!.body as { clientProof?: unknown }).clientProof).toMatch(/^[a-f0-9]{64}$/);
     } finally {
       pod.stop();
     }

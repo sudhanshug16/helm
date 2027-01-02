@@ -58,8 +58,9 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     const accepted = acceptInvite(ctx, body.data.token, body.data.deviceName, {
       ...(body.data.kind ? { kind: body.data.kind } : {}),
       ...(body.data.clientId ? { clientId: body.data.clientId } : {}),
+      ...(body.data.clientProof ? { clientProof: body.data.clientProof } : {}),
     });
-    if ("error" in accepted) return c.json(accepted, 410);
+    if ("error" in accepted) return c.json({ error: accepted.error }, accepted.status ?? 410);
     return c.json({ hubUrl: ctx.publicUrl, email: accepted.user.email, name: accepted.user.name, apiKey: { ...publicKey(accepted.record), key: accepted.key } }, 201);
   });
 

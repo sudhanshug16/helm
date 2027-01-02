@@ -6,7 +6,7 @@ import {
   newId, parseRpcParams, uploadLimitMs, uploadRequest, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
   type RpcInput, type RpcMethod, type RpcOutput, type SyncCursor, type TaskId,
 } from "@helm/protocol";
-import { getPhoneClientId, getPhoneDeviceName } from "./device-name";
+import { getPhoneDeviceName, getPhoneIdentity } from "./device-name";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
 import { covers, freshest } from "./pod-choice";
 import { purgeMobileCompanyData, type MobileCompanyPurgeReason } from "./company-data";
@@ -533,7 +533,7 @@ export class PodClient {
     this.reportedPhoneIdentity.add(key);
     try {
       const name = getPhoneDeviceName();
-      const clientId = await getPhoneClientId();
+      const { clientId, clientProof } = await getPhoneIdentity();
       if (isHubKey(settings.token) && /\/pods\/me\/?$/i.test(settings.url)) {
         const hubBase = settings.url.replace(/\/pods\/me\/?$/i, "");
         await fetch(`${hubBase}/api/me/keys/current`, {
@@ -543,10 +543,10 @@ export class PodClient {
             "content-type": "application/json",
             accept: "application/json",
           },
-          body: JSON.stringify({ kind: "phone", label: name, clientId, auto: true }),
+          body: JSON.stringify({ kind: "phone", label: name, clientId, clientProof, auto: true }),
         });
       } else if (settings.token.startsWith("hp_")) {
-        await this.callSystem("mesh.devices.rename", { id: "self", name, clientId, auto: true });
+        await this.callSystem("mesh.devices.rename", { id: "self", name, clientId, clientProof, auto: true });
       }
     } catch {
       // Best-effort: older Hubs/daemons without the endpoint or transient network errors are harmless.

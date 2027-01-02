@@ -49,17 +49,21 @@ export function acceptInvite(
   ctx: HubContext,
   token: string,
   deviceName: string,
-  meta?: { kind?: "phone" | "computer"; clientId?: string },
-): { user: HubUser; key: string; record: HubApiKey } | { error: string } {
+  meta?: { kind?: "phone" | "computer"; clientId?: string; clientProof?: string },
+): { user: HubUser; key: string; record: HubApiKey } | { error: string; status?: 409 | 410 } {
   const opened = openInvite(ctx, token);
   if ("error" in opened) return opened;
   const { user } = opened;
+  if (meta?.clientId && ctx.store.hasOtherActiveKeyWithClientId(user.id, meta.clientId)) {
+    return { error: "Another active device already uses this device id.", status: 409 };
+  }
   const made = ctx.store.raw.transaction(() => {
     if (!ctx.store.useInvite(user.id)) return null;
     ctx.store.addAudit({ actorId: user.id, actor: user.email, action: "Signed in a device with an invite", userId: user.id, user: user.email, detail: deviceName });
     return issueApiKey(ctx.store, user.id, deviceName, "device", {
       ...(meta?.kind ? { deviceKind: meta.kind } : {}),
       ...(meta?.clientId ? { clientId: meta.clientId } : {}),
+      ...(meta?.clientProof ? { clientProof: meta.clientProof } : {}),
     });
   })();
   if (!made) return { error: "This invite link was already used." };

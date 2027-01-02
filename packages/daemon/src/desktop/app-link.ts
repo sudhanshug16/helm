@@ -114,6 +114,15 @@ export class AppLink {
     return true;
   }
 
+  /** Close the current `/ws/desktop` socket after an owner-token rotation so the app immediately reconnects with the new token and syncs `helm.json`. */
+  disconnectForTokenRotation(): void {
+    const app = this.app;
+    if (!app) return;
+    this.app = undefined;
+    this.fail(app.socket);
+    try { app.socket.close(4007, "Main key rotated"); } catch { /* closing */ }
+  }
+
   shutdown(): void {
     for (const timer of this.greeting.values()) clearTimeout(timer);
     for (const item of this.showing.values()) clearTimeout(item.timer);

@@ -176,19 +176,24 @@ export const DaemonMethods = {
   "mesh.ticket.cancel": system(DaemonSystemMethods["mesh.ticket.cancel"], (p, d) => d.cancelPairingTicket(p.ticketId)),
   "mesh.devices.list": system(DaemonSystemMethods["mesh.devices.list"], (_p, d) => ({ devices: d.listPairedDevices() })),
   "mesh.devices.remove": system(DaemonSystemMethods["mesh.devices.remove"], (p, d, ctx) => {
-    if (ctx.callerKind === "phone" && (!ctx.deviceId || p.id !== ctx.deviceId)) {
-      throw new HelmError("forbidden", "A phone can only remove itself.");
+    if (ctx.callerKind === "phone") {
+      if (d.pairingStore.getDeviceMeta(p.id).legacyFullAccess) {
+        throw new HelmError("forbidden", "Only a computer can sign out old pairings.");
+      }
+      if (!ctx.deviceId || p.id !== ctx.deviceId) {
+        throw new HelmError("forbidden", "A phone can only remove itself.");
+      }
     }
-    return d.removePairedDevice(p.id);
+    return d.removePairedDevice(p.id, ctx.requestController);
   }),
   "mesh.devices.rename": system(DaemonSystemMethods["mesh.devices.rename"], (p, d, ctx) => {
     if (ctx.callerKind === "phone") {
       if (!ctx.deviceId || (p.id !== "self" && p.id !== ctx.deviceId)) {
         throw new HelmError("forbidden", "A phone can only rename itself.");
       }
-      return d.renamePairedDevice(ctx.deviceId, p.name, { auto: p.auto, clientId: p.clientId });
+      return d.renamePairedDevice(ctx.deviceId, p.name, { auto: p.auto, clientId: p.clientId, clientProof: p.clientProof, isSelf: true });
     }
-    return d.renamePairedDevice(p.id, p.name, { auto: p.auto, clientId: p.clientId });
+    return d.renamePairedDevice(p.id, p.name, { auto: p.auto });
   }),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
@@ -518,13 +523,7 @@ export const DaemonMethods = {
   "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names(), localOnly: d.secrets.localOnlyNames() })),
   "secrets.delete": system(DaemonSystemMethods["secrets.delete"], (p, d) => {
     const existed = d.secrets.names().includes(p.name);
-    if (existed) {
-      d.secrets.delete(p.name);
-      if (d.hubClient.getConfig().apiKeyRef === `secret:${p.name}`) {
-        d.antigravityProxy.revokeAll();
-        void d.refreshHarnesses();
-      }
-    }
+    if (existed) d.secrets.delete(p.name);
     return { deleted: existed };
   }),
 } satisfies Record<string, DaemonMethod<any>>;

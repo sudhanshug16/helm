@@ -44,10 +44,15 @@ export class McpServer {
     return helm ? this.core.getRole(helm) : undefined;
   }
 
-  async handle(req: Request, allowSecretWait?: () => void): Promise<Response> {
+  async handle(req: Request, allowSecretWait?: () => void, opts: { forcedThreadId?: string } = {}): Promise<Response> {
     if (req.method === "GET") return new Response("SSE stream not offered; use POST", { status: 405, headers: { allow: "POST, DELETE" } });
     if (req.method === "DELETE") return new Response(null, { status: 204 });
     if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+
+    // Retired-token grace calls MUST act strictly as the Helm agent in the specified thread, never as owner.
+    if (opts.forcedThreadId && !this.actingRole(opts.forcedThreadId)) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } });
+    }
 
     let body: unknown;
     try {
@@ -55,7 +60,7 @@ export class McpServer {
     } catch {
       return Response.json(rpcError(null, -32700, "Parse error"), { status: 400 });
     }
-    const threadRef = req.headers.get("x-helm-thread") ?? undefined;
+    const threadRef = opts.forcedThreadId ?? (req.headers.get("x-helm-thread") ?? undefined);
     const batch = Array.isArray(body);
     const messages = (batch ? body : [body]) as JsonRpcMessage[];
     const headers = new Headers({ "content-type": "application/json" });

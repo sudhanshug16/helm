@@ -1,6 +1,7 @@
 import { canonicalJson, sha256Hex } from "./canonical";
 import type { HubTemplateCommand } from "./hub-join";
 import { z } from "zod";
+import { cleanDeviceName } from "./device-name";
 import { ComputerFactsSummarySchema } from "./computers";
 import { HubWebhookId } from "./ids";
 import { BrowserCapability, PodHarness } from "./mesh";
@@ -127,6 +128,8 @@ export const HubDeviceSchema = z.object({
   podId: z.string().nullable().optional(),
   /** Stable per-install device id when reported, for matching direct and Hub pairings of the same phone. */
   clientId: z.string().nullable().optional(),
+  /** Double-hashed phone proof digest (`hashPhoneProof`) proving two keys belong to the same phone install. */
+  clientProofHash: z.string().nullable().optional(),
   /** The first characters of the key. */
   prefix: z.string(),
   createdAt: z.string(),
@@ -1640,7 +1643,7 @@ export type HubMeshPeer = z.infer<typeof HubMeshPeerSchema>;
 
 export const HubMeshAnnounceRequestSchema = z.object({
   podId: z.string().trim().min(1).max(120),
-  podName: z.string().trim().max(120).default(""),
+  podName: z.string().transform((v) => cleanDeviceName(v)).default(""),
   advertiseUrl: z.string().trim().max(500).default(""),
   tailscaleIp: z.string().trim().max(64).nullable().optional(),
   os: z.string().trim().max(32).nullable().optional(),

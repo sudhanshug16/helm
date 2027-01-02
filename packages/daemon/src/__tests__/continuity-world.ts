@@ -451,6 +451,7 @@ export class Helmd {
         core,
         canRun: (cfg) => world.opts.harnesses!(computer.index).includes(harnessKey(cfg)) && (world.opts.able?.(computer.index) ?? true),
         cloudFolder: () => undefined,
+        knownPod: (podId) => world.pods.some((p) => p.id === podId),
         alwaysOn: Boolean(world.opts.alwaysOn?.(computer.index)),
       });
       this.computers.publish();

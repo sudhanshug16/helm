@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ComputerFacts } from "./computers";
+import { cleanDeviceName, ClientProofSchema } from "./device-name";
 import {
   DictationConfig,
   DictationConfigPatch,
@@ -562,6 +563,8 @@ export const DaemonSystemMethods = {
       /** True when the device is paired on another computer that is currently offline (will be revoked when it comes back). */
       pending: z.boolean().optional(),
       pendingPodId: PodId.optional(),
+      /** All device ids revoked together (e.g. every legacy full-access pairing on a computer whose main key rotated). */
+      revokedIds: z.array(z.string()).optional(),
       devices: z.array(PairedDevice),
     }),
     "Revoke a paired device's access token immediately and disconnect it.",
@@ -569,8 +572,9 @@ export const DaemonSystemMethods = {
   "mesh.devices.rename": method(
     z.object({
       id: z.string().min(1),
-      name: z.string().trim().min(1).max(80),
+      name: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
       clientId: z.string().trim().min(1).max(120).optional(),
+      clientProof: ClientProofSchema.optional(),
       auto: z.boolean().optional(),
     }),
     z.object({ ok: z.literal(true), updated: z.boolean(), devices: z.array(PairedDevice) }),
@@ -803,7 +807,7 @@ export const DaemonSystemMethods = {
     "Sign one of the person's own devices out of Helm Hub, for good.",
   ),
   "hub.devices.rename": method(
-    z.object({ id: z.string().min(1), label: z.string().trim().min(1).max(80) }),
+    z.object({ id: z.string().min(1), label: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)) }),
     z.object({ device: HubDeviceSchema }),
     "Rename one of the person's own devices on Helm Hub.",
   ),
