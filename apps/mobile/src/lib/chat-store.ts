@@ -23,15 +23,15 @@ const NO_SQL: Sql = { exec: () => undefined, run: () => undefined, all: () => []
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, status TEXT NOT NULL, unread INTEGER NOT NULL, updated_at TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, mesh_key TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, unread INTEGER NOT NULL, updated_at TEXT NOT NULL,
   paged INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS threads_newest ON threads(status, updated_at, id);
-CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, mesh_key TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_newest ON messages(thread_id, created_at, id);
 CREATE INDEX IF NOT EXISTS messages_age ON messages(created_at);
-CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, mesh_key TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_thread ON runs(thread_id, id);
-CREATE TABLE IF NOT EXISTS chat_uis (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_uis (id TEXT PRIMARY KEY, mesh_key TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chat_uis_thread ON chat_uis(thread_id, created_at, id);
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL);
 `;
@@ -68,6 +68,8 @@ export class ChatStore {
   replaced = false;
   /** What could be read of the unsent messages in a damaged file that had to stay. For when their table can't be used. */
   private rescued: OutboxEntry[] = [];
+  /** Resolves the active account/mesh scope so cached chats stay isolated per mesh. */
+  private scopeProvider?: () => string;
 
   constructor(private readonly file: Sql = NO_SQL, now = Date.now()) {
     this.sql = { chats: file, unsent: file };
@@ -75,6 +77,12 @@ export class ChatStore {
       const runCols = file.all<{ name: string }>("PRAGMA table_info(runs)");
       if (runCols.length && !runCols.some((col) => col.name === "id")) file.exec("DROP TABLE runs");
       file.exec(SCHEMA);
+      for (const table of ["threads", "messages", "runs", "chat_uis"] as const) {
+        const cols = file.all<{ name: string }>(`PRAGMA table_info(${table})`);
+        if (cols.length && !cols.some((col) => col.name === "mesh_key")) {
+          file.exec(`ALTER TABLE ${table} ADD COLUMN mesh_key TEXT NOT NULL DEFAULT ''`);
+        }
+      }
       const oldest = new Date(now - KEEP_DAYS * 86_400_000).toISOString();
       file.run("DELETE FROM messages WHERE created_at < ?", [oldest]);
       // A chat keeps its newest run, whatever its age.
@@ -83,6 +91,41 @@ export class ChatStore {
     } catch (error) {
       // Damaged, or the phone is full.
       this.giveUp("chats", error);
+    }
+  }
+
+  /** Binds the active account/mesh scope provider (wired by `helm.tsx` / `ChatOutbox`). */
+  setScopeProvider(provider: (() => string) | undefined): void {
+    this.scopeProvider = provider;
+  }
+
+  /** Active mesh scope (`""` when unscoped). */
+  activeScope(): string {
+    return this.scopeProvider?.() ?? "";
+  }
+
+  /** Migrates cached rows and outbox entries from `fromScope` to `toScope` (e.g. when mesh id is discovered). */
+  migrateScope(fromScope: string, toScope: string): void {
+    if (!fromScope || !toScope || fromScope === toScope) return;
+    this.write((sql) => sql.tx(() => {
+      for (const table of ["threads", "messages", "runs", "chat_uis"] as const) {
+        sql.run(`UPDATE ${table} SET mesh_key = ? WHERE mesh_key = ?`, [toScope, fromScope]);
+      }
+      for (const k of ["cursor", "ahead"] as const) {
+        const oldKey = scopedMetaKey(fromScope, k);
+        const newKey = scopedMetaKey(toScope, k);
+        const existing = sql.all<{ value: string }>("SELECT value FROM meta WHERE key = ?", [oldKey])[0];
+        if (existing) {
+          sql.run("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", [newKey, existing.value]);
+          sql.run("DELETE FROM meta WHERE key = ?", [oldKey]);
+        }
+      }
+    }));
+    const entries = this.outbox();
+    for (const entry of entries) {
+      if (entry.meshKey === fromScope) {
+        this.putOutbox({ ...entry, meshKey: toScope });
+      }
     }
   }
 
@@ -140,7 +183,7 @@ export class ChatStore {
 
   /** What this phone holds, as `threads.changes` takes it. It leaves out what came from a pod that was behind: see `ahead`. */
   cursor(): SyncCursor | undefined {
-    return this.read<SyncCursor>("SELECT value AS json FROM meta WHERE key = 'cursor'")[0];
+    return this.read<SyncCursor>("SELECT value AS json FROM meta WHERE key = ?", [scopedMetaKey(this.activeScope(), "cursor")])[0];
   }
 
   /**
@@ -148,15 +191,16 @@ export class ChatStore {
    * was meanwhile: see `ChatSync`.
    */
   ahead(): Ahead | undefined {
-    return this.read<Ahead>("SELECT value AS json FROM meta WHERE key = 'ahead'")[0];
+    return this.read<Ahead>("SELECT value AS json FROM meta WHERE key = ?", [scopedMetaKey(this.activeScope(), "ahead")])[0];
   }
 
   /** Forgets `ahead`, and with it whatever the phone holds beyond `behind`, so that it comes again. */
   settle(behind: SyncCursor): void {
+    const scope = this.activeScope();
     const cursor = Object.fromEntries(Object.entries(this.cursor() ?? {}).map(([podId, seq]) => [podId, Math.min(seq, behind[podId] ?? seq)]));
     this.write((sql) => sql.tx(() => {
-      sql.run("DELETE FROM meta WHERE key = 'ahead'", []);
-      setMeta(sql, "cursor", cursor);
+      sql.run("DELETE FROM meta WHERE key = ?", [scopedMetaKey(scope, "ahead")]);
+      setMeta(sql, scope, "cursor", cursor);
     }));
   }
 
@@ -165,26 +209,27 @@ export class ChatStore {
    * from a pod that lacks something the phone has, so a thread it last saw earlier than the phone did is not taken.
    */
   save(rows: ChatRows, { cursor, ahead, replace, behind }: { cursor?: SyncCursor; ahead?: Ahead; replace?: boolean; behind?: boolean } = {}): void {
+    const scope = this.activeScope();
     this.write((sql) => sql.tx(() => {
-      if (replace) dropChats(sql);
+      if (replace) dropChats(sql, scope);
       for (const thread of rows.threads ?? []) {
         sql.run(
-          `INSERT INTO threads (id, status, unread, updated_at, json) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET status = excluded.status, unread = excluded.unread, updated_at = excluded.updated_at, json = excluded.json
+          `INSERT INTO threads (id, mesh_key, status, unread, updated_at, json) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET mesh_key = excluded.mesh_key, status = excluded.status, unread = excluded.unread, updated_at = excluded.updated_at, json = excluded.json
            ${behind ? "WHERE excluded.updated_at >= threads.updated_at" : ""}`,
-          [thread.id, thread.status, thread.unreadCount, thread.updatedAt, JSON.stringify(thread)],
+          [thread.id, scope, thread.status, thread.unreadCount, thread.updatedAt, JSON.stringify(thread)],
         );
       }
       for (const message of rows.messages ?? []) {
         const kept = { ...message, toolCalls: message.toolCalls.map((call) => previewToolCall(call, TOOL_PREVIEW_REQUEST_CHARS)) };
-        sql.run("INSERT OR REPLACE INTO messages (id, thread_id, created_at, json) VALUES (?, ?, ?, ?)",
-          [message.id, message.threadId, message.createdAt, JSON.stringify(kept)]);
+        sql.run("INSERT OR REPLACE INTO messages (id, mesh_key, thread_id, created_at, json) VALUES (?, ?, ?, ?, ?)",
+          [message.id, scope, message.threadId, message.createdAt, JSON.stringify(kept)]);
       }
       for (const run of rows.runs ?? []) {
-        sql.run("INSERT OR REPLACE INTO runs (id, thread_id, json) VALUES (?, ?, ?)", [run.id, run.threadId, JSON.stringify(run)]);
+        sql.run("INSERT OR REPLACE INTO runs (id, mesh_key, thread_id, json) VALUES (?, ?, ?, ?)", [run.id, scope, run.threadId, JSON.stringify(run)]);
       }
-      if (cursor) setMeta(sql, "cursor", cursor);
-      if (ahead) setMeta(sql, "ahead", ahead);
+      if (cursor) setMeta(sql, scope, "cursor", cursor);
+      if (ahead) setMeta(sql, scope, "ahead", ahead);
     }));
   }
 
@@ -195,7 +240,7 @@ export class ChatStore {
   savePage(threadId: ThreadId, messages: readonly ThreadMessage[]): boolean {
     try {
       this.save({ messages });
-      this.write((sql) => sql.run("UPDATE threads SET paged = 1 WHERE id = ?", [threadId]));
+      this.write((sql) => sql.run("UPDATE threads SET paged = 1 WHERE id = ? AND mesh_key = ?", [threadId, this.activeScope()]));
       return true;
     } catch (error) {
       console.warn("Helm could not keep a chat on this phone:", reason(error));
@@ -218,11 +263,12 @@ export class ChatStore {
   /** Stores inline UIs for a chat. False when there is no room: the chat still shows them in memory. */
   saveUis(uis: readonly ChatUi[]): boolean {
     if (!uis.length) return true;
+    const scope = this.activeScope();
     try {
       this.write((sql) => sql.tx(() => {
         for (const ui of uis) {
-          sql.run("INSERT OR REPLACE INTO chat_uis (id, thread_id, created_at, json) VALUES (?, ?, ?, ?)",
-            [ui.id, ui.threadId, ui.createdAt, JSON.stringify(ui)]);
+          sql.run("INSERT OR REPLACE INTO chat_uis (id, mesh_key, thread_id, created_at, json) VALUES (?, ?, ?, ?, ?)",
+            [ui.id, scope, ui.threadId, ui.createdAt, JSON.stringify(ui)]);
         }
       }));
       return true;
@@ -234,21 +280,21 @@ export class ChatStore {
 
   /** Inline UIs cached for a chat, oldest first. */
   uis(threadId: string): ChatUi[] {
-    return this.read<ChatUi>("SELECT json FROM chat_uis WHERE thread_id = ? ORDER BY created_at ASC, id ASC", [threadId]);
+    return this.read<ChatUi>("SELECT json FROM chat_uis WHERE thread_id = ? AND mesh_key = ? ORDER BY created_at ASC, id ASC", [threadId, this.activeScope()]);
   }
 
   /** Newest first, like `threads.list`. */
   threads(status: ThreadStatus, limit: number): Thread[] {
-    return this.read<Thread>("SELECT json FROM threads WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?", [status, limit]);
+    return this.read<Thread>("SELECT json FROM threads WHERE status = ? AND mesh_key = ? ORDER BY updated_at DESC, id DESC LIMIT ?", [status, this.activeScope(), limit]);
   }
 
   thread(id: string): Thread | undefined {
-    return this.read<Thread>("SELECT json FROM threads WHERE id = ?", [id])[0];
+    return this.read<Thread>("SELECT json FROM threads WHERE id = ? AND mesh_key = ?", [id, this.activeScope()])[0];
   }
 
   /** Newest first, like `threads.messages`. */
   messages(threadId: string, limit = SHOWN): ThreadMessage[] {
-    return this.read<ThreadMessage>("SELECT json FROM messages WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", [threadId, limit]);
+    return this.read<ThreadMessage>("SELECT json FROM messages WHERE thread_id = ? AND mesh_key = ? ORDER BY created_at DESC, id DESC LIMIT ?", [threadId, this.activeScope(), limit]);
   }
 
   /**
@@ -273,12 +319,12 @@ export class ChatStore {
 
   /** Newest first, like `runs.list`. */
   threadRuns(threadId: string, limit = SHOWN): AgentRun[] {
-    return this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ? ORDER BY id DESC LIMIT ?", [threadId, limit]);
+    return this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ? AND mesh_key = ? ORDER BY id DESC LIMIT ?", [threadId, this.activeScope(), limit]);
   }
 
   run(threadId: string): AgentRun | undefined {
     let last: AgentRun | undefined;
-    for (const run of this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ?", [threadId])) {
+    for (const run of this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ? AND mesh_key = ?", [threadId, this.activeScope()])) {
       if (isLastRun(last, run)) last = run;
     }
     return last;
@@ -286,7 +332,7 @@ export class ChatStore {
 
   runs(): AgentRun[] {
     const byThread = new Map<string, AgentRun>();
-    for (const run of this.read<AgentRun>("SELECT json FROM runs")) {
+    for (const run of this.read<AgentRun>("SELECT json FROM runs WHERE mesh_key = ?", [this.activeScope()])) {
       if (isLastRun(byThread.get(run.threadId), run)) byThread.set(run.threadId, run);
     }
     return [...byThread.values()];
@@ -294,20 +340,25 @@ export class ChatStore {
 
   /** Active chats whose messages are not here yet: every unread one, then the `recent` newest. */
   unpaged(recent: number): ThreadId[] {
+    const scope = this.activeScope();
     return this.read<Thread>(
-      `SELECT json FROM threads WHERE paged = 0 AND status = 'active' AND (unread > 0
-         OR id IN (SELECT id FROM threads WHERE status = 'active' ORDER BY updated_at DESC, id DESC LIMIT ?))
-       ORDER BY unread > 0 DESC, updated_at DESC`, [recent]).map((thread) => thread.id);
+      `SELECT json FROM threads WHERE paged = 0 AND status = 'active' AND mesh_key = ? AND (unread > 0
+         OR id IN (SELECT id FROM threads WHERE status = 'active' AND mesh_key = ? ORDER BY updated_at DESC, id DESC LIMIT ?))
+       ORDER BY unread > 0 DESC, updated_at DESC`, [scope, scope, recent]).map((thread) => thread.id);
   }
 
   /** Forgets cached inline UIs (which may hold company app snapshots) without wiping personal chats. */
-  clearUis(): void {
-    this.write((sql) => sql.run("DELETE FROM chat_uis", []));
+  clearUis(scope?: string): void {
+    if (scope !== undefined) {
+      this.write((sql) => sql.run("DELETE FROM chat_uis WHERE mesh_key = ? OR mesh_key = ''", [scope]));
+    } else {
+      this.write((sql) => sql.run("DELETE FROM chat_uis", []));
+    }
   }
 
-  /** Forgets every chat (not unsent messages): the phone has no pod any more. */
-  clear(): void {
-    this.write((sql) => sql.tx(() => dropChats(sql)));
+  /** Forgets cached chats (for `scope` when given, else every chat across all scopes). */
+  clear(scope?: string): void {
+    this.write((sql) => sql.tx(() => dropChats(sql, scope)));
   }
 
   /* Unsent messages (see `ChatOutbox`), oldest first. */
@@ -325,11 +376,25 @@ export class ChatStore {
     this.write((sql) => sql.run("DELETE FROM outbox WHERE id = ?", [id]), "unsent");
   }
 
-  /** Deletes every unsent outbox row on disk (and any rescued in-memory entries) on sign-out / disconnect. */
-  clearOutbox(): void {
-    this.rescued = [];
-    this.write((sql) => sql.run("DELETE FROM outbox", []), "unsent");
+  /** Deletes unsent outbox rows (for `meshKey` when given, else all outbox rows) on sign-out / disconnect. */
+  clearOutbox(meshKey?: string): void {
+    if (meshKey === undefined) {
+      this.rescued = [];
+      this.write((sql) => sql.run("DELETE FROM outbox", []), "unsent");
+      return;
+    }
+    this.rescued = this.rescued.filter((entry) => entry.meshKey && entry.meshKey !== meshKey);
+    const all = this.outbox();
+    const doomed = all.filter((entry) => !entry.meshKey || entry.meshKey === meshKey);
+    if (!doomed.length) return;
+    this.write((sql) => sql.tx(() => {
+      for (const entry of doomed) sql.run("DELETE FROM outbox WHERE id = ?", [entry.id]);
+    }), "unsent");
   }
+}
+
+function scopedMetaKey(scope: string, key: "cursor" | "ahead"): string {
+  return scope ? `${scope}\u0000${key}` : key;
 }
 
 function putUnsent(sql: Sql, entry: OutboxEntry) {
@@ -355,11 +420,18 @@ function readableUnsent(sql: Sql): OutboxEntry[] {
   return [...found.values()].sort((a, b) => a.id < b.id ? -1 : 1);
 }
 
-function setMeta(sql: Sql, key: "cursor" | "ahead", value: SyncCursor | Ahead) {
-  sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [key, JSON.stringify(value)]);
+function setMeta(sql: Sql, scope: string, key: "cursor" | "ahead", value: SyncCursor | Ahead) {
+  sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [scopedMetaKey(scope, key), JSON.stringify(value)]);
 }
 
-function dropChats(sql: Sql) {
+function dropChats(sql: Sql, scope?: string) {
+  if (scope !== undefined) {
+    for (const table of ["threads", "messages", "runs", "chat_uis"]) {
+      sql.run(`DELETE FROM ${table} WHERE mesh_key = ? OR mesh_key = ''`, [scope]);
+    }
+    sql.run("DELETE FROM meta WHERE key IN (?, ?, 'cursor', 'ahead')", [scopedMetaKey(scope, "cursor"), scopedMetaKey(scope, "ahead")]);
+    return;
+  }
   for (const table of ["threads", "messages", "runs", "chat_uis", "meta"]) sql.run(`DELETE FROM ${table}`, []);
 }
 

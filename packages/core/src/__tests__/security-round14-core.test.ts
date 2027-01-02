@@ -135,4 +135,28 @@ describe("Round 14 core security — unified cleanName across every write path &
     expect(row?.lastMessage?.text).toBe("[redacted private key]");
     core.close();
   });
+
+  test("R15-F4: syncTaskThreadTitles emits zero ops on subsequent starts for >195-char task titles and dirty legacy titles", () => {
+    const core = HelmCore.open(":memory:", { podId: newId("pod") });
+    core.roles.seed(DEFAULT_MAIN_AGENT_ID, {
+      slug: "helm",
+      name: "Helm",
+      description: "Main",
+      kind: "permanent",
+      defaultDomain: "engineering",
+      systemInstructions: "You are Helm.",
+      modelConfig: { provider: "openai", model: "gpt-4o" },
+      allowedTools: [],
+      allowedMcpServers: [],
+      autoArchiveSideChats: false,
+      isDefaultPack: false,
+    });
+    const longTitle = "A".repeat(198);
+    const task = core.tasks.create({ title: longTitle, domain: "engineering", priority: "normal" });
+    core.threads.ensureTaskThread(task.id);
+    const opsAfterFirst = core.oplog.exportOpsSince({}).length;
+    expect(core.threads.syncTaskThreadTitles()).toBe(0);
+    expect(core.oplog.exportOpsSince({}).length).toBe(opsAfterFirst);
+    core.close();
+  });
 });

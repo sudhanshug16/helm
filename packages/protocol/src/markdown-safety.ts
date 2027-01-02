@@ -353,86 +353,242 @@ function decodeBase64Prefix(b64: string, maxBytes: number): Uint8Array | null {
 
 const u16be = (b: Uint8Array, i: number) => (b[i]! << 8) | b[i + 1]!;
 const u16le = (b: Uint8Array, i: number) => b[i]! | (b[i + 1]! << 8);
+const u24le = (b: Uint8Array, i: number) => b[i]! | (b[i + 1]! << 8) | (b[i + 2]! << 16);
 const u32be = (b: Uint8Array, i: number) =>
   ((b[i]! * 0x1000000) + ((b[i + 1]! << 16) | (b[i + 2]! << 8) | b[i + 3]!)) >>> 0;
+const u32le = (b: Uint8Array, i: number) =>
+  (b[i]! | (b[i + 1]! << 8) | (b[i + 2]! << 16) | (b[i + 3]! * 0x1000000)) >>> 0;
 const ascii4 = (b: Uint8Array, i: number) =>
   String.fromCharCode(b[i]!, b[i + 1]!, b[i + 2]!, b[i + 3]!);
 
-function readAvifIspe(bytes: Uint8Array, start: number, end: number, depth = 0): { width: number; height: number } | null {
-  if (depth > 8) return null;
+export type SupportedImageFormat = "png" | "jpeg" | "gif" | "webp" | "avif";
+
+export interface InspectedImageHeader {
+  readonly format: SupportedImageFormat;
+  readonly width: number;
+  readonly height: number;
+}
+
+const AVIF_BRANDS = new Set(["avif", "avis", "mif1", "msf1"]);
+
+function hasAvifBrand(bytes: Uint8Array): boolean {
+  if (bytes.length < 12 || ascii4(bytes, 4) !== "ftyp") return false;
+  const ftypSize = u32be(bytes, 0);
+  if (ftypSize < 12 || ftypSize > bytes.length) return false;
+  const major = ascii4(bytes, 8);
+  if (AVIF_BRANDS.has(major)) return true;
+  // Compatible brands start at offset 16 (after 4-byte minor_version at 12..15).
+  for (let pos = 16; pos + 4 <= ftypSize; pos += 4) {
+    if (AVIF_BRANDS.has(ascii4(bytes, pos))) return true;
+  }
+  return false;
+}
+
+interface AvifScanState {
+  maxWidth: number;
+  maxHeight: number;
+  count: number;
+  invalid: boolean;
+}
+
+/**
+ * Walks ALL ISOBMFF container boxes and collects the maximum `(width, height)` across
+ * EVERY `ispe` box (never stopping at the first thumbnail `ispe`, and failing closed on
+ * malformed or zero-dimension boxes).
+ */
+function scanAllAvifIspe(bytes: Uint8Array, start: number, end: number, state: AvifScanState, depth = 0): void {
+  if (depth > 8 || state.invalid) return;
   let pos = start;
   while (pos + 8 <= end) {
     let size = u32be(bytes, pos);
     const type = ascii4(bytes, pos + 4);
     let headerSize = 8;
     if (size === 1) {
-      if (pos + 16 > end) return null;
-      // 64-bit extended size (only payloads within 2 MB matter)
+      if (pos + 16 > end) {
+        state.invalid = true;
+        return;
+      }
       const hi = u32be(bytes, pos + 8);
       const lo = u32be(bytes, pos + 12);
-      if (hi !== 0) return null;
+      if (hi !== 0) {
+        state.invalid = true;
+        return;
+      }
       size = lo;
       headerSize = 16;
     } else if (size === 0) {
       size = end - pos;
     }
-    if (size < headerSize || pos + size > end) return null;
+    if (size < headerSize || pos + size > end) {
+      state.invalid = true;
+      return;
+    }
     const payload = pos + headerSize;
     const boxEnd = pos + size;
 
-    if (type === "ispe" && payload + 12 <= boxEnd) {
-      return { width: u32be(bytes, payload + 4), height: u32be(bytes, payload + 8) };
-    }
-    if (type === "meta" && payload + 4 <= boxEnd) {
-      const inner = readAvifIspe(bytes, payload + 4, boxEnd, depth + 1);
-      if (inner) return inner;
-    } else if (type === "iprp" || type === "ipco") {
-      const inner = readAvifIspe(bytes, payload, boxEnd, depth + 1);
-      if (inner) return inner;
+    if (type === "ispe") {
+      if (payload + 12 > boxEnd) {
+        state.invalid = true;
+        return;
+      }
+      const w = u32be(bytes, payload + 4);
+      const h = u32be(bytes, payload + 8);
+      if (w <= 0 || h <= 0) {
+        state.invalid = true;
+        return;
+      }
+      state.count++;
+      if (w > state.maxWidth) state.maxWidth = w;
+      if (h > state.maxHeight) state.maxHeight = h;
+    } else if (type === "meta") {
+      if (payload + 4 <= boxEnd) {
+        scanAllAvifIspe(bytes, payload + 4, boxEnd, state, depth + 1);
+      }
+    } else if (
+      type === "iprp" ||
+      type === "ipco" ||
+      type === "moov" ||
+      type === "trak" ||
+      type === "mdia" ||
+      type === "minf" ||
+      type === "stbl"
+    ) {
+      scanAllAvifIspe(bytes, payload, boxEnd, state, depth + 1);
     }
     pos = boxEnd;
   }
-  return null;
 }
 
-/** Reads pixel dimensions from PNG, GIF, WebP, JPEG, or AVIF headers. Returns `null` if incomplete/unknown. */
-export function readImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+/**
+ * Walks ALL WebP RIFF chunks (`EXIF`/`ICCP`/`JUNK`/`VP8X`/`VP8L`/`VP8 `/`ANMF`),
+ * rejecting malformed/contradictory headers and taking the max dimensions across all chunks.
+ */
+function inspectWebp(bytes: Uint8Array): InspectedImageHeader | null {
   const len = bytes.length;
-  // PNG: 8-byte signature + IHDR
+  if (len < 20 || ascii4(bytes, 0) !== "RIFF" || ascii4(bytes, 8) !== "WEBP") return null;
+
+  let pos = 12;
+  let maxWidth = 0;
+  let maxHeight = 0;
+  let found = 0;
+  let vp8xDims: { width: number; height: number } | null = null;
+  let frameMaxW = 0;
+  let frameMaxH = 0;
+
+  while (pos + 8 <= len) {
+    const fourcc = ascii4(bytes, pos);
+    const chunkSize = u32le(bytes, pos + 4);
+    const payload = pos + 8;
+    const paddedSize = chunkSize + (chunkSize & 1);
+    const nextPos = payload + paddedSize;
+    if (nextPos <= pos) return null;
+
+    if (fourcc === "VP8X") {
+      if (chunkSize < 10 || payload + 10 > len) return null;
+      const width = 1 + u24le(bytes, payload + 4);
+      const height = 1 + u24le(bytes, payload + 7);
+      if (width <= 0 || height <= 0) return null;
+      if (vp8xDims && (vp8xDims.width !== width || vp8xDims.height !== height)) return null;
+      vp8xDims = { width, height };
+      found++;
+      if (width > maxWidth) maxWidth = width;
+      if (height > maxHeight) maxHeight = height;
+    } else if (fourcc === "VP8L") {
+      if (chunkSize < 5 || payload + 5 > len || bytes[payload] !== 0x2f) return null;
+      const bits = u32le(bytes, payload + 1);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width <= 0 || height <= 0) return null;
+      found++;
+      if (width > maxWidth) maxWidth = width;
+      if (height > maxHeight) maxHeight = height;
+      if (width > frameMaxW) frameMaxW = width;
+      if (height > frameMaxH) frameMaxH = height;
+    } else if (fourcc === "VP8 ") {
+      if (
+        chunkSize < 10 ||
+        payload + 10 > len ||
+        bytes[payload + 3] !== 0x9d ||
+        bytes[payload + 4] !== 0x01 ||
+        bytes[payload + 5] !== 0x2a
+      ) {
+        return null;
+      }
+      const width = u16le(bytes, payload + 6) & 0x3fff;
+      const height = u16le(bytes, payload + 8) & 0x3fff;
+      if (width <= 0 || height <= 0) return null;
+      found++;
+      if (width > maxWidth) maxWidth = width;
+      if (height > maxHeight) maxHeight = height;
+      if (width > frameMaxW) frameMaxW = width;
+      if (height > frameMaxH) frameMaxH = height;
+    } else if (fourcc === "ANMF") {
+      if (chunkSize < 16 || payload + 16 > len) return null;
+      const width = 1 + u24le(bytes, payload + 6);
+      const height = 1 + u24le(bytes, payload + 9);
+      if (width <= 0 || height <= 0) return null;
+      found++;
+      if (width > maxWidth) maxWidth = width;
+      if (height > maxHeight) maxHeight = height;
+      if (width > frameMaxW) frameMaxW = width;
+      if (height > frameMaxH) frameMaxH = height;
+    }
+
+    if (nextPos > len) {
+      // Allow a truncated trailing compressed bitstream chunk ONLY if we already validated a header
+      // for VP8/VP8L/VP8X (e.g. minimal header-only unit test buffers); non-dimension chunks must fit.
+      if (fourcc !== "VP8 " && fourcc !== "VP8L" && fourcc !== "VP8X") return null;
+      break;
+    }
+    pos = nextPos;
+  }
+
+  if (found === 0 || maxWidth <= 0 || maxHeight <= 0) return null;
+  // Contradictory WebP header: VP8X canvas smaller than a frame chunk.
+  if (vp8xDims && (frameMaxW > vp8xDims.width || frameMaxH > vp8xDims.height)) return null;
+  return { format: "webp", width: maxWidth, height: maxHeight };
+}
+
+/**
+ * Inspects image magic bytes and dimensions across PNG, GIF, WebP, JPEG, and AVIF.
+ * Fails closed (`null`) on unknown, malformed, truncated, or contradictory headers.
+ */
+export function inspectImageHeader(bytes: Uint8Array): InspectedImageHeader | null {
+  const len = bytes.length;
+
+  // PNG: 8-byte signature + 13-byte IHDR chunk
   if (
     len >= 24 &&
     bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
     bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a &&
+    u32be(bytes, 8) === 13 &&
     ascii4(bytes, 12) === "IHDR"
   ) {
-    return { width: u32be(bytes, 16), height: u32be(bytes, 20) };
+    const width = u32be(bytes, 16);
+    const height = u32be(bytes, 20);
+    if (width <= 0 || height <= 0) return null;
+    return { format: "png", width, height };
   }
 
   // GIF: GIF87a / GIF89a
   if (len >= 10 && ascii4(bytes, 0) === "GIF8" && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) {
-    return { width: u16le(bytes, 6), height: u16le(bytes, 8) };
+    const width = u16le(bytes, 6);
+    const height = u16le(bytes, 8);
+    if (width <= 0 || height <= 0) return null;
+    return { format: "gif", width, height };
   }
 
-  // WebP: RIFF....WEBP
-  if (len >= 30 && ascii4(bytes, 0) === "RIFF" && ascii4(bytes, 8) === "WEBP") {
-    const chunk = ascii4(bytes, 12);
-    if (chunk === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
-      return { width: u16le(bytes, 26) & 0x3fff, height: u16le(bytes, 28) & 0x3fff };
-    }
-    if (chunk === "VP8L" && bytes[20] === 0x2f) {
-      const bits = bytes[21]! | (bytes[22]! << 8) | (bytes[23]! << 16) | (bytes[24]! << 24);
-      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
-    }
-    if (chunk === "VP8X") {
-      const width = 1 + (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16));
-      const height = 1 + (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16));
-      return { width, height };
-    }
+  // WebP: RIFF....WEBP (walk ALL RIFF chunks)
+  if (len >= 20 && ascii4(bytes, 0) === "RIFF" && ascii4(bytes, 8) === "WEBP") {
+    return inspectWebp(bytes);
   }
 
-  // JPEG: SOI (FF D8) + scan markers until SOF
+  // JPEG: SOI (FF D8) + walk ALL markers until EOI/SOS
   if (len >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
     let pos = 2;
+    let maxWidth = 0;
+    let maxHeight = 0;
+    let sofCount = 0;
     while (pos + 1 < len) {
       while (pos < len && bytes[pos] !== 0xff) pos++;
       while (pos < len && bytes[pos] === 0xff) pos++;
@@ -440,41 +596,66 @@ export function readImageDimensions(bytes: Uint8Array): { width: number; height:
       const marker = bytes[pos++]!;
       if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
       if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue; // standalone
-      if (pos + 1 >= len) break;
+      if (pos + 1 >= len) return null;
       const segLen = u16be(bytes, pos);
-      if (segLen < 2 || pos + segLen > len) break;
+      if (segLen < 2 || pos + segLen > len) return null;
       // SOF0..SOF15 except DHT (C4), JPG (C8), DAC (CC)
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        if (pos + 7 <= len) {
-          return { height: u16be(bytes, pos + 3), width: u16be(bytes, pos + 5) };
-        }
-        break;
+        if (segLen < 7 || pos + 7 > len) return null;
+        const height = u16be(bytes, pos + 3);
+        const width = u16be(bytes, pos + 5);
+        if (width <= 0 || height <= 0) return null;
+        sofCount++;
+        if (width > maxWidth) maxWidth = width;
+        if (height > maxHeight) maxHeight = height;
       }
       pos += segLen;
     }
+    if (sofCount === 0 || maxWidth <= 0 || maxHeight <= 0) return null;
+    return { format: "jpeg", width: maxWidth, height: maxHeight };
   }
 
-  // AVIF / HEIF ISOBMFF (`ftyp`)
+  // AVIF ISOBMFF (`ftyp` with AVIF/MIAF brand; walk ALL `ispe` boxes)
   if (len >= 12 && ascii4(bytes, 4) === "ftyp") {
-    return readAvifIspe(bytes, 0, len);
+    if (!hasAvifBrand(bytes)) return null;
+    const state: AvifScanState = { maxWidth: 0, maxHeight: 0, count: 0, invalid: false };
+    scanAllAvifIspe(bytes, 0, len, state);
+    if (state.invalid || state.count === 0 || state.maxWidth <= 0 || state.maxHeight <= 0) return null;
+    return { format: "avif", width: state.maxWidth, height: state.maxHeight };
   }
 
   return null;
+}
+
+/** Reads pixel dimensions from PNG, GIF, WebP, JPEG, or AVIF headers. Returns `null` if invalid/unknown. */
+export function readImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const inspected = inspectImageHeader(bytes);
+  return inspected ? { width: inspected.width, height: inspected.height } : null;
 }
 
 export type DataImageValidation =
   | { readonly ok: true; readonly uri: string }
   | { readonly ok: false; readonly reason: "invalid" | "bytes" | "dimensions" };
 
-/** Validates a `data:image/*;base64,...` URI against F1b (<= 2 MB decoded, <= 4,096 px per side). */
+/**
+ * Validates a `data:image/*;base64,...` URI against F1b & R15-F1a:
+ * - <= 2 MB decoded bytes
+ * - Fails CLOSED on unknown, truncated, or contradictory image headers
+ * - Magic bytes must match the declared MIME type (`png`/`jpeg`/`gif`/`webp`/`avif`)
+ * - All WebP chunks and all AVIF `ispe` boxes checked against <= 4,096 px per side
+ */
 export function validateDataImageUri(uri: string): DataImageValidation {
   // Fast length check before running regex over multi-MB strings.
   const commaIdx = uri.indexOf(",");
   if (commaIdx === -1) return { ok: false, reason: "invalid" };
   const header = uri.slice(0, commaIdx);
-  if (!/^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64$/i.test(header)) {
+  const mimeMatch = /^data:image\/(png|jpeg|jpg|gif|webp|avif);base64$/i.exec(header);
+  if (!mimeMatch) {
     return { ok: false, reason: "invalid" };
   }
+  const declaredRaw = mimeMatch[1]!.toLowerCase();
+  const declaredFormat: SupportedImageFormat = declaredRaw === "jpg" ? "jpeg" : (declaredRaw as SupportedImageFormat);
+
   const b64 = uri.slice(commaIdx + 1);
   if (!b64) return { ok: false, reason: "invalid" };
   if (b64.length > MAX_DATA_IMAGE_BASE64_CHARS) {
@@ -490,21 +671,27 @@ export function validateDataImageUri(uri: string): DataImageValidation {
     return { ok: false, reason: "bytes" };
   }
 
-  // Decode header prefix first (64 KB covers PNG/GIF/WebP/AVIF and almost all JPEGs).
-  const initialBytes = decodeBase64Prefix(b64, Math.min(decodedBytes, 65_536));
-  if (!initialBytes) return { ok: false, reason: "invalid" };
-  let dims = readImageDimensions(initialBytes);
-  // If JPEG/AVIF metadata pushed SOF/ispe past 64 KB, inspect the full <= 2 MB payload.
-  if (!dims && decodedBytes > initialBytes.length) {
-    const fullBytes = decodeBase64Prefix(b64, decodedBytes);
-    if (!fullBytes) return { ok: false, reason: "invalid" };
-    dims = readImageDimensions(fullBytes);
-  }
+  // PNG and GIF headers are always in the first 64 bytes; WebP, AVIF, and JPEG may place
+  // chunks/ispe/SOF later in the file, so decode the full <= 2 MB payload for them.
+  const bytesToDecode =
+    declaredFormat === "png" || declaredFormat === "gif"
+      ? Math.min(decodedBytes, 64)
+      : decodedBytes;
+  const bytes = decodeBase64Prefix(b64, bytesToDecode);
+  if (!bytes) return { ok: false, reason: "invalid" };
 
-  if (dims) {
-    if (dims.width <= 0 || dims.height <= 0 || dims.width > MAX_DATA_IMAGE_PX || dims.height > MAX_DATA_IMAGE_PX) {
-      return { ok: false, reason: "dimensions" };
-    }
+  const inspected = inspectImageHeader(bytes);
+  // Fail CLOSED: unrecognized/corrupt/contradictory header OR magic-byte mismatch is rejected.
+  if (!inspected || inspected.format !== declaredFormat) {
+    return { ok: false, reason: "invalid" };
+  }
+  if (
+    inspected.width <= 0 ||
+    inspected.height <= 0 ||
+    inspected.width > MAX_DATA_IMAGE_PX ||
+    inspected.height > MAX_DATA_IMAGE_PX
+  ) {
+    return { ok: false, reason: "dimensions" };
   }
   return { ok: true, uri };
 }
@@ -681,55 +868,60 @@ function stripInlineFormatting(text: string): string {
     .trim();
 }
 
-function extractApparentAddress(rawLabel: string): { scheme?: string; host: string } | null {
+function extractApparentAddresses(rawLabel: string): { scheme?: string; host: string }[] {
   const cleaned = stripInlineFormatting(rawLabel);
-  if (!cleaned) return null;
+  if (!cleaned) return [];
+  const results: { scheme?: string; host: string }[] = [];
 
-  // 1. Explicit scheme inside label (`https://...`, `http://...`, `helm://...`, `slack://...`, `mailto:...`).
-  const schemeMatch = /\b(https?|helm|slack):\/\/([^\s/\\?#]+)/i.exec(cleaned);
-  if (schemeMatch) {
-    const scheme = schemeMatch[1]!.toLowerCase();
-    const rawAuthority = schemeMatch[2]!;
+  // 1. Explicit schemes anywhere in the label (`https://...`, `http://...`, `helm://...`, `slack://...`).
+  for (const m of cleaned.matchAll(/\b(https?|helm|slack):\/\/([^\s/\\?#()[\]{}"'<>]+)/gi)) {
+    const scheme = m[1]!.toLowerCase();
+    const rawAuthority = m[2]!;
     const hostPart = rawAuthority.includes("@") ? rawAuthority.slice(rawAuthority.lastIndexOf("@") + 1) : rawAuthority;
     const host = hostPart.replace(/:\d+$/, "").replace(/[.,;:!?'")\]}]+$/, "");
-    if (host) return { scheme, host: normalizeHostForCompare(host) };
+    if (host) results.push({ scheme, host: normalizeHostForCompare(host) });
   }
 
-  const mailtoMatch = /\bmailto:([^\s/?#]+)/i.exec(cleaned);
-  if (mailtoMatch) {
-    return { scheme: "mailto", host: mailtoMatch[1]!.toLowerCase().replace(/[.,;:!?'")\]}]+$/, "") };
+  // 2. Explicit `mailto:` anywhere in the label.
+  for (const m of cleaned.matchAll(/\bmailto:([^\s/?#()[\]{}"'<>]+)/gi)) {
+    const addr = m[1]!.toLowerCase().replace(/[.,;:!?'")\]}]+$/, "");
+    if (addr) results.push({ scheme: "mailto", host: addr });
   }
 
-  // 2. Email-looking label (`user@bank.com`)
-  const emailMatch = /^[^\s@]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)$/.exec(cleaned);
-  if (emailMatch) {
-    return { scheme: "mailto", host: cleaned.toLowerCase() };
+  // 3. Email addresses anywhere in the label (`support@bank.com`).
+  for (const m of cleaned.matchAll(/\b([^\s@()[\]{}"'<>]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b/g)) {
+    const prev = m.index !== undefined && m.index > 0 ? cleaned[m.index - 1] : "";
+    if (prev === ":") continue; // already matched as `mailto:`
+    results.push({ scheme: "mailto", host: m[1]!.toLowerCase() });
   }
 
-  // 3. `www.<domain>` anywhere in the label
-  const wwwMatch = /\b(www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/i.exec(cleaned);
-  if (wwwMatch) {
-    return { host: normalizeHostForCompare(wwwMatch[1]!) };
+  // 4. `www.<domain>` anywhere in the label.
+  for (const m of cleaned.matchAll(/\b(www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/gi)) {
+    results.push({ host: normalizeHostForCompare(m[1]!) });
   }
 
-  // 4. Bare IPv4 address (`192.168.1.1` or `10.0.0.1/admin`)
-  const ipMatch = /^(?:https?:\/\/)?(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/[^\s]*)?$/.exec(cleaned);
-  if (ipMatch && parseIpv4Octets(ipMatch[1]!)) {
-    return { host: ipMatch[1]! };
-  }
-
-  // 5. Bare domain or domain/path (`github.com`, `docs.helm.dev/guide`, `paypal.co.uk/login`).
-  // Reject filenames like `README.md`, `index.tsx`, `package.json`.
-  const domainMatch = /^([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d+)?(?:\/[^\s]*)?$/.exec(cleaned);
-  if (domainMatch) {
-    const candidateHost = domainMatch[1]!.toLowerCase();
-    const tld = candidateHost.slice(candidateHost.lastIndexOf(".") + 1);
-    if (tld.length >= 2 && /^[a-z]+$/.test(tld) && !NON_DOMAIN_EXTENSIONS.has(tld)) {
-      return { host: normalizeHostForCompare(candidateHost) };
+  // 5. Bare IPv4 addresses anywhere in the label (`192.168.1.1` or `10.0.0.1/admin`).
+  for (const m of cleaned.matchAll(/\b(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/[^\s()[\]{}"'<>]*)?/g)) {
+    if (parseIpv4Octets(m[1]!)) {
+      results.push({ host: m[1]! });
     }
   }
 
-  return null;
+  // 6. Bare domains anywhere in a sentence (`Sign in at github.com/settings`, `bank.com (verified)`).
+  // Rejects filenames (`README.md`, `index.tsx`, `package.json`), emails (`@`), and URL paths (`/`).
+  const domainRe = /([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)(?::\d{1,5})?(?:\/[^\s()[\]{}"'<>]*)?/g;
+  for (const m of cleaned.matchAll(domainRe)) {
+    const idx = m.index ?? 0;
+    const prev = idx > 0 ? cleaned[idx - 1]! : "";
+    if (prev && /[A-Za-z0-9@._/:-]/.test(prev)) continue;
+    const candidateHost = m[1]!.toLowerCase();
+    const tld = candidateHost.slice(candidateHost.lastIndexOf(".") + 1);
+    if (tld.length >= 2 && /^[a-z]+$/.test(tld) && !NON_DOMAIN_EXTENSIONS.has(tld)) {
+      results.push({ host: normalizeHostForCompare(candidateHost) });
+    }
+  }
+
+  return results;
 }
 
 function extractTargetHost(targetUrl: string): { scheme: string; host: string } | null {
@@ -750,40 +942,47 @@ function extractTargetHost(targetUrl: string): { scheme: string; host: string } 
 
 /**
  * Detects links whose visible text looks like a URL/domain/address pointing somewhere
- * different from `targetUrl` (e.g. `[https://github.com](https://evil.example)`).
+ * different from `targetUrl` (e.g. `[https://github.com](https://evil.example)`,
+ * `[Sign in at github.com/settings](https://evil.example)`).
  */
 export function detectSpoofedLink(labelText: string, targetUrl: string): SpoofedLinkInfo | null {
-  const apparent = extractApparentAddress(labelText);
-  if (!apparent) return null;
+  const apparents = extractApparentAddresses(labelText);
+  if (apparents.length === 0) return null;
   const target = extractTargetHost(targetUrl);
   if (!target) return null;
 
-  if (apparent.scheme === "mailto") {
-    if (target.scheme === "mailto" && target.host === apparent.host) return null;
-    return {
-      label: stripInlineFormatting(labelText),
-      apparentHost: apparent.host,
-      targetHost: target.host || targetUrl,
-      targetUrl,
-    };
-  }
+  for (const apparent of apparents) {
+    if (apparent.scheme === "mailto") {
+      if (target.scheme === "mailto" && target.host === apparent.host) continue;
+      return {
+        label: stripInlineFormatting(labelText),
+        apparentHost: apparent.host,
+        targetHost: target.host || targetUrl,
+        targetUrl,
+      };
+    }
 
-  if (apparent.host !== target.host) {
-    return {
-      label: stripInlineFormatting(labelText),
-      apparentHost: apparent.host,
-      targetHost: target.host || targetUrl,
-      targetUrl,
-    };
-  }
+    if (apparent.host !== target.host) {
+      return {
+        label: stripInlineFormatting(labelText),
+        apparentHost: apparent.host,
+        targetHost: target.host || targetUrl,
+        targetUrl,
+      };
+    }
 
-  if (apparent.scheme && (apparent.scheme === "helm" || apparent.scheme === "slack") && apparent.scheme !== target.scheme) {
-    return {
-      label: stripInlineFormatting(labelText),
-      apparentHost: `${apparent.scheme}://${apparent.host}`,
-      targetHost: target.host || targetUrl,
-      targetUrl,
-    };
+    if (
+      apparent.scheme &&
+      (apparent.scheme === "helm" || apparent.scheme === "slack") &&
+      apparent.scheme !== target.scheme
+    ) {
+      return {
+        label: stripInlineFormatting(labelText),
+        apparentHost: `${apparent.scheme}://${apparent.host}`,
+        targetHost: target.host || targetUrl,
+        targetUrl,
+      };
+    }
   }
 
   return null;
@@ -804,18 +1003,93 @@ export interface TooLargeMarkdownImage {
   readonly reason: "bytes" | "dimensions";
 }
 
+export interface PreparedLinkEntry {
+  readonly label: string;
+  readonly url: string;
+}
+
 export interface PreparedNativeMarkdown {
   readonly markdown: string;
   readonly externalImages: readonly ExternalMarkdownImage[];
   readonly tooLargeImages: readonly TooLargeMarkdownImage[];
   readonly spoofedLinks: ReadonlyMap<string, SpoofedLinkInfo>;
+  readonly links: readonly PreparedLinkEntry[];
 }
 
 const normalizeRefLabel = (label: string) => label.trim().replace(/\s+/g, " ").toLowerCase();
 
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  AMP: "&",
+  lt: "<",
+  LT: "<",
+  gt: ">",
+  GT: ">",
+  quot: "\"",
+  QUOT: "\"",
+  apos: "'",
+  nbsp: "\u00A0",
+  colon: ":",
+  sol: "/",
+  bsol: "\\",
+  quest: "?",
+  equals: "=",
+  num: "#",
+  percnt: "%",
+  plus: "+",
+  commat: "@",
+  period: ".",
+  hyphen: "-",
+  dash: "-",
+  lowbar: "_",
+  tilde: "~",
+  semi: ";",
+  comma: ",",
+  excl: "!",
+  lpar: "(",
+  rpar: ")",
+  lsqb: "[",
+  rsqb: "]",
+  ast: "*",
+  dollar: "$",
+  verbar: "|",
+};
+
+/** Decodes CommonMark §6.2 numeric and named HTML character references inside link/image destinations. */
+export function decodeCommonMarkEntities(input: string): string {
+  if (!input.includes("&")) return input;
+  return input.replace(/&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/g, (match, dec, hex, named) => {
+    if (dec !== undefined) {
+      const cp = Number.parseInt(dec, 10);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\uFFFD";
+      return String.fromCodePoint(cp);
+    }
+    if (hex !== undefined) {
+      const cp = Number.parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\uFFFD";
+      return String.fromCodePoint(cp);
+    }
+    if (named !== undefined && Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, named)) {
+      return NAMED_HTML_ENTITIES[named]!;
+    }
+    return match;
+  });
+}
+
+function canonicalLinkKey(url: string): string {
+  const decoded = decodeCommonMarkEntities(url).trim();
+  try {
+    return new URL(decoded).href;
+  } catch {
+    return decoded;
+  }
+}
+
 /**
  * Parses a CommonMark link destination starting at `pos` inside `text`:
  * either `<...>` (no unescaped `<`, `>`, or newline) or non-whitespace with balanced parens.
+ * Unescapes CommonMark ASCII punctuation escapes and decodes HTML character references so
+ * safety checks inspect the exact URL `md4c` / CommonMark will open.
  */
 function parseDestination(text: string, pos: number, stopAtParen: boolean): { url: string; nextPos: number } | null {
   let i = pos;
@@ -827,13 +1101,13 @@ function parseDestination(text: string, pos: number, stopAtParen: boolean): { ur
     while (i < text.length) {
       const ch = text[i]!;
       if (ch === "\n" || ch === "<") return null;
-      if (ch === "\\" && i + 1 < text.length) {
+      if (ch === "\\" && i + 1 < text.length && /[\\!"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~]/.test(text[i + 1]!)) {
         url += text[i + 1]!;
         i += 2;
         continue;
       }
       if (ch === ">") {
-        return { url, nextPos: i + 1 };
+        return { url: decodeCommonMarkEntities(url), nextPos: i + 1 };
       }
       url += ch;
       i++;
@@ -871,7 +1145,7 @@ function parseDestination(text: string, pos: number, stopAtParen: boolean): { ur
     i++;
   }
   if (!url || parenDepth !== 0) return null;
-  return { url, nextPos: i };
+  return { url: decodeCommonMarkEntities(url), nextPos: i };
 }
 
 /** Skips an optional CommonMark link title (`"..."`, `'...'`, `(...)`) starting at `pos`. */
@@ -895,9 +1169,22 @@ function skipOptionalTitle(text: string, pos: number): number | null {
   return null;
 }
 
+function stripQuoteDepth(line: string, maxDepth: number): { depth: number; rest: string } {
+  let rest = line;
+  let depth = 0;
+  while (depth < maxDepth) {
+    const q = stripOneBlockquoteMarker(rest);
+    if (!q) break;
+    rest = q.rest;
+    depth++;
+  }
+  return { depth, rest };
+}
+
 /**
  * Parses a CommonMark §4.7 link reference definition starting at `lines[startLine]`.
- * Supports single-line and multi-line definitions (`[x]:\n  url\n  "title"`).
+ * Supports single-line, multi-line labels up to CommonMark's 999-character limit,
+ * and definitions inside blockquotes (`> [r]: https://...`).
  */
 function parseReferenceDefinition(
   lines: readonly string[],
@@ -906,17 +1193,27 @@ function parseReferenceDefinition(
 ): { label: string; url: string; endLine: number } | null {
   if (codeLines[startLine]) return null;
   const first = lines[startLine]!;
-  if (!/^ {0,3}\[/.test(first)) return null;
+  // Allow reference definitions inside blockquotes (`> [r]: ...`, `> > [r]: ...`).
+  const firstStripped = stripQuoteDepth(first, 16);
+  const quoteDepth = firstStripped.depth;
+  if (!/^ {0,3}\[/.test(firstStripped.rest)) return null;
 
-  // Join up to 4 non-code, non-blank lines (label + destination + optional title).
-  const maxEnd = Math.min(lines.length, startLine + 5);
+  // Scan up to CommonMark's 999-char label budget + destination/title (never capped at 5 lines).
+  const maxLines = Math.min(lines.length, startLine + 1024);
   let joined = "";
   const lineStarts: number[] = [];
-  for (let l = startLine; l < maxEnd; l++) {
+  for (let l = startLine; l < maxLines; l++) {
     if (codeLines[l]) break;
-    if (l > startLine && !lines[l]!.trim()) break;
+    let content = lines[l]!;
+    if (quoteDepth > 0) {
+      const stripped = stripQuoteDepth(content, quoteDepth);
+      if (stripped.depth < quoteDepth) break;
+      content = stripped.rest;
+    }
+    if (l > startLine && !content.trim()) break;
     lineStarts.push(joined.length);
-    joined += (l > startLine ? "\n" : "") + lines[l]!;
+    joined += (l > startLine ? "\n" : "") + content;
+    if (joined.length > 16_384) break;
   }
 
   let i = 0;
@@ -1119,6 +1416,7 @@ export function analyzeNativeMarkdown(
   const externalImages: ExternalMarkdownImage[] = [];
   const tooLargeImages: TooLargeMarkdownImage[] = [];
   const spoofedLinks = new Map<string, SpoofedLinkInfo>();
+  const links: PreparedLinkEntry[] = [];
 
   const sanitizeProseBlock = (block: string, depth = 0): string => {
     if (depth > 8) return stripBidiControls(block).replace(/<(?=[A-Za-z/!?])/g, "&lt;");
@@ -1272,9 +1570,12 @@ export function analyzeNativeMarkdown(
             const safe = safeLinkUrl(resolvedUrl);
             if (safe) {
               const displayLabel = sanitizedLabel.trim() ? sanitizedLabel : extractTargetHost(safe)?.host || "Link";
+              links.push({ label: displayLabel, url: safe });
               const spoofed = detectSpoofedLink(displayLabel, safe);
-              if (spoofed && !spoofedLinks.has(safe)) {
-                spoofedLinks.set(safe, spoofed);
+              if (spoofed) {
+                if (!spoofedLinks.has(safe)) spoofedLinks.set(safe, spoofed);
+                const canon = canonicalLinkKey(safe);
+                if (!spoofedLinks.has(canon)) spoofedLinks.set(canon, spoofed);
               }
               out += `[${displayLabel}](${safe})`;
             } else {
@@ -1332,5 +1633,255 @@ export function analyzeNativeMarkdown(
     externalImages,
     tooLargeImages,
     spoofedLinks,
+    links,
   };
+}
+
+/**
+ * Tap-time spoof check using the exact URL the native Markdown renderer (`md4c`) hands over.
+ * Catches any HTML-entity/escape/normalization difference between the pre-scanner and native parser,
+ * and warns if an unexpected URL is opened whose host does not appear in the message text.
+ */
+export function resolveSpoofedLinkForTap(
+  tappedUrl: string,
+  analyzed: PreparedNativeMarkdown,
+): SpoofedLinkInfo | null {
+  const safe = safeLinkUrl(decodeCommonMarkEntities(tappedUrl));
+  if (!safe) return null;
+  const canon = canonicalLinkKey(safe);
+
+  const direct = analyzed.spoofedLinks.get(safe) ?? analyzed.spoofedLinks.get(canon);
+  if (direct) return { ...direct, targetUrl: safe };
+
+  let matchedKnownLink = false;
+  for (const entry of analyzed.links) {
+    if (entry.url === safe || canonicalLinkKey(entry.url) === canon) {
+      matchedKnownLink = true;
+      const spoofed = detectSpoofedLink(entry.label, safe);
+      if (spoofed) return spoofed;
+    }
+  }
+
+  // If `md4c` produced a link our pre-scanner did not see (e.g., an unusual reference or autolink),
+  // check the visible text directly against the exact URL being opened.
+  if (!matchedKnownLink) {
+    const target = extractTargetHost(safe);
+    const strippedDoc = stripInlineFormatting(analyzed.markdown).toLowerCase();
+    if (target && target.host && !strippedDoc.includes(target.host)) {
+      const fromText = detectSpoofedLink(analyzed.markdown, safe);
+      if (fromText) return fromText;
+      return {
+        label: target.host,
+        apparentHost: "",
+        targetHost: target.host,
+        targetUrl: safe,
+      };
+    }
+  }
+
+  return null;
+}
+
+/* ------------------------------------------------------------------------ */
+/* R15-F1c: Safe external image fetch (`redirect: "manual"`, 10 MB cap)     */
+/* ------------------------------------------------------------------------ */
+
+/** R15-F1c: Maximum response size when fetching an explicitly tapped external image (10 MB). */
+export const MAX_EXTERNAL_IMAGE_BYTES = 10 * 1024 * 1024;
+/** R15-F1c: Maximum manual redirect hops allowed for an explicitly tapped external image. */
+export const MAX_EXTERNAL_IMAGE_REDIRECTS = 5;
+
+export type SafeExternalImageFetchResult =
+  | {
+      readonly kind: "ok";
+      readonly bytes: Uint8Array;
+      readonly format: SupportedImageFormat;
+      readonly finalUrl: string;
+      readonly host: string;
+    }
+  | {
+      readonly kind: "too_large";
+      readonly reason: "bytes" | "dimensions";
+      readonly finalUrl: string;
+      readonly host: string;
+    }
+  | {
+      readonly kind: "blocked";
+      readonly reason: "local_or_private" | "redirect_limit" | "invalid_url";
+      readonly finalUrl: string;
+      readonly host: string;
+    }
+  | {
+      readonly kind: "cannot_verify";
+      readonly finalUrl: string;
+      readonly host: string;
+    }
+  | {
+      readonly kind: "error";
+      readonly reason: "http_error" | "invalid_image" | "network";
+      readonly finalUrl: string;
+      readonly host: string;
+    };
+
+async function readResponseBytesCapped(res: Response, maxBytes: number): Promise<Uint8Array | "too_large"> {
+  const reader = res.body?.getReader?.();
+  if (reader) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return "too_large";
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.byteLength > maxBytes) return "too_large";
+  return buf;
+}
+
+/** Whether an answer's address is where it was asked for; platforms that report none pass. */
+function sameOrigin(answered: string | undefined, asked: string): boolean {
+  if (!answered) return true;
+  try {
+    return new URL(answered).origin === new URL(asked).origin;
+  } catch {
+    return false;
+  }
+}
+
+export type ExternalImageFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+/**
+ * Fetches a user-tapped external image with `redirect: "manual"`, checking EVERY redirect hop
+ * against `classifyMarkdownImage` (blocking loopback/LAN/private redirects), capping size at
+ * 10 MB, and verifying image magic bytes + <= 4,096 px dimensions before returning local bytes.
+ * Returns `{ kind: "cannot_verify" }` when the platform hides redirects (opaque redirect / CORS).
+ */
+export async function fetchSafeExternalImageBytes(
+  initialUrl: string,
+  options: {
+    readonly fetchImpl?: ExternalImageFetch;
+    readonly signal?: AbortSignal;
+    readonly maxBytes?: number;
+    readonly maxRedirects?: number;
+  } = {},
+): Promise<SafeExternalImageFetchResult> {
+  const fetchFn: ExternalImageFetch =
+    options.fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
+  const maxBytes = options.maxBytes ?? MAX_EXTERNAL_IMAGE_BYTES;
+  const maxRedirects = options.maxRedirects ?? MAX_EXTERNAL_IMAGE_REDIRECTS;
+
+  const firstCheck = classifyMarkdownImage(initialUrl, []);
+  if (firstCheck.kind !== "external") {
+    return { kind: "blocked", reason: "invalid_url", finalUrl: initialUrl, host: "" };
+  }
+
+  let currentUrl = firstCheck.url;
+  let currentHost = firstCheck.host;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    let res: Response;
+    try {
+      res = await fetchFn(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        credentials: "omit",
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch {
+      return { kind: "cannot_verify", finalUrl: currentUrl, host: currentHost };
+    }
+
+    // Browser/platform opaque redirect hides the `Location` header -> refuse to guess.
+    if (res.type === "opaqueredirect" || res.status === 0) {
+      return { kind: "cannot_verify", finalUrl: currentUrl, host: currentHost };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) {
+        return { kind: "cannot_verify", finalUrl: currentUrl, host: currentHost };
+      }
+      if (hop >= maxRedirects) {
+        return { kind: "blocked", reason: "redirect_limit", finalUrl: currentUrl, host: currentHost };
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).href;
+      } catch {
+        return { kind: "blocked", reason: "invalid_url", finalUrl: currentUrl, host: currentHost };
+      }
+      const nextCheck = classifyMarkdownImage(nextUrl, []);
+      if (nextCheck.kind !== "external") {
+        return { kind: "blocked", reason: "local_or_private", finalUrl: nextUrl, host: currentHost };
+      }
+      currentUrl = nextCheck.url;
+      currentHost = nextCheck.host;
+      continue;
+    }
+
+    // Some platforms (React Native's own fetch) ignore `redirect: "manual"` and follow silently:
+    // an answer that came from somewhere unchecked is never shown.
+    if (res.redirected || !sameOrigin(res.url, currentUrl)) {
+      return { kind: "cannot_verify", finalUrl: currentUrl, host: currentHost };
+    }
+
+    if (!res.ok) {
+      return { kind: "error", reason: "http_error", finalUrl: currentUrl, host: currentHost };
+    }
+
+    const contentLengthHeader = res.headers.get("content-length");
+    if (contentLengthHeader) {
+      const declaredLen = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+        return { kind: "too_large", reason: "bytes", finalUrl: currentUrl, host: currentHost };
+      }
+    }
+
+    let bodyResult: Uint8Array | "too_large";
+    try {
+      bodyResult = await readResponseBytesCapped(res, maxBytes);
+    } catch {
+      return { kind: "error", reason: "network", finalUrl: currentUrl, host: currentHost };
+    }
+    if (bodyResult === "too_large") {
+      return { kind: "too_large", reason: "bytes", finalUrl: currentUrl, host: currentHost };
+    }
+
+    const inspected = inspectImageHeader(bodyResult);
+    if (!inspected) {
+      return { kind: "error", reason: "invalid_image", finalUrl: currentUrl, host: currentHost };
+    }
+    if (inspected.width > MAX_DATA_IMAGE_PX || inspected.height > MAX_DATA_IMAGE_PX) {
+      return { kind: "too_large", reason: "dimensions", finalUrl: currentUrl, host: currentHost };
+    }
+
+    return {
+      kind: "ok",
+      bytes: bodyResult,
+      format: inspected.format,
+      finalUrl: currentUrl,
+      host: currentHost,
+    };
+  }
+
+  return { kind: "blocked", reason: "redirect_limit", finalUrl: currentUrl, host: currentHost };
 }

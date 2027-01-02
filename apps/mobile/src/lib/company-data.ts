@@ -15,12 +15,14 @@ import type { PodClient } from "./pod-client";
 import type { HelmStreamStore } from "./stream-store";
 import type { ThreadDataCache } from "./thread-cache";
 
-export type MobileCompanyPurgeReason = "sign_out" | "disabled" | "disconnect";
+export type MobileCompanyPurgeReason = "sign_out" | "disabled" | "disconnect" | "remote_sign_out";
 
 export interface MobileCompanyPurgeContext {
   reason: MobileCompanyPurgeReason;
   /** The pod URL being disconnected or signed out from; omit to purge across all pods. */
   podUrl?: string;
+  /** Account/mesh key being purged (keeps other meshes' isolated stores untouched). */
+  meshKey?: string;
   /** Company identifier (Hub URL) being left, if known. */
   company?: string;
   /** Known company app ids to clear even if untagged. */
@@ -49,15 +51,26 @@ export interface MobileCompanyDataEntry {
   readonly clear: (ctx: MobileCompanyPurgeContext) => void | Promise<void>;
 }
 
-/** True when signing out or removing a computer (not a company-scoped disable while a personal pod stays). */
+/**
+ * True when the phone itself is disconnected or signed out remotely (not when a computer left its
+ * company Hub via `hub.signed_out`, where own chats, drafts, and unsent messages stay).
+ */
 const isFullSessionPurge = ({ reason, company }: MobileCompanyPurgeContext): boolean =>
-  reason === "disconnect" || (reason === "sign_out" && !company);
+  reason === "disconnect" || reason === "remote_sign_out" || (reason === "disabled" && !company);
 
 /** Plain sentence shown before signing out or removing a computer when unsent messages will be deleted. */
 export function unsentDeleteWarning(count: number): string {
   return count === 1
     ? "1 message is not sent yet. It will be deleted."
     : `${count} messages are not sent yet. They will be deleted.`;
+}
+
+/** Plain sentence shown on the phone after a computer signs it out (a 401 that says so). */
+export function remoteSignOutNotice(deletedUnsentCount: number): string {
+  if (deletedUnsentCount <= 0) return "This phone was signed out.";
+  return deletedUnsentCount === 1
+    ? "This phone was signed out. 1 unsent message was deleted."
+    : `This phone was signed out. ${deletedUnsentCount} unsent messages were deleted.`;
 }
 
 /**
@@ -96,7 +109,8 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
       clearCompanyAppDrafts({
         ...(ctx.company ? { company: ctx.company } : {}),
         ...(ctx.companyAppIds ? { companyAppIds: ctx.companyAppIds } : {}),
-        includeAllAppDrafts: ctx.reason === "disconnect",
+        ...(ctx.meshKey !== undefined ? { scope: ctx.meshKey } : {}),
+        includeAllAppDrafts: isFullSessionPurge(ctx),
         includeAllDrafts: isFullSessionPurge(ctx),
       }),
   },
@@ -107,8 +121,8 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     sourceFile: "src/lib/outbox.ts",
     clear: (ctx) => {
       if (!isFullSessionPurge(ctx)) return;
-      ctx.outbox?.clear();
-      ctx.chats?.clearOutbox?.();
+      ctx.outbox?.clear(ctx.meshKey);
+      ctx.chats?.clearOutbox?.(ctx.meshKey);
     },
   },
   {
@@ -118,10 +132,10 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     sourceFile: "src/lib/chat-store.ts",
     clear: (ctx) => {
       if (isFullSessionPurge(ctx)) {
-        ctx.chats?.clear?.();
-        ctx.chats?.clearOutbox?.();
+        ctx.chats?.clear?.(ctx.meshKey);
+        ctx.chats?.clearOutbox?.(ctx.meshKey);
       } else {
-        ctx.chats?.clearUis?.();
+        ctx.chats?.clearUis?.(ctx.meshKey);
       }
     },
   },

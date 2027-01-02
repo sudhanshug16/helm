@@ -864,3 +864,43 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     expect(afterRestart.find((d) => d.legacyFullAccess)).toBeUndefined();
   });
 });
+
+test("only a phone that was signed out is told so; an unknown key gets a plain 401", async () => {
+  const pod = await startPod("signed-out-word");
+  const made = await rpcWithLiveOwner<{ code: string; ticket?: string }>(pod, "mesh.ticket.create", { kind: "phone" });
+  const ticket = parsePairCode(made.code)?.ticket ?? made.ticket!;
+  const paired = (await (await fetch(`${pod.url}/api/pair/exchange`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ticket, kind: "phone", deviceName: "Pocket" }),
+  })).json()) as { token: string; deviceId: string };
+  const ask = async (token: string) => {
+    const res = await fetch(`${pod.url}/api/rpc`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id: "1", method: "system.health", params: {} }),
+    });
+    return { status: res.status, code: ((await res.json()) as { code?: string }).code };
+  };
+  expect((await ask(paired.token)).status).toBe(200);
+  expect(await ask(`${paired.token}x`)).toEqual({ status: 401, code: undefined });
+  const [device] = pod.daemon.listPairedDevices().filter((d) => d.name === "Pocket");
+  await rpcWithLiveOwner(pod, "mesh.devices.remove", { id: device!.id });
+  expect(await ask(paired.token)).toEqual({ status: 401, code: "signed_out" });
+});
+
+test("a computer that only heard of the phone, and of its sign-out, tells it too", () => {
+  const values = new Map<string, unknown>();
+  const replicated = {
+    get: <T,>(key: string, fallback: T) => (values.has(key) ? (values.get(key) as T) : fallback),
+    set: (key: string, value: unknown) => void values.set(key, value),
+    list: (prefix: string) => Object.fromEntries([...values].filter(([key]) => key.startsWith(prefix))),
+  };
+  const a = new PairingStore({ replicatedSettings: replicated as never, podId: newId("pod") });
+  const b = new PairingStore({ replicatedSettings: replicated as never, podId: newId("pod") });
+  const made = a.exchangeTicket(a.createTicket("phone").ticket, "Pocket", "phone");
+  if (!made.ok) throw new Error("not paired");
+  expect(b.wasSignedOut(made.token)).toBe(false);
+  a.removeDevice(made.deviceId);
+  expect(b.wasSignedOut(made.token)).toBe(true);
+  expect(b.wasSignedOut("hp_never_seen")).toBe(false);
+  a.close(); b.close();
+});

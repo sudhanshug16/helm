@@ -7,17 +7,22 @@ const {
   analyzeNativeMarkdown,
   classifyMarkdownImage,
   detectSpoofedLink,
+  fetchSafeExternalImageBytes,
+  inspectImageHeader,
   isFenceClose,
   isLocalOrPrivateHost,
   matchFenceOpen,
   matchListItemStart,
   MAX_DATA_IMAGE_BYTES,
   MAX_DATA_IMAGE_PX,
+  MAX_EXTERNAL_IMAGE_BYTES,
   readImageDimensions,
+  resolveSpoofedLinkForTap,
   safeLinkUrl,
   stripBidiControls,
   stripContainerIndent,
   stripOneBlockquoteMarker,
+  validateDataImageUri,
 } = await import("@helm/protocol");
 const {
   clearMarkdownCache,
@@ -69,9 +74,12 @@ function makeJpegDataUri(width: number, height: number): string {
 
 function makeWebpVp8xDataUri(width: number, height: number): string {
   const buf = new Uint8Array(30);
+  const view = new DataView(buf.buffer);
   buf.set(Buffer.from("RIFF"), 0);
+  view.setUint32(4, 22, true);
   buf.set(Buffer.from("WEBP"), 8);
   buf.set(Buffer.from("VP8X"), 12);
+  view.setUint32(16, 10, true);
   const w = width - 1;
   const h = height - 1;
   buf[24] = w & 0xff; buf[25] = (w >> 8) & 0xff; buf[26] = (w >> 16) & 0xff;
@@ -701,5 +709,250 @@ describe("P14-F3: BiDi direction tricks and mismatched link-text destination war
     } finally {
       (Alert as { alert: typeof Alert.alert }).alert = origAlert;
     }
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Round 15 Hardening Tests (R15-F1a, R15-F1b, R15-F1c)                     */
+/* ------------------------------------------------------------------------ */
+
+describe("R15-F1a: fail-closed data image header validation, WebP chunk walk, AVIF multi-ispe, MIME match", () => {
+  test("fails closed on unrecognized, truncated, MIME-mismatched, or BMP-disguised payloads", () => {
+    // Unknown / garbage bytes
+    expect(validateDataImageUri(`data:image/png;base64,${Buffer.from("not an image").toString("base64")}`)).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+
+    // Valid PNG magic bytes declared as JPEG -> magic mismatch rejected!
+    const pngB64 = makePngDataUri(64, 64).split(",")[1]!;
+    expect(validateDataImageUri(`data:image/jpeg;base64,${pngB64}`)).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+
+    // 16384x16384 BMP stuffed into data:image/png -> rejected!
+    const bmp = new Uint8Array(58);
+    const bmpView = new DataView(bmp.buffer);
+    bmp[0] = 0x42; bmp[1] = 0x4d;
+    bmpView.setUint32(2, bmp.length, true);
+    bmpView.setUint32(10, 54, true);
+    bmpView.setUint32(14, 40, true);
+    bmpView.setInt32(18, 16_384, true);
+    bmpView.setInt32(22, 16_384, true);
+    bmpView.setUint16(26, 1, true);
+    bmpView.setUint16(28, 32, true);
+    expect(validateDataImageUri(`data:image/png;base64,${Buffer.from(bmp).toString("base64")}`)).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+  });
+
+  test("walks ALL WebP RIFF chunks (leading EXIF before VP8X) and rejects contradictory/oversized chunks", () => {
+    const buf = new Uint8Array(38);
+    const v = new DataView(buf.buffer);
+    buf.set(Buffer.from("RIFF"), 0);
+    v.setUint32(4, 30, true);
+    buf.set(Buffer.from("WEBP"), 8);
+    // Leading EXIF chunk (0 bytes)
+    buf.set(Buffer.from("EXIF"), 12);
+    v.setUint32(16, 0, true);
+    // VP8X declaring 16384x16384
+    buf.set(Buffer.from("VP8X"), 20);
+    v.setUint32(24, 10, true);
+    const w = 16_383;
+    buf[32] = w & 0xff; buf[33] = (w >> 8) & 0xff; buf[34] = (w >> 16) & 0xff;
+    buf[35] = w & 0xff; buf[36] = (w >> 8) & 0xff; buf[37] = (w >> 16) & 0xff;
+
+    expect(inspectImageHeader(buf)).toEqual({ format: "webp", width: 16_384, height: 16_384 });
+    expect(validateDataImageUri(`data:image/webp;base64,${Buffer.from(buf).toString("base64")}`)).toEqual({
+      ok: false,
+      reason: "dimensions",
+    });
+  });
+
+  test("walks ALL AVIF ispe boxes so a 1x1 decoy thumbnail never masks a 16384x16384 primary box", () => {
+    const box = (type: string, payload: Uint8Array) => {
+      const out = new Uint8Array(8 + payload.length);
+      new DataView(out.buffer).setUint32(0, out.length, false);
+      out.set(Buffer.from(type), 4);
+      out.set(payload, 8);
+      return out;
+    };
+    const ispe = (w: number, h: number) => {
+      const p = new Uint8Array(12);
+      const dv = new DataView(p.buffer);
+      dv.setUint32(4, w, false);
+      dv.setUint32(8, h, false);
+      return box("ispe", p);
+    };
+    const b1 = ispe(1, 1);
+    const b2 = ispe(16_384, 16_384);
+    const ipcoPayload = new Uint8Array(b1.length + b2.length);
+    ipcoPayload.set(b1, 0);
+    ipcoPayload.set(b2, b1.length);
+    const iprp = box("iprp", box("ipco", ipcoPayload));
+    const metaPayload = new Uint8Array(4 + iprp.length);
+    metaPayload.set(iprp, 4);
+    const meta = box("meta", metaPayload);
+    const ftyp = box("ftyp", Buffer.from("avif\0\0\0\0"));
+    const avif = new Uint8Array(ftyp.length + meta.length);
+    avif.set(ftyp, 0);
+    avif.set(meta, ftyp.length);
+
+    expect(inspectImageHeader(avif)).toEqual({ format: "avif", width: 16_384, height: 16_384 });
+    expect(validateDataImageUri(`data:image/avif;base64,${Buffer.from(avif).toString("base64")}`)).toEqual({
+      ok: false,
+      reason: "dimensions",
+    });
+  });
+});
+
+describe("R15-F1b: sentence domains, blockquote/long ref defs, HTML entities, and tap-time checks", () => {
+  test("catches bare domains inside sentences without false positives on filenames", () => {
+    expect(detectSpoofedLink("Sign in at github.com/settings", "https://evil.example/phish")).toMatchObject({
+      apparentHost: "github.com",
+      targetHost: "evil.example",
+    });
+    expect(detectSpoofedLink("bank.com (verified)", "https://evil.example/phish")).toMatchObject({
+      apparentHost: "bank.com",
+      targetHost: "evil.example",
+    });
+    expect(detectSpoofedLink("Open README.md in repo", "https://github.com/org/repo")).toBeNull();
+    // Local links stay clickable!
+    expect(safeLinkUrl("http://localhost:3000/app")).toBe("http://localhost:3000/app");
+    expect(detectSpoofedLink("http://localhost:3000", "http://localhost:3000/app")).toBeNull();
+  });
+
+  test("resolves blockquote reference definitions, >5-line ref labels, and HTML-entity URLs + tap-time check", () => {
+    // 1. Blockquote reference definition
+    const bqDoc = "[https://bank.com/login][r]\n\n> [r]: https://evil.example/phish";
+    const bqAnalyzed = analyzeNativeMarkdown(bqDoc);
+    expect(bqAnalyzed.spoofedLinks.get("https://evil.example/phish")).toMatchObject({
+      apparentHost: "bank.com",
+      targetHost: "evil.example",
+    });
+    expect(resolveSpoofedLinkForTap("https://evil.example/phish", bqAnalyzed)).toMatchObject({
+      targetHost: "evil.example",
+    });
+
+    // 2. 6-line reference definition label
+    const longLabel = "a\nb\nc\nd\ne\nf";
+    const longDoc = `[https://bank.com/login][${longLabel}]\n\n[${longLabel}]: https://evil.example/deep`;
+    const longAnalyzed = analyzeNativeMarkdown(longDoc);
+    expect(longAnalyzed.spoofedLinks.get("https://evil.example/deep")).toMatchObject({
+      apparentHost: "bank.com",
+      targetHost: "evil.example",
+    });
+
+    // 3. HTML entity `&amp;` in URL decoded to match what md4c hands over on tap
+    const entityDoc = "[https://bank.com](https://evil.example/?a=1&amp;b=2)";
+    const entityAnalyzed = analyzeNativeMarkdown(entityDoc);
+    expect(entityAnalyzed.spoofedLinks.get("https://evil.example/?a=1&b=2")).toMatchObject({
+      apparentHost: "bank.com",
+      targetHost: "evil.example",
+    });
+    expect(resolveSpoofedLinkForTap("https://evil.example/?a=1&b=2", entityAnalyzed)).toMatchObject({
+      apparentHost: "bank.com",
+      targetHost: "evil.example",
+    });
+
+    // 4. Entity-encoded dangerous scheme blocked!
+    expect(analyzeNativeMarkdown("[click](&#106;avascript:alert(1))").markdown).toBe("click");
+    expect(analyzeNativeMarkdown("![x](file&#58;///etc/passwd)").markdown).toBe("[x]");
+  });
+});
+
+describe("R15-F1c: safe manual-redirect external image fetch with 10 MB cap", () => {
+  const validPngBytes = Buffer.from(makePngDataUri(32, 32).split(",")[1]!, "base64");
+
+  test("follows safe public redirects with redirect: manual and returns verified local image bytes", async () => {
+    const calls: { url: string; redirect?: RequestRedirect }[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      calls.push({ url, redirect: init?.redirect });
+      if (url === "https://public.example/start.png") {
+        return new Response(null, { status: 302, headers: { location: "https://cdn.example.org/final.png" } });
+      }
+      return new Response(validPngBytes, { status: 200, headers: { "content-type": "image/png" } });
+    }) as typeof fetch;
+
+    const result = await fetchSafeExternalImageBytes("https://public.example/start.png", { fetchImpl: mockFetch });
+    expect(calls.every((c) => c.redirect === "manual")).toBe(true);
+    expect(result.kind).toBe("ok");
+    if (result.kind === "ok") {
+      expect(result.format).toBe("png");
+      expect(result.finalUrl).toBe("https://cdn.example.org/final.png");
+      expect(result.bytes.byteLength).toBe(validPngBytes.byteLength);
+    }
+  });
+
+  test("blocks 302 redirect to loopback, metadata, or LAN addresses without ever fetching the local hop", async () => {
+    for (const evilTarget of [
+      "http://127.0.0.1:4242/api/health",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://192.168.1.1/admin/reboot",
+      "http://[::1]:4242/",
+    ]) {
+      const fetched: string[] = [];
+      const mockFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        fetched.push(url);
+        return new Response(null, { status: 302, headers: { location: evilTarget } });
+      }) as typeof fetch;
+
+      const res = await fetchSafeExternalImageBytes("https://public.example/pic.png", { fetchImpl: mockFetch });
+      expect(res).toEqual({
+        kind: "blocked",
+        reason: "local_or_private",
+        finalUrl: evilTarget,
+        host: "public.example",
+      });
+      // Must never have made a request to the local/LAN redirect destination!
+      expect(fetched).toEqual(["https://public.example/pic.png"]);
+    }
+  });
+
+  test("enforces 10 MB byte cap (both via Content-Length and streaming body) and reports opaque redirects cleanly", async () => {
+    // 1. Content-Length > 10 MB rejected before reading body
+    const bigHeaderFetch = (async () =>
+      new Response(validPngBytes, {
+        status: 200,
+        headers: { "content-length": String(MAX_EXTERNAL_IMAGE_BYTES + 1) },
+      })) as unknown as typeof fetch;
+    expect(await fetchSafeExternalImageBytes("https://public.example/huge.png", { fetchImpl: bigHeaderFetch })).toEqual({
+      kind: "too_large",
+      reason: "bytes",
+      finalUrl: "https://public.example/huge.png",
+      host: "public.example",
+    });
+
+    // 2. Streaming chunked body > maxBytes aborted early
+    const streamFetch = (async () =>
+      new Response(new Uint8Array(2048), { status: 200 })) as unknown as typeof fetch;
+    expect(
+      await fetchSafeExternalImageBytes("https://public.example/stream.png", {
+        fetchImpl: streamFetch,
+        maxBytes: 1024,
+      }),
+    ).toEqual({
+      kind: "too_large",
+      reason: "bytes",
+      finalUrl: "https://public.example/stream.png",
+      host: "public.example",
+    });
+
+    // 3. Opaque redirect / platform cannot inspect redirects -> cannot_verify with destination
+    const opaqueFetch = (async () => ({
+      type: "opaqueredirect",
+      status: 0,
+      ok: false,
+      headers: new Headers(),
+    })) as unknown as typeof fetch;
+    expect(await fetchSafeExternalImageBytes("https://public.example/opaque.png", { fetchImpl: opaqueFetch })).toEqual({
+      kind: "cannot_verify",
+      finalUrl: "https://public.example/opaque.png",
+      host: "public.example",
+    });
   });
 });

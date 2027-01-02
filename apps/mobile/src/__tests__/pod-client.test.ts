@@ -377,9 +377,10 @@ test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore
 
   const [active, mba, linux] = pod.getPods();
   expect(active).toMatchObject({ url: "https://cloud-box.example", podId: selfId, name: "cloud-box" });
+  expect(active!.meshId).toMatch(/^mesh:/);
   expect(active!.discoveredViaMesh).toBeUndefined();
-  expect(mba).toEqual({ url: "http://100.64.0.20:4242", podId: mbaId, name: "studio", discoveredViaMesh: true });
-  expect(linux).toEqual({ url: "http://100.64.0.30:4242", podId: linuxId, name: "linux-box", discoveredViaMesh: true });
+  expect(mba).toEqual({ url: "http://100.64.0.20:4242", podId: mbaId, name: "studio", discoveredViaMesh: true, meshId: active!.meshId });
+  expect(linux).toEqual({ url: "http://100.64.0.30:4242", podId: linuxId, name: "linux-box", discoveredViaMesh: true, meshId: active!.meshId });
   expect(pod.getPods().some((entry) => entry.url.includes("127.0.0.1"))).toBe(false);
   expect(secure.get(podTokenKey("http://100.64.0.20:4242"))).toBe("owner-token");
   expect(secure.get(podTokenKey("http://100.64.0.30:4242"))).toBe("owner-token");
@@ -403,7 +404,10 @@ test("syncMeshPeers is a silent no-op when the pod has no mesh methods", async (
   pod.start();
   await waitFor(() => pod.getSnapshot().state === "online");
   expect(await pod.syncMeshPeers()).toBe(0);
-  expect(pod.getPods()).toEqual([{ url: "https://solo.example" }]);
+  expect(pod.getPods()).toHaveLength(1);
+  expect(pod.getPods()[0]).toMatchObject({ url: "https://solo.example" });
+  expect(pod.getPods()[0]!.discoveredViaMesh).toBeUndefined();
+  expect(pod.getPods()[0]!.meshId).toBeUndefined();
 });
 
 test("auto-failover switches to the fastest healthy pod when the active pod goes offline", async () => {

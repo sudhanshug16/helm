@@ -1,5 +1,8 @@
 import { z } from "zod";
 import { PodId } from "./ids";
+import { applyCanonicalSecretRules, isHelmSecret } from "./secret-patterns";
+
+export { isHelmSecret };
 
 /**
  * Local diagnostic log: a small, size-bounded, crash-safe JSONL ring buffer
@@ -58,32 +61,11 @@ const REDACTED = "[redacted]";
 export const DIAG_SENSITIVE_KEY =
   /(token|secret|password|passwd|passphrase|authorization|api[_-]?key|apikey|cookie|transcript|prompt|clipboard|signature|credential|private[_-]?key)/i;
 
-const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => string), string?][] = [
-  // Authorization headers / bearer tokens.
-  [/\b(Bearer|Basic)[ \t]{1,16}[A-Za-z0-9._~+/=-]{6,}/gi, (_m, scheme: string) => `${scheme} ${REDACTED}`],
-  // JWTs.
-  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, REDACTED, "eyJ"],
-  // Provider keys: OpenAI / Anthropic (sk-, sk-ant-), Google (AIza), GitHub (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_), Slack (xox?-),
-  // Helm (`helm_` + random body; Helm tool names and tags such as `helm_browser_action` / `<helm_point_context>` stay readable).
-  [/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED, "sk-"],
-  [/\bAIza[0-9A-Za-z_-]{16,}/g, REDACTED, "AIza"],
-  [/\bgh[pousr]_[A-Za-z0-9]{12,}/g, REDACTED, "gh"],
-  [/\bgithub_pat_[A-Za-z0-9_]{12,}/g, REDACTED, "github_pat_"],
-  // Slack: `d` session cookies (`xoxd-`, often %-encoded) first, then every `xox?-` token (xoxc / xoxb / xoxp / xoxe / xoxa / xoxr …) and app tokens.
-  [/\bxoxd-[A-Za-z0-9%+/=_-]+/g, REDACTED, "xoxd-"],
-  [/\bxox[a-z]-[A-Za-z0-9-]+/g, REDACTED, "xox"],
-  [/\bxapp-[A-Za-z0-9-]+/g, REDACTED, "xapp-"],
-  [/\bhelm_[A-Za-z0-9_-]{8,}/g, (m) => (isHelmSecret(m) ? REDACTED : m), "helm_"],
-  // Helm Hub user / admin keys and Groq keys. Checked in a callback, not a lookahead, so matching stays linear.
-  [/\b(?:hka?|gsk)_[A-Za-z0-9_-]{8,}/g, (m) => (looksRandom(m.slice(m.indexOf("_") + 1)) ? REDACTED : m), "_"],
+const DIAG_TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => string), string?][] = [
   // URLs: drop credentials, query strings and fragments (keep scheme, host, path).
   [/\b([a-z][a-z0-9+.-]{1,20}):\/\/([^\s"'<>`/?#@]*@)?([^\s"'<>`?#]*)(\?[^\s"'<>`#]*)?(#[^\s"'<>`]*)?/gi,
     (_m, scheme: string, _cred: string | undefined, rest: string, query: string | undefined, hash: string | undefined) =>
       `${scheme}://${rest}${query ? "?[redacted]" : ""}${hash ? "#[redacted]" : ""}`, "://"],
-  // `key=value` pairs that look like credentials (env dumps, query fragments outside a full URL).
-  // Lookbehind + bounded key affix keeps matching strictly O(N) on long hyphenated strings.
-  [/(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:token|secret|password|api[_-]?key|apikey|signature)[A-Za-z0-9_-]{0,64})=([^\s&"'<>]+)/gi,
-    (_m, key: string) => `${key}=${REDACTED}`, "="],
   // Home directories: keep the path, drop the user name.
   [/\/Users\/(?!<user>|Shared\b)[^/\s"'`]+/g, "/Users/<user>", "/Users/"],
   [/\/home\/(?!<user>)[^/\s"'`]+/g, "/home/<user>", "/home/"],
@@ -92,30 +74,22 @@ const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => str
   [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}\b/g, "<email>", "@"],
 ];
 
-/**
- * True for `helm_`-prefixed values that look like credentials rather than identifiers. Helm tool names,
- * settings keys and tags are lowercase snake_case words (`helm_thread_send`, `helm_hub_info`,
- * `helm_point_context`); tokens carry random material: uppercase letters (base64 / base64url), a long
- * segment mixing letters and digits or made of digits (hex, ULIDs), or one very long segment.
- */
-export function isHelmSecret(value: string): boolean {
-  if (!value.startsWith("helm_")) return false;
-  const body = value.slice(5);
-  return body.length >= 8 && looksRandom(body);
-}
-
-function looksRandom(body: string): boolean {
-  if (/[A-Z]/.test(body)) return true;
-  return body.split(/[_-]/).some((seg) =>
-    seg.length >= 24 || (seg.length >= 6 && /\d/.test(seg) && /[a-z]/.test(seg)) || (seg.length >= 8 && /^\d+$/.test(seg)));
-}
-
-/** Strip tokens, API keys, URL query strings, home-directory user names and emails from free text. */
+/** Strip tokens, API keys, PEM keys, URL credentials/queries, home-directory user names, and emails from free text. */
 export function redactDiagText(text: string): string {
+  if (!text) return text;
+  // Run URL stripping first (only when full @/?/# present), then the single canonical secret table, then paths/emails.
   let out = text;
-  for (const [pattern, replacement, hint] of TEXT_RULES) {
+  if (out.includes("://")) {
+    const [urlPattern, urlReplacement] = DIAG_TEXT_RULES[0]!;
+    out = out.replace(urlPattern, urlReplacement as (substring: string, ...args: unknown[]) => string);
+  }
+  out = applyCanonicalSecretRules(out);
+  for (let i = 1; i < DIAG_TEXT_RULES.length; i++) {
+    const [pattern, replacement, hint] = DIAG_TEXT_RULES[i]!;
     if (hint && !out.includes(hint)) continue;
-    out = typeof replacement === "string" ? out.replace(pattern, replacement) : out.replace(pattern, replacement as (substring: string, ...args: unknown[]) => string);
+    out = typeof replacement === "string"
+      ? out.replace(pattern, replacement)
+      : out.replace(pattern, replacement as (substring: string, ...args: unknown[]) => string);
   }
   return out;
 }

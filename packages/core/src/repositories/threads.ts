@@ -1031,7 +1031,7 @@ export class ThreadRepository {
         role_id: helm?.id ?? DEFAULT_MAIN_AGENT_ID,
         task_id: null,
         project_id: null,
-        title,
+        title: cleanName(title, 200),
         kind: "side_chat",
         parent_thread_id: null,
         branch_from_message_id: null,
@@ -1211,7 +1211,7 @@ export class ThreadRepository {
     return this.ctx.db.tx(() => {
       const prevTaskId = thread.taskId;
       const becomesPrimary = Boolean(targetTask && (!targetTask.thread_id || targetTask.thread_id === threadId));
-      const canonicalTitle = targetTask ? `T-${targetTask.key_num}: ${targetTask.title}` : undefined;
+      const canonicalTitle = targetTask ? cleanName(`T-${targetTask.key_num}: ${targetTask.title}`, 200) : undefined;
       if (prevTaskId === (taskId ?? undefined)) {
         if (taskId !== null && targetTask && !targetTask.thread_id) {
           this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
@@ -1274,17 +1274,19 @@ export class ThreadRepository {
    * shipped/archived tasks). No-op with zero oplog writes when everything already matches.
    */
   syncTaskThreadTitles(): number {
-    const stale = this.ctx.db.all<{ id: string; expected: string }>(
-      `SELECT t.id, ('T-' || k.key_num || ': ' || k.title) AS expected
+    const candidates = this.ctx.db.all<{ id: string; title: string; expected: string }>(
+      `SELECT t.id, t.title, ('T-' || k.key_num || ': ' || k.title) AS expected
        FROM threads t
        JOIN tasks k ON k.id = t.task_id
-       WHERE (t.kind = 'task_thread' OR k.thread_id = t.id)
-         AND t.title != ('T-' || k.key_num || ': ' || k.title)`,
+       WHERE t.kind = 'task_thread' OR k.thread_id = t.id`,
     );
+    const stale = candidates
+      .map((row) => ({ id: row.id, title: row.title, cleaned: cleanName(row.expected, 200) }))
+      .filter((row) => row.title !== row.cleaned);
     if (stale.length === 0) return 0;
     this.ctx.db.tx(() => {
       for (const row of stale) {
-        this.ctx.oplog.commit("threads", row.id, "patch", { title: cleanName(row.expected, 200) });
+        this.ctx.oplog.commit("threads", row.id, "patch", { title: row.cleaned });
       }
     });
     return stale.length;

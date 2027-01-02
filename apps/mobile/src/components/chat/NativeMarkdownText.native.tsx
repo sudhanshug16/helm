@@ -14,6 +14,7 @@ import {
   openSafeLinkDirect,
   openSafeLinkWithCheck,
   resolveImageUri,
+  resolveSpoofedLinkForTap,
   safeImageUrl,
   safeLinkUrl,
   type MarkdownTextProps,
@@ -216,9 +217,10 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
     ({ url }: { url: string }) => {
       const safe = safeLinkUrl(url);
       if (!safe) return;
-      openSafeLinkWithCheck(safe, analyzed.spoofedLinks.get(safe), onOpenLink);
+      // R15-F1b: Check spoofed destination at tap time using the exact URL native md4c hands over.
+      openSafeLinkWithCheck(safe, resolveSpoofedLinkForTap(safe, analyzed), onOpenLink);
     },
-    [analyzed.spoofedLinks, onOpenLink],
+    [analyzed, onOpenLink],
   );
 
   const handleImagePress = useCallback(
@@ -250,6 +252,7 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
       messageId={messageId}
       externalImages={analyzed.externalImages}
       tooLargeImages={analyzed.tooLargeImages}
+      onOpenLink={onOpenLink}
     />
   ) : null;
 

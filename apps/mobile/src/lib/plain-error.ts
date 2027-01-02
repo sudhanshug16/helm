@@ -83,6 +83,11 @@ export function plainError(err: unknown, opts: PlainErrorOptions = {}): PlainErr
     return { message: "This computer needs the newest Helm for that. Update it in Settings › Computers.", canRetry: false };
   }
 
+  // `UNKNOWN_PHONE`: it answers, so the network is fine, and trying again changes nothing.
+  if (raw === "The pod rejected this access token") {
+    return { message: "This computer doesn't know this phone. Connect it again with a code from Helm on the computer.", canRetry: false };
+  }
+
   // Check AI-specific failures first (missing key, expired login, rate limit, bad model).
   const ai = raw ? classifyAiFailure(raw) : undefined;
   if (ai) {

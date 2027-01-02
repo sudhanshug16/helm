@@ -120,7 +120,9 @@ export default function SettingsScreen() {
   }
 
   function requestDisconnect() {
-    const unsent = outbox.getEntries().length;
+    const meshKey = pod.meshKey(connection.url);
+    const hasOtherInMesh = pods.some((entry) => entry.url !== connection.url && pod.meshKey(entry.url) === meshKey);
+    const unsent = hasOtherInMesh ? 0 : outbox.getEntriesForMesh(meshKey).length;
     if (unsent > 0) {
       setDisconnectWarningCount(unsent);
       return;

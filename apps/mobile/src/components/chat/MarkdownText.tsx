@@ -1,14 +1,18 @@
-import { Fragment, memo, useCallback, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Alert, Dimensions, Image, Linking, Modal, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { router, type Href } from "expo-router";
+import { File, Paths } from "expo-file-system";
 import {
   analyzeNativeMarkdown,
   classifyMarkdownImage,
   detectSpoofedLink,
+  fetchSafeExternalImageBytes,
   isFenceClose,
   matchFenceOpen,
+  MAX_EXTERNAL_IMAGE_BYTES,
   parseChatDebugUri,
   parseHubJoinLink,
+  resolveSpoofedLinkForTap,
   safeLinkUrl,
   stripBidiControls,
   stripFenceIndent,
@@ -17,15 +21,19 @@ import {
   type MarkdownImageDecision,
   type PreparedNativeMarkdown,
   type SpoofedLinkInfo,
+  type SupportedImageFormat,
   type TooLargeMarkdownImage,
 } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
+import { fetchWithoutRedirects } from "../../lib/fetch-without-redirects";
 import { pod } from "../../lib/helm";
 import { fontWeight, monoFont, radius, typeScale, useThemeColors, type ThemeColors } from "../../lib/theme";
 
 export {
   classifyMarkdownImage,
   detectSpoofedLink,
+  fetchSafeExternalImageBytes,
+  resolveSpoofedLinkForTap,
   safeLinkUrl,
   stripBidiControls,
   type ExternalMarkdownImage,
@@ -897,21 +905,175 @@ const CodeBlock = memo(function CodeBlock({ code, lang, open }: { code: string; 
   );
 });
 
-function RevealedImageCard({ uri, alt }: { uri: string; alt: string }) {
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function encodeBytesBase64(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i]!;
+    const b1 = i + 1 < len ? bytes[i + 1]! : 0;
+    const b2 = i + 2 < len ? bytes[i + 2]! : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    parts.push(
+      B64_ALPHABET[(triple >> 18) & 0x3f]! +
+      B64_ALPHABET[(triple >> 12) & 0x3f]! +
+      (i + 1 < len ? B64_ALPHABET[(triple >> 6) & 0x3f]! : "=") +
+      (i + 2 < len ? B64_ALPHABET[triple & 0x3f]! : "="),
+    );
+  }
+  return parts.join("");
+}
+
+function materializeLocalImageCopy(
+  bytes: Uint8Array,
+  format: SupportedImageFormat,
+): { uri: string; cleanup?: () => void } {
+  const mime = `image/${format}`;
+  if (Platform.OS === "web" && typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blobUrl = URL.createObjectURL(new Blob([copy], { type: mime }));
+    return { uri: blobUrl, cleanup: () => URL.revokeObjectURL(blobUrl) };
+  }
+  if (Platform.OS !== "web" && bytes.byteLength > 2 * 1024 * 1024) {
+    try {
+      const ext = format === "jpeg" ? "jpg" : format;
+      const cacheFile = new File(Paths.cache, `helm-ext-img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`);
+      cacheFile.write(bytes);
+      return {
+        uri: cacheFile.uri,
+        cleanup: () => {
+          try { cacheFile.delete(); } catch { /* ignore */ }
+        },
+      };
+    } catch {
+      // Fall back to in-memory data URI when cache file writing is unavailable.
+    }
+  }
+  return { uri: `data:${mime};base64,${encodeBytesBase64(bytes)}` };
+}
+
+type RevealedExternalState =
+  | { readonly status: "loading" }
+  | { readonly status: "ready"; readonly localUri: string }
+  | { readonly status: "too_large" }
+  | { readonly status: "blocked"; readonly why: string }
+  | { readonly status: "cannot_verify"; readonly finalUrl: string; readonly host: string }
+  | { readonly status: "error"; readonly message: string };
+
+function RevealedImageCard({
+  uri,
+  alt,
+  host,
+  external = false,
+  onOpenLink,
+}: {
+  uri: string;
+  alt: string;
+  host?: string;
+  external?: boolean;
+  onOpenLink?: (url: string) => void;
+}) {
   const c = useThemeColors();
   const width = Dimensions.get("window").width;
   const [failed, setFailed] = useState(false);
   const [lightbox, setLightbox] = useState(false);
+  const [extState, setExtState] = useState<RevealedExternalState>(() =>
+    external ? { status: "loading" } : { status: "ready", localUri: uri },
+  );
   const label = alt || "Image";
   const maxImgWidth = Math.max(180, Math.min(460, width - 48));
 
-  if (failed) {
+  // R15-F1c: External images are fetched with `redirect: "manual"`, checking every hop against
+  // local/LAN addresses and capping at 10 MB, then rendered strictly from the verified local copy.
+  useEffect(() => {
+    if (!external) {
+      setExtState({ status: "ready", localUri: uri });
+      return;
+    }
+    let cancelled = false;
+    let cleanupLocal: (() => void) | undefined;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
+    setExtState({ status: "loading" });
+
+    void fetchSafeExternalImageBytes(uri, {
+      fetchImpl: fetchWithoutRedirects,
+      signal: controller?.signal,
+      maxBytes: MAX_EXTERNAL_IMAGE_BYTES,
+    }).then((result) => {
+      if (cancelled) return;
+      if (result.kind === "ok") {
+        const local = materializeLocalImageCopy(result.bytes, result.format);
+        cleanupLocal = local.cleanup;
+        setExtState({ status: "ready", localUri: local.uri });
+      } else if (result.kind === "too_large") {
+        setExtState({ status: "too_large" });
+      } else if (result.kind === "blocked") {
+        setExtState({ status: "blocked", why: result.reason === "redirect_limit" ? "it was moved too many times" : "it leads to a local address" });
+      } else if (result.kind === "cannot_verify") {
+        setExtState({ status: "cannot_verify", finalUrl: result.finalUrl, host: result.host || host || "external host" });
+      } else {
+        setExtState({ status: "error", message: `Couldn't load image from ${result.host || host || "external host"}` });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      controller?.abort();
+      cleanupLocal?.();
+    };
+  }, [external, host, uri]);
+
+  if (extState.status === "loading") {
     return (
       <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18, paddingVertical: 4 }}>
-        {`Couldn't load image${alt ? ` (${alt})` : ""}`}
+        {`Loading image${host ? ` from ${host}` : ""}…`}
       </Text>
     );
   }
+
+  if (extState.status === "too_large") {
+    return (
+      <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18, paddingVertical: 4 }}>
+        Image is too large to show here
+      </Text>
+    );
+  }
+
+  if (extState.status === "blocked") {
+    return (
+      <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18, paddingVertical: 4 }}>
+        {`Image not shown: ${extState.why}`}
+      </Text>
+    );
+  }
+
+  if (extState.status === "cannot_verify") {
+    return (
+      <Pressable
+        accessibilityRole="link"
+        accessibilityLabel={`Open image at ${extState.host}`}
+        hitSlop={8}
+        onPress={() => openSafeLinkDirect(extState.finalUrl, onOpenLink)}
+        style={({ pressed }) => ({ alignSelf: "flex-start", paddingVertical: 4, opacity: pressed ? 0.65 : 1 })}
+      >
+        <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18 }}>
+          {`Can't check redirects here · Leads to ${extState.finalUrl}`}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  if (extState.status === "error" || failed) {
+    return (
+      <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18, paddingVertical: 4 }}>
+        {extState.status === "error" ? extState.message : `Couldn't load image${alt ? ` (${alt})` : ""}`}
+      </Text>
+    );
+  }
+
+  const displayUri = extState.localUri;
 
   return (
     <>
@@ -930,7 +1092,7 @@ function RevealedImageCard({ uri, alt }: { uri: string; alt: string }) {
         }}
       >
         <Image
-          source={{ uri }}
+          source={{ uri: displayUri }}
           accessibilityLabel={label}
           resizeMode="cover"
           onError={() => setFailed(true)}
@@ -950,7 +1112,7 @@ function RevealedImageCard({ uri, alt }: { uri: string; alt: string }) {
           style={{ flex: 1, backgroundColor: "#000000dd", alignItems: "center", justifyContent: "center", padding: 16, gap: 12 }}
         >
           <Image
-            source={{ uri }}
+            source={{ uri: displayUri }}
             accessibilityLabel={label}
             resizeMode="contain"
             style={{ width: "100%", height: "75%" }}
@@ -971,10 +1133,12 @@ export const DeferredMarkdownImages = memo(function DeferredMarkdownImages({
   messageId,
   externalImages,
   tooLargeImages,
+  onOpenLink,
 }: {
   messageId?: string;
   externalImages: readonly ExternalMarkdownImage[];
   tooLargeImages: readonly TooLargeMarkdownImage[];
+  onOpenLink?: (url: string) => void;
 }) {
   const c = useThemeColors();
   const [localRevealed, setLocalRevealed] = useState<ReadonlySet<string>>(() => new Set());
@@ -998,7 +1162,14 @@ export const DeferredMarkdownImages = memo(function DeferredMarkdownImages({
     <View style={{ gap: 6, marginTop: 4 }}>
       {externalImages.map((img, idx) =>
         isRevealed(img.url) ? (
-          <RevealedImageCard key={`${img.url}:${idx}`} uri={img.url} alt={img.alt} />
+          <RevealedImageCard
+            key={`${img.url}:${idx}`}
+            uri={img.url}
+            alt={img.alt}
+            host={img.host}
+            external
+            onOpenLink={onOpenLink}
+          />
         ) : (
           <Pressable
             key={`${img.url}:${idx}`}
@@ -1181,6 +1352,7 @@ const MarkdownDocView = memo(function MarkdownDocView({
         messageId={messageId}
         externalImages={prepared.externalImages}
         tooLargeImages={prepared.tooLargeImages}
+        onOpenLink={onLink}
       />
     ) : null;
   if (isPlain || !doc) {

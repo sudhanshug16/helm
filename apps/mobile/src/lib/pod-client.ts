@@ -10,7 +10,12 @@ import { getPhoneDeviceName, getPhoneIdentity } from "./device-name";
 import { reconcileArray, sameValue } from "./equality";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
 import { covers, freshest } from "./pod-choice";
-import { purgeMobileCompanyData, type MobileCompanyPurgeReason } from "./company-data";
+import {
+  purgeMobileCompanyData,
+  remoteSignOutNotice,
+  type MobileCompanyPurgeReason,
+} from "./company-data";
+import { migrateDraftScope, setActiveDraftScope } from "./drafts";
 import { localTimezone } from "./timezone";
 
 export { localTimezone };
@@ -19,6 +24,10 @@ export { localTimezone };
 const ORIGIN_KEY = "helm.pod.origin";
 /** Non-secret saved pod metadata (`SavedPod[]` JSON). Tokens never live here. */
 export const PODS_LIST_KEY = "helm.pods.list";
+/** Persisted pending-purge records so a crash mid-sign-out finishes purging on next launch. */
+export const PENDING_PURGE_KEY = "helm.pods.pending_purge";
+/** Unread remote sign-out notice shown to the person after a computer signs this phone out. */
+export const REMOTE_SIGNOUT_NOTICE_KEY = "helm.pods.remote_signout_notice";
 const TOKEN_KEY_PREFIX = "helm.pod.token.";
 /** Non-secret auto-failover preference (`"true"` / `"false"`, defaults to on). */
 export const AUTO_FAILOVER_KEY = "helm.pods.auto_failover";
@@ -47,6 +56,8 @@ export interface PodSnapshot {
   health?: Omit<RpcOutput<"system.health">, "uptimeSec">;
   streaming: boolean;
   error?: string;
+  /** Shown when a computer remotely signed this phone out (e.g. `"This phone was signed out. 2 unsent messages were deleted."`). */
+  remoteSignOutNotice?: string;
 }
 
 /** Non-secret metadata about a paired pod. The token for each pod lives in SecureStore. */
@@ -55,12 +66,28 @@ export interface SavedPod {
   name?: string;
   /** Pod id reported by the pod's mesh status (filled in once known). */
   podId?: string;
+  /** Shared mesh/account id linking computers that belong to the same person/account. */
+  meshId?: string;
   /** Learned automatically from the active pod's mesh instead of added by hand. */
   discoveredViaMesh?: boolean;
   lastLatencyMs?: number;
   lastOkAt?: string;
   lastError?: string;
 }
+
+interface PendingPurgeRecord {
+  url: string;
+  urls: string[];
+  meshKey: string;
+  reason: "disconnect" | "remote_sign_out";
+  unsentCount?: number;
+}
+
+/** A computer answers, but does not know this phone (any more), and did not say that it was signed out. */
+export const UNKNOWN_PHONE = "The pod rejected this access token";
+
+/** What a 401 says when this phone's key was stopped, by a computer or by the Hub. */
+const SIGNED_OUT = new Set(["signed_out", "account_disabled", "account_reset"]);
 
 /** The pod answered and refused the request. Timeouts and network failures are plain errors. */
 export class PodRpcError extends Error {
@@ -176,6 +203,7 @@ function sanitizePods(value: unknown): SavedPod[] {
     const pod: SavedPod = { url: raw.url as string };
     if (typeof raw.name === "string" && raw.name.trim()) pod.name = raw.name.trim().slice(0, 80);
     if (typeof raw.podId === "string" && raw.podId) pod.podId = raw.podId.slice(0, 120);
+    if (typeof raw.meshId === "string" && raw.meshId) pod.meshId = raw.meshId.slice(0, 160);
     if (raw.discoveredViaMesh === true) pod.discoveredViaMesh = true;
     if (typeof raw.lastLatencyMs === "number") pod.lastLatencyMs = raw.lastLatencyMs;
     if (typeof raw.lastOkAt === "string") pod.lastOkAt = raw.lastOkAt;
@@ -245,8 +273,16 @@ export class PodClient {
   private inFlight = 0;
   /** What the phone holds, to tell whether a pod has newer or older data. */
   known: () => Promise<SyncCursor | undefined> = async () => undefined;
-  /** Optional host hook to purge every company cache on this phone (defaults to `purgeMobileCompanyData` for this pod). */
-  onPurgeCompanyData?: (reason: MobileCompanyPurgeReason, podUrl?: string) => void | Promise<void>;
+  /** Optional host hook to purge every cache/store on this phone (defaults to `purgeMobileCompanyData` for this pod). */
+  onPurgeCompanyData?: (reason: MobileCompanyPurgeReason, podUrl?: string, meshKey?: string) => void | Promise<void>;
+  /** Optional host hook called when switching between different meshes/accounts (clears in-memory views without deleting the old mesh's isolated stores). */
+  onMeshSwitch?: (fromMesh: string, toMesh: string) => void;
+  /** Optional host hook called when a pod discovers its shared mesh id (migrates isolated SQLite/outbox entries). */
+  onMeshMigrate?: (fromMesh: string, toMesh: string) => void;
+  /** Optional host hook returning how many unsent outbox messages belong to `meshKey`. */
+  countUnsentForMesh?: (meshKey: string) => number;
+  private activeMesh = "";
+  private readonly signingOut = new Set<string>();
   private meshSync?: Promise<number>;
   private lastMeshSyncAt = new Map<string, number>();
   /** `url\0token` combinations that already reported this phone's kind/name during this session. */
@@ -302,10 +338,37 @@ export class PodClient {
     this.queueListeners.forEach((listener) => listener());
   }
 
+  /** Account/mesh key for `url` (or the active pod). Computers sharing a mesh/Hub account share one key. */
+  meshKey = (url?: string): string => {
+    const target = url ?? this.settings?.url;
+    if (!target) return "";
+    const saved = this.pods.find((entry) => entry.url === target);
+    if (saved?.meshId) return saved.meshId;
+    if (/\/pods\/me\/?$/i.test(target)) {
+      return `hub:${target.replace(/\/pods\/me\/?$/i, "").toLowerCase()}`;
+    }
+    return `pod:${target}`;
+  };
+
+  /** All saved pods belonging to the same mesh/account as `meshKey`. */
+  podsInMesh(meshKey: string): SavedPod[] {
+    if (!meshKey) return [];
+    return this.pods.filter((entry) => this.meshKey(entry.url) === meshKey);
+  }
+
+  /** Clears the remote sign-out notice banner once the person dismisses it. */
+  dismissRemoteSignOutNotice() {
+    void AsyncStorage.removeItem(REMOTE_SIGNOUT_NOTICE_KEY).catch(() => undefined);
+    if (this.snapshot.remoteSignOutNotice !== undefined) {
+      this.update({ remoteSignOutNotice: undefined });
+    }
+  }
+
   /** Tells every listener about a change this phone made, as if the pod had announced it. */
   emit(event: HelmStreamEvent) {
     if (event.type === "hub.signed_out") {
-      void this.triggerCompanyPurge("sign_out", this.settings?.url);
+      // The computer left its company Hub: remove company data only; own chats, drafts, and unsent messages stay.
+      void this.triggerCompanyPurge("sign_out", this.settings?.url, this.meshKey(this.settings?.url));
     }
     this.events.forEach((listener) => listener(event));
   }
@@ -334,12 +397,75 @@ export class PodClient {
     try { return sanitizePods(JSON.parse(raw)); } catch { return []; }
   }
 
+  private async readPendingPurges(): Promise<PendingPurgeRecord[]> {
+    const raw = await AsyncStorage.getItem(PENDING_PURGE_KEY);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((item): item is PendingPurgeRecord =>
+        Boolean(item && typeof item === "object" && typeof item.url === "string" && typeof item.meshKey === "string"),
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private async writePendingPurges(records: PendingPurgeRecord[]): Promise<void> {
+    if (records.length === 0) await AsyncStorage.removeItem(PENDING_PURGE_KEY);
+    else await AsyncStorage.setItem(PENDING_PURGE_KEY, JSON.stringify(records));
+  }
+
+  private async addPendingPurge(record: PendingPurgeRecord): Promise<void> {
+    const existing = await this.readPendingPurges();
+    const next = [...existing.filter((item) => item.url !== record.url), record];
+    await this.writePendingPurges(next);
+  }
+
+  private async clearPendingPurge(url: string): Promise<void> {
+    const existing = await this.readPendingPurges();
+    const next = existing.filter((item) => item.url !== url);
+    if (next.length !== existing.length) await this.writePendingPurges(next);
+  }
+
+  /** Completes any sign-out or disconnect that was interrupted before all stores finished purging. */
+  private async finishPendingPurges(): Promise<void> {
+    const pending = await this.readPendingPurges();
+    if (!pending.length) return;
+    let saved = await this.readPods();
+    const origin = await AsyncStorage.getItem(ORIGIN_KEY);
+    let clearOrigin = false;
+    for (const item of pending) {
+      const urls = item.urls?.length ? item.urls : [item.url];
+      for (const u of urls) {
+        await writeSecure(podTokenKey(u), null);
+        if (origin === u) clearOrigin = true;
+      }
+      saved = saved.filter((entry) => !urls.includes(entry.url));
+      await this.persistPods(saved);
+      if (clearOrigin) await AsyncStorage.removeItem(ORIGIN_KEY);
+      for (const u of urls) await this.triggerCompanyPurge(item.reason, u, item.meshKey);
+      if (item.reason === "remote_sign_out") {
+        const notice = remoteSignOutNotice(item.unsentCount ?? 0);
+        await AsyncStorage.setItem(REMOTE_SIGNOUT_NOTICE_KEY, notice);
+        this.update({ remoteSignOutNotice: notice });
+      }
+      await this.clearPendingPurge(item.url);
+    }
+  }
+
   async restore() {
     const signal = this.session.signal;
-    const [pods, origin, failover] = await Promise.all([
+    await this.finishPendingPurges();
+    if (signal.aborted) return;
+    const [pods, origin, failover, savedNotice] = await Promise.all([
       this.readPods(), AsyncStorage.getItem(ORIGIN_KEY), AsyncStorage.getItem(AUTO_FAILOVER_KEY),
+      AsyncStorage.getItem(REMOTE_SIGNOUT_NOTICE_KEY),
     ]);
     if (signal.aborted) return;
+    if (savedNotice && !this.snapshot.remoteSignOutNotice) {
+      this.update({ remoteSignOutNotice: savedNotice });
+    }
     if (failover === "false" || failover === "true") {
       this.autoFailover = failover === "true";
       this.podListeners.forEach((listener) => listener());
@@ -400,36 +526,128 @@ export class PodClient {
     this.lastMeshSyncAt.clear();
   }
 
-  private async triggerCompanyPurge(reason: MobileCompanyPurgeReason, podUrl?: string) {
+  private async triggerCompanyPurge(reason: MobileCompanyPurgeReason, podUrl?: string, meshKey?: string) {
     if (this.onPurgeCompanyData) {
-      await this.onPurgeCompanyData(reason, podUrl);
+      await this.onPurgeCompanyData(reason, podUrl, meshKey);
     } else {
-      await purgeMobileCompanyData({ reason, podUrl, pod: this });
+      await purgeMobileCompanyData({ reason, podUrl, ...(meshKey !== undefined ? { meshKey } : {}), pod: this });
     }
   }
 
+  /**
+   * Crash-safe removal order (R15-F2d):
+   * 1. Persist pending-purge marker first.
+   * 2. Delete SecureStore token and remove the pod from `PODS_LIST_KEY` next.
+   * 3. Purge the stores for that mesh.
+   * 4. Clear the pending-purge marker (or resume automatically on next `restore()`).
+   */
   async removePod(url: string) {
-    await this.triggerCompanyPurge("disconnect", url);
+    const meshKey = this.meshKey(url);
+    // While another computer of the same person stays, so does everything that is theirs.
+    const last = !this.pods.some((pod) => pod.url !== url && this.meshKey(pod.url) === meshKey);
+    // 1. Pending-purge mark first
+    if (last) await this.addPendingPurge({ url, urls: [url], meshKey, reason: "disconnect" });
+    // 2. Token and pod list next
     await writeSecure(podTokenKey(url), null);
     const remaining = this.pods.filter((pod) => pod.url !== url);
     await this.persistPods(remaining);
     if (this.queue.some((entry) => entry.podUrl === url)) this.setQueue(this.queue.filter((entry) => entry.podUrl !== url));
-    if (this.settings?.url !== url) {
-      // The pod that stood in for it stays.
-      if (this.chosenUrl === url && this.settings) await this.choose(this.settings.url);
+    const wasActive = this.settings?.url === url;
+    if (wasActive) {
+      let switched = false;
+      for (const next of remaining) {
+        try {
+          await this.selectPod(next.url);
+          switched = true;
+          break;
+        } catch {
+          // Skip pods without a token, or whose stored origin no longer validates.
+        }
+      }
+      if (!switched) {
+        this.chosenUrl = undefined;
+        await AsyncStorage.removeItem(ORIGIN_KEY);
+        this.use(undefined);
+      }
+    } else if (this.chosenUrl === url && this.settings) {
+      await this.choose(this.settings.url);
+    }
+    if (!last) {
+      // What it showed of its company goes; the others bring back what they show too.
+      await this.triggerCompanyPurge("sign_out", url, meshKey);
       return;
     }
-    for (const next of remaining) {
-      try {
-        await this.selectPod(next.url);
-        return;
-      } catch {
-        // Skip pods without a token, or whose stored origin no longer validates.
-      }
+    // 3. Purge stores (if killed before finishing, `restore()` finishes on next start)
+    await this.triggerCompanyPurge("disconnect", url, meshKey);
+    // 4. Clear pending-purge mark
+    await this.clearPendingPurge(url);
+  }
+
+  /**
+   * A computer (or the Hub) said that this phone was signed out. Wipes everything belonging to that mesh
+   * (chats, drafts, unsent messages, files, caches, tokens) in crash-safe order without asking, then shows
+   * how many unsent messages were deleted. A mesh that still has another key, as after connecting the phone
+   * again or when it was paired with each computer by itself, only loses the computers with the old one.
+   */
+  private async handleRemoteSignOut(url: string, token: string) {
+    // Several requests can come back refused at once.
+    if (this.signingOut.has(token)) return;
+    this.signingOut.add(token);
+    try {
+      await this.signOutRemotely(url, token);
+    } finally {
+      this.signingOut.delete(token);
     }
-    this.chosenUrl = undefined;
-    await AsyncStorage.removeItem(ORIGIN_KEY);
-    this.use(undefined);
+  }
+
+  private async signOutRemotely(url: string, token: string) {
+    // Refused with a key that was replaced or removed meanwhile.
+    if (await readSecure(podTokenKey(url)) !== token) return;
+    const meshKey = this.meshKey(url);
+    const mesh = [...new Set([url, ...this.podsInMesh(meshKey).map((entry) => entry.url)])];
+    const keys = new Map(await Promise.all(mesh.map(async (u) => [u, await readSecure(podTokenKey(u))] as const)));
+    const doomedUrls = mesh.filter((u) => !keys.get(u) || keys.get(u) === token);
+    if (doomedUrls.length < mesh.length) {
+      for (const u of doomedUrls) await this.removePod(u);
+      return;
+    }
+    const unsentCount = this.countUnsentForMesh?.(meshKey) ?? 0;
+    const notice = remoteSignOutNotice(unsentCount);
+    // 1. Pending-purge mark first
+    await this.addPendingPurge({ url, urls: doomedUrls, meshKey, reason: "remote_sign_out", unsentCount });
+    // 2. Tokens and pod list next
+    for (const u of doomedUrls) await writeSecure(podTokenKey(u), null);
+    const remaining = this.pods.filter((pod) => !doomedUrls.includes(pod.url));
+    await this.persistPods(remaining);
+    if (this.queue.some((entry) => doomedUrls.includes(entry.podUrl))) {
+      this.setQueue(this.queue.filter((entry) => !doomedUrls.includes(entry.podUrl)));
+    }
+    const wasActive = this.settings ? doomedUrls.includes(this.settings.url) : false;
+    if (wasActive) {
+      let switched = false;
+      for (const next of remaining) {
+        try {
+          await this.selectPod(next.url);
+          switched = true;
+          break;
+        } catch {
+          // Skip pods without a token.
+        }
+      }
+      if (!switched) {
+        this.chosenUrl = undefined;
+        await AsyncStorage.removeItem(ORIGIN_KEY);
+        this.use(undefined);
+      }
+    } else if (this.chosenUrl && doomedUrls.includes(this.chosenUrl) && this.settings) {
+      await this.choose(this.settings.url);
+    }
+    // 3. Purge all stores for that mesh
+    for (const u of doomedUrls) await this.triggerCompanyPurge("remote_sign_out", u, meshKey);
+    // 4. Record notice and clear pending-purge mark
+    await AsyncStorage.setItem(REMOTE_SIGNOUT_NOTICE_KEY, notice);
+    this.update({ remoteSignOutNotice: notice });
+    await this.clearPendingPurge(url);
   }
 
   /** Probes one pod's `system.health` with its stored token, recording latency or the error. */
@@ -519,22 +737,61 @@ export class PodClient {
     }
     if (this.settings?.url !== settings.url) return 0;
 
+    const prevMeshKeys = new Map<string, string>();
+    for (const pod of this.pods) prevMeshKeys.set(pod.url, this.meshKey(pod.url));
+    const knownPeerIds = [...new Set([
+      status.podId,
+      ...status.pods.map((node) => node.id),
+      ...status.peers.map((peer) => peer.podId),
+      ...[...candidates.values()].map((c) => c.podId),
+    ].filter((id): id is string => Boolean(id)))].sort();
+    const existingMeshId = this.pods.find((pod) =>
+      pod.url === settings.url || candidates.has(pod.url) || (pod.podId && knownPeerIds.includes(pod.podId)),
+    )?.meshId;
+    const sharedMeshId = existingMeshId ?? `mesh:${knownPeerIds[0]}`;
+
     const refreshed = this.pods.map((pod): SavedPod => {
       if (pod.url === settings.url) {
-        return { ...pod, podId: pod.podId ?? status.podId, name: pod.name ?? (status.podName.trim().slice(0, 80) || undefined) };
+        return {
+          ...pod,
+          podId: pod.podId ?? status.podId,
+          meshId: sharedMeshId,
+          name: pod.name ?? (status.podName.trim().slice(0, 80) || undefined),
+        };
       }
       const candidate = pod.discoveredViaMesh ? candidates.get(pod.url) : undefined;
-      return candidate
-        ? { ...pod, ...(candidate.podId && { podId: candidate.podId }), ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }) }
-        : pod;
+      const inSameMesh = Boolean(candidate || candidates.has(pod.url) || (pod.podId && knownPeerIds.includes(pod.podId)));
+      if (candidate) {
+        return {
+          ...pod,
+          meshId: sharedMeshId,
+          ...(candidate.podId && { podId: candidate.podId }),
+          ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }),
+        };
+      }
+      return inSameMesh ? { ...pod, meshId: sharedMeshId } : pod;
     });
     const added = fresh.map((candidate): SavedPod => ({
-      url: candidate.url, discoveredViaMesh: true,
+      url: candidate.url, discoveredViaMesh: true, meshId: sharedMeshId,
       ...(candidate.podId && { podId: candidate.podId }),
       ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }),
     }));
     const next = [...refreshed, ...added];
     if (JSON.stringify(next) !== JSON.stringify(this.pods)) await this.persistPods(next);
+    const migratedFrom = new Set<string>();
+    for (const pod of next) {
+      if (pod.meshId !== sharedMeshId) continue;
+      const prev = prevMeshKeys.get(pod.url);
+      if (prev && prev !== sharedMeshId && !migratedFrom.has(prev)) {
+        migratedFrom.add(prev);
+        migrateDraftScope(prev, sharedMeshId);
+        this.onMeshMigrate?.(prev, sharedMeshId);
+        if (this.activeMesh === prev) {
+          this.activeMesh = sharedMeshId;
+          setActiveDraftScope(sharedMeshId);
+        }
+      }
+    }
     return added.length;
   }
 
@@ -694,12 +951,19 @@ export class PodClient {
 
   private use(settings: PodSettings | undefined) {
     if (this.settings?.url === settings?.url && this.settings?.token === settings?.token) return;
+    const prevMesh = this.activeMesh;
+    const nextMesh = settings ? this.meshKey(settings.url) : "";
     this.closeStream();
     this.endSession();
     this.settings = settings;
+    this.activeMesh = nextMesh;
+    setActiveDraftScope(nextMesh);
     this.cache.clear();
     this.lastSeq = undefined;
     this.streamId = undefined;
+    if (prevMesh && nextMesh && prevMesh !== nextMesh) {
+      this.onMeshSwitch?.(prevMesh, nextMesh);
+    }
     this.update({
       state: settings ? "checking" : "unpaired",
       revision: this.snapshot.revision + 1,
@@ -718,6 +982,13 @@ export class PodClient {
       if (session.aborted) return;
       const recovered = this.snapshot.state !== "online";
       this.uptimeSec = uptimeSec;
+      const activeUrl = this.settings?.url;
+      if (activeUrl && health.podId) {
+        const saved = this.pods.find((pod) => pod.url === activeUrl);
+        if (saved && !saved.podId) {
+          void this.persistPods(this.pods.map((pod) => pod.url === activeUrl ? { ...pod, podId: health.podId } : pod));
+        }
+      }
       this.update({ state: "online", health, error: undefined });
       this.connectStream();
       void this.flushQueue();
@@ -863,14 +1134,16 @@ export class PodClient {
     const { response, payload } = await (active ? this.track(post()) : post());
     if (active && session.aborted) throw new Error("Pod connection changed");
     if (response.status === 401) {
-      await this.triggerCompanyPurge("disabled", settings.url);
-      throw new Error("The pod rejected this access token");
+      // Only this wipes. A computer that does not know this phone yet, or any more, answers 401 as well.
+      if (SIGNED_OUT.has((payload as { code?: string } | undefined)?.code ?? "")) await this.handleRemoteSignOut(settings.url, settings.token);
+      throw new Error(UNKNOWN_PHONE);
     }
     const envelope = RpcResponse.safeParse(payload);
     if (!envelope.success || envelope.data.id !== id) throw new Error(`Unexpected pod RPC reply (HTTP ${response.status})`);
     if (!envelope.data.ok) {
-      if (envelope.data.error.code === "unauthorized" || /account_disabled|hub_signed_out/i.test(envelope.data.error.message)) {
-        await this.triggerCompanyPurge("disabled", settings.url);
+      // `unauthorized` in here is about something the computer asked, such as an app that has to be signed in to.
+      if (/account_disabled|hub_signed_out/i.test(envelope.data.error.message)) {
+        await this.triggerCompanyPurge("sign_out", settings.url, this.meshKey(settings.url));
       }
       throw new PodRpcError(envelope.data.error.code, envelope.data.error.message);
     }

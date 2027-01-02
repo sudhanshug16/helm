@@ -237,6 +237,6 @@ describe("HubClient", () => {
       expect(body).not.toContain("hk_live_abcdef123456");
       expect(body).not.toContain("0123456789abcdef\"");
     }
-    expect(redactSecrets("Bearer abcdefghijkl sk-abcdefghijkl hk_abcdefgh")).toBe("Bearer [redacted] sk-[redacted] hk_[redacted]");
+    expect(redactSecrets("Bearer abcdefghijkl sk-abcdefghijkl hk_a1b2c3d4e5f6")).toBe("Bearer [redacted] sk-[redacted] [redacted]");
   });
 });

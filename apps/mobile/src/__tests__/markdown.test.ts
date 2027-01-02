@@ -76,9 +76,10 @@ test("parses inline bold, italic, strikethrough, code, images and links (includi
     { type: "link", url: "https://helm.dev", children: [{ type: "text", text: "https://helm.dev" }] },
     { type: "text", text: "." },
   ]);
-  expect(parseInline("inline ![icon](data:image/png;base64,AAAA) ok")).toEqual([
+  const onePxPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  expect(parseInline(`inline ![icon](${onePxPng}) ok`)).toEqual([
     { type: "text", text: "inline " },
-    { type: "image", alt: "icon", src: "data:image/png;base64,AAAA" },
+    { type: "image", alt: "icon", src: onePxPng },
     { type: "text", text: " ok" },
   ]);
 });
@@ -106,7 +107,9 @@ test("only allows safe web, mailto, tel, slack:// and validated helm:// links", 
 });
 
 test("safeImageUrl permits bounded data:image/* and own pod attachments only (never arbitrary remote URLs)", () => {
-  expect(safeImageUrl("data:image/png;base64,iVBORw0=")).toBe("data:image/png;base64,iVBORw0=");
+  const onePxPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  expect(safeImageUrl(onePxPng)).toBe(onePxPng);
+  expect(safeImageUrl("data:image/png;base64,iVBORw0=")).toBeNull();
   expect(safeImageUrl("/api/attachments/att_123")).toBe("/api/attachments/att_123");
   expect(safeImageUrl("https://example.com/a.png")).toBeNull();
   expect(safeImageUrl("http://192.168.1.1/admin.png")).toBeNull();

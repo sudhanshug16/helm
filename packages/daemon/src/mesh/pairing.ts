@@ -559,6 +559,23 @@ export class PairingStore {
   }
 
   /**
+   * True for a key that worked once and was signed out, here or on another of the person's computers.
+   * A key this computer never knew (a phone it has not heard of yet, a fresh install) is not one: the
+   * phone deletes what it holds only when it is told this.
+   */
+  wasSignedOut(token: string): boolean {
+    const hash = sha256Hex(token);
+    const rows = this.db
+      .query(
+        `SELECT id, revoked_at, legacy_full_access FROM paired_devices
+         WHERE token_hash = ? OR (legacy_full_access = 1 AND owner_token_hash = ?)`,
+      )
+      .all(hash, hash) as { id: string; revoked_at: string | null; legacy_full_access: number }[];
+    if (rows.some((row) => row.revoked_at || (row.legacy_full_access === 0 && this.isRevokedReplicated(row.id)))) return true;
+    return this.readReplicatedDevices().some((rec) => rec.tokenHash === hash && (rec.revokedAt || this.isRevokedReplicated(rec.id)));
+  }
+
+  /**
    * Record a phone seen authenticating with the old full mesh/owner key (no per-device `hp_` token)
    * so Settings › Computers shows it marked "Old pairing: full access. Pair again."
    */

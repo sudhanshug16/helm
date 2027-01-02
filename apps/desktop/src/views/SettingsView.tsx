@@ -683,17 +683,20 @@ export function PodsPanel() {
                         )}
                       </>
                     ) : confirmingPhone === phone.key ? (
-                      <button
-                        type="button"
-                        className="btn btn-danger h-7 px-2.5 text-xs"
-                        autoFocus
-                        disabled={!!busyRow}
-                        onBlur={() => setConfirmingPhone(undefined)}
-                        title="Immediately stops this phone from accessing Helm"
-                        onClick={() => void signOutPhone(phone)}
-                      >
-                        {busy ? <Spinner size={11} /> : null} Sign out?
-                      </button>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <span className="text-2xs text-fg-3">Unsent messages on this phone are deleted too.</span>
+                        <button
+                          type="button"
+                          className="btn btn-danger h-7 px-2.5 text-xs"
+                          autoFocus
+                          disabled={!!busyRow}
+                          onBlur={() => setConfirmingPhone(undefined)}
+                          title="Signs out this phone and deletes its unsent messages too"
+                          onClick={() => void signOutPhone(phone)}
+                        >
+                          {busy ? <Spinner size={11} /> : null} Sign out?
+                        </button>
+                      </div>
                     ) : (
                       <button
                         type="button"
@@ -715,7 +718,7 @@ export function PodsPanel() {
                     className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-warn/30 bg-warn/5 px-3 py-2.5"
                   >
                     <p className="min-w-[200px] flex-1 text-xs text-fg-2">
-                      Signs out every phone that was paired the old way with <span className="font-medium text-fg">{legacyComputersText}</span>. Phones paired with a code stay signed in.
+                      Signs out every phone that was paired the old way with <span className="font-medium text-fg">{legacyComputersText}</span>. Phones paired with a code stay signed in. Unsent messages on those phones are deleted too.
                     </p>
                     <div className="flex shrink-0 items-center gap-1.5">
                       <button

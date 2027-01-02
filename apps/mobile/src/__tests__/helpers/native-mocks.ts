@@ -217,6 +217,14 @@ mock.module("expo-audio", () => ({
   requestRecordingPermissionsAsync: async () => ({ granted: true }),
   setAudioModeAsync: async () => undefined,
 }));
+/** What was asked of Expo's `fetch`; the answer comes from the global one a test may replace. */
+export const expoFetchCalls: { url: string; init?: RequestInit }[] = [];
+mock.module("expo/fetch", () => ({
+  fetch: (url: string, init?: RequestInit) => {
+    expoFetchCalls.push({ url, ...(init ? { init } : {}) });
+    return globalThis.fetch(url, init);
+  },
+}));
 mock.module("expo-file-system", () => ({ File: class {}, Directory: class {}, Paths: {} }));
 mock.module("expo-file-system/legacy", () => ({ FileSystemUploadType: { BINARY_CONTENT: 0, MULTIPART: 1 }, uploadAsync: async () => ({ status: 500, body: "" }) }));
 mock.module("expo-document-picker", () => ({ getDocumentAsync: async () => ({ canceled: true, assets: null }) }));

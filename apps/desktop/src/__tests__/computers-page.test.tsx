@@ -269,6 +269,7 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
     expect(confirmBox.textContent).toContain(
       "Signs out every phone that was paired the old way with MacBook Air. Phones paired with a code stay signed in.",
     );
+    expect(confirmBox.textContent).toContain("Unsent messages on those phones are deleted too.");
     await click(button(confirmBox, "Cancel"));
     expect(container.querySelector('[data-legacy-confirm]')).toBeNull();
     expect(calls.filter((c) => c.method === "mesh.devices.remove" && c.params.id === "legacy_phone_air")).toEqual([]);
@@ -282,8 +283,9 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
     ]);
     expect(container.textContent).not.toContain("Phone (old pairing)");
 
-    // Sign out OnePlus 13 -> ends BOTH Hub key AND direct pairing!
+    // Sign out OnePlus 13 -> warns about unsent messages, then ends BOTH Hub key AND direct pairing!
     await click(container.querySelector<HTMLElement>('[aria-label="Sign out OnePlus 13"]')!);
+    expect(container.textContent).toContain("Unsent messages on this phone are deleted too.");
     await click(button(container, "Sign out?"));
     await settle();
     expect(calls.filter((c) => c.method === "hub.devices.signOut")).toEqual([{ method: "hub.devices.signOut", params: { id: "key_hub_oneplus" } }]);

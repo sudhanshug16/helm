@@ -63,6 +63,7 @@ import {
   useThreadIds,
   useUnreadCount,
 } from "../../src/lib/helm";
+import { UNKNOWN_PHONE } from "../../src/lib/pod-client";
 import { onTabScrollToTop } from "../../src/lib/tab-scroll";
 import { layout, radius, space, typeScale, useThemeColors } from "../../src/lib/theme";
 
@@ -103,6 +104,8 @@ export default function ChatScreen() {
   const outbox = useOutbox();
 
   const live = connection.state === "online";
+  /** It answers, but not to this phone: trying again does not help. */
+  const unknownHere = !live && connection.error === UNKNOWN_PHONE;
   const activeComputerName = pods.find((saved) => saved.url === connection.url)?.name || "Your computer";
 
   const [filter, setFilter] = useState<ChatFilter>("active");
@@ -113,6 +116,8 @@ export default function ChatScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [error, setError] = useState<unknown>();
+  // The line about being offline says it already, and what failed because of it is old when the computer is back.
+  useEffect(() => setError(undefined), [live]);
 
   // Search state (instant local + debounced remote)
   const [searchOpen, setSearchOpen] = useState(false);
@@ -805,11 +810,11 @@ export default function ChatScreen() {
         <View style={[styles.offlineBar, { backgroundColor: c.surface }]}>
           <StatusDot tone="warn" size={7} />
           <Text variant="meta" tone="muted" numberOfLines={1} style={styles.offlineText}>
-            Offline · {activeComputerName}
+            {unknownHere ? `${activeComputerName} doesn't know this phone` : `Offline · ${activeComputerName}`}
           </Text>
-          <Pressable accessibilityRole="button" hitSlop={8} onPress={() => void retryConnection()}>
+          <Pressable accessibilityRole="button" hitSlop={8} onPress={() => (unknownHere ? router.push("/pods") : void retryConnection())}>
             <Text variant="meta" weight="medium" tone="accent">
-              {retryingConnection ? "Trying…" : "Try again"}
+              {unknownHere ? "Connect" : retryingConnection ? "Trying…" : "Try again"}
             </Text>
           </Pressable>
           <Pressable accessibilityRole="button" hitSlop={8} onPress={() => router.push("/pods")}>
@@ -820,7 +825,7 @@ export default function ChatScreen() {
         </View>
       ) : null}
 
-      {error ? (
+      {live && error ? (
         <View style={styles.errorWrap}>
           <ErrorLine
             error={error}

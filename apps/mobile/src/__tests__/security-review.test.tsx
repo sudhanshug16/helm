@@ -298,7 +298,7 @@ describe("Phone company data cleanup", () => {
       rpc.restore();
     }
     const prevFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "account_disabled" }), { status: 401 })) as unknown as typeof fetch;
+    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "Your Helm Hub account is disabled.", code: "account_disabled" }), { status: 401 })) as unknown as typeof fetch;
     try {
       await expect(pod.rpc("agents.list", {})).rejects.toThrow();
     } finally {
@@ -309,7 +309,8 @@ describe("Phone company data cleanup", () => {
     expect(pod.cached("agents.list", {})).toBeUndefined();
     expect(streamStore.getSnapshot().uisByThread).toEqual({});
 
-    // 3. Pod disconnect / removal (`removePod`)
+    // 3. Pod disconnect / removal (`removePod`), after connecting again
+    await pod.addPod(podUrl, "tok_again");
     const seed3 = await seedAllCompanyStores(podUrl, chats, streamStore);
     await pod.removePod(podUrl);
     expect([...storage.keys()].filter((k) => k.startsWith("helm.apps."))).toEqual([]);

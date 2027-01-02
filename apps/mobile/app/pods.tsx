@@ -837,7 +837,9 @@ export default function PodsScreen() {
                   onPress={() => {
                     const saved = selectedComputer.saved!;
                     const isActive = selectedComputer.active;
-                    const unsentCount = outbox.getEntries().length;
+                    const meshKey = pod.meshKey(saved.url);
+                    const hasOtherInMesh = pods.some((entry) => entry.url !== saved.url && pod.meshKey(entry.url) === meshKey);
+                    const unsentCount = hasOtherInMesh ? 0 : outbox.getEntriesForMesh(meshKey).length;
                     setSelectedComputerKey(undefined);
                     if (unsentCount > 0) {
                       setPendingRemove({ saved, isActive, unsentCount });

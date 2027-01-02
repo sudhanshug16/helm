@@ -1165,6 +1165,6 @@ describe("Round 6 — Soundness Proofs (Verified Controls)", () => {
       console.log = origLog;
     }
     expect(logged.join("\n")).not.toContain(hubKey);
-    expect(logged.join("\n")).toContain("hk_[redacted]");
+    expect(logged.join("\n")).toContain("upstream failed with [redacted]");
   });
 });

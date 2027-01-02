@@ -16,7 +16,7 @@ const message = (id: string, content: string, overrides: Partial<ThreadMessage> 
   createdAt: "2026-12-22T09:00:00.000Z", ...overrides,
 });
 
-const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const SAMPLES: Record<string, string> = {
   empty: "",
   prose: "First line\nsecond line with **bold**, _italic_, ~~gone~~ and `code`.\n\nNext paragraph.  \nHard break.",

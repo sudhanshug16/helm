@@ -34,9 +34,13 @@ export interface OutboxEntry {
   triedPodUrl?: string;
   /** Why it still waits, or why it failed. */
   note?: string;
+  /** Account/mesh key when written; entries only show and send to computers of the same mesh. */
+  meshKey?: string;
 }
 
-type OutboxPod = Pick<PodClient, "getSnapshot" | "subscribe" | "rpc" | "sendMessage" | "emit" | "getPods">;
+type OutboxPod = Pick<PodClient, "getSnapshot" | "subscribe" | "rpc" | "sendMessage" | "emit" | "getPods"> & {
+  meshKey?: (url?: string) => string;
+};
 export interface OutboxFiles {
   /** Copies a picked file to where the system does not clean it up. */
   keep(file: LocalFile): LocalFile;
@@ -56,7 +60,11 @@ const reason = (error: unknown) => error instanceof Error ? error.message : "Cou
 const EMPTY_OUTBOX: readonly OutboxEntry[] = [];
 
 export class ChatOutbox {
-  private entries: readonly OutboxEntry[];
+  /** All unsent messages on disk across meshes, kept isolated by `meshKey`. */
+  private allEntries: readonly OutboxEntry[];
+  /** Unsent messages visible for the active mesh only. */
+  private entries: readonly OutboxEntry[] = EMPTY_OUTBOX;
+  private activeMesh = "";
   private byThread = new Map<string, readonly OutboxEntry[]>();
   private listeners = new Set<() => void>();
   private threadListeners = new Map<string, Set<() => void>>();
@@ -65,14 +73,50 @@ export class ChatOutbox {
   private off?: () => void;
 
   constructor(private readonly pod: OutboxPod, private readonly store: ChatStore, private readonly files: OutboxFiles) {
+    if (pod.meshKey) {
+      store.setScopeProvider(() => pod.meshKey!());
+    }
     // The app was closed during an attempt.
-    this.entries = store.outbox().map((entry) => entry.state === "sending" ? { ...entry, state: "waiting" } : entry);
+    this.allEntries = store.outbox().map((entry) => entry.state === "sending" ? { ...entry, state: "waiting" } : entry);
+    this.activeMesh = this.currentMeshKey();
+    this.entries = this.filterForMesh(this.allEntries, this.activeMesh);
     this.rebuildByThread();
   }
 
-  getEntries = () => this.entries;
-  getThreadEntries = (threadId: string | undefined): readonly OutboxEntry[] =>
-    threadId ? (this.byThread.get(threadId) ?? EMPTY_OUTBOX) : EMPTY_OUTBOX;
+  private currentMeshKey(): string {
+    return this.pod.meshKey?.() ?? "";
+  }
+
+  private filterForMesh(list: readonly OutboxEntry[], mesh: string): readonly OutboxEntry[] {
+    if (!mesh) return list;
+    const filtered = list.filter((entry) => !entry.meshKey || entry.meshKey === mesh);
+    return filtered.length === list.length ? list : filtered;
+  }
+
+  /** Recomputes visible entries when the active mesh changes. */
+  refreshMesh(): void {
+    const nextMesh = this.currentMeshKey();
+    if (nextMesh === this.activeMesh) return;
+    this.activeMesh = nextMesh;
+    this.entries = this.filterForMesh(this.allEntries, nextMesh);
+    const changedThreads = this.rebuildByThread();
+    this.listeners.forEach((listener) => listener());
+    for (const threadId of changedThreads) {
+      this.threadListeners.get(threadId)?.forEach((listener) => listener());
+    }
+  }
+
+  getEntries = () => {
+    this.refreshMesh();
+    return this.entries;
+  };
+  /** Returns unsent entries belonging to one specific account/mesh (even when another mesh is active). */
+  getEntriesForMesh = (meshKey: string): readonly OutboxEntry[] =>
+    meshKey ? this.allEntries.filter((entry) => !entry.meshKey || entry.meshKey === meshKey) : this.allEntries;
+  getThreadEntries = (threadId: string | undefined): readonly OutboxEntry[] => {
+    this.refreshMesh();
+    return threadId ? (this.byThread.get(threadId) ?? EMPTY_OUTBOX) : EMPTY_OUTBOX;
+  };
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -118,7 +162,11 @@ export class ChatOutbox {
 
   start() {
     // Also runs after every health check, so a lost attempt is repeated within seconds.
-    this.off ??= this.pod.subscribe(() => void this.flush());
+    this.off ??= this.pod.subscribe(() => {
+      this.refreshMesh();
+      void this.flush();
+    });
+    this.refreshMesh();
     void this.flush();
   }
 
@@ -128,15 +176,17 @@ export class ChatOutbox {
   }
 
   send(draft: { threadId: ThreadId; content: string; files?: readonly LocalFile[]; pinnedPodId?: PodId | null; runOn?: RunOn | null; delivery?: MessageDelivery }): OutboxEntry {
+    const meshKey = this.currentMeshKey();
     const entry: OutboxEntry = {
       id: newId("message"), threadId: draft.threadId, content: draft.content, files: (draft.files ?? []).map((file) => this.files.keep(file)),
       ...(draft.pinnedPodId !== undefined && { pinnedPodId: draft.pinnedPodId }),
       ...(draft.runOn !== undefined && { runOn: draft.runOn }),
       ...(draft.delivery !== undefined && { delivery: draft.delivery }),
+      ...(meshKey && { meshKey }),
       createdAt: new Date().toISOString(), state: "waiting",
     };
     this.store.putOutbox(entry);
-    this.set([...this.entries, entry]);
+    this.set([...this.allEntries, entry]);
     this.pausedUntil = 0;
     void this.flush();
     return entry;
@@ -152,7 +202,7 @@ export class ChatOutbox {
    * decides that the other does not have it. That needs a pod to answer: offline there is nothing to decide yet.
    */
   retry(id: MessageId) {
-    const entry = this.entries.find((candidate) => candidate.id === id);
+    const entry = this.getEntries().find((candidate) => candidate.id === id);
     if (!entry || entry.state === "sending") return;
     const sendHere = this.pod.getSnapshot().state === "online" && this.mayBeElsewhere(entry);
     this.patch(id, { state: "waiting", note: undefined, ...(sendHere && { triedPodUrl: undefined }) });
@@ -161,13 +211,28 @@ export class ChatOutbox {
   }
 
   discard(id: MessageId) {
-    const entry = this.entries.find((candidate) => candidate.id === id);
+    const entry = this.allEntries.find((candidate) => candidate.id === id);
     if (entry && entry.state !== "sending") this.remove(entry);
   }
 
-  /** Deletes every unsent message and its copied attachment files from the phone (sign-out / disconnect). */
-  clear() {
-    const doomed = [...this.entries, ...this.store.outbox()];
+  /** Migrates outbox entries stamped with `fromMesh` into `toMesh` once a pod discovers its shared mesh id. */
+  migrateMesh(fromMesh: string, toMesh: string) {
+    if (!fromMesh || !toMesh || fromMesh === toMesh) return;
+    let changed = false;
+    const next = this.allEntries.map((entry) => {
+      if (entry.meshKey !== fromMesh) return entry;
+      changed = true;
+      const updated = { ...entry, meshKey: toMesh };
+      this.store.putOutbox(updated);
+      return updated;
+    });
+    if (changed) this.set(next);
+  }
+
+  /** Deletes unsent messages and copied attachment files (for `meshKey` when given, else every mesh) on sign-out / disconnect. */
+  clear(meshKey?: string) {
+    const matches = (entry: OutboxEntry) => meshKey === undefined || !entry.meshKey || entry.meshKey === meshKey;
+    const doomed = [...this.allEntries, ...this.store.outbox()].filter(matches);
     const seenFiles = new Set<string>();
     for (const entry of doomed) {
       for (const file of entry.files) {
@@ -176,12 +241,15 @@ export class ChatOutbox {
         try { this.files.discard(file); } catch { /* Best-effort per file. */ }
       }
     }
-    this.store.clearOutbox();
-    if (this.entries.length) this.set([]);
+    this.store.clearOutbox(meshKey);
+    const remaining = meshKey === undefined ? EMPTY_OUTBOX : this.allEntries.filter((entry) => !matches(entry));
+    if (remaining.length !== this.allEntries.length) this.set(remaining);
   }
 
-  private set(entries: readonly OutboxEntry[]) {
-    this.entries = entries;
+  private set(allEntries: readonly OutboxEntry[]) {
+    this.allEntries = allEntries;
+    this.activeMesh = this.currentMeshKey();
+    this.entries = this.filterForMesh(allEntries, this.activeMesh);
     const changedThreads = this.rebuildByThread();
     this.listeners.forEach((listener) => listener());
     for (const threadId of changedThreads) {
@@ -190,7 +258,7 @@ export class ChatOutbox {
   }
 
   private patch(id: MessageId, patch: Partial<OutboxEntry>) {
-    this.set(this.entries.map((entry) => {
+    this.set(this.allEntries.map((entry) => {
       if (entry.id !== id) return entry;
       const next = { ...entry, ...patch };
       this.store.putOutbox(next);
@@ -201,10 +269,11 @@ export class ChatOutbox {
   private remove(entry: OutboxEntry) {
     this.store.removeOutbox(entry.id);
     entry.files.forEach((file) => this.files.discard(file));
-    this.set(this.entries.filter((candidate) => candidate.id !== entry.id));
+    this.set(this.allEntries.filter((candidate) => candidate.id !== entry.id));
   }
 
   async flush(): Promise<void> {
+    this.refreshMesh();
     if (this.flushing || Date.now() < this.pausedUntil) return;
     this.flushing = true;
     try {
@@ -212,6 +281,7 @@ export class ChatOutbox {
       const held = new Set<ThreadId>();
       const seen = new Set<MessageId>();
       while (this.pod.getSnapshot().state === "online" && Date.now() >= this.pausedUntil) {
+        this.refreshMesh();
         const entry = this.entries.find((candidate) => candidate.state === "waiting" && !seen.has(candidate.id) && !held.has(candidate.threadId));
         if (!entry) return;
         seen.add(entry.id);
@@ -225,6 +295,8 @@ export class ChatOutbox {
   /** False when the message still waits. */
   private async attempt(entry: OutboxEntry): Promise<boolean> {
     const { id, threadId, content, pinnedPodId, runOn } = entry;
+    const activeMesh = this.currentMeshKey();
+    if (entry.meshKey && activeMesh && entry.meshKey !== activeMesh) return false;
     const { url } = this.pod.getSnapshot();
     const triedElsewhere = this.mayBeElsewhere(entry);
     try {

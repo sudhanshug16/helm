@@ -6,6 +6,7 @@ import { installDom } from "./helpers/dom";
 import { FakeSocket, healthFixture, installRpc, messageFixture, runFixture, secretFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
 
 const { pod, streamStore, useHelm, useThreadLive, useToday } = await import("../lib/helm");
+const { UNKNOWN_PHONE } = await import("../lib/pod-client");
 const screen = async (path: string) => (await import(`../../app/${path}.tsx`)).default as ComponentType;
 const [Chat, Device, Pods, Apps] = await Promise.all(["(tabs)/chat", "settings", "pods", "(tabs)/apps"].map(screen)) as [ComponentType, ComponentType, ComponentType, ComponentType];
 
@@ -15,6 +16,7 @@ let dom: Awaited<ReturnType<typeof installDom>>;
 let rpc: ReturnType<typeof installRpc>;
 let health: ReturnType<typeof healthFixture> & Record<string, unknown>;
 let reachable = true;
+let refuse: string | undefined;
 
 // Loading happy-dom and React DOM can take over 5 seconds on a busy machine.
 beforeAll(async () => { dom = await installDom(); }, 30_000);
@@ -30,7 +32,7 @@ beforeEach(async () => {
   const at = new Date(START).toISOString();
   const trip = threadFixture({ title: "Trip", updatedAt: at });
   rpc = installRpc({
-    "system.health": () => { if (!reachable) throw new Error("Pod is away"); return health; },
+    "system.health": () => { if (refuse) throw new Error(refuse); if (!reachable) throw new Error("Pod is away"); return health; },
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [] }),
     "tasks.list": () => ({ items: [], counts: {} }),
@@ -153,6 +155,25 @@ test("a new pod version, going offline and coming back show at once", async () =
   await poll();
   expect(device.text()).toContain("Online");
   expect(device.text()).toContain("Helm v1.1.0");
+});
+
+test("the chats page says once what is wrong: offline, or a computer that does not know this phone", async () => {
+  const [chat] = await mount(Chat);
+  reachable = false;
+  await poll();
+  expect(chat.text()).toContain("Offline · ");
+  expect(chat.text()).toContain("Try again");
+  expect(chat.text()).not.toContain("Dismiss");
+  refuse = UNKNOWN_PHONE;
+  await poll();
+  expect(chat.text()).toContain("doesn't know this phone");
+  expect(chat.text()).toContain("Connect");
+  expect(chat.text()).not.toContain("Try again");
+  refuse = undefined;
+  reachable = true;
+  await poll();
+  expect(chat.text()).not.toContain("Offline");
+  expect(chat.text()).not.toContain("doesn't know");
 });
 
 test("an open chat follows its own thread and ignores text streaming into others", async () => {

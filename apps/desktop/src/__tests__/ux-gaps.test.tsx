@@ -233,8 +233,9 @@ describe("GitHub-flavored Markdown", () => {
     expect(remote).not.toContain("<img");
     expect(remote).toContain('href="https://example.com/d.png"');
     expect(remote).toContain("diagram");
-    const inline = html("![dot](data:image/png;base64,iVBORw0KGgo=)");
-    expect(inline).toContain('<img src="data:image/png;base64,iVBORw0KGgo="');
+    const onePxPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const inline = html(`![dot](${onePxPng})`);
+    expect(inline).toContain(`<img src="${onePxPng}"`);
     expect(safeImageSource("data:image/svg+xml;base64,PHN2Zz4=")).toBeUndefined();
     expect(safeImageSource("file:///etc/passwd")).toBeUndefined();
   });

@@ -2730,7 +2730,12 @@ export class HelmDaemon {
       opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {},
     ): { ok: true; auth: OwnerAuthResult; signal?: AbortSignal; controller?: AbortController } | { ok: false; res: Response } => {
       const check = checkCallerRouteAccess(route, ownerInfo(c, opts));
-      if (!check.ok) return { ok: false, res: c.json({ error: check.error }, check.status) };
+      if (!check.ok) {
+        // `signed_out` (the Hub's word for it too) is what makes a phone delete what it holds. Nothing else does.
+        const bearer = check.status === 401 ? bearerOf(c.req.raw) : null;
+        const signedOut = Boolean(bearer && this.pairingStore.wasSignedOut(bearer));
+        return { ok: false, res: c.json({ error: check.error, ...(signedOut && { code: "signed_out" }) }, check.status) };
+      }
       let tracked = trackedByReq.get(c.req.raw);
       if (!tracked && (check.auth.device?.id || check.auth.authSource === "owner_token")) {
         tracked = this.trackRequestSignal(

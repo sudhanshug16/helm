@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PropsWithChildren } from "react";
-import { AppState } from "react-native";
+import { Alert, AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
 import {
   runOnOf,
   type AgentRun, type MessageId, type PodId, type RunOn, type SecretRequest, type Thread, type ThreadId, type ThreadStatus,
 } from "@helm/protocol";
+import { clearFeedBlockCache } from "../components/chat/feed-blocks";
+import { clearThreadScrollPositions } from "../components/chat/feed-scroll";
 import { AndroidBridge, type BridgeSnapshot } from "./android-bridge";
 import { ChatStore } from "./chat-store";
 import { ChatSync } from "./chat-sync";
@@ -38,11 +40,12 @@ const outbox = new ChatOutbox(pod, chats, outboxFiles(pod));
 const dictation = new DictationController(pod, bridge);
 let initialized: Promise<void> | undefined;
 
-/** Purge every cache and store on this phone (disk + memory) via the single canonical list. */
-export function purgeCompanyDataOnPhone(reason: MobileCompanyPurgeReason, podUrl?: string): Promise<void> {
+/** Purge caches and stores on this phone (disk + memory) via the single canonical list. */
+export function purgeCompanyDataOnPhone(reason: MobileCompanyPurgeReason, podUrl?: string, meshKey?: string): Promise<void> {
   return purgeMobileCompanyData({
     reason,
     podUrl: podUrl ?? (pod.getSnapshot().url || undefined),
+    ...(meshKey !== undefined ? { meshKey } : {}),
     pod,
     chats,
     outbox,
@@ -53,7 +56,23 @@ export function purgeCompanyDataOnPhone(reason: MobileCompanyPurgeReason, podUrl
   });
 }
 
-pod.onPurgeCompanyData = (reason, podUrl) => purgeCompanyDataOnPhone(reason, podUrl);
+chats.setScopeProvider(() => pod.meshKey());
+pod.onPurgeCompanyData = (reason, podUrl, meshKey) => purgeCompanyDataOnPhone(reason, podUrl, meshKey);
+pod.countUnsentForMesh = (meshKey) => outbox.getEntriesForMesh(meshKey).length;
+pod.onMeshMigrate = (fromMesh, toMesh) => {
+  chats.migrateScope(fromMesh, toMesh);
+  outbox.migrateMesh(fromMesh, toMesh);
+};
+pod.onMeshSwitch = () => {
+  threadCache.clear();
+  streamStore.clearAll();
+  outbox.refreshMesh();
+  clearFeedBlockCache();
+  clearThreadScrollPositions();
+  void import("../components/chat/MarkdownText").then((m) => m.clearMarkdownCache()).catch(() => undefined);
+  void import("../components/chat/Transcript").then((m) => m.clearTranscriptCache()).catch(() => undefined);
+  void bridge.clearSessionData({ full: false }).catch(() => undefined);
+};
 
 export { pod, bridge, chats, chatSync, outbox, streamStore, dictation, threadCache };
 export type { ThreadDataSnapshot, ThreadRunState };
@@ -135,6 +154,17 @@ function syncPodDependents(online: boolean) {
   }
 }
 
+/** Says once that a computer signed this phone out, and what went with it. */
+function RemoteSignOutNotice() {
+  const notice = useSyncExternalStore(pod.subscribeState, () => pod.getSnapshot().remoteSignOutNotice, () => undefined);
+  useEffect(() => {
+    if (!notice) return;
+    const [title, ...rest] = notice.split(". ");
+    Alert.alert(title!.replace(/\.$/, ""), rest.join(". ") || "Connect it again to see your chats.", [{ text: "OK", onPress: () => pod.dismissRemoteSignOutNotice() }], { cancelable: false });
+  }, [notice]);
+  return null;
+}
+
 export function HelmSession({ children }: PropsWithChildren) {
   useEffect(() => {
     pod.start();
@@ -187,6 +217,7 @@ export function HelmSession({ children }: PropsWithChildren) {
   }, []);
   return (
     <ThemeProvider>
+      <RemoteSignOutNotice />
       {children}
       <HelmOpenReasonHandler />
     </ThemeProvider>

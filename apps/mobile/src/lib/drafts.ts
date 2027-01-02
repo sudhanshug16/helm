@@ -100,8 +100,61 @@ const drafts = new Map<string, string>();
 const draftOwners = new Map<string, DraftOwner>();
 const touchedInSession = new Set<string>();
 const listeners = new Map<string, Set<() => void>>();
+let activeDraftScope = "";
 let webRestored = false;
 let asyncHydrateStarted = false;
+
+const SCOPE_SEP = "\u0000";
+
+function scopedKey(key: string, scope = activeDraftScope): string {
+  return scope ? `${scope}${SCOPE_SEP}${key}` : key;
+}
+
+function splitScopedKey(stored: string): { scope: string; key: string } {
+  const idx = stored.indexOf(SCOPE_SEP);
+  return idx === -1 ? { scope: "", key: stored } : { scope: stored.slice(0, idx), key: stored.slice(idx + 1) };
+}
+
+/** Switches the active account/mesh draft namespace so drafts from another mesh are kept apart and never shown here. */
+export function setActiveDraftScope(scope: string): void {
+  const next = scope.trim();
+  if (next === activeDraftScope) return;
+  activeDraftScope = next;
+  for (const key of [...listeners.keys()]) emit(key);
+}
+
+/** Returns the active draft namespace (`""` when unscoped). */
+export function getActiveDraftScope(): string {
+  return activeDraftScope;
+}
+
+/** Migrates drafts stored under `fromScope` into `toScope` (e.g. when a pod discovers its shared mesh id). */
+export function migrateDraftScope(fromScope: string, toScope: string): void {
+  if (!fromScope || !toScope || fromScope === toScope) return;
+  ensureHydrated();
+  const prefix = `${fromScope}${SCOPE_SEP}`;
+  const movedKeys = new Set<string>();
+  for (const [stored, value] of [...drafts.entries()]) {
+    if (!stored.startsWith(prefix)) continue;
+    const rawKey = stored.slice(prefix.length);
+    const nextStored = scopedKey(rawKey, toScope);
+    const owner = draftOwners.get(stored);
+    drafts.delete(stored);
+    mirror(stored, undefined);
+    draftOwners.delete(stored);
+    mirrorOwner(stored, undefined);
+    if (!drafts.has(nextStored)) {
+      drafts.set(nextStored, value);
+      mirror(nextStored, value);
+      if (owner) {
+        draftOwners.set(nextStored, owner);
+        mirrorOwner(nextStored, owner);
+      }
+    }
+    movedKeys.add(rawKey);
+  }
+  for (const rawKey of movedKeys) emit(rawKey);
+}
 
 function webStorage(): Storage | undefined {
   try {
@@ -158,7 +211,8 @@ export async function hydrateMobileDrafts(): Promise<void> {
       const key = fullKey.slice(DRAFT_STORAGE_PREFIX.length);
       if (touchedInSession.has(key) || drafts.has(key)) continue;
       drafts.set(key, value);
-      emit(key);
+      const { scope, key: rawKey } = splitScopedKey(key);
+      if (scope === activeDraftScope) emit(rawKey);
     }
   } catch {
     // Memory still works.
@@ -211,57 +265,61 @@ function mirrorOwner(key: string, owner: DraftOwner | undefined) {
   }
 }
 
-function remove(key: string) {
-  touchedInSession.add(key);
-  if (draftOwners.delete(key)) mirrorOwner(key, undefined);
-  else mirrorOwner(key, undefined);
-  if (!drafts.delete(key)) {
-    mirror(key, undefined);
+function remove(stored: string) {
+  touchedInSession.add(stored);
+  if (draftOwners.delete(stored)) mirrorOwner(stored, undefined);
+  else mirrorOwner(stored, undefined);
+  const { scope, key: rawKey } = splitScopedKey(stored);
+  if (!drafts.delete(stored)) {
+    mirror(stored, undefined);
     return;
   }
-  mirror(key, undefined);
-  emit(key);
+  mirror(stored, undefined);
+  if (scope === activeDraftScope) emit(rawKey);
 }
 
 function store(key: string, value: string, owner?: DraftOwner) {
   ensureHydrated();
-  touchedInSession.add(key);
-  const merged = mergeOwner(draftOwners.get(key), owner);
+  const stored = scopedKey(key);
+  touchedInSession.add(stored);
+  const merged = mergeOwner(draftOwners.get(stored), owner);
   if (merged) {
-    draftOwners.set(key, merged);
-    mirrorOwner(key, merged);
+    draftOwners.set(stored, merged);
+    mirrorOwner(stored, merged);
   }
-  const changed = drafts.get(key) !== value;
-  drafts.delete(key);
-  drafts.set(key, value);
+  const changed = drafts.get(stored) !== value;
+  drafts.delete(stored);
+  drafts.set(stored, value);
   if (!changed) return;
-  mirror(key, value);
+  mirror(stored, value);
   for (const old of drafts.keys()) {
     if (drafts.size <= MAX_DRAFTS) break;
-    if (old !== key && !listeners.has(old)) remove(old);
+    const oldRaw = splitScopedKey(old).key;
+    if (old !== stored && !listeners.has(oldRaw)) remove(old);
   }
   emit(key);
 }
 
 export function getDraft(key: string): string | undefined {
   ensureHydrated();
-  return drafts.get(key);
+  return drafts.get(scopedKey(key));
 }
 
 /** Read the recorded app/company owner of a draft, if any. */
 export function getDraftOwner(key: string): DraftOwner | undefined {
   ensureHydrated();
-  return draftOwners.get(key);
+  return draftOwners.get(scopedKey(key));
 }
 
 /** Attach or update app/company ownership on an existing draft. */
 export function setDraftOwner(key: string, owner: DraftOwner | undefined): void {
   ensureHydrated();
-  if (!drafts.has(key)) return;
-  const merged = mergeOwner(draftOwners.get(key), owner);
+  const stored = scopedKey(key);
+  if (!drafts.has(stored)) return;
+  const merged = mergeOwner(draftOwners.get(stored), owner);
   if (!merged) return;
-  draftOwners.set(key, merged);
-  mirrorOwner(key, merged);
+  draftOwners.set(stored, merged);
+  mirrorOwner(stored, merged);
 }
 
 /**
@@ -271,14 +329,14 @@ export function setDraftOwner(key: string, owner: DraftOwner | undefined): void 
 export function tagAppDraftsCompany(appId: string, company?: string): void {
   ensureHydrated();
   const norm = normalizeCompanyId(company) ?? "company";
-  for (const key of drafts.keys()) {
-    const existing = draftOwners.get(key);
-    const keyAppId = APP_DRAFT_RE.exec(key)?.[1];
+  for (const stored of drafts.keys()) {
+    const existing = draftOwners.get(stored);
+    const keyAppId = APP_DRAFT_RE.exec(splitScopedKey(stored).key)?.[1];
     if (existing?.appId === appId || keyAppId === appId) {
       const merged = mergeOwner(existing, { appId, company: norm });
       if (merged) {
-        draftOwners.set(key, merged);
-        mirrorOwner(key, merged);
+        draftOwners.set(stored, merged);
+        mirrorOwner(stored, merged);
       }
     }
   }
@@ -291,7 +349,7 @@ export function setDraft(key: string, value: string, owner?: DraftOwner): void {
 
 export function clearDraft(key: string): void {
   ensureHydrated();
-  remove(key);
+  remove(scopedKey(key));
 }
 
 export function clearAllDrafts(): void {
@@ -302,6 +360,7 @@ export function clearAllDrafts(): void {
     mirrorOwner(key, undefined);
   }
   touchedInSession.clear();
+  activeDraftScope = "";
   webRestored = false;
   asyncHydrateStarted = false;
 }
@@ -321,13 +380,18 @@ export async function clearCompanyAppDrafts(opts: {
   companyAppIds?: Iterable<string>;
   includeAllAppDrafts?: boolean;
   includeAllDrafts?: boolean;
+  /** Restrict deletion to one account/mesh scope (omit to clear across every scope). */
+  scope?: string;
 } = {}): Promise<void> {
   restoreWeb();
   const targetCompany = normalizeCompanyId(opts.company);
   const extra = new Set(opts.companyAppIds ?? []);
-  const shouldClear = (key: string, ownerOverride?: DraftOwner): boolean => {
+  const targetScope = opts.scope;
+  const shouldClear = (storedKey: string, ownerOverride?: DraftOwner): boolean => {
+    const { scope, key } = splitScopedKey(storedKey);
+    if (targetScope !== undefined && scope !== targetScope && scope !== "") return false;
     if (opts.includeAllDrafts) return true;
-    const owner = ownerOverride ?? draftOwners.get(key);
+    const owner = ownerOverride ?? draftOwners.get(storedKey);
     const m = APP_DRAFT_RE.exec(key);
     const appId = owner?.appId ?? m?.[1];
     const ownerCompany = normalizeCompanyId(owner?.company);
@@ -342,7 +406,7 @@ export async function clearCompanyAppDrafts(opts: {
     if (appId && (appId.startsWith("app_h") || extra.has(appId))) return true;
     return false;
   };
-  if (opts.includeAllDrafts) {
+  if (opts.includeAllDrafts && targetScope === undefined) {
     for (const key of [...drafts.keys()]) remove(key);
     for (const key of [...draftOwners.keys()]) {
       draftOwners.delete(key);
@@ -352,6 +416,12 @@ export async function clearCompanyAppDrafts(opts: {
   } else {
     for (const key of [...drafts.keys()]) {
       if (shouldClear(key)) remove(key);
+    }
+    for (const key of [...draftOwners.keys()]) {
+      if (shouldClear(key)) {
+        draftOwners.delete(key);
+        mirrorOwner(key, undefined);
+      }
     }
   }
   const store = webStorage();
