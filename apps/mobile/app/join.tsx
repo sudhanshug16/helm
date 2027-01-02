@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { PairExchangeResult, parsePhonePairInput, type HubInvite, type PairCodePayload } from "@helm/protocol";
 import { Button, ErrorLine, Field, Icon, ScreenHeader, Text } from "../src/components/kit";
@@ -8,6 +8,9 @@ import { getPhoneDeviceName, getPhoneIdentity } from "../src/lib/device-name";
 import { changePod, pod } from "../src/lib/helm";
 import { HubJoin } from "../src/lib/hub-join";
 import { layout, space, useThemeColors } from "../src/lib/theme";
+
+/** One-time pairing codes/links already completed in this session (survives Android Activity recreation). */
+const consumedJoinInputs = new Set<string>();
 
 type PendingTarget =
   | { kind: "company"; join: HubJoin; invite: HubInvite }
@@ -21,6 +24,7 @@ type PendingTarget =
  */
 export default function JoinScreen() {
   const c = useThemeColors();
+  const insets = useSafeAreaInsets();
   const router = useRouter();
   const { link, code } = useLocalSearchParams<{ link?: string; code?: string }>();
   const [text, setText] = useState("");
@@ -57,11 +61,15 @@ export default function JoinScreen() {
 
   useEffect(() => {
     const incoming = code ?? link;
-    if (incoming) {
-      setText(incoming);
-      void read(incoming);
+    if (!incoming) return;
+    // Android can re-deliver the launch deep-link intent when MainActivity recreates on theme/font change.
+    if (consumedJoinInputs.has(incoming) && pod.getSnapshot().url) {
+      router.replace("/chat");
+      return;
     }
-  }, [code, link, read]);
+    setText(incoming);
+    void read(incoming);
+  }, [code, link, read, router]);
 
   const confirm = () =>
     run(async () => {
@@ -86,11 +94,15 @@ export default function JoinScreen() {
         }
         const exchanged = PairExchangeResult.parse(body);
         await changePod(() => pod.addPod(url, exchanged.token, exchanged.podName || podName, true));
+        const incoming = code ?? link;
+        if (incoming) consumedJoinInputs.add(incoming);
         router.replace("/chat");
         return;
       }
       const { url, token, name } = await asked.join.join(deviceName, { clientId, clientProof });
       await changePod(() => pod.addPod(url, token, name, true));
+      const incoming = code ?? link;
+      if (incoming) consumedJoinInputs.add(incoming);
       router.replace("/chat");
     });
 
@@ -106,7 +118,10 @@ export default function JoinScreen() {
     <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right"]}>
       <ScreenHeader back title="Connect" />
       <KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.scrollContent}>
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: space.xxl + insets.bottom }]}
+        >
           <View style={styles.inner}>
             {asked?.kind === "company" ? (
               <View style={styles.block}>

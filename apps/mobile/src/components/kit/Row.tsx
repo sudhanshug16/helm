@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable, StyleSheet, View, useWindowDimensions, type StyleProp, type ViewStyle } from "react-native";
 import { hapticSelection } from "../../lib/haptics";
 import { layout, space, useThemeColors } from "../../lib/theme";
 import { Icon } from "./Icon";
@@ -55,6 +55,9 @@ export function Row({
   style,
 }: RowProps) {
   const c = useThemeColors();
+  const { fontScale } = useWindowDimensions();
+  const scale = Math.max(1, fontScale);
+  const largeText = scale >= 1.2;
   const interactive = Boolean(onPress || onLongPress) && !disabled;
 
   const renderContent = (pressed: boolean) => (
@@ -62,7 +65,8 @@ export function Row({
       style={[
         styles.row,
         {
-          minHeight: layout.rowMinHeight,
+          minHeight: Math.round(layout.rowMinHeight * scale),
+          paddingVertical: largeText ? 13 : 11,
           paddingHorizontal: inset ? space.gutter : 0,
           backgroundColor: pressed ? c.press : selected ? c.surface : "transparent",
           ...(divider ? { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.line } : null),
@@ -78,7 +82,7 @@ export function Row({
             variant="row"
             weight="medium"
             tone={destructive ? "danger" : "default"}
-            numberOfLines={1}
+            numberOfLines={largeText ? 2 : 1}
             style={styles.title}
           >
             {title}
@@ -91,7 +95,7 @@ export function Row({
         </View>
         {subtitle ? (
           typeof subtitle === "string" ? (
-            <Text variant="meta" tone="muted" numberOfLines={subtitleLines}>
+            <Text variant="meta" tone="muted" numberOfLines={largeText ? Math.max(subtitleLines, 3) : subtitleLines}>
               {subtitle}
             </Text>
           ) : (
@@ -100,7 +104,12 @@ export function Row({
         ) : null}
       </View>
       {value ? (
-        <Text variant="body" tone="muted" numberOfLines={1} style={styles.value}>
+        <Text
+          variant="body"
+          tone="muted"
+          numberOfLines={largeText ? 2 : 1}
+          style={[styles.value, largeText ? styles.valueLarge : null]}
+        >
           {value}
         </Text>
       ) : null}
@@ -167,8 +176,11 @@ const styles = StyleSheet.create({
   },
   value: {
     flexShrink: 1,
-    maxWidth: "42%",
+    maxWidth: "46%",
     textAlign: "right",
+  },
+  valueLarge: {
+    maxWidth: "48%",
   },
   trailing: {
     flexShrink: 0,

@@ -40,12 +40,12 @@ afterEach(() => {
 describe("design tokens", () => {
   test("text scale, weights, radii, and gutter match the mobile spec", () => {
     expect(typeScale).toEqual({
-      caption: { fontSize: 12, lineHeight: 16 },
-      meta: { fontSize: 13, lineHeight: 18 },
-      body: { fontSize: 15, lineHeight: 21 },
-      row: { fontSize: 16, lineHeight: 23 },
-      title: { fontSize: 18, lineHeight: 24 },
-      empty: { fontSize: 22, lineHeight: 28 },
+      caption: { fontSize: 12, lineHeight: 17 },
+      meta: { fontSize: 13, lineHeight: 19 },
+      body: { fontSize: 15, lineHeight: 22 },
+      row: { fontSize: 16, lineHeight: 24 },
+      title: { fontSize: 18, lineHeight: 26 },
+      empty: { fontSize: 22, lineHeight: 30 },
     });
     expect(Object.values(fontWeight)).toEqual(["400", "500", "600"]);
     expect(radius).toEqual({ sm: 10, md: 16, full: 9999 });

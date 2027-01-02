@@ -31,6 +31,7 @@ import {
   type ThreadFindHit,
   type ThreadId,
   type ThreadKind,
+  type ThreadLastMessage,
   type ThreadMessage,
   type ThreadSearchHit,
   type ThreadStatus,
@@ -103,7 +104,51 @@ export interface TaskMessageRow {
   created_at: string;
 }
 
-const threadFromRow = (r: ThreadRow): Thread =>
+const LAST_MESSAGE_SUBQUERY = `, CASE WHEN kind = 'task_thread'
+  THEN (SELECT json_object('content', substr(content, 1, 600), 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
+        FROM task_messages WHERE thread_id = threads.id ORDER BY created_at DESC, id DESC LIMIT 1)
+  ELSE (SELECT json_object('content', substr(content, 1, 600), 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
+        FROM thread_messages WHERE thread_id = threads.id ORDER BY created_at DESC, id DESC LIMIT 1)
+END AS last_msg`;
+
+interface RawLastMsg {
+  content?: string;
+  authorType?: string;
+  authorName?: string;
+  hasAtt?: number;
+}
+
+function formatLastMessage(rawJson: string | null | undefined): ThreadLastMessage | undefined {
+  if (!rawJson) return undefined;
+  const raw = parseJson<RawLastMsg | undefined>(rawJson, undefined);
+  if (!raw || !raw.authorType) return undefined;
+  const content = raw.content ?? "";
+  let text = "";
+  if (content.trim()) {
+    const cleaned = content.includes("<helm_") || content.includes("</helm_") || content.includes("<HELM_") || content.includes("</HELM_") || content.startsWith("[Browser Tab #")
+      ? plainText(messageParts({
+        id: "msg_preview" as MessageId,
+        authorType: raw.authorType as AuthorType,
+        authorId: "",
+        authorName: raw.authorName ?? "",
+        content,
+        attachments: [],
+        toolCalls: [],
+      }), { mode: "plain", redact: true })
+      : redactChatDebugText(stripMarkdown(content));
+    text = searchSnippet(cleaned, [], 140);
+  }
+  if (!text && raw.hasAtt) text = "Attachment";
+  if (!text) return undefined;
+  const authorName = raw.authorName?.trim();
+  return {
+    text,
+    authorType: raw.authorType as AuthorType,
+    ...(authorName ? { authorName } : {}),
+  };
+}
+
+const threadFromRow = (r: ThreadRow & { last_msg?: string | null }): Thread =>
   compact({
     id: r.id as ThreadId,
     roleId: r.role_id as AgentId,
@@ -111,6 +156,7 @@ const threadFromRow = (r: ThreadRow): Thread =>
     projectId: opt(r.project_id) as ProjectId | undefined,
     title: r.title,
     kind: r.kind as ThreadKind,
+    lastMessage: formatLastMessage(r.last_msg),
     handoff: r.handoff_json ? JSON.parse(r.handoff_json) : undefined,
     parentThreadId: opt(r.parent_thread_id) as ThreadId | undefined,
     branchFromMessageId: opt(r.branch_from_message_id) as MessageId | undefined,
@@ -335,7 +381,7 @@ export class ThreadRepository {
   /* -------------------------------- reads -------------------------------- */
 
   get(id: string): Thread | undefined {
-    const r = this.ctx.db.get<ThreadRow>("SELECT * FROM threads WHERE id = ?", id);
+    const r = this.ctx.db.get<ThreadRow & { last_msg?: string | null }>(`SELECT *${LAST_MESSAGE_SUBQUERY} FROM threads WHERE id = ?`, id);
     return r ? threadFromRow(r) : undefined;
   }
 
@@ -364,8 +410,8 @@ export class ThreadRepository {
       AND (title LIKE 'Point & Ask · %' OR title LIKE 'Ask · %' OR title IN ('Main', ''))
       THEN (SELECT content FROM thread_messages WHERE thread_id = threads.id AND author_type = 'owner'
         ORDER BY created_at, id LIMIT 1) END AS question` : "";
-    const rows = this.ctx.db.all<ThreadRow & { question?: string }>(
-      `SELECT *${question} FROM threads ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+    const rows = this.ctx.db.all<ThreadRow & { question?: string; last_msg?: string | null }>(
+      `SELECT *${LAST_MESSAGE_SUBQUERY}${question} FROM threads ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
        ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
       ...params,
       limit + 1,
@@ -1283,6 +1329,14 @@ export class ThreadRepository {
     this.require(threadId);
     const now = nowOf(this.ctx);
     this.ctx.oplog.commit("threads", threadId, "patch", { unread_count: 0, last_read_at: now });
+  }
+
+  /** Mark an active thread as unread (leaves archived threads with unreadCount = 0). */
+  markUnread(threadId: string): Thread {
+    const t = this.require(threadId);
+    if (t.status === "archived" || t.unreadCount > 0) return t;
+    this.ctx.oplog.commit("threads", threadId, "patch", { unread_count: 1 });
+    return this.require(threadId);
   }
 
   /** Archive a thread. Archived chats never keep an unread count (no phantom badges). */

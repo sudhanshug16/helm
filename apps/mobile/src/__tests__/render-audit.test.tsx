@@ -22,7 +22,7 @@ const {
 } = await import("../lib/helm");
 const { ThreadConversation } = await import("../components/chat/ChatConversation");
 const Chat = (await import("../../app/(tabs)/chat")).default as ComponentType;
-const Device = (await import("../../app/(tabs)/device")).default as ComponentType;
+const Device = (await import("../../app/settings")).default as ComponentType;
 const Apps = (await import("../../app/(tabs)/apps")).default as ComponentType;
 
 const START = Date.parse("2026-12-07T12:00:00.000Z");

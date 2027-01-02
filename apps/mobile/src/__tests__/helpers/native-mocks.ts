@@ -140,6 +140,9 @@ mock.module("react-native-gesture-handler", () => {
     Gesture: { Pan: chain, Tap: chain, LongPress: chain, Simultaneous: () => chain(), Race: () => chain() },
   };
 });
+mock.module("react-native-gesture-handler/ReanimatedSwipeable", () => ({
+  default: host("ReanimatedSwipeable"),
+}));
 mock.module("react-native-reanimated", () => {
   const AnimatedView = host("AnimatedView");
   const AnimatedText = host("AnimatedText");
@@ -151,6 +154,12 @@ mock.module("react-native-reanimated", () => {
     Text: AnimatedText,
     ScrollView: AnimatedScrollView,
     Easing: { out: (fn: unknown) => fn, cubic: (x: number) => x, quad: (x: number) => x, bezier: () => (x: number) => x },
+    Extrapolation: { CLAMP: "clamp", EXTEND: "extend", IDENTITY: "identity" },
+    interpolate: (v: number, input: number[], output: number[]) => {
+      if (v <= input[0]!) return output[0]!;
+      if (v >= input[input.length - 1]!) return output[output.length - 1]!;
+      return output[0]!;
+    },
     ReduceMotion: { System: "system", Always: "always", Never: "never" },
     runOnJS: <T extends (...args: never[]) => unknown>(fn: T) => fn,
     runOnUI: <T extends (...args: never[]) => unknown>(fn: T) => fn,

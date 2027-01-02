@@ -224,7 +224,7 @@ test("refreshSummary hydrates secrets, active runs and unread threads", async ()
   const store = new HelmStreamStore(pod, 10_000);
   await store.refreshSummary();
   const { badges, activeRunsByThread, pendingSecrets } = store.getSnapshot();
-  expect(badges).toEqual({ unreadThreads: 2, activeRuns: 1 });
+  expect(badges).toEqual({ unreadThreads: 2, needsYouThreads: 0, activeRuns: 1 });
   expect(pendingSecrets).toHaveLength(1);
   expect(activeRunsByThread[active.threadId]?.id).toBe(active.id);
   expect(calls.find((call) => call.method === "secrets.requests.list")!.params).toEqual({ status: ["pending"] });

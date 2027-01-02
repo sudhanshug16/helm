@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { useRouter } from "expo-router";
-import { StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { StyleSheet, View, useWindowDimensions, type StyleProp, type ViewStyle } from "react-native";
 import { layout, space, useThemeColors } from "../../lib/theme";
 import { IconButton } from "./IconButton";
 import { Text } from "./Text";
@@ -33,6 +33,7 @@ export function ScreenHeader({
 }: ScreenHeaderProps) {
   const router = useRouter();
   const c = useThemeColors();
+  const { fontScale } = useWindowDimensions();
   const showBack = back || Boolean(onBack);
 
   return (
@@ -40,6 +41,7 @@ export function ScreenHeader({
       style={[
         styles.bar,
         {
+          minHeight: Math.round(layout.headerHeight * Math.max(1, fontScale)),
           backgroundColor: c.canvas,
           paddingLeft: showBack ? space.xs : space.gutter,
           paddingRight: right ? space.xs : space.gutter,

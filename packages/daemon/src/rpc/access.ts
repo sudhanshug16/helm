@@ -63,6 +63,8 @@ export const RPC_METHOD_SCOPES: Record<AllRpcMethodName, CallerScope> = {
   "threads.find": ALL_DEVICES,
   "threads.editMessage": ALL_DEVICES,
   "threads.markRead": ALL_DEVICES,
+  "threads.markUnread": ALL_DEVICES,
+  "threads.rename": ALL_DEVICES,
   "threads.archive": ALL_DEVICES,
   "threads.unarchive": ALL_DEVICES,
   "threads.setPod": ALL_DEVICES,
