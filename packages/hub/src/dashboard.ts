@@ -895,7 +895,7 @@ const SCRIPT = `
         var gt = clockTime(gl.until);
         return gl.label + (gt ? " rest until " + gt : " rest");
       });
-      return { tone: "warn", label: parts.join(" \u00b7 "), needsSignIn: false, resting: true, detail: "" };
+      return { tone: "warn", label: parts.join(" \u00b7 "), needsSignIn: false, resting: true, partialRest: true, detail: "" };
     }
     if (a.lastError) {
       return { tone: "danger", label: "Problem", needsSignIn: false, resting: false, detail: a.lastError };
@@ -1048,7 +1048,9 @@ const SCRIPT = `
       "</div>" +
       activityLine +
       errHtml +
-      (isKey ? '<div class="muted" style="font-size:12px">Pay-as-you-go company API key</div>' : renderQuotaBars(a.quota, p.type)) +
+      (isKey
+        ? '<div class="muted" style="font-size:12px">Pay-as-you-go company API key</div>'
+        : (a.quota || (!a.disabled && !st.needsSignIn) ? renderQuotaBars(a.quota, p.type) : "")) +
       confirmHtml +
     "</div>";
   }
@@ -1134,7 +1136,10 @@ const SCRIPT = `
     var cfg = p.configSummary || {};
     var accounts = mergedProviderAccounts(p);
     var statsBusy = !!(p.id && prov.loadingStats[p.id]);
-    var readyCount = accounts.filter(function (a) { return accountState(a).tone === "ok"; }).length;
+    var readyCount = accounts.filter(function (a) {
+      var st = accountState(a);
+      return st.tone === "ok" || !!st.partialRest;
+    }).length;
     var hasKeys = accounts.some(function (a) { return a.kind === "api_key"; });
     var hasSubs = accounts.some(function (a) { return a.kind !== "api_key"; });
     var cardNotice = prov.notice[p.type];

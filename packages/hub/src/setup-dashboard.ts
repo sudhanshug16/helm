@@ -647,7 +647,13 @@ var HelmSetup = (function () {
       var p = byType[b.type];
       if (!p) return { name: b.name, ready: false, paused: false, tone: "", status: "No account yet" };
       var accts = Array.isArray(p.accounts) ? p.accounts : [];
-      var active = p.activeAccountCount != null ? Number(p.activeAccountCount) : accts.filter(function (a) { return !a.disabled; }).length;
+      var active = accts.length
+        ? accts.filter(function (a) {
+            if (a.disabled) return false;
+            if (a.lastError && /401|expired|invalid_grant|revoked|refresh failed|refused|sign in|unauthorized/i.test(String(a.lastError))) return false;
+            return true;
+          }).length
+        : (p.activeAccountCount != null ? Number(p.activeAccountCount) : 0);
       if (!p.enabled) return { name: b.name, ready: false, paused: true, tone: "warn", status: "Paused" };
       if (active <= 0) return { name: b.name, ready: false, paused: false, tone: "", status: "No account yet" };
       return { name: b.name, ready: true, paused: false, tone: "ok", status: active === 1 ? "1 account ready" : active + " accounts ready" };
@@ -739,7 +745,7 @@ var HelmSetup = (function () {
         "</div>" +
         '<div class="st-preview-grid">' +
           '<div class="st-preview-box"><h4>What they can freely change or remove <span class="badge ok">' + canChange.length + "</span></h4>" +
-            '<div class="muted" style="font-size:12.5px">' + (canChange.length ? canChange.slice(0, 6).map(function (x) { return esc(x.label); }).join(", ") + (canChange.length > 6 ? " and " + (canChange.length - 6) + " more." : ".") : "Everything has a rule or lock on it.") + "</div></div>" +
+            '<div class="muted" style="font-size:12.5px">' + (canChange.length ? canChange.slice(0, 6).map(function (x) { return esc(x.label); }).join(", ") + (canChange.length > 6 ? " and " + (canChange.length - 6) + " more." : ".") : (matching.length ? "Everything has a rule or lock on it." : "No setup items added yet.")) + "</div></div>" +
           '<div class="st-preview-box"><h4>What stays fixed or partly locked <span class="badge warn">' + fixedItems.length + "</span></h4>" +
             '<div class="muted" style="font-size:12.5px">' + (fixedItems.length ? fixedItems.slice(0, 6).map(function (x) { return esc(x.label) + " (" + esc(describeRules(x).remove === "stays" ? "stays" : describeRules(x).edit) + ")"; }).join("; ") + (fixedItems.length > 6 ? "; +" + (fixedItems.length - 6) + " more." : ".") : "Nothing is locked \u2014 teammates can change or remove anything.") + "</div></div>" +
         "</div>" +

@@ -767,10 +767,13 @@ var HelmUsage = (function () {
           : qErr ? badge("error", "danger")
           : badge("active", "ok");
         var plan = a.planType || (a.quota && a.quota.planType) || "";
+        var isKey = a.kind === "api_key";
         var wins = (a.quota && Array.isArray(a.quota.windows)) ? a.quota.windows : [];
-        var winHtml = wins.length
-          ? '<div class="u-qwins">' + wins.slice(0, 4).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
-          : (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : '<div class="muted u-small">No quota snapshot yet</div>');
+        var winHtml = isKey
+          ? '<div class="muted u-small">Company API key</div>' + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
+          : wins.length
+            ? '<div class="u-qwins">' + wins.slice(0, 4).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
+            : (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : '<div class="muted u-small">No quota snapshot yet</div>');
         var actMeta = (a.inUse || a.chats)
           ? '<div class="muted u-small">' + int(a.inUse || 0) + " running now" + DOT + int(a.chats || 0) + (Number(a.chats || 0) === 1 ? " chat in 24 h" : " chats in 24 h") + "</div>"
           : "";
