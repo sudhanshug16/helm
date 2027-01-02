@@ -460,13 +460,13 @@ export function ProjectContextPanel({
               <div
                 key={task.id}
                 data-project-task={task.id}
-                className="flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-hover"
+                className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-hover"
               >
-                <TaskStatusMenu task={task} size={13} />
+                <TaskStatusMenu task={task} size={13} className="-mx-1.5" />
                 <button
                   type="button"
                   onClick={() => onOpenTask(task.id)}
-                  className={cx("flex min-w-0 flex-1 items-center gap-2 text-left text-xs text-fg-2 hover:text-fg focus-visible:outline-none")}
+                  className={cx("flex min-h-7 min-w-0 flex-1 items-center gap-2 text-left text-xs text-fg-2 hover:text-fg focus-visible:outline-none")}
                 >
                   <span className="shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
                   <span className="min-w-0 flex-1 truncate font-medium text-fg">{task.title}</span>

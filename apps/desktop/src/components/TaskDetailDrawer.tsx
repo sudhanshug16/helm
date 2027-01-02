@@ -440,7 +440,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     />
     <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-3 pl-5">
       <span className="text-sm text-fg-3">Work</span><ChevronRight size={13} className="text-fg-3" />
-      {task && <TaskStatusMenu task={task} size={13} onChanged={editor.syncTask} />}
+      {task && <TaskStatusMenu task={task} size={13} className="-mx-1.5" onChanged={editor.syncTask} />}
       <CopyKey taskKey={task?.key} />
       <TaskT3HeaderPill taskId={id} />
       <div className="ml-auto flex items-center gap-0.5">
@@ -724,7 +724,7 @@ export function TaskTopPanel({
             className="absolute inset-y-0 -left-[4px] z-20"
           />
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-4">
-            {task && <TaskStatusMenu task={task} size={13} onChanged={editor.syncTask} />}
+            {task && <TaskStatusMenu task={task} size={13} className="-mx-1.5" onChanged={editor.syncTask} />}
             <CopyKey taskKey={task?.key} />
             <div className="ml-auto">{actionControls}</div>
           </div>

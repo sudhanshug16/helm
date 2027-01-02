@@ -142,10 +142,10 @@ export function LinkedTaskHeader({ task, title, expanded, onToggle }: { task?: T
   const label = expanded ? "Collapse task details" : "Expand task details";
   const pr = task?.pr;
   return <div className="flex min-w-0 items-center gap-1">
-    {task ? <TaskStatusMenu task={task} size={13} /> : <SquareKanban size={13} className="shrink-0 text-fg-3" />}
+    {task ? <TaskStatusMenu task={task} size={13} className="-ml-1.5 -mr-2" /> : <SquareKanban size={13} className="shrink-0 text-fg-3" />}
     <button type="button" data-linked-task={task?.id ?? ""} aria-expanded={expanded} aria-label={label}
       title={task ? `${label} · ${task.key} ${task.title}` : label} onClick={onToggle}
-      className={cx("group/task flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-hover", expanded && "bg-hover/60")}>
+      className={cx("group/task flex min-h-7 min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-hover", expanded && "bg-hover/60")}>
       <span className="shrink-0 font-mono text-xs text-fg-2">{task?.key ?? "Task"}</span>
       <span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-fg">{title}</span>
       {!expanded && task && <span className="hidden shrink-0 items-center gap-1.5 sm:flex">
@@ -864,11 +864,11 @@ export function AgentsView() {
       {/* The checkbox takes the 14px icon's place on hover / while selecting: zero layout shift. */}
       <button type="button" role="checkbox" aria-checked={checked} aria-label={`Select ${title}`} title="Select · Shift+click selects a range"
         data-chat-select={thread.id} onMouseDown={noTextSelect} onClick={(event) => toggle(thread.id, event.shiftKey)}
-        className={cx("absolute top-[7px] left-[7px] grid size-5 place-items-center rounded-md transition-opacity",
+        className={cx("absolute top-[3px] left-[3px] grid size-7 place-items-center rounded-md transition-opacity",
           selecting || checked ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100")}>
         <SelectBox checked={checked} />
       </button>
-      {!selecting && <div data-chat-row-actions className={cx("pointer-events-none absolute right-1 top-1 flex rounded-md opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-hover:pointer-events-auto group-focus-within:pointer-events-auto bg-hover")}>
+      {!selecting && <div data-chat-row-actions className={cx("pointer-events-none absolute right-1 top-[3px] flex rounded-md opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-hover:pointer-events-auto group-focus-within:pointer-events-auto bg-hover")}>
         {archived
           ? <button title="Unarchive chat" aria-label="Unarchive chat" className="icon-btn size-7" disabled={action.busy} onClick={() => void action.run(() => unarchive(thread))}><ArchiveRestore size={13} /></button>
           : thread.unreadCount > 0 && <button title="Mark read" aria-label="Mark read" className="icon-btn size-7" disabled={action.busy} onClick={() => void action.run(() => markThreadRead(thread.id))}><Check size={13} /></button>}
@@ -924,7 +924,7 @@ export function AgentsView() {
               if (e.key === "Escape" && search) { e.stopPropagation(); setSearch(""); }
               if (e.key === "Enter" && results[0] && !selecting) select(results[0]);
             }} />
-          {search && <button type="button" className="icon-btn absolute right-1 top-1 size-[22px]" aria-label="Clear search" onClick={() => setSearch("")}><X size={12} /></button>}
+          {search && <button type="button" className="icon-btn absolute right-0.5 top-1/2 size-7 -translate-y-1/2" aria-label="Clear search" onClick={() => setSearch("")}><X size={12} /></button>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Segmented label="Chat filter" value={filter} onChange={setFilter} options={[
