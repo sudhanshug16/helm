@@ -152,8 +152,9 @@ try {
       // 2. Write fresh rows across all core entity classes on this engine!
       const tag = `sw_${turn}_${engine}`;
       const startHour = (18 + turn) % 24;
+      const endHour = (startHour + 8) % 24;
       await d.rpc("quietTime.set", {
-        config: { enabled: true, startHour, endHour: 6, timezone: "UTC" },
+        config: { enabled: true, startHour, endHour, timezone: "UTC" },
       });
       lastQuietStartHour = startHour;
 

@@ -11,7 +11,7 @@ import { HelmCore } from "../../packages/core/src/index";
 import { getFreePort } from "./harness";
 
 export const REPO_ROOT = resolve(import.meta.dir, "../..");
-export const ALONE_BIN = join(REPO_ROOT, "packages/helmd-blood/target/helmd-blood");
+export const ALONE_BIN = join(REPO_ROOT, "packages/helmd-blood/target", process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood");
 export const BUN_BIN = process.execPath;
 
 export type EngineKind = "blood" | "ts";

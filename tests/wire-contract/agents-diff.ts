@@ -11,7 +11,7 @@ import { startHelmd, type SpawnedHelmd, type WireWsClient } from "./harness";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const BUN_BIN = process.execPath;
-const BLOOD_BIN = join(REPO_ROOT, "packages/helmd-blood/target/helmd-blood");
+const BLOOD_BIN = join(REPO_ROOT, "packages/helmd-blood/target", process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood");
 const MOCK_ACP = join(REPO_ROOT, "packages/daemon/src/__tests__/fixtures/mock-acp-agent.ts");
 const MOCK_CODEX = join(REPO_ROOT, "packages/daemon/src/__tests__/fixtures/mock-codex-app-server.ts");
 

@@ -1,0 +1,267 @@
+name: helmd-blood
+
+# Helm's Blood daemon (`packages/helmd-blood`): builds, tests, runs the wire-contract `alone` suite,
+# strict TS-vs-Blood `agents-diff`, agent runtime/TLS/MCP/security parity suites, and bidirectional
+# TS <-> Blood handover (`alone-switchover`) across Linux x64/arm64, macOS arm64, and Windows x64.
+on:
+  push:
+    branches: [master, "xd/helmd-blood", "xd/blood-*"]
+    paths:
+      - "packages/helmd-blood/**"
+      - "tests/wire-contract/**"
+      - ".github/workflows/helmd-blood.yml"
+      - ".github/actions/setup-blood/**"
+  pull_request:
+    paths:
+      - "packages/helmd-blood/**"
+      - "tests/wire-contract/**"
+      - ".github/workflows/helmd-blood.yml"
+      - ".github/actions/setup-blood/**"
+  workflow_dispatch:
+
+concurrency:
+  group: helmd-blood-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.3"
+  HELM_TAILSCALE: "0"
+  HELM_NO_BROWSER: "1"
+
+jobs:
+  unix:
+    name: Build, test, contract & handover (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: linux
+            runner: ubuntu-24.04
+          - label: linux-arm64
+            os: linux
+            runner: ubuntu-24.04-arm
+          - label: macos-arm64
+            os: macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-${{ env.BUN_VERSION }}-
+
+      - name: Install Linux toolchain dependencies
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            clang lld pkg-config
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Cache helmd-blood packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-helmd-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/helmd-blood/package.lock') }}
+          restore-keys: blood-helmd-pkgs-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch helmd-blood Blood packages
+        working-directory: packages/helmd-blood
+        run: |
+          for attempt in 1 2 3; do
+            if blood pkg fetch; then exit 0; fi
+            echo "::warning::blood pkg fetch failed (attempt $attempt of 3)."
+            sleep 5
+          done
+          exit 1
+
+      - name: Blood check and build helmd-blood (--opt 2)
+        working-directory: packages/helmd-blood
+        run: |
+          blood check daemon/main.blood
+          mkdir -p target
+          blood build --opt 2 daemon/main.blood -o target/helmd-blood
+          ls -lh target/helmd-blood
+
+      - name: Blood unit tests (all workspace crates)
+        working-directory: packages/helmd-blood
+        run: blood test
+
+      - name: Install JS workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Wire-contract suite (alone)
+        run: bun tests/wire-contract/run.ts alone
+
+      - name: Strict TS-vs-Blood agents differential suite (agents-diff)
+        run: bun tests/wire-contract/agents-diff.ts
+
+      - name: Agents TLS, /mcp, Round 2 runtime/MCP/proxy, and security parity suites
+        run: |
+          bun tests/wire-contract/agents-llm-tls.ts
+          bun tests/wire-contract/agents-mcp.ts
+          bun tests/wire-contract/agents-r2-runtime.ts
+          bun tests/wire-contract/agents-r2-mcp-ext.ts
+          bun tests/wire-contract/security-parity.ts
+
+      - name: Bidirectional TS <-> Blood handover (alone-switchover)
+        run: bun tests/wire-contract/alone-switchover.ts
+
+  windows-x64:
+    name: Build, test, contract & handover (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@v7
+
+      - name: Add Windows Defender exclusions for workspace and temp
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:LOCALAPPDATA "blood"))) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Set up Visual Studio MSVC & Windows SDK + LLVM
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path (Join-Path $llvmBin "clang.exe")) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\blood-win\*.zip
+          key: blood-win-${{ hashFiles('apps/mac/blood.sha256') }}
+
+      - name: Install Blood (windows-x86_64, checksum verified)
+        run: |
+          $ws = Get-Content -Path "packages/helmd-blood/workspace.blood" -Raw
+          if ($ws -notmatch 'toolchain:\s*"([0-9.]+)"') { throw "Could not read toolchain version from packages/helmd-blood/workspace.blood" }
+          $ver = $Matches[1]
+          $name = "blood-$ver-windows-x86_64.zip"
+          $sumLine = (Get-Content -Path "apps/mac/blood.sha256") | Where-Object { $_ -match "^([0-9a-f]{64})  $([regex]::Escape($name))$" } | Select-Object -First 1
+          if (-not $sumLine) { throw "Missing checksum for $name in apps/mac/blood.sha256" }
+          $want = $sumLine.Split(' ')[0].ToLowerInvariant()
+
+          $dir = Join-Path $env:RUNNER_TEMP "blood-win"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir $name
+          $need = $true
+          if (Test-Path $zip) {
+            $got = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -eq $want) { $need = $false } else { Remove-Item -Force $zip }
+          }
+          if ($need) {
+            $url = "https://github.com/anomalyco/blood/releases/download/v$ver/$name"
+            Write-Host "Downloading $url"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            $got = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -ne $want) { throw "SHA-256 mismatch for ${name}: got $got, expected $want" }
+          }
+          $tc = Join-Path $dir "toolchain"
+          if (Test-Path $tc) { Remove-Item -Recurse -Force $tc }
+          Expand-Archive -Path $zip -DestinationPath $tc -Force
+          $binDir = Join-Path $tc "bin"
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $binDir "blood.exe") --version
+
+      - uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\blood\cache\v1\pkgs
+          key: blood-helmd-pkgs-win-${{ hashFiles('packages/helmd-blood/package.lock') }}
+
+      - name: Fetch helmd-blood Blood packages
+        working-directory: packages/helmd-blood
+        run: |
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            blood pkg fetch
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds 5
+          }
+          exit 1
+
+      - name: Blood check and build helmd-blood.exe (--opt 2)
+        working-directory: packages/helmd-blood
+        run: |
+          blood check daemon/main.blood
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          blood build --opt 2 daemon/main.blood -o target/helmd-blood.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fi = Get-Item target/helmd-blood.exe
+          Write-Host ("Built target/helmd-blood.exe: {0:N2} MB" -f ($fi.Length / 1MB))
+
+      - name: Blood unit tests (all workspace crates)
+        working-directory: packages/helmd-blood
+        run: |
+          blood test --timeout 30 --format=compact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~\.bun\install\cache
+          key: bun-win-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-win-${{ env.BUN_VERSION }}-
+
+      - name: Install JS workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Wire-contract suite (alone)
+        run: bun tests/wire-contract/run.ts alone
+
+      - name: Strict TS-vs-Blood agents differential suite (agents-diff)
+        run: bun tests/wire-contract/agents-diff.ts
+
+      - name: Bidirectional TS <-> Blood handover (alone-switchover)
+        run: bun tests/wire-contract/alone-switchover.ts

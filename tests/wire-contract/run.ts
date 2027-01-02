@@ -14,7 +14,8 @@ const target = process.argv[2] ?? "default";
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const envExtra: Record<string, string> = {};
 if (target === "alone") {
-  envExtra.HELMD_CMD = JSON.stringify([join(REPO_ROOT, "packages/helmd-blood/target/helmd-blood"), "--alone"]);
+  const binName = process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood";
+  envExtra.HELMD_CMD = JSON.stringify([join(REPO_ROOT, "packages/helmd-blood/target", binName), "--alone"]);
   await runAloneScorecard(true);
 }
 

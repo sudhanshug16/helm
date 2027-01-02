@@ -673,8 +673,24 @@ int64_t hdb_sqlite_version(uint8_t *out_buf, size_t out_cap) {
  * supervisor is killed (even via SIGKILL).
  *   - macOS: detached pthread blocked on kqueue(EVFILT_PROC, NOTE_EXIT)
  *   - Linux: prctl(PR_SET_PDEATHSIG, SIGKILL)
+ *   - Windows: detached thread blocked on WaitForSingleObject(parent_handle)
  * ============================================================================ */
+#if defined(_WIN32)
+#include <process.h>
+#include <windows.h>
+
+static DWORD WINAPI hdb_win_pdeath_thread(LPVOID arg) {
+    HANDLE h = (HANDLE)arg;
+    if (h) {
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+    }
+    _exit(0);
+    return 0;
+}
+#else
 #include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <sys/event.h>
@@ -735,12 +751,28 @@ int32_t hdb_exec_params(uint64_t handle, const char *sql, const char *params_jso
 }
 
 int32_t hdb_getpid(void) {
+#if defined(_WIN32)
+    return (int32_t)_getpid();
+#else
     return (int32_t)getpid();
+#endif
 }
 
 int32_t hdb_watch_parent_death(int32_t expected_ppid) {
     if (expected_ppid <= 1) return 0;
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)expected_ppid);
+    if (!ph) {
+        _exit(0);
+    }
+    HANDLE th = CreateThread(NULL, 0, hdb_win_pdeath_thread, (LPVOID)ph, 0, NULL);
+    if (!th) {
+        CloseHandle(ph);
+        return 0;
+    }
+    CloseHandle(th);
+    return 1;
+#elif defined(__APPLE__)
     pthread_t thr;
     pthread_attr_t attr;
     pthread_attr_init(&attr);

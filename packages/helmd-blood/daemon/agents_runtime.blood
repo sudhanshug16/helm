@@ -1305,6 +1305,14 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
             close_warm_opt(move warm_in)
             if move mux_handle is .Some(mh) { mh.release() }
             let cmd = if acp_cmd.len() > 0u64 { acp_cmd.clone() } else { "claude" }
+            let prev_claude_sid: Option<str> = match writer.checkout_ro_db() {
+                .Ok(ro) => {
+                    let s = ro.get_local_meta("claude_sess:${thread_id}")
+                    writer.checkin_ro_db(ro)
+                    match s { .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None }, .None => .None }
+                },
+                .Err(_) => .None,
+            }
             let cfg = helmd_agents.ClaudeCliConfig {
                 command: cmd,
                 extra_args: acp_args.clone(),
@@ -1315,8 +1323,21 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                 owner_token: owner_token.clone(),
                 thread_id: thread_id.clone(),
                 system_prompt: role.system_instructions.clone(),
+                resume_session_id: prev_claude_sid.clone(),
             }
-            (helmd_agents.run_claude_turn_live_with_env(cfg, full_prompt_text, 0.0f64, .Some(cancel_flag), [], .Some(ev_tx), .Some(steer_rx), base_env, tmp_dir), .None)
+            let claude_prompt = if prev_claude_sid is .Some(_) { latest_prompt_text } else { full_prompt_text }
+            let res = helmd_agents.run_claude_turn_live_with_env(cfg, claude_prompt, 0.0f64, .Some(cancel_flag), [], .Some(ev_tx), .Some(steer_rx), base_env, tmp_dir)
+            if res.ok && res.stop_reason != "cancelled" {
+                if res.session_id.clone() is .Some(new_sid) {
+                    if new_sid.len() > 0u64 {
+                        let _ = writer.exec_local_sql(
+                            "INSERT OR REPLACE INTO local_meta (key, value) VALUES (?, ?)",
+                            "[${std.json.encode("claude_sess:${thread_id}")},${std.json.encode(new_sid)}]",
+                        )
+                    }
+                }
+            }
+            (res, .None)
         } else if acp_preset == "codex-acp" {
             if move mux_handle is .Some(mh) { mh.release() }
             let reused_codex: Option<helmd_agents.CodexSession> = match move warm_in {
@@ -1349,7 +1370,15 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                 },
                 .None => {
                     let cmd = if acp_cmd.len() > 0u64 { acp_cmd.clone() } else { "codex" }
-                    let eff_args: Vec<str> = if acp_cmd.len() > 0u64 { acp_args.clone() } else { ["app-server", "--stdio"] }
+                    let eff_args: Vec<str> = if acp_args.len() > 0u64 { acp_args.clone() } else { ["app-server", "--stdio"] }
+                    let prev_codex_tid: Option<str> = match writer.checkout_ro_db() {
+                        .Ok(ro) => {
+                            let s = ro.get_local_meta("codex_thr:${thread_id}")
+                            writer.checkin_ro_db(ro)
+                            match s { .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None }, .None => .None }
+                        },
+                        .Err(_) => .None,
+                    }
                     let cfg = helmd_agents.CodexConfig {
                         command: cmd,
                         args: eff_args,
@@ -1360,11 +1389,31 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                     match helmd_agents.CodexSession.connect_with_env(cfg, base_env) {
                         .Ok(sess) => {
                             let s = move sess
-                            match s.open_thread(thread_id.clone(), acp_cwd, model.clone(), mcp_url, role.system_instructions.clone(), .None) {
-                                .Ok(_) => {
+                            let open_res: Result<(str, bool), str> = match prev_codex_tid.clone() {
+                                .Some(rtid) => match s.open_thread(thread_id.clone(), acp_cwd.clone(), model.clone(), mcp_url.clone(), role.system_instructions.clone(), .Some(rtid)) {
+                                    .Ok(cid) => .Ok((cid, true)),
+                                    .Err(_) => match s.open_thread(thread_id.clone(), acp_cwd, model.clone(), mcp_url, role.system_instructions.clone(), .None) {
+                                        .Ok(cid) => .Ok((cid, false)),
+                                        .Err(e) => .Err(e),
+                                    },
+                                },
+                                .None => match s.open_thread(thread_id.clone(), acp_cwd, model.clone(), mcp_url, role.system_instructions.clone(), .None) {
+                                    .Ok(cid) => .Ok((cid, false)),
+                                    .Err(e) => .Err(e),
+                                },
+                            }
+                            match open_res {
+                                .Ok((codex_tid, did_resume)) => {
+                                    if codex_tid.len() > 0u64 {
+                                        let _ = writer.exec_local_sql(
+                                            "INSERT OR REPLACE INTO local_meta (key, value) VALUES (?, ?)",
+                                            "[${std.json.encode("codex_thr:${thread_id}")},${std.json.encode(codex_tid)}]",
+                                        )
+                                    }
                                     continuity_register_active_pid(writer.data_dir.clone(), run_id.clone(), s.proc.pid, epoch)
                                     let watcher_opt = spawn_orphan_watcher(s.proc.pid)
-                                    let res = s.run_turn_live(full_prompt_text, model, effort, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
+                                    let cx_prompt = if did_resume { latest_prompt_text } else { full_prompt_text }
+                                    let res = s.run_turn_live(cx_prompt, model, effort, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
                                     continuity_unregister_active_pid(writer.data_dir.clone(), run_id.clone())
                                     if move watcher_opt is .Some(w) { std.sys.IoChild.abort(move w) }
                                     if res.ok && res.stop_reason != "cancelled" {
@@ -2042,7 +2091,23 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                                                             let hk = secrets_get_raw(st_ag.data_dir.clone(), "hub_api_key") ?? ""
                                                             if hu.len() > 0u64 && hk.len() > 0u64 {
                                                                 match ag_proxy_issue_grant(st_ag.eng.db, hu, hk.clone(), tid.clone()) {
-                                                                    .Ok(grant) => .Some(ag_proxy_build_child_env(base_env, writer.public_port, grant, hk, cmd.clone())),
+                                                                    .Ok(grant) => {
+                                                                        // Write private `<dataDir>/antigravity-hub/antigravity-cli/settings.json`
+                                                                        // so `agy acp --gemini-dir ...` reads `GEMINI_API_KEY` + `GOOGLE_GEMINI_BASE_URL`
+                                                                        let ag_dir = "${st_ag.data_dir}/antigravity-hub"
+                                                                        let cli_dir = "${ag_dir}/antigravity-cli"
+                                                                        let _ = try std.sys.Fs.make_dir_all(cli_dir.clone())
+                                                                        let _ = try std.sys.Fs.write("${cli_dir}/settings.json", std.bytes.of_str("{\"modelProvider\":\"gemini\"}").view_of().to_vec())
+                                                                        let has_gd = false
+                                                                        for ei in 0u64..eff_args.len() {
+                                                                            if eff_args[ei] == "--gemini-dir" { has_gd = true; break }
+                                                                        }
+                                                                        if !has_gd {
+                                                                            eff_args.push("--gemini-dir")
+                                                                            eff_args.push(ag_dir)
+                                                                        }
+                                                                        .Some(ag_proxy_build_child_env(base_env, writer.public_port, grant, hk, cmd.clone()))
+                                                                    },
                                                                     .Err(_) => .None,
                                                                 }
                                                             } else { .None }
