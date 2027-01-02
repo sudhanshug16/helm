@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { DarkTheme, DefaultTheme, ThemeProvider as NavigationThemeProvider, type Theme } from "@react-navigation/native";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { Platform, StyleSheet } from "react-native";
+import { Platform, StyleSheet, useWindowDimensions } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { HelmSession } from "../src/lib/helm";
@@ -15,6 +15,8 @@ import { useTheme } from "../src/lib/theme";
  */
 function ThemedNavigation() {
   const { scheme, colors } = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const fontScaleKey = Math.round(fontScale * 100);
   const theme = useMemo<Theme>(() => {
     const base = scheme === "dark" ? DarkTheme : DefaultTheme;
     return {
@@ -35,6 +37,7 @@ function ThemedNavigation() {
     <NavigationThemeProvider value={theme}>
       <StatusBar style={scheme === "dark" ? "light" : "dark"} />
       <Stack
+        key={fontScaleKey}
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: colors.bg },

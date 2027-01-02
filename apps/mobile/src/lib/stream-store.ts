@@ -34,6 +34,7 @@ export interface LiveStream {
 
 export interface Badges {
   unreadThreads: number;
+  needsYouThreads: number;
   activeRuns: number;
 }
 
@@ -93,7 +94,7 @@ const SUMMARY_DEBOUNCE_MS = 300;
 const THREADS_RETRY_MS = 10_000;
 /** Bounds how long a change no event announced (a data import, or a gap in an older pod) can stay unseen. */
 const RESYNC_MS = 5 * 60_000;
-const emptyBadges: Badges = { unreadThreads: 0, activeRuns: 0 };
+const emptyBadges: Badges = { unreadThreads: 0, needsYouThreads: 0, activeRuns: 0 };
 const EMPTY_SECRETS: SecretRequest[] = [];
 const EMPTY_UIS: ChatUi[] = [];
 const EMPTY_STRINGS: readonly string[] = [];
@@ -106,11 +107,33 @@ const without = <T>(record: Record<string, T>, key: string): Record<string, T> =
   return next;
 };
 
+function countNeedsYou(snapshot: StreamSnapshot): number {
+  const waiting = new Set<string>();
+  for (const [threadId, run] of Object.entries(snapshot.activeRunsByThread)) {
+    if (run.status === "waiting_input") waiting.add(threadId);
+  }
+  for (const secret of snapshot.pendingSecrets) {
+    if (secret.threadId) waiting.add(secret.threadId);
+  }
+  return waiting.size;
+}
+
+function isCanceledFetchError(error: unknown): boolean {
+  if (error instanceof Error) {
+    const msg = error.message.toLowerCase();
+    if (msg.includes("pod request canceled") || msg.includes("pod connection changed")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function withBadges(snapshot: StreamSnapshot, patch: Partial<Badges> = {}): StreamSnapshot {
-  const badges = {
+  const badges: Badges = {
     ...snapshot.badges,
     ...patch,
     activeRuns: Object.keys(snapshot.activeRunsByThread).length,
+    needsYouThreads: countNeedsYou(snapshot),
   };
   // Every screen reads the badges: keep the object when no count changed, so they do not re-render.
   const same = (Object.keys(badges) as (keyof Badges)[]).every((key) => badges[key] === snapshot.badges[key]);
@@ -783,7 +806,7 @@ export class HelmStreamStore {
         const others = state.pendingSecrets.filter((pending) => pending.id !== request.id);
         const rawNext = request.status === "pending" ? [request, ...others] : others;
         const pendingSecrets = reconcileArray(state.pendingSecrets, rawNext, (item) => item.id);
-        if (pendingSecrets !== state.pendingSecrets) this.set({ ...state, pendingSecrets });
+        if (pendingSecrets !== state.pendingSecrets) this.set(withBadges({ ...state, pendingSecrets }));
         return;
       }
       case "thread.created":
@@ -976,6 +999,7 @@ export class HelmStreamStore {
       if (refetch) this.scheduleThreads();
     } catch (error) {
       if (this.loads[status] !== load) return;
+      if (isCanceledFetchError(error)) return;
       this.set({ ...this.snapshot, threadsError: { message: reason(error) } });
       // Without the stream, reconnecting downloads the list anyway, and `next` is a download already waiting to start.
       if (this.pod.getSnapshot().streaming && !load.next) this.scheduleThreads(this.retryMs, [status]);

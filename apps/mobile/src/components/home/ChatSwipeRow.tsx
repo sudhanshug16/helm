@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, StyleSheet, View } from "react-native";
+import { Platform, Pressable, StyleSheet, View, useWindowDimensions } from "react-native";
 import ReanimatedSwipeable, {
   type SwipeableMethods,
 } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -119,6 +119,9 @@ function RowBody({
   onLongPress: () => void;
 }) {
   const c = useThemeColors();
+  const { fontScale } = useWindowDimensions();
+  const scale = Math.max(1, fontScale);
+  const largeText = scale >= 1.2;
 
   const stateTone =
     row.stateKind === "needs_you" || row.stateKind === "waits"
@@ -146,7 +149,11 @@ function RowBody({
       unstable_pressDelay={0}
       style={({ pressed }) => [
         styles.row,
-        { backgroundColor: pressed ? c.press : c.canvas },
+        {
+          minHeight: Math.round(layout.chatRowHeight * scale),
+          paddingVertical: largeText ? 12 : 10,
+          backgroundColor: pressed ? c.press : c.canvas,
+        },
       ]}
     >
       <View style={styles.line1}>

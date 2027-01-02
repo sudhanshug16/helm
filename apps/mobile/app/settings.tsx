@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { AppState, ScrollView, StyleSheet, Switch, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import type { PermissionKind } from "@helm/android-control";
-import { formatComputerFacts, parsePhonePairInput, resolveComputerFacts } from "@helm/protocol";
+import { parsePhonePairInput } from "@helm/protocol";
 import {
   Button,
   ErrorLine,
@@ -20,7 +20,7 @@ import {
   type StatusTone,
 } from "../src/components/kit";
 import type { BridgePreferences } from "../src/lib/android-bridge";
-import { useHelm, usePolled } from "../src/lib/helm";
+import { useHelm } from "../src/lib/helm";
 import { podSettings } from "../src/lib/pod-address";
 import { space, useTheme, useThemeColors, type ThemeMode } from "../src/lib/theme";
 
@@ -36,8 +36,8 @@ export default function SettingsScreen() {
   const router = useRouter();
   const c = useThemeColors();
   const theme = useTheme();
+  const insets = useSafeAreaInsets();
   const { android, bridge, connection, pod, pods } = useHelm();
-  const uptimeMinutes = usePolled(pod.getUptimeMinutes);
 
   const [lookMenuOpen, setLookMenuOpen] = useState(false);
   const [connectSheetOpen, setConnectSheetOpen] = useState(false);
@@ -114,7 +114,7 @@ export default function SettingsScreen() {
   }
 
   const statusText = connected
-    ? `Online${connection.health ? ` · v${connection.health.version}` : ""}`
+    ? "Online"
     : connection.url
       ? connection.state === "checking"
         ? "Connecting"
@@ -132,7 +132,7 @@ export default function SettingsScreen() {
   const bubbleRunning = Boolean(capabilities?.voiceOverlayRunning);
   const voiceValue = native
     ? bubbleRunning
-      ? "Bubble on"
+      ? "Button on"
       : capabilities?.voiceImeSelected
         ? "Keyboard active"
         : keyboardReady
@@ -143,23 +143,6 @@ export default function SettingsScreen() {
   const activeComputerName =
     pods.find((item) => item.url === connection.url)?.name ||
     connection.url.replace(/^https?:\/\//, "");
-  const cachedPods = pod.cached("mesh.pods.list", {});
-  const activePodId = connection.health?.podId;
-  const activeFacts = activePodId
-    ? formatComputerFacts(resolveComputerFacts({
-        podId: activePodId,
-        pod: cachedPods?.pods.find((item) => item.id === activePodId),
-        facts: cachedPods?.computerFacts?.[activePodId],
-        updateVersion: connection.health?.version,
-      }))
-    : undefined;
-
-  const computerSubtitle = connection.url && connection.health
-    ? [
-        activeFacts?.versionText ? `Helm ${activeFacts.versionText}` : `Helm v${connection.health.version}`,
-        `${uptimeMinutes} min uptime`,
-      ].join(" · ")
-    : undefined;
 
   const lookValue = theme.mode === "system" ? `System (${theme.scheme})` : THEME_LABELS[theme.mode];
 
@@ -171,21 +154,33 @@ export default function SettingsScreen() {
     onPress: () => theme.setMode(mode),
   }));
 
-  const features: { key: ToggleKey; title: string; permission: PermissionKind; available: boolean; granted: boolean }[] = [
-    { key: "notifications", title: "Notification forwarding", permission: "notification", available: true, granted: capabilities?.notificationListener ?? false },
+  const phoneFeatures: { key: ToggleKey; title: string; permission: PermissionKind; available: boolean; granted: boolean }[] = [
+    {
+      key: "notifications",
+      title: "Share phone notifications",
+      permission: "notification",
+      available: true,
+      granted: capabilities?.notificationListener ?? false,
+    },
     {
       key: "sms",
-      title: "SMS bridge",
+      title: "Read my text messages",
       permission: "sms",
       available: capabilities?.smsAvailable ?? false,
       granted: Boolean(capabilities?.smsReceive && capabilities?.smsSend),
     },
-    { key: "accessibility", title: "App control", permission: "accessibility", available: true, granted: capabilities?.accessibilityService ?? false },
+    {
+      key: "accessibility",
+      title: "Control other apps",
+      permission: "accessibility",
+      available: true,
+      granted: capabilities?.accessibilityService ?? false,
+    },
   ];
 
-  const voicePermissions: { title: string; permission: PermissionKind; granted: boolean }[] = [
+  const phonePermissions: { title: string; permission: PermissionKind; granted: boolean }[] = [
     { title: "Microphone", permission: "microphone", granted: capabilities?.microphone ?? false },
-    { title: "Overlay", permission: "overlay", granted: capabilities?.overlayPermission ?? false },
+    { title: "Draw over other apps", permission: "overlay", granted: capabilities?.overlayPermission ?? false },
     { title: "Voice keyboard", permission: "ime", granted: capabilities?.voiceImeEnabled ?? false },
   ];
 
@@ -205,7 +200,10 @@ export default function SettingsScreen() {
       />
 
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: space.xxl + insets.bottom },
+        ]}
         showsVerticalScrollIndicator={false}
       >
         {error ? (
@@ -248,11 +246,35 @@ export default function SettingsScreen() {
 
         <Section>
           <Row
+            title="Look"
+            value={lookValue}
+            leading={<Icon name="palette" size={20} color={c.muted} />}
+            chevron
+            onPress={() => setLookMenuOpen(true)}
+          />
+          <Row
             title="Voice"
             value={voiceValue}
             leading={<Icon name="voice" size={20} color={c.muted} />}
             chevron
             onPress={() => router.push("/voice" as Href)}
+          />
+          <Row
+            title="Computers"
+            subtitle={connection.url && !connected ? statusText : undefined}
+            value={connection.url ? activeComputerName : "Not connected"}
+            leading={<Icon name="computer" size={20} color={c.muted} />}
+            chevron
+            onPress={() => router.push("/pods" as Href)}
+          />
+        </Section>
+
+        <Section>
+          <Row
+            title="Files"
+            leading={<Icon name="files" size={20} color={c.muted} />}
+            chevron
+            onPress={() => router.push("/files" as Href)}
           />
           <Row
             title="Memory"
@@ -261,10 +283,10 @@ export default function SettingsScreen() {
             onPress={() => router.push("/memory" as Href)}
           />
           <Row
-            title="Files"
-            leading={<Icon name="files" size={20} color={c.muted} />}
+            title="Skills"
+            leading={<Icon name="skills" size={20} color={c.muted} />}
             chevron
-            onPress={() => router.push("/files" as Href)}
+            onPress={() => router.push("/skills" as Href)}
           />
           <Row
             title="Company"
@@ -272,50 +294,17 @@ export default function SettingsScreen() {
             chevron
             onPress={() => router.push("/company" as Href)}
           />
-          <Row
-            title="Computers"
-            subtitle={computerSubtitle}
-            value={connection.url ? activeComputerName : "Not connected"}
-            leading={<Icon name="computer" size={20} color={c.muted} />}
-            chevron
-            onPress={() => router.push("/pods" as Href)}
-          />
-          <Row
-            title="Skills"
-            leading={<Icon name="skills" size={20} color={c.muted} />}
-            chevron
-            onPress={() => router.push("/skills" as Href)}
-          />
-          <Row
-            title="Look"
-            value={lookValue}
-            leading={<Icon name="palette" size={20} color={c.muted} />}
-            chevron
-            onPress={() => setLookMenuOpen(true)}
-          />
         </Section>
-
-        {connection.url ? (
-          <Section title="Connection">
-            <Row
-              title="Edit connection"
-              value={pods.length > 1 ? `${pods.length} saved` : undefined}
-              leading={<Icon name="link" size={20} color={c.muted} />}
-              chevron
-              onPress={() => setConnectSheetOpen(true)}
-            />
-          </Section>
-        ) : null}
 
         {native ? (
           <Section title="This phone">
             <Row
-              title="Floating voice bubble"
-              value={bubbleRunning ? "Running" : "Off"}
+              title="Floating voice button"
+              value={bubbleRunning ? "On" : "Off"}
               leading={<Icon name="mic" size={20} color={c.muted} />}
               trailing={
                 <Switch
-                  accessibilityLabel="Floating voice bubble"
+                  accessibilityLabel="Floating voice button"
                   value={bubbleRunning}
                   disabled={busy}
                   thumbColor={bubbleRunning ? c.accent : c.muted}
@@ -324,7 +313,7 @@ export default function SettingsScreen() {
                     void run(async () => {
                       if (!next) {
                         const res = await bridge.stopVoiceOverlay();
-                        if (!res.ok) throw new Error(res.error ?? "The bubble could not stop");
+                        if (!res.ok) throw new Error(res.error ?? "The voice button could not stop");
                         return;
                       }
                       if (!capabilities?.overlayPermission) {
@@ -332,18 +321,18 @@ export default function SettingsScreen() {
                         return;
                       }
                       const res = await bridge.startVoiceOverlay();
-                      if (!res.ok) throw new Error(res.error ?? "The bubble could not start");
+                      if (!res.ok) throw new Error(res.error ?? "The voice button could not start");
                     })
                   }
                 />
               }
             />
 
-            {features.map((feature) => (
+            {phoneFeatures.map((feature) => (
               <Row
                 key={feature.key}
                 title={feature.title}
-                subtitle={!feature.available ? "Unavailable" : feature.granted ? "Allowed" : "Needs Android permission"}
+                subtitle={!feature.available ? "Unavailable" : feature.granted ? "Allowed" : "Ask for permission"}
                 leading={<Icon name="shield" size={20} color={c.muted} />}
                 onPress={
                   feature.available && !feature.granted
@@ -365,11 +354,11 @@ export default function SettingsScreen() {
               />
             ))}
 
-            {voicePermissions.map((item) => (
+            {phonePermissions.map((item) => (
               <Row
                 key={item.permission}
                 title={item.title}
-                value={item.granted ? "Allowed" : "Grant"}
+                value={item.granted ? "Allowed" : "Ask for permission"}
                 leading={<StatusDot tone={item.granted ? "ok" : "warn"} size={7} />}
                 chevron={!item.granted}
                 onPress={item.granted ? undefined : () => void run(() => bridge.requestPermission(item.permission))}
@@ -403,6 +392,26 @@ export default function SettingsScreen() {
               />
             ))}
           </Section>
+        ) : null}
+
+        {connection.url ? (
+          <Section title="Connection">
+            <Row
+              title="Edit connection"
+              value={pods.length > 1 ? `${pods.length} saved` : undefined}
+              leading={<Icon name="link" size={20} color={c.muted} />}
+              chevron
+              onPress={() => setConnectSheetOpen(true)}
+            />
+          </Section>
+        ) : null}
+
+        {connected && connection.health ? (
+          <View style={styles.versionFoot}>
+            <Text variant="caption" tone="subtle">
+              Helm v{connection.health.version}
+            </Text>
+          </View>
         ) : null}
       </ScrollView>
 
@@ -514,7 +523,6 @@ export default function SettingsScreen() {
 const styles = StyleSheet.create({
   scrollContent: {
     paddingTop: space.xs,
-    paddingBottom: space.xxl,
     gap: space.lg,
   },
   gutter: {
@@ -525,6 +533,10 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
     paddingHorizontal: space.sm,
+  },
+  versionFoot: {
+    paddingHorizontal: space.gutter,
+    paddingTop: space.xs,
   },
   sheetGroup: {
     gap: space.sm,

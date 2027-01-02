@@ -7,6 +7,7 @@ import {
   StyleSheet,
   TextInput,
   View,
+  useWindowDimensions,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
@@ -69,6 +70,17 @@ export { formatRowTime as timeAgo } from "../../src/lib/chat-list-model";
 const ESTIMATED_ROW_HEIGHT = layout.chatRowHeight;
 const DRAW_DISTANCE = 800;
 
+function isCanceledError(failure: unknown): boolean {
+  if (failure instanceof Error) {
+    if (failure.name === "AbortError") return true;
+    const msg = failure.message.toLowerCase();
+    if (msg.includes("pod request canceled") || msg.includes("pod connection changed") || msg.includes("aborted")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 interface ToastState {
   message: string;
   actionLabel?: string;
@@ -78,6 +90,8 @@ interface ToastState {
 export default function ChatScreen() {
   const router = useRouter();
   const c = useThemeColors();
+  const { fontScale } = useWindowDimensions();
+  const estimatedRowHeight = Math.round(ESTIMATED_ROW_HEIGHT * Math.max(1, fontScale));
 
   // Fine-grained subscriptions from xd/phone-data: never re-renders on streamed tokens or unrelated slices.
   const connection = useConnection();
@@ -215,7 +229,7 @@ export default function ChatScreen() {
           if (active) setRemoteHits(result.items);
         })
         .catch((failure) => {
-          if (active) setError(failure);
+          if (active && !isCanceledError(failure)) setError(failure);
         })
         .finally(() => {
           if (active) setSearchingRemote(false);
@@ -797,7 +811,7 @@ export default function ChatScreen() {
           data={searchResults}
           keyExtractor={(item) => item.threadId}
           renderItem={renderSearchItem}
-          estimatedItemSize={ESTIMATED_ROW_HEIGHT}
+          estimatedItemSize={estimatedRowHeight}
           recycleItems
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
@@ -831,7 +845,7 @@ export default function ChatScreen() {
             getItemType={(item) => item.kind}
             itemsAreEqual={chatListSlotsAreEqual}
             renderItem={renderChatListItem}
-            estimatedItemSize={ESTIMATED_ROW_HEIGHT}
+            estimatedItemSize={estimatedRowHeight}
             drawDistance={DRAW_DISTANCE}
             recycleItems
             maintainVisibleContentPosition
@@ -854,7 +868,10 @@ export default function ChatScreen() {
                 />
               ) : undefined
             }
-            contentContainerStyle={styles.listContent}
+            contentContainerStyle={[
+              styles.listContent,
+              toast ? styles.listContentWithToast : null,
+            ]}
             ListEmptyComponent={
               <EmptyState
                 title={
@@ -901,35 +918,36 @@ export default function ChatScreen() {
         </View>
       )}
 
-      {toast ? (
-        <View style={styles.toastWrap} pointerEvents="box-none">
-          <UndoBar
-            message={toast.message}
-            actionLabel={toast.actionLabel}
-            onAction={toast.onAction}
-            onDismiss={() => setToast(undefined)}
-          />
-        </View>
-      ) : null}
+      {!hasSearchQuery || toast ? (
+        <View style={styles.bottomOverlay} pointerEvents="box-none">
+          {!hasSearchQuery ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="New chat"
+              disabled={!live}
+              onPress={() => router.push("/thread/new")}
+              unstable_pressDelay={0}
+              style={({ pressed }) => [
+                styles.fab,
+                {
+                  backgroundColor: pressed ? c.primary + "dd" : c.primary,
+                  opacity: live ? 1 : 0.4,
+                },
+              ]}
+            >
+              <Icon name="plus" size={24} color={c.primaryInk} strokeWidth={2} />
+            </Pressable>
+          ) : null}
 
-      {!hasSearchQuery ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="New chat"
-          disabled={!live}
-          onPress={() => router.push("/thread/new")}
-          unstable_pressDelay={0}
-          style={({ pressed }) => [
-            styles.fab,
-            {
-              bottom: toast ? 76 : 16,
-              backgroundColor: pressed ? c.primary + "dd" : c.primary,
-              opacity: live ? 1 : 0.4,
-            },
-          ]}
-        >
-          <Icon name="plus" size={24} color={c.primaryInk} strokeWidth={2} />
-        </Pressable>
+          {toast ? (
+            <UndoBar
+              message={toast.message}
+              actionLabel={toast.actionLabel}
+              onAction={toast.onAction}
+              onDismiss={() => setToast(undefined)}
+            />
+          ) : null}
+        </View>
       ) : null}
 
       <Menu
@@ -1050,7 +1068,10 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   listContent: {
-    paddingBottom: 92,
+    paddingBottom: 96,
+  },
+  listContentWithToast: {
+    paddingBottom: 156,
   },
   center: {
     flex: 1,
@@ -1122,15 +1143,15 @@ const styles = StyleSheet.create({
     borderRadius: radius.full,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  toastWrap: {
+  bottomOverlay: {
     position: "absolute",
     left: space.gutter,
     right: space.gutter,
     bottom: 16,
+    gap: space.md,
   },
   fab: {
-    position: "absolute",
-    right: space.gutter,
+    alignSelf: "flex-end",
     width: 54,
     height: 54,
     borderRadius: radius.full,

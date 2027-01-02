@@ -88,14 +88,14 @@ test("a health check that changes nothing re-renders no screen", async () => {
 
 test("the pod's uptime keeps counting, and only where it is shown", async () => {
   const [chat, device, pods] = await mount(Chat, Device, Pods);
-  expect(device.text()).toContain("1 min uptime");
-  expect(pods.text()).toContain("up 0h 1m");
   chat.renders();
+  device.renders();
   health = { ...health, uptimeSec: 3_725 };
   await poll();
-  expect(device.text()).toContain("62 min uptime");
-  expect(pods.text()).toContain("up 1h 2m");
   expect(chat.renders()).toBe(0);
+  expect(device.renders()).toBe(0);
+  // Computers subscribes to uptime for its computer-details health line without re-rendering Chats or Settings.
+  expect(pods.renders()).toBeGreaterThan(0);
 });
 
 test("relative times keep aging", async () => {
@@ -137,10 +137,11 @@ test("lists still refresh every 10 seconds while there is no event stream", asyn
 
 test("a new pod version, going offline and coming back show at once", async () => {
   const [device] = await mount(Device);
-  expect(device.text()).toContain("Online · v1.0.0");
+  expect(device.text()).toContain("Online");
+  expect(device.text()).toContain("Helm v1.0.0");
   health = { ...health, version: "1.1.0" };
   await poll();
-  expect(device.text()).toContain("Online · v1.1.0");
+  expect(device.text()).toContain("Helm v1.1.0");
   reachable = false;
   await poll();
   expect(device.text()).toContain("Offline");
@@ -150,7 +151,8 @@ test("a new pod version, going offline and coming back show at once", async () =
   expect(device.renders()).toBe(0);
   reachable = true;
   await poll();
-  expect(device.text()).toContain("Online · v1.1.0");
+  expect(device.text()).toContain("Online");
+  expect(device.text()).toContain("Helm v1.1.0");
 });
 
 test("an open chat follows its own thread and ignores text streaming into others", async () => {

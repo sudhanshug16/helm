@@ -327,6 +327,7 @@ export function useHelm(topics = "") {
 const getOnline = () => pod.getSnapshot().state === "online";
 const getPodState = (): PodState => pod.getSnapshot().state;
 const getUnreadCount = () => streamStore.getSnapshot().badges.unreadThreads;
+const getNeedsYouCount = () => streamStore.getSnapshot().badges.needsYouThreads;
 
 /** Current pod connection snapshot; only re-renders when the snapshot actually changes, never on unchanged 15 s health polls. */
 export function useConnection(): PodSnapshot {
@@ -351,6 +352,11 @@ export function useSavedPods(): readonly SavedPod[] {
 /** Unread chat count for the Chats tab badge; ignores active-run changes and streamed text. */
 export function useUnreadCount(): number {
   return useSyncExternalStore(streamStore.subscribeBadges, getUnreadCount, getUnreadCount);
+}
+
+/** Count of chats currently waiting on the person's answer (questions or secret approvals). */
+export function useNeedsYouCount(): number {
+  return useSyncExternalStore(streamStore.subscribeBadges, getNeedsYouCount, getNeedsYouCount);
 }
 
 export function useBadges(): Badges {
