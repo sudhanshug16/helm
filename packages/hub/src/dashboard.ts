@@ -283,9 +283,10 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .prov-qmodels { margin-top: 4px; }
 .prov-qmodels > summary { font-size: 12px; color: var(--accent); margin: 0; min-height: 24px; }
 .prov-qmodels-list { display: grid; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
-.prov-qmodel-item { display: grid; gap: 2px; font-size: 11.5px; }
-.prov-qmodel-top { display: flex; justify-content: space-between; gap: 8px; color: var(--text-2); }
-.prov-qmodel-top .mono { font-size: 11.5px; overflow-wrap: anywhere; }
+.prov-qmodel-item { display: grid; gap: 3px; font-size: 11.5px; }
+.prov-qmodel-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; color: var(--text-2); }
+.prov-qmodel-top .mono { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.prov-qmodel-pct { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; flex-shrink: 0; }
 .prov-qmeta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--text-3); }
 .prov-add-panel { margin-top: 12px; background: var(--bg-raised); border: 1px solid var(--accent); border-radius: 10px; padding: 12px 14px; display: grid; gap: 10px; }
 .prov-add-panel h4 { margin: 0; font-size: 13.5px; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -941,8 +942,9 @@ const SCRIPT = `
                 var mw = Math.max(mc > 0 ? 2 : 0, mc);
                 var mr = resetInPlain(m.resetAt, nowMs);
                 return '<div class="prov-qmodel-item">' +
-                  '<div class="prov-qmodel-top"><span class="mono">' + esc(m.label) + '</span><span><strong>' + mc + '% used</strong>' + (mr === "now" ? " \u00b7 resets now" : mr ? " \u00b7 resets in " + esc(mr) : "") + "</span></div>" +
-                  '<div class="u-bar"><span style="width:' + mw + "%;background:" + quotaBarColor(mc) + '"></span></div></div>';
+                  '<div class="prov-qmodel-top"><span class="mono" title="' + esc(m.label) + '">' + esc(m.label) + '</span><span class="prov-qmodel-pct">' + mc + '% used</span></div>' +
+                  '<div class="u-bar"><span style="width:' + mw + "%;background:" + quotaBarColor(mc) + '"></span></div>' +
+                  (mr ? '<div class="muted" style="font-size:10.5px">' + (mr === "now" ? "resets now" : "resets in " + esc(mr)) + "</div>" : "") + "</div>";
               }).join("") +
             "</div></details>"
           : "";
