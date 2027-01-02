@@ -429,11 +429,13 @@ priv struct ClaudeAttemptResult {
     resume_missing: bool
 }
 
-priv fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+/// Create a private `0700` temp directory and write `mcp.json` atomically with `0600` mode from its first byte
+/// (`std.sys.Fs.write` uses `save_atomic` with `O_CREAT | O_EXCL` mode `0600`, never exposing the bearer token).
+pub fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let base = if tmp.ends_with("/") { tmp } else { "${tmp}/" }
     let dir = "${base}helm-claude-${agents_new_id("mcp")}"
-    let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    let _ = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
     let file = "${dir}/mcp.json"
     let json = build_claude_mcp_config_json(cfg.mcp_url.clone(), cfg.owner_token.clone(), cfg.thread_id.clone())
     match (try std.sys.Fs.write(file.clone(), std.bytes.of_str(json))) {
@@ -442,7 +444,7 @@ priv fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> ne
     }
 }
 
-priv fn cleanup_temp_dir(dir: str, file: str) needs { std.sys.Fs } {
+pub fn cleanup_temp_dir(dir: str, file: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(file)
     let _ = try std.sys.Fs.remove(dir)
 }

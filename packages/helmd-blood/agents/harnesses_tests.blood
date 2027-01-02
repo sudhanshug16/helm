@@ -95,6 +95,25 @@ test "OrderTracker and 50ms DeltaCoalescer preserve exact offsets and partIndex"
     }
 }
 
+test "Claude MCP config file is created with mode 0600 inside a 0700 directory from first byte" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let cfg = ClaudeCliConfig {
+            command: "claude",
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "secret_token_0600_check",
+            thread_id: "thr_mode_check",
+        }
+        let .Some((dir, file)) = make_claude_temp_mcp_file(cfg) else { assert(false); return }
+        defer cleanup_temp_dir(dir.clone(), file.clone())
+        let dst = std.sys.Fs.stat(dir.clone())?
+        let fst = std.sys.Fs.stat(file.clone())?
+        // 0o700 = 448, 0o600 = 384, mask 0o777 = 511
+        assert((dst.mode & 511u16) == 448u16)
+        assert((fst.mode & 511u16) == 384u16)
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 2. Claude Code CLI tests against fake-hub-clis.ts + stress scripts
 // ----------------------------------------------------------------------------
