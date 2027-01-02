@@ -70,7 +70,7 @@ export function detectChromiumBinary(env: Env = process.env): string | undefined
 export function chromiumArgs(profileDir: string, headless: boolean): string[] {
   return [
     `--user-data-dir=${profileDir}`, "--remote-debugging-port=0",
-    ...(headless ? ["--headless=new"] : []),
+    ...(headless ? ["--headless=new", "--use-mock-keychain", "--password-store=basic"] : []),
     "--no-first-run", "--no-default-browser-check", "--disable-sync",
     "--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage",
     "--disable-background-networking", "--window-size=1280,800", "about:blank",

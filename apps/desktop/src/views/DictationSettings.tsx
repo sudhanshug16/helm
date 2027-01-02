@@ -364,7 +364,7 @@ export function HotkeyField({
                 onNotice(undefined);
                 onCommit(preset.value);
               }}
-              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`inline-flex h-7 min-w-7 items-center justify-center rounded border px-2 font-mono text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                 activePreset
                   ? "border-info/60 bg-info-soft/20 text-fg"
                   : "border-line bg-surface text-fg-3 hover:border-line-2 hover:text-fg-2"
@@ -753,7 +753,7 @@ export function DictationSettings() {
                 : `Mic: ${resolvedMic.device?.label ?? "System default"} (${resolvedMic.mode === "manual" ? resolvedMic.profileName : "Auto"})`}
             </Pill>}
             {status?.polishAvailable && config.polish && <Pill tone="info">Polish · {status.polishDetail}</Pill>}
-            <button type="button" className="ml-auto text-xs text-fg-3 hover:text-fg" onClick={() => openSettings("permissions")}>
+            <button type="button" className="ml-auto inline-flex h-7 items-center text-xs text-fg-3 hover:text-fg" onClick={() => openSettings("permissions")}>
               OS &amp; Mic Permissions →
             </button>
           </div>
@@ -846,7 +846,7 @@ export function DictationSettings() {
           </div>
 
           <details data-dictation-advanced-audio className="rounded-lg border border-line bg-field/30 px-3 py-2 text-xs">
-            <summary className="cursor-pointer select-none font-medium text-fg-2 hover:text-fg">Advanced audio</summary>
+            <summary className="inline-flex min-h-7 cursor-pointer items-center select-none font-medium text-fg-2 hover:text-fg">Advanced audio</summary>
             <div className="mt-2.5 border-t border-line pt-2.5">
               <Toggle
                 checked={config.rawCapture !== false}

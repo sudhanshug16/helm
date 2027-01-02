@@ -203,7 +203,7 @@ export function HubWebhookList({ kind, onCreated, empty }: { kind?: HubWebhookKi
 /** Settings › Integrations: every webhook the person has on Helm Hub. */
 export function HubWebhooksPanel() {
   const refresh = useAction();
-  return <Panel title="Webhooks" icon={Webhook} actions={<button type="button" className="btn btn-ghost h-6 px-2 text-xs" aria-label="Refresh webhooks" disabled={refresh.busy}
+  return <Panel title="Webhooks" icon={Webhook} actions={<button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" aria-label="Refresh webhooks" disabled={refresh.busy}
     onClick={() => void refresh.run(() => loadHubWebhooks())}>{refresh.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Refresh</button>}>
     <HubWebhookList empty={<EmptyState compact icon={Webhook} title="No webhooks yet">Slack, Linear or any other service can send events to an address of your own through your company. They come only to your Helm, and wait while it is off.</EmptyState>} />
   </Panel>;

@@ -159,18 +159,18 @@ function SecretsPanel() {
     </form>
     {names ? names.length ? names.map((secret) => <Row key={secret} icon={KeyRound} title={secret} detail={`secret:${secret}`} mono>
       <span className="font-mono text-2xs text-fg-3" aria-label="Value hidden">••••••••</span>
-      <button className="icon-btn size-6" title="Copy reference" aria-label={`Copy reference to ${secret}`} onClick={() => void action.run(async () => {
+      <button className="icon-btn size-7" title="Copy reference" aria-label={`Copy reference to ${secret}`} onClick={() => void action.run(async () => {
         await navigator.clipboard.writeText(`secret:${secret}`);
         notify(`Copied secret:${secret}`);
       })}><Copy size={12} /></button>
       {confirming === secret
-        ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={action.busy} onBlur={() => setConfirming(undefined)} onClick={() => void action.run(async () => {
+        ? <button className="btn btn-danger h-7 px-2.5 text-xs" autoFocus disabled={action.busy} onBlur={() => setConfirming(undefined)} onClick={() => void action.run(async () => {
           setConfirming(undefined);
           await callSystem("secrets.delete", { name: secret });
           await load();
           notify(`Deleted ${secret}`);
         })}>Delete?</button>
-        : <button className="icon-btn size-6 hover:text-bad" title="Delete secret" aria-label={`Delete ${secret}`} onClick={() => setConfirming(secret)}><Trash2 size={12} /></button>}
+        : <button className="icon-btn size-7 hover:text-bad" title="Delete secret" aria-label={`Delete ${secret}`} onClick={() => setConfirming(secret)}><Trash2 size={12} /></button>}
     </Row>) : <EmptyState compact icon={KeyRound} title="No secrets yet">Store API keys here and reference them as <span className="font-mono">secret:name</span> in agents, MCP servers and connectors.</EmptyState>
       : loadError ? <EmptyState compact title="Couldn’t load secrets">{loadError}</EmptyState> : <div className="grid h-24 place-items-center"><Spinner /></div>}
   </Panel>;
@@ -211,7 +211,7 @@ function HarnessesPanelBody() {
   const ready = agents?.filter((agent) => agent.available).length ?? 0;
   return <Panel title="ACP harnesses" icon={Bot} actions={<>
     {agents && <Pill tone={ready ? "ok" : "quiet"}>{ready} ready</Pill>}
-    <button className="btn h-6 px-2 text-xs" title="Rescan" aria-label="Rescan harnesses" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
+    <button className="btn h-7 px-2.5 text-xs" title="Rescan" aria-label="Rescan harnesses" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
       {rescan.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Rescan</button>
   </>}>
     {agents ? agents.map((agent) => {
@@ -306,7 +306,7 @@ export function IntegrationsSettings() {
 
   return <div className="flex flex-col gap-4">
     {developerMode && <DiagnosticsPanel />}
-    <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
+    <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-7 px-2.5 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
       {visibleConnectors.length ? visibleConnectors.map((item) => {
         const Icon = connectorIcons[item.kind] ?? Cable;
         const title = connectorLabel(item);
@@ -318,7 +318,7 @@ export function IntegrationsSettings() {
         ].filter(Boolean).join(" · ") || undefined;
         return <Row key={item.id} icon={Icon} title={title} detail={detail}>
           <Pill tone={connectorTone(item)}><CircleDot size={9} />{item.enabled ? textLabel(item.status) : "Disabled"}</Pill>
-          <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
+          <button className="btn btn-ghost h-7 px-2.5 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
       }) : <EmptyState compact icon={Cable} title="No connectors" action={<button className="btn h-7" onClick={() => setEditConnector("new")}><Plus size={12} /> Add connector</button>}>
         Connect Slack, GitHub, or Android to receive events. Choose what starts Helm in Apps › Schedules.</EmptyState>}
     </Panel>
@@ -332,7 +332,7 @@ export function IntegrationsSettings() {
     {developerMode && <T3CodeIntegrationPanel />}
 
     {developerMode && <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-      <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
+      <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-7 px-2.5 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
         {servers ? servers.length ? servers.map((server) => <div key={server.id} className="border-b border-line last:border-0">
           <div className="flex min-h-11 items-center gap-3 px-4 py-2">
             <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line bg-field text-fg-2"><Braces size={13} /></span>
@@ -354,15 +354,15 @@ export function IntegrationsSettings() {
                   notify(`Signed out of ${server.name || server.id}`);
                   await reloadMcp();
                 }} />}
-              <button className="btn btn-ghost h-6 px-2 text-xs" aria-label={`Edit ${server.name || server.id}`} onClick={() => setRegistering(server)}>Edit</button>
+              <button className="btn btn-ghost h-7 px-2.5 text-xs" aria-label={`Edit ${server.name || server.id}`} onClick={() => setRegistering(server)}>Edit</button>
               {removing === server.id
-                ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
+                ? <button className="btn btn-danger h-7 px-2.5 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
                   setRemoving(undefined);
                   const { ok } = await callSystem("mcp.servers.remove", { id: server.id });
                   useHelmStore.setState((state) => ({ mcpServers: state.mcpServers.filter((item) => item.id !== server.id) }));
                   notify(ok ? `Removed ${server.name || server.id}` : `${server.name || server.id} was already removed`);
                 })}>Remove?</button>
-                : <button className="icon-btn size-6 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
+                : <button className="icon-btn size-7 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
             </div>
           </div>
         </div>)

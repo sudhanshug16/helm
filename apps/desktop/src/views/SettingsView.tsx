@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, AppWindow, ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, QrCode, RefreshCw, Repeat, Settings2, SlidersHorizontal, Smartphone, Square, Workflow, X,
+  Activity, AppWindow, ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Settings2, SlidersHorizontal, Smartphone, Square, Workflow, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, isUpdateActive, NOBODY, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PairedDevice, type PeerSyncProgress, type PodHarness, type PodId, type PodNode, type RunPlacement } from "@helm/protocol";
@@ -489,19 +489,10 @@ export function PodsPanel() {
     </ol>
 
     {rows.length <= 1 && (
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-field/30 px-4 py-3.5">
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-fg">Just this computer so far</p>
-          <p className="text-xs text-fg-3">Add another computer or your phone to keep chats, work, and memory in sync everywhere.</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => setAddingPhone(true)}>
-            <QrCode size={12} /> Pair phone
-          </button>
-          <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => setAdding(true)}>
-            <Plus size={12} /> Add a computer
-          </button>
-        </div>
+      <div className="border-t border-line bg-field/30 px-4 py-3">
+        <p className="text-xs text-fg-3">
+          <span className="font-medium text-fg-2">Just this computer so far.</span> Add another computer or your phone above to keep chats, work, and memory in sync everywhere.
+        </p>
       </div>
     )}
 
@@ -537,8 +528,8 @@ export function PodsPanel() {
       </div>
     )}
 
-    <details className="border-t border-line bg-field/20 px-4 py-2.5 text-xs">
-      <summary className="cursor-pointer font-medium text-fg-3 hover:text-fg-2">Details</summary>
+    <details className="border-t border-line bg-field/20 px-4 py-1.5 text-xs">
+      <summary className="inline-flex min-h-7 cursor-pointer items-center font-medium text-fg-3 hover:text-fg-2">Details</summary>
       <div className="mt-3 flex flex-col gap-3 pb-1">
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">

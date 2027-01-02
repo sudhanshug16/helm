@@ -125,28 +125,28 @@ describe("Finding 15: clean previews and All chats filters", () => {
     expect(container.textContent).toContain("Closes when done");
     expect(container.querySelector("[data-chat-row-failed]")).not.toBeNull();
 
-    // Filter by project -> only Billing chat remains.
-    const projSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Filter by project"]')!;
-    const setSelect = async (el: HTMLSelectElement, val: string) => {
-      const { act } = await import("react");
-      await act(async () => {
-        el.value = val;
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+    // Open single Filter menu -> filter by project -> only Billing chat remains, with removable chip.
+    const filterTrigger = container.querySelector<HTMLButtonElement>("[data-all-chats-filter-trigger]")!;
+    expect(filterTrigger).not.toBeNull();
+    await click(filterTrigger);
+    const pickFilter = async (label: string) => {
+      const menu = container.querySelector("[data-all-chats-filter-menu]")!;
+      const opt = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((b) => b.textContent?.trim() === label)!;
+      expect(opt).toBeTruthy();
+      await click(opt);
     };
-    await setSelect(projSelect, billing.id);
+    await pickFilter("Billing");
     expect([...container.querySelectorAll("[data-chat-row]")].map((n) => n.getAttribute("data-chat-row"))).toEqual([tBilling.id]);
+    expect(container.querySelector("[data-all-chats-filter-chips]")?.textContent).toContain("Project: Billing");
 
     // Clear project filter, filter by computer -> Studio Server -> only Broken digest remains.
-    await setSelect(projSelect, "");
-    const compSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Filter by computer"]')!;
-    await setSelect(compSelect, server);
+    await pickFilter("All projects");
+    await pickFilter("Studio Server");
     expect([...container.querySelectorAll("[data-chat-row]")].map((n) => n.getAttribute("data-chat-row"))).toEqual([tFailed.id]);
 
-    // Clear computer filter, filter by state -> failed -> only Broken digest remains.
-    await setSelect(compSelect, "");
-    const stateSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Filter by state"]')!;
-    await setSelect(stateSelect, "failed");
+    // Clear computer filter, filter by state -> Failed -> only Broken digest remains.
+    await pickFilter("All computers");
+    await pickFilter("Failed");
     expect([...container.querySelectorAll("[data-chat-row]")].map((n) => n.getAttribute("data-chat-row"))).toEqual([tFailed.id]);
 
     // Clicking New chat opens a fresh draft.

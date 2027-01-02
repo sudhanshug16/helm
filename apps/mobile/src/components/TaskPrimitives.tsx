@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { CiStatus, Project, Task, TaskPriority, TaskStatus } from "@helm/protocol";
 import { Banner, Button, Chip, StatusDot, VoiceWaveform, useUi, type Tone } from "./ui";
+import { MicIcon, StopIcon } from "./Icons";
 import { formatElapsed } from "./chat";
 import { useDictation } from "../lib/helm";
 import { useThemeColors } from "../lib/theme";
@@ -141,7 +142,7 @@ export function MicButton({ recording, disabled, onPress }: { recording: boolean
         opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
       })}
     >
-      <Text style={{ fontSize: 18, color: recording ? c.red : c.text }}>{recording ? "■" : "🎙"}</Text>
+      {recording ? <StopIcon size={15} color={c.red} /> : <MicIcon size={18} color={c.text} />}
     </Pressable>
   );
 }

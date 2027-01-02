@@ -139,7 +139,7 @@ export function SystemUpdates() {
     <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-4">
       <div className="flex flex-col gap-1">
         <span className="text-2xs font-medium uppercase tracking-wide text-fg-3">Latest version</span>
-        {status?.releaseUrl ? <button type="button" className="flex items-center gap-1.5 text-left text-sm font-semibold text-fg hover:underline"
+        {status?.releaseUrl ? <button type="button" className="inline-flex min-h-7 items-center gap-1.5 text-left text-sm font-semibold text-fg hover:underline"
           onClick={() => void action.run(() => openInHelm(status.releaseUrl!))}>{status.releaseTag}<ArrowUpRight size={13} /></button>
           : <span className="text-sm text-fg-2">{status ? "Not checked yet" : "Update status unavailable"}</span>}
         {status?.checkedAt && <span className="text-2xs text-fg-3">Checked {age(status.checkedAt)}</span>}
@@ -234,7 +234,7 @@ export function SystemUpdates() {
               <td className="px-4 py-2.5"><Version value={item.version} /></td>
               <td className="px-4 py-2.5">
                 <div className="flex flex-col items-start gap-1.5">
-                  <Pill tone={updating || available ? "info" : outdated ? "warn" : status.latestVersion ? "ok" : "quiet"}>
+                  <Pill tone={updating || available || outdated ? "info" : status.latestVersion ? "ok" : "quiet"}>
                     {activePhase ? activePhase.label : outdated ? "Update available" : status.latestVersion ? "Up to date" : "Not checked yet"}
                   </Pill>
                   {updating && <div className="w-32 max-w-full">
@@ -265,8 +265,8 @@ export function SystemUpdates() {
         </tbody>
       </table>
 
-      <details className="border-t border-line bg-field/20 px-4 py-2.5 text-xs">
-        <summary className="cursor-pointer font-medium text-fg-3 hover:text-fg-2">Details</summary>
+      <details className="border-t border-line bg-field/20 px-4 py-1.5 text-xs">
+        <summary className="inline-flex min-h-7 cursor-pointer items-center font-medium text-fg-3 hover:text-fg-2">Details</summary>
         <div className="mt-2.5 flex flex-col gap-2 pb-1 text-2xs text-fg-3">
           {computers.map((pod) => (
             <div key={`detail:${pod.podId}`} className="flex flex-wrap items-center gap-x-3 gap-y-1">

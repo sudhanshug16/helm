@@ -124,7 +124,7 @@ function toneColors(c: ThemeColors, tone: ButtonTone) {
   switch (tone) {
     case "primary": return { bg: c.primary, border: c.primary, ink: c.primaryInk };
     case "danger": return { bg: c.redDark, border: c.red + "55", ink: c.red };
-    case "accent": return { bg: c.accent, border: c.accent, ink: "#ffffff" };
+    case "accent": return { bg: c.accent, border: c.accent, ink: c.primaryInk };
     case "violet": return { bg: c.violetSoft, border: c.violet + "66", ink: c.violet };
     case "ghost": return { bg: "transparent", border: "transparent", ink: c.text };
     default: return { bg: c.panelAlt, border: c.line, ink: c.text };
@@ -132,9 +132,9 @@ function toneColors(c: ThemeColors, tone: ButtonTone) {
 }
 
 export function Button({
-  label, onPress, tone = "normal", disabled = false, size = "md", loading = false, accessibilityLabel, style,
+  label, icon, onPress, tone = "normal", disabled = false, size = "md", loading = false, accessibilityLabel, style,
 }: {
-  label: string; onPress: () => void; tone?: ButtonTone; disabled?: boolean; size?: "sm" | "md"; loading?: boolean;
+  label?: string; icon?: ReactNode; onPress: () => void; tone?: ButtonTone; disabled?: boolean; size?: "sm" | "md"; loading?: boolean;
   accessibilityLabel?: string; style?: StyleProp<ViewStyle>;
 }) {
   const c = useThemeColors();
@@ -149,14 +149,14 @@ export function Button({
       disabled={inactive}
       onPress={onPress}
       style={({ pressed }) => [{
-        minHeight: 44, justifyContent: "center", alignItems: "center", flexDirection: "row", gap: 6,
+        minWidth: 44, minHeight: 44, justifyContent: "center", alignItems: "center", flexDirection: "row", gap: 6,
         borderRadius: small ? 10 : 12, paddingHorizontal: small ? 12 : 14, paddingVertical: small ? 6 : 8, borderWidth: 1,
         backgroundColor: palette.bg, borderColor: palette.border,
         opacity: disabled ? 0.45 : pressed ? 0.74 : 1,
       }, style]}
     >
-      {loading && <ActivityIndicator size="small" color={palette.ink} />}
-      <Text style={{ fontWeight: "700", textAlign: "center", fontSize: small ? 13 : 14, color: palette.ink }}>{label}</Text>
+      {loading ? <ActivityIndicator size="small" color={palette.ink} /> : icon}
+      {label ? <Text style={{ fontWeight: "700", textAlign: "center", fontSize: small ? 13 : 14, color: palette.ink }}>{label}</Text> : null}
     </Pressable>
   );
 }
@@ -262,7 +262,7 @@ export function Chip({ label, selected = false, onPress, tone = "neutral", disab
   );
   const base: ViewStyle = {
     borderRadius: 20, borderWidth: 1, paddingVertical: onPress ? 8 : 4, paddingHorizontal: 11,
-    minHeight: onPress ? 44 : undefined, justifyContent: "center", alignItems: "center",
+    minWidth: onPress ? 44 : undefined, minHeight: onPress ? 44 : undefined, justifyContent: "center", alignItems: "center",
     backgroundColor: selected ? (tone === "neutral" ? c.primary : soft) : c.panelAlt,
     borderColor: selected ? (tone === "neutral" ? c.primary : ink + "66") : c.line,
   };
@@ -293,7 +293,7 @@ export function SegmentedControl<T extends string>({ options, value, onChange, d
               borderWidth: selected ? 1 : 0, borderColor: c.line,
             })}
           >
-            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78} style={{ fontSize: 13, fontWeight: "700", color: selected ? c.text : c.muted }}>{option.label}</Text>
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78} style={{ fontSize: 12, fontWeight: "700", color: selected ? c.text : c.muted }}>{option.label}</Text>
           </Pressable>
         );
       })}
@@ -305,9 +305,11 @@ export function Badge({ count, tone = "red" }: { count?: number; tone?: Tone }) 
   const c = useThemeColors();
   if (count === undefined || count <= 0) return null;
   const { ink } = toneInk(c, tone);
+  const bg = tone === "red" ? "#b91c1c" : ink;
+  const textColor = tone === "red" ? "#ffffff" : c.primaryInk;
   return (
-    <View style={{ minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", backgroundColor: ink }}>
-      <Text style={{ fontSize: 11, fontWeight: "800", color: tone === "neutral" ? c.bg : "#ffffff" }}>{count > 99 ? "99+" : count}</Text>
+    <View style={{ minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", backgroundColor: bg }}>
+      <Text style={{ fontSize: 11, fontWeight: "800", color: textColor }}>{count > 99 ? "99+" : count}</Text>
     </View>
   );
 }

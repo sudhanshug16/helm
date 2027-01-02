@@ -258,7 +258,7 @@ export function ProjectContextPanel({
                   aria-label="Edit project description"
                   title="Edit description"
                   onClick={() => setEditingDesc(true)}
-                  className="icon-btn size-6 shrink-0 opacity-0 transition-opacity group-hover/desc:opacity-100 focus-visible:opacity-100"
+                  className="icon-btn size-7 shrink-0 opacity-0 transition-opacity group-hover/desc:opacity-100 focus-visible:opacity-100"
                 >
                   <Pencil size={11} />
                 </button>
@@ -269,7 +269,7 @@ export function ProjectContextPanel({
         <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
-            className="icon-btn size-6"
+            className="icon-btn size-7"
             title={`Edit ${project.name}`}
             aria-label={`Edit project ${project.name}`}
             onClick={onEditProject}
@@ -278,7 +278,7 @@ export function ProjectContextPanel({
           </button>
           <button
             type="button"
-            className="icon-btn size-6"
+            className="icon-btn size-7"
             title="Collapse project context"
             aria-label="Collapse project context"
             onClick={onCollapse}
@@ -300,7 +300,7 @@ export function ProjectContextPanel({
             type="button"
             data-add-project-memory
             onClick={() => setAddingMemory((open) => !open)}
-            className="btn btn-ghost h-6 gap-1 px-1.5 text-2xs text-fg-2 hover:text-fg"
+            className="btn btn-ghost h-7 gap-1 px-2 text-2xs text-fg-2 hover:text-fg"
           >
             {addingMemory ? <><X size={11} /> Close</> : <><Plus size={11} /> Add memory</>}
           </button>

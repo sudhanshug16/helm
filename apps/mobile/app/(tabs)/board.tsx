@@ -20,7 +20,7 @@ const SEGMENT_STATUSES: Record<Segment, TaskStatus[]> = {
   backlog: ["backlog", "parked"],
   shipped: ["shipped", "archived"],
 };
-const SEGMENT_LABEL: Record<Segment, string> = { active: "Active", needs: "Needs You", backlog: "Backlog", shipped: "Shipped" };
+const SEGMENT_LABEL: Record<Segment, string> = { active: "Active", needs: "Needs you", backlog: "Backlog", shipped: "Shipped" };
 const SEGMENTS = Object.keys(SEGMENT_STATUSES) as Segment[];
 const QUICK_PRIORITIES: TaskPriority[] = ["normal", "high", "urgent"];
 type ProjectFilter = "all" | "global" | ProjectId;

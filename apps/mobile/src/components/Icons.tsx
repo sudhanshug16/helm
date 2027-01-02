@@ -248,3 +248,83 @@ export function PencilIcon({ size = 18, color, strokeWidth = 1.8 }: IconProps) {
     </View>
   );
 }
+
+export function PlusIcon({ size = 16, color, strokeWidth = 2 }: IconProps) {
+  const len = Math.round(size * 0.72);
+  return (
+    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }} accessible={false}>
+      <View style={{ position: "absolute", width: len, height: strokeWidth, borderRadius: 1, backgroundColor: color }} />
+      <View style={{ position: "absolute", width: strokeWidth, height: len, borderRadius: 1, backgroundColor: color }} />
+    </View>
+  );
+}
+
+export function VoiceWaveIcon({ size = 18, color, strokeWidth = 2 }: IconProps) {
+  const heights = [0.35, 0.72, 1, 0.62, 0.35];
+  return (
+    <View style={{ width: size, height: size, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 2 }} accessible={false}>
+      {heights.map((ratio, idx) => (
+        <View
+          key={idx}
+          style={{
+            width: strokeWidth,
+            height: Math.max(4, Math.round(size * 0.72 * ratio)),
+            borderRadius: strokeWidth / 2,
+            backgroundColor: color,
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
+export function BrainIcon({ size = 18, color, strokeWidth = 1.8 }: IconProps) {
+  const half = Math.round(size * 0.42);
+  const h = Math.round(size * 0.74);
+  return (
+    <View style={{ width: size, height: size, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 1 }} accessible={false}>
+      <View style={{ width: half, height: h, borderRadius: half / 2, borderWidth: strokeWidth, borderColor: color }} />
+      <View style={{ width: half, height: h, borderRadius: half / 2, borderWidth: strokeWidth, borderColor: color }} />
+    </View>
+  );
+}
+
+export function FolderIcon({ size = 18, color, strokeWidth = 1.8 }: IconProps) {
+  const w = Math.round(size * 0.84);
+  const h = Math.round(size * 0.62);
+  return (
+    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }} accessible={false}>
+      <View style={{ width: w, alignItems: "flex-start" }}>
+        <View style={{ width: Math.round(w * 0.44), height: Math.max(3, Math.round(size * 0.18)), borderTopLeftRadius: 2, borderTopRightRadius: 2, borderWidth: strokeWidth, borderBottomWidth: 0, borderColor: color }} />
+        <View style={{ width: w, height: h, borderRadius: 3, borderTopLeftRadius: 0, borderWidth: strokeWidth, borderColor: color }} />
+      </View>
+    </View>
+  );
+}
+
+export function BuildingIcon({ size = 18, color, strokeWidth = 1.8 }: IconProps) {
+  const w = Math.round(size * 0.68);
+  const h = Math.round(size * 0.82);
+  return (
+    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }} accessible={false}>
+      <View style={{ width: w, height: h, borderRadius: 2.5, borderWidth: strokeWidth, borderColor: color, padding: 2.5, justifyContent: "space-between" }}>
+        {[0, 1].map((row) => (
+          <View key={row} style={{ flexDirection: "row", justifyContent: "space-between" }}>
+            <View style={{ width: 2.5, height: 2.5, borderRadius: 0.5, backgroundColor: color }} />
+            <View style={{ width: 2.5, height: 2.5, borderRadius: 0.5, backgroundColor: color }} />
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+export function SwitchIcon({ size = 18, color, strokeWidth = 1.8 }: IconProps) {
+  const len = Math.round(size * 0.7);
+  return (
+    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center", gap: 4 }} accessible={false}>
+      <View style={{ width: len, height: strokeWidth, borderRadius: 1, backgroundColor: color }} />
+      <View style={{ width: len, height: strokeWidth, borderRadius: 1, backgroundColor: color }} />
+    </View>
+  );
+}
