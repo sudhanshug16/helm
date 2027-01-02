@@ -47,6 +47,14 @@ export interface HubOAuthSession {
   expiresAt: number;
 }
 
+/** A startup recovery or migration step that failed and needs admin attention. */
+export interface HubStartupIssue {
+  step: string;
+  summary: string;
+  detail: string;
+  at: string;
+}
+
 /** Shared state every route module receives. */
 export interface HubContext {
   store: HubStore;
@@ -80,6 +88,8 @@ export interface HubContext {
   sweepErrors: Map<string, string>;
   /** Per-repo serialized lock chains (`app:<id>`, `setup`) so git pushes and HTTP shares never race. */
   repoLocks?: Map<string, Promise<void>>;
+  /** Startup reconciliation, cleanup, or migration failures surfaced on `/healthz` (503) and the admin dashboard. */
+  startupIssues: HubStartupIssue[];
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;

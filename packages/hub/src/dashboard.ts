@@ -567,6 +567,7 @@ const SCRIPT = `
       var approvals = Array.isArray(o.pendingApprovals) ? o.pendingApprovals : [];
       var openIssues = Array.isArray(o.openIssueItems) ? o.openIssueItems : [];
       var notJoined = Array.isArray(o.peopleNotJoined) ? o.peopleNotJoined : [];
+      var startupIssues = Array.isArray(o.startupIssues) ? o.startupIssues : [];
       var step1Done = !!company.configured;
       var step2Done = !!setupInfo.hasCompanyTool;
       var step3Done = !!(setupInfo.release > 0 && setupInfo.itemCount > 0);
@@ -574,6 +575,19 @@ const SCRIPT = `
       var doneCount = (step1Done ? 1 : 0) + (step2Done ? 1 : 0) + (step3Done ? 1 : 0) + (step4Done ? 1 : 0);
       var allDone = doneCount === 4;
       var html = "";
+
+      if (startupIssues.length > 0) {
+        html += '<div class="card" style="margin-bottom:14px;border-color:rgba(255,138,138,0.55);background:var(--danger-soft)" role="alert">' +
+          '<div class="head"><span class="badge danger">Startup check needs attention</span><span class="spacer"></span><span class="muted" style="font-size:12px">Other Hub features are still running</span></div>' +
+          '<div class="body" style="display:grid;gap:8px">' +
+            startupIssues.map(function (it) {
+              return '<div><strong>' + esc(it.summary || "Startup check failed.") + '</strong>' +
+                (it.detail ? '<div class="mono muted" style="font-size:12px;margin-top:2px;overflow-wrap:anywhere">' + esc(it.detail) + "</div>" : "") +
+              "</div>";
+            }).join("") +
+            '<div class="dim" style="font-size:12.5px">Check the server log and restart the Hub once the underlying problem is fixed.</div>' +
+          "</div></div>";
+      }
 
       if (!allDone) {
         var nextStep = !step1Done ? 1 : !step2Done ? 2 : !step3Done ? 3 : 4;
@@ -672,7 +686,7 @@ const SCRIPT = `
           html += '<div style="margin-bottom:14px">' + companyProfileEditorHtml(company) + "</div>";
         }
 
-        var needsAnything = approvals.length > 0 || (o.openIssues || 0) > 0 || notJoined.length > 0;
+        var needsAnything = approvals.length > 0 || (o.openIssues || 0) > 0 || notJoined.length > 0 || startupIssues.length > 0;
         if (!needsAnything) {
           html += '<div class="card"><div class="body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
             '<span class="badge ok">All clear</span>' +

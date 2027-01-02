@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   type AppDoc,
+  type AppId,
   type ComponentId,
   HubMasterTemplateSchema,
   type HubUserRole,
@@ -14,7 +15,7 @@ import {
   checkSetupItemLocks,
   cleanAddressSecrets,
   createBlankApp,
-  newStudioId,
+  hashAppDoc,
   prettyCanonicalJson,
   refuseAddressSecrets,
   sha256Hex,
@@ -41,13 +42,16 @@ import {
   prependChangesMd,
   readBlobsBatch,
   readRefOidFast,
+  reconcileAppRepoUnlocked,
   scanRawTextForSecrets,
   serializeAppRepoFiles,
   slugifyAppId,
+  verifyAppRepoReadBack,
 } from "./apps-git";
 import { isAdmin, isEditor, type Principal } from "./auth";
 import { withRepoLock, type HubContext } from "./context";
 import { nowIso, type HubSetupReleaseRecord, type HubUser } from "./db";
+import { cleanStaleGitRepoArtifacts, listGitLockFiles, listStrayInternalRefs } from "./repo-hygiene";
 
 const LEGACY_MASTER_TEMPLATE_KEY = "master_template";
 const legacyOrgRepoPath = (ctx: HubContext): string => join(ctx.reposDir, "org", "shared.git");
@@ -1416,20 +1420,80 @@ export async function rollbackSetupLocked(
 // Crash-safe Git -> SQLite reconciliation for `/git/setup.git`
 // ---------------------------------------------------------------------------
 
+/**
+ * Read-back equality verification for `/git/setup.git`: confirms Git (`refs/heads/main`,
+ * tag `r<N>`, `setup.json`, Hub seal when sealed, zero stray refs/locks) matches SQLite.
+ */
+export function verifySetupRepoReadBack(
+  ctx: HubContext,
+  opts: { expectedHash?: string; requireSeal?: boolean } = {},
+): { mainOid: string; release: number; hash: string; sealed: boolean } {
+  const repoPath = setupRepoPath(ctx);
+  const locks = listGitLockFiles(repoPath);
+  if (locks.length > 0) {
+    throw new Error(`Company setup repository still has leftover git lock file(s): ${locks.join(", ")}`);
+  }
+  const strayRefs = listStrayInternalRefs(repoPath);
+  if (strayRefs.length > 0) {
+    throw new Error(`Company setup repository still has stray internal ref(s): ${strayRefs.join(", ")}`);
+  }
+  const mainOid = readRefOidFast(repoPath, "refs/heads/main");
+  if (!mainOid) {
+    throw new Error("Company setup repository has no refs/heads/main commit.");
+  }
+  const inspected = inspectSetupCommit(repoPath, mainOid);
+  if (!inspected.ok) {
+    throw new Error(`Company setup commit ${mainOid.slice(0, 12)} failed inspection: ${inspected.errors.join("; ")}`);
+  }
+  if (opts.expectedHash && inspected.hash !== opts.expectedHash) {
+    throw new Error(
+      `Company setup read-back hash mismatch (expected ${opts.expectedHash.slice(0, 12)}, got ${inspected.hash.slice(0, 12)}).`,
+    );
+  }
+  const latest = ctx.store.getLatestHubSetupReleaseMeta();
+  if (!latest) {
+    throw new Error(`Company setup commit ${mainOid.slice(0, 12)} is in git but missing from the database.`);
+  }
+  const full = ctx.store.getHubSetupReleaseWithDoc(latest.number);
+  if (!full || latest.commitSha !== mainOid || latest.hash !== inspected.hash || full.setupJson !== inspected.setupJson) {
+    throw new Error(`Company setup release r${latest.number} in the database does not match git HEAD (${mainOid.slice(0, 12)}).`);
+  }
+  const tagOid = readRefOidFast(repoPath, `refs/tags/r${latest.number}`);
+  if (tagOid !== mainOid) {
+    throw new Error(`Company setup tag r${latest.number} is missing or does not match HEAD.`);
+  }
+  const sealKey = getCommitSealKey(ctx);
+  const meta = parseCommitMetadata(repoPath, mainOid, sealKey, { kind: "setup" });
+  if (opts.requireSeal && !meta.sealed) {
+    throw new Error(`Company setup commit ${mainOid.slice(0, 12)} failed Hub seal verification.`);
+  }
+  return { mainOid, release: latest.number, hash: inspected.hash, sealed: meta.sealed };
+}
+
 export function reconcileSetupRepoUnlocked(
   ctx: HubContext,
   fallbackActor?: { authorId: string | null; authorName: string },
 ): HubSetupReleaseRecord[] {
   const repoPath = setupRepoPath(ctx);
+  if (!existsSync(repoPath)) return [];
+  const cleanup = cleanStaleGitRepoArtifacts(repoPath, { log: ctx.log });
   if (!existsSync(join(repoPath, "HEAD"))) return [];
   const mainOid = readRefOidFast(repoPath, "refs/heads/main");
   if (!mainOid) return [];
 
   const latest = ctx.store.getLatestHubSetupReleaseMeta();
-  if (latest && latest.commitSha === mainOid) return [];
+  const latestFull = latest ? ctx.store.getHubSetupReleaseWithDoc(latest.number) : null;
+  const latestTagOid = latest ? readRefOidFast(repoPath, `refs/tags/r${latest.number}`) : null;
+  const hadStaleArtifacts =
+    cleanup.removedLocks.length > 0 || cleanup.removedTempRefs.length > 0 || cleanup.removedTempFiles.length > 0;
+  if (latest && latestFull && latest.commitSha === mainOid && latestTagOid === mainOid) {
+    if (hadStaleArtifacts) verifySetupRepoReadBack(ctx);
+    return [];
+  }
 
   const revArgs =
     latest?.commitSha &&
+    latestFull &&
     gitRun(repoPath, ["merge-base", "--is-ancestor", latest.commitSha, mainOid], { allowFail: true }).exitCode === 0
       ? ["rev-list", "--reverse", "--first-parent", `${latest.commitSha}..${mainOid}`]
       : ["rev-list", "--reverse", "--first-parent", mainOid];
@@ -1437,6 +1501,7 @@ export function reconcileSetupRepoUnlocked(
     .stdout.split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
+  if (commits.length === 0) commits.push(mainOid);
 
   const tagRes = gitRun(repoPath, ["for-each-ref", "--format=%(objectname) %(refname:short)", "refs/tags"], { allowFail: true });
   const tagMap = new Map<string, number>();
@@ -1455,22 +1520,29 @@ export function reconcileSetupRepoUnlocked(
 
   for (const commitSha of commits) {
     const already = ctx.store.getHubSetupReleaseByCommit(commitSha);
-    if (already) {
+    const alreadyFull = already ? ctx.store.getHubSetupReleaseWithDoc(already.number) : null;
+    if (already && alreadyFull) {
       nextNum = Math.max(nextNum, already.number);
+      if (readRefOidFast(repoPath, `refs/tags/r${already.number}`) !== commitSha) {
+        gitRun(repoPath, ["update-ref", `refs/tags/r${already.number}`, commitSha]);
+      }
       continue;
     }
     const inspected = inspectSetupCommit(repoPath, commitSha);
     if (!inspected.ok) {
+      if (commitSha === mainOid) {
+        throw new Error(`Company setup HEAD commit ${commitSha} failed inspection: ${inspected.errors.join("; ")}`);
+      }
       ctx.log(`reconcile skipped invalid setup commit ${commitSha}: ${inspected.errors.join("; ")}`);
       continue;
     }
     const meta = parseCommitMetadata(repoPath, commitSha, sealKey, { kind: "setup" });
     const trustedTrailers = !fallbackActor && meta.sealed ? meta.trailers : { subject: meta.subject };
     const taggedNum = !fallbackActor ? tagMap.get(commitSha) : undefined;
-    const number = taggedNum ?? Math.max(nextNum + 1, trustedTrailers.release ?? 0);
+    const number = already?.number ?? taggedNum ?? Math.max(nextNum + 1, trustedTrailers.release ?? 0);
     nextNum = Math.max(nextNum, number);
-    if (!taggedNum) {
-      gitRun(repoPath, ["update-ref", `refs/tags/r${number}`, commitSha], { allowFail: true });
+    if (readRefOidFast(repoPath, `refs/tags/r${number}`) !== commitSha) {
+      gitRun(repoPath, ["update-ref", `refs/tags/r${number}`, commitSha]);
       tagMap.set(commitSha, number);
     }
 
@@ -1490,6 +1562,8 @@ export function reconcileSetupRepoUnlocked(
     });
     indexed.push(record);
   }
+
+  verifySetupRepoReadBack(ctx);
   return indexed;
 }
 
@@ -1508,15 +1582,27 @@ interface LegacyAutomationManifest {
   mcpServers?: string[];
 }
 
+const LEGACY_MIGRATION_WORDS = "Migrated from Master Template and shared repository.";
+
+function deterministicLegacyStudioId<T extends string>(prefix: "app" | "pg" | "qry" | "cmp", seed: string): T {
+  return `${prefix}_${sha256Hex(`helm-legacy-ui:${prefix}:${seed}`).slice(0, 20)}` as T;
+}
+
 function buildMigratedUiAppDoc(
   manifest: LegacyAutomationManifest,
   files: Record<string, string>,
 ): AppDoc {
   const doc = createBlankApp({
+    id: deterministicLegacyStudioId<AppId>("app", manifest.id),
     name: manifest.name || manifest.id,
     description: manifest.description || `Migrated from shared app "${manifest.id}".`,
   });
-  const homePageId = doc.homePageId as PageId;
+  const oldHomeId = doc.homePageId as PageId;
+  const homePageId = deterministicLegacyStudioId<PageId>("pg", manifest.id);
+  const oldHome = doc.pages[oldHomeId]!;
+  delete doc.pages[oldHomeId];
+  doc.homePageId = homePageId;
+  doc.pages[homePageId] = { ...oldHome };
   const page = doc.pages[homePageId]!;
 
   // Declare connection slots for any MCP servers referenced in the legacy manifest.
@@ -1537,23 +1623,24 @@ function buildMigratedUiAppDoc(
   const scrubbedHtml = uiHtml && scanRawTextForSecrets(uiHtml, "ui.html").length === 0 ? uiHtml : undefined;
 
   if (scrubbedHtml) {
-    const qid = newStudioId("query") as QueryId;
+    const qid = deterministicLegacyStudioId<QueryId>("qry", manifest.id);
     doc.queries[qid] = {
       kind: "script",
       pageId: homePageId,
       automationId: manifest.id,
     };
-    const cid = newStudioId("component") as ComponentId;
+    const cid = deterministicLegacyStudioId<ComponentId>("cmp", manifest.id);
+    const trimmedHtml = scrubbedHtml.slice(0, 190_000);
     doc.components[cid] = {
       type: "code",
       title: manifest.name || manifest.id,
-      html: scrubbedHtml.slice(0, 190_000),
+      html: trimmedHtml.endsWith("\n") ? trimmedHtml.slice(0, -1) : trimmedHtml,
       sources: { initialData: qid },
       fallback: manifest.description || `Migrated view for ${manifest.name || manifest.id}.`,
     };
     page.components.push(cid);
   } else {
-    const cid = newStudioId("component") as ComponentId;
+    const cid = deterministicLegacyStudioId<ComponentId>("cmp", manifest.id);
     const summary = [
       `## ${manifest.name || manifest.id}`,
       manifest.description || "Migrated from the company's shared apps repository.",
@@ -1572,17 +1659,29 @@ function buildMigratedUiAppDoc(
 
   const canonical = canonicalAppDoc(doc);
   if (!staticCheckApp(canonical).ok) {
-    return canonicalAppDoc(createBlankApp({ name: manifest.name || manifest.id, description: manifest.description }));
+    const fallback = createBlankApp({
+      id: deterministicLegacyStudioId<AppId>("app", manifest.id),
+      name: manifest.name || manifest.id,
+      description: manifest.description,
+    });
+    const fbOldHome = fallback.homePageId as PageId;
+    const fbPage = fallback.pages[fbOldHome]!;
+    delete fallback.pages[fbOldHome];
+    fallback.homePageId = homePageId;
+    fallback.pages[homePageId] = { ...fbPage };
+    return canonicalAppDoc(fallback);
   }
   return canonical;
 }
 
 /**
- * One-time migration of today's `master_template` (in `hub_settings`) and
+ * One-time migration of legacy `master_template` (in `hub_settings`) and
  * `<reposDir>/org/shared.git` into `/git/setup.git` and `/git/apps/<id>.git`.
  *
- * Non-destructive: leaves `master_template` and `org/shared.git` intact until A9 removes
- * legacy routes. Guarded by `hub_settings[apps_legacy_migrated_v1]`.
+ * Non-destructive and crash-safe: every start retries until every migrated app
+ * and the Company Setup release are read back from both Git and SQLite with
+ * verified seals and matching content hashes, and ONLY then writes
+ * `hub_settings[apps_legacy_migrated_v1] = { verified: true, ... }`.
  */
 export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
   migrated: boolean;
@@ -1591,12 +1690,15 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
   sharedAutomations: string[];
   unconverted: { id: string; name: string; reason: string }[];
 } {
-  if (ctx.store.getSetting(SETUP_MIGRATION_SETTING_KEY)) {
+  const existingFlag = ctx.store.getSetting<{ verified?: boolean }>(SETUP_MIGRATION_SETTING_KEY)?.value;
+  if (existingFlag?.verified === true) {
     return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [], unconverted: [] };
   }
-  // If setup releases already exist (created directly via new API), mark done and don't clobber.
-  if (ctx.store.getLatestHubSetupReleaseMeta()) {
-    ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, { at: nowIso(), skipped: "already_initialized" });
+
+  // If a non-migrated Company Setup already exists (created directly via API), mark done and don't clobber.
+  const latestSetup = ctx.store.getLatestHubSetupReleaseMeta();
+  if (latestSetup && latestSetup.words !== LEGACY_MIGRATION_WORDS) {
+    ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, { verified: true, at: nowIso(), skipped: "already_initialized" });
     return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [], unconverted: [] };
   }
 
@@ -1708,11 +1810,13 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
 
   const templateItemCount = items.length;
   const sharedApps: string[] = [];
+  const expectedMigratedApps: { hubAppId: string; expectedHash: string; checkHash: boolean }[] = [];
   const sharedAutomations: string[] = [];
 
   // 2. Inspect `<reposDir>/org/shared.git` if it has commits.
   const sharedRepo = legacyOrgRepoPath(ctx);
   if (existsSync(join(sharedRepo, "HEAD"))) {
+    cleanStaleGitRepoArtifacts(sharedRepo, { log: ctx.log });
     const headOid = readRefOidFast(sharedRepo, "refs/heads/main") ?? readRefOidFast(sharedRepo, "HEAD");
     if (headOid) {
       const entries = listCommitTree(sharedRepo, headOid);
@@ -1752,10 +1856,20 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
 
         if (manifest.kind === "ui") {
           const hubAppId = slugifyAppId(manifest.id);
-          if (!ctx.store.getHubApp(hubAppId)) {
-            const appDoc = buildMigratedUiAppDoc(manifest, dirFiles);
-            const repoPath = appRepoPath(ctx, hubAppId);
-            ensureHookedBareRepo(repoPath);
+          const appDoc = buildMigratedUiAppDoc(manifest, dirFiles);
+          const expectedHash = hashAppDoc(appDoc);
+          const repoPath = appRepoPath(ctx, hubAppId);
+          ensureHookedBareRepo(repoPath);
+
+          const existingMain = readRefOidFast(repoPath, "refs/heads/main");
+          if (existingMain) {
+            // Reconcile any commit written right before an earlier kill.
+            reconcileAppRepoUnlocked(ctx, hubAppId);
+          }
+
+          const existingApp = ctx.store.getHubApp(hubAppId);
+          let createdOrMigratedHere = false;
+          if (!existingApp || !existingMain) {
             const at = nowIso();
             const audience = pinnedIds.has(manifest.id) ? "everybody" : "opt_in";
             const about = manifest.description || `Migrated from shared repository (${manifest.id}).`;
@@ -1784,38 +1898,50 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
               sealKey: getCommitSealKey(ctx),
               sealScope: { kind: "app", appId: hubAppId },
             });
-            ctx.store.raw.transaction(() => {
-              ctx.store.upsertHubApp({
-                id: hubAppId,
-                name: manifest.name || manifest.id,
-                about,
-                icon: "",
-                ownerId: null,
-                ownerName: "Company",
-                audience,
-                state: "live",
-                recalled: false,
-                stateReason: "",
-                release: 1,
-                latestCommit: commitSha,
-                latestHash: hash,
-                at,
+            try {
+              ctx.store.raw.transaction(() => {
+                ctx.store.upsertHubApp({
+                  id: hubAppId,
+                  name: manifest.name || manifest.id,
+                  about,
+                  icon: "",
+                  ownerId: null,
+                  ownerName: "Company",
+                  audience,
+                  state: "live",
+                  recalled: false,
+                  stateReason: "",
+                  release: 1,
+                  latestCommit: commitSha,
+                  latestHash: hash,
+                  at,
+                });
+                ctx.store.insertHubAppRelease({
+                  appId: hubAppId,
+                  number: 1,
+                  commitSha,
+                  hash,
+                  words,
+                  authorId: null,
+                  authorName: "Helm Hub",
+                  approvedBy: "Helm Hub migration",
+                  docJson,
+                  at,
+                });
+              })();
+            } catch (err) {
+              gitRun(repoPath, ["update-ref", "--stdin"], {
+                input: "delete refs/heads/main\ndelete refs/tags/r1\n",
+                allowFail: true,
               });
-              ctx.store.insertHubAppRelease({
-                appId: hubAppId,
-                number: 1,
-                commitSha,
-                hash,
-                words,
-                authorId: null,
-                authorName: "Helm Hub",
-                approvedBy: "Helm Hub migration",
-                docJson,
-                at,
-              });
-            })();
+              throw err;
+            }
+            createdOrMigratedHere = true;
           }
           sharedApps.push(hubAppId);
+          const isMigratedOrigin =
+            createdOrMigratedHere || (existingApp?.ownerName === "Company" && existingApp.release === 1);
+          expectedMigratedApps.push({ hubAppId, expectedHash, checkHash: isMigratedOrigin });
           addItem({
             kind: "app",
             id: hubAppId,
@@ -1873,6 +1999,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
   if (items.length === 0 && sharedApps.length === 0 && sharedAutomations.length === 0) {
     if (unconverted.length > 0) {
       ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, {
+        verified: true,
         at: nowIso(),
         templateItems: 0,
         sharedApps: [],
@@ -1889,58 +2016,83 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
     description: setupDescription,
     items,
   });
+  const expectedSetupHash = hashSetupDoc(migratedDoc);
   const sRepoPath = setupRepoPath(ctx);
   ensureHookedBareRepo(sRepoPath);
-  const at = nowIso();
-  const words = "Migrated from Master Template and shared repository.";
-  const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(migratedDoc, {
-    release: 1,
-    words,
-    at,
-  });
-  const commitSha = commitFilesFastImport(sRepoPath, {
-    ref: "refs/heads/main",
-    files,
-    authorName: "Helm Hub",
-    authorEmail: "hub@helm.local",
-    message: buildSetupCommitMessage({
-      subject: `Setup release 1: ${words}`,
-      release: 1,
-      words,
-      authorId: null,
-      authorName: "Helm Hub",
-    }),
-    tag: "r1",
-    sealKey: getCommitSealKey(ctx),
-    sealScope: { kind: "setup" },
-  });
-  ctx.store.insertHubSetupRelease({
-    number: 1,
-    commitSha,
-    hash,
-    words,
-    authorId: null,
-    authorName: "Helm Hub",
-    itemCount: canonical.items.length,
-    setupJson,
-    at,
-  });
+  const existingSetupMain = readRefOidFast(sRepoPath, "refs/heads/main");
+  if (existingSetupMain) {
+    reconcileSetupRepoUnlocked(ctx);
+  }
 
-  ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, {
-    at: nowIso(),
-    templateItems: templateItemCount,
-    sharedApps,
-    sharedAutomations,
-    unconverted,
-  });
-  ctx.store.addAudit({
-    actorId: null,
-    actor: "Helm Hub",
-    action: "Migrated legacy Master Template and org/shared.git into Company Setup and Apps",
-    userId: null,
-    user: null,
-    detail: `${items.length} setup item(s), ${sharedApps.length} shared app(s), ${sharedAutomations.length} automation(s)${unconverted.length ? `, ${unconverted.length} unconverted` : ""}`,
-  });
+  if (!ctx.store.getLatestHubSetupReleaseMeta()) {
+    const at = nowIso();
+    const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(migratedDoc, {
+      release: 1,
+      words: LEGACY_MIGRATION_WORDS,
+      at,
+    });
+    const commitSha = commitFilesFastImport(sRepoPath, {
+      ref: "refs/heads/main",
+      files,
+      authorName: "Helm Hub",
+      authorEmail: "hub@helm.local",
+      message: buildSetupCommitMessage({
+        subject: `Setup release 1: ${LEGACY_MIGRATION_WORDS}`,
+        release: 1,
+        words: LEGACY_MIGRATION_WORDS,
+        authorId: null,
+        authorName: "Helm Hub",
+      }),
+      tag: "r1",
+      sealKey: getCommitSealKey(ctx),
+      sealScope: { kind: "setup" },
+    });
+    try {
+      ctx.store.insertHubSetupRelease({
+        number: 1,
+        commitSha,
+        hash,
+        words: LEGACY_MIGRATION_WORDS,
+        authorId: null,
+        authorName: "Helm Hub",
+        itemCount: canonical.items.length,
+        setupJson,
+        at,
+      });
+    } catch (err) {
+      revertSetupGitRef(sRepoPath, null, "r1");
+      throw err;
+    }
+  }
+
+  // Read-back equality check: migration is finished ONLY when every migrated app and
+  // Company Setup read back identically from Git and SQLite with valid Hub seals.
+  for (const appCheck of expectedMigratedApps) {
+    verifyAppRepoReadBack(ctx, appCheck.hubAppId, {
+      ...(appCheck.checkHash ? { expectedHash: appCheck.expectedHash } : {}),
+      requireSeal: appCheck.checkHash,
+    });
+  }
+  verifySetupRepoReadBack(ctx, { expectedHash: expectedSetupHash, requireSeal: true });
+
+  ctx.store.raw.transaction(() => {
+    ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, {
+      verified: true,
+      at: nowIso(),
+      templateItems: templateItemCount,
+      sharedApps,
+      sharedAutomations,
+      unconverted,
+    });
+    ctx.store.addAudit({
+      actorId: null,
+      actor: "Helm Hub",
+      action: "Migrated legacy Master Template and org/shared.git into Company Setup and Apps",
+      userId: null,
+      user: null,
+      detail: `${items.length} setup item(s), ${sharedApps.length} shared app(s), ${sharedAutomations.length} automation(s)${unconverted.length ? `, ${unconverted.length} unconverted` : ""}`,
+    });
+  })();
 
   return { migrated: true, templateItems: templateItemCount, sharedApps, sharedAutomations, unconverted };
 }

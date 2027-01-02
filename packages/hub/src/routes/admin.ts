@@ -375,6 +375,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({
       hubVersion: HUB_VERSION,
       generatedAt: new Date(now).toISOString(),
+      startupIssues: ctx.startupIssues,
       company: getCompanyProfile(ctx),
       setup: {
         release: setupState.release?.number ?? 0,

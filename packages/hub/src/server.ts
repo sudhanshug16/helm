@@ -10,6 +10,7 @@ import { resolveBlobStore, type HubBlobStore } from "./blob-store";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
 import * as dashboardModule from "./dashboard";
 import { HubStore } from "./db";
+import { cleanAllReposArtifacts, cleanLeftoverDataDirTemps } from "./repo-hygiene";
 import { RunKeepers } from "./run-keeper";
 import { adminRoutes } from "./routes/admin";
 import { appRoutes } from "./routes/apps";
@@ -172,18 +173,40 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     ensuringPods: new Map(),
     deletingAccounts: new Map(),
     sweepErrors: new Map(),
+    startupIssues: [],
     log,
   };
 
-  // Crash recovery: reconcile any git commits written right before an unexpected shutdown,
-  // then run the one-time non-destructive migration of legacy `master_template` + `org/shared.git`.
-  try {
+  const runStartupStep = (step: string, summary: string, fn: () => void): void => {
+    try {
+      fn();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      ctx.startupIssues.push({ step, summary, detail, at: new Date().toISOString() });
+      ctx.log(`Hub startup check failed (${step}): ${detail}`);
+    }
+  };
+
+  // Startup crash recovery & verified migration: clean leftover temp files, stale unheld
+  // git locks and staging refs, reconcile git -> SQLite with read-back verification, and
+  // finish moving legacy `master_template` + `org/shared.git` until verified equal.
+  // Any failure is logged and surfaced on `/healthz` (503) and the admin dashboard while
+  // keeping other Hub functions running.
+  runStartupStep("temp_cleanup", "Could not clean leftover temporary files from an earlier shutdown.", () => {
+    cleanLeftoverDataDirTemps(dataDir);
+  });
+  runStartupStep("repo_cleanup", "Could not clear leftover locks or staging data in the app and setup stores.", () => {
+    cleanAllReposArtifacts(reposDir, log);
+  });
+  runStartupStep("apps_reconcile", "Could not verify all company apps against their saved history.", () => {
     reconcileAllAppRepos(ctx);
+  });
+  runStartupStep("setup_reconcile", "Could not verify Company Setup against its saved history.", () => {
     reconcileSetupRepoUnlocked(ctx);
+  });
+  runStartupStep("legacy_migration", "Could not finish moving the older company template and shared apps.", () => {
     migrateLegacyTemplateAndSharedRepo(ctx);
-  } catch (err) {
-    ctx.log(`apps/setup startup reconciliation or migration failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  });
 
   const app = new Hono<HubEnv>();
   app.onError((err, c) => {
@@ -203,7 +226,22 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   });
 
   app.get("/", (c) => c.redirect("/dashboard"));
-  app.get("/healthz", (c) => c.json({ ok: true, service: "helm-hub", version: HUB_VERSION }));
+  app.get("/healthz", (c) => {
+    if (ctx.startupIssues.length > 0) {
+      return c.json(
+        {
+          ok: false,
+          service: "helm-hub",
+          version: HUB_VERSION,
+          status: "degraded",
+          reason: ctx.startupIssues.map((i) => i.summary).join(" "),
+          issues: ctx.startupIssues.map((i) => ({ step: i.step, summary: i.summary, at: i.at })),
+        },
+        503,
+      );
+    }
+    return c.json({ ok: true, service: "helm-hub", version: HUB_VERSION });
+  });
   app.get("/dashboard", (c) => {
     c.header("Cache-Control", "no-store");
     c.header("X-Frame-Options", "DENY");
