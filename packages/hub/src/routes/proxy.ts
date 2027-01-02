@@ -7,9 +7,10 @@ import {
   accountKindAllowed,
   briefVendorError,
   budgetMessage,
-  buildVendorErrorResponse,
-  describeVendorError,
+  buildSafeVendorErrorResponse,
   redactAccountDetailsForViewer,
+  sanitizeVendorErrorJsonPayload,
+  sanitizeVendorSseEvent,
 } from "../providers/access";
 import { askForUsage, assertMetered, dictationUse, notServed, type DictationVendor } from "../providers/paths";
 import { stripIncomingRequestHeaders } from "../providers/types";
@@ -321,7 +322,14 @@ export function sseUsageTap(onData: (value: unknown) => void): { push: (text: st
 export function meteredStream(
   source: ReadableStream<Uint8Array>,
   acc: UsageAccumulator,
-  opts: { finishAnswersMs: number; hideUsage?: boolean | undefined; onFirstByte: () => void; onEnd: () => void; onCancel?: () => void },
+  opts: {
+    finishAnswersMs: number;
+    hideUsage?: boolean | undefined;
+    sanitizeSseEvent?: ((eventText: string) => string) | undefined;
+    onFirstByte: () => void;
+    onEnd: () => void;
+    onCancel?: () => void;
+  },
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const tap = sseUsageTap((v) => accumulateUsage(acc, v));
@@ -358,7 +366,37 @@ export function meteredStream(
     },
   });
   void pump();
-  return opts.hideUsage ? withoutUsageEvent(stream) : stream;
+  let out = opts.hideUsage ? withoutUsageEvent(stream) : stream;
+  if (opts.sanitizeSseEvent) out = transformSseEvents(out, opts.sanitizeSseEvent);
+  return out;
+}
+
+/** Apply a per-SSE-event transform (e.g. sanitizing in-stream error events) on `\r?\n\r?\n` boundaries. */
+function transformSseEvents(
+  stream: ReadableStream<Uint8Array>,
+  transformEvent: (eventText: string) => string,
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffer = "";
+  return stream.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        buffer += decoder.decode(chunk, { stream: true });
+        const events = buffer.split(/(?<=\r?\n\r?\n)/);
+        buffer = /\r?\n\r?\n$/.test(buffer) ? "" : (events.pop() ?? "");
+        const out = events.map(transformEvent).join("");
+        if (out) controller.enqueue(encoder.encode(out));
+      },
+      flush(controller) {
+        buffer += decoder.decode();
+        if (buffer) {
+          const out = transformEvent(buffer);
+          if (out) controller.enqueue(encoder.encode(out));
+        }
+      },
+    }),
+  );
 }
 
 /** Leaves out the usage event that only the Hub asked for. It has no `choices`, and many clients read `choices[0]` of each. */
@@ -546,7 +584,11 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     outHeaders.set("x-helm-hub-upstream", telemetry.upstream);
     if (budgetCheck) setBudgetHeaders(outHeaders, budgetCheck.status);
 
-    // Never pass raw upstream vendor error bodies through to members (R11-F2).
+    const vendorType =
+      provider === "anthropic" ? "claude" : provider === "gemini" ? "antigravity" : "openai_compatible";
+    const knownAccountTokens = ctx.store.listAllAccountIdentityTokens();
+
+    // Pass safe 400/404/413/422/request-429 JSON unchanged; redact account details and 401/402/403/429-busy/5xx.
     if (upstream.status >= 400) {
       const rawErr = await upstream.text().catch(() => "");
       telemetry.ttftMs = Date.now() - telemetry.startedAt;
@@ -554,16 +596,13 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
       logUsage(user, kind, provider, acc, telemetry);
       const retryHdr = upstream.headers.get("retry-after")?.trim();
       const retrySec = retryHdr && /^\d+(?:\.\d+)?$/.test(retryHdr) ? Number(retryHdr) : undefined;
-      const vendorType =
-        provider === "anthropic" ? "claude" : provider === "gemini" ? "antigravity" : "openai_compatible";
-      const desc = describeVendorError(provider, upstream.status, rawErr);
-      return buildVendorErrorResponse({
+      return buildSafeVendorErrorResponse({
         providerType: vendorType,
-        status: desc.status,
-        kind: desc.kind,
-        message: desc.message,
+        providerLabel: provider,
+        upstreamStatus: upstream.status,
+        rawBody: rawErr,
+        knownAccountTokens,
         retryAfterSec: retrySec,
-        shouldRetry: desc.shouldRetry,
         headers: outHeaders,
       });
     }
@@ -574,6 +613,13 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
       const stream = meteredStream(upstream.body, acc, {
         finishAnswersMs: ctx.finishAnswersMs,
         hideUsage,
+        sanitizeSseEvent: (ev) =>
+          sanitizeVendorSseEvent(ev, {
+            providerType: vendorType,
+            providerLabel: provider,
+            knownAccountTokens,
+            onAccountError: (brief) => ctx.log(`direct proxy ${provider} stream error redacted: ${brief}`),
+          }),
         onFirstByte: () => { telemetry.ttftMs = Date.now() - telemetry.startedAt; },
         onEnd: () => logUsage(user, kind, provider, acc, telemetry),
       });
@@ -585,11 +631,19 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     // Non-streaming: "first byte" is when the upstream's headers arrived.
     telemetry.ttftMs = Date.now() - telemetry.startedAt;
     if (contentType.includes("json")) {
-      const text = await upstream.text();
+      let text = await upstream.text();
       try {
         accumulateUsage(acc, JSON.parse(text));
       } catch {
         // non-JSON body despite the header
+      }
+      if (text.includes('"error"')) {
+        text = sanitizeVendorErrorJsonPayload(text, {
+          providerType: vendorType,
+          providerLabel: provider,
+          knownAccountTokens,
+          onAccountError: (brief) => ctx.log(`direct proxy ${provider} json error redacted: ${brief}`),
+        });
       }
       logUsage(user, kind, provider, acc, telemetry);
       return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });

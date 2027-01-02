@@ -1,6 +1,6 @@
 import type { HubAccountAccess, HubAccountKind, HubProviderAccess, HubProviderType } from "@helm/protocol";
 import { monthStart, nextMonthStart, type HubProvider, type HubStore, type HubUser, type RollingBudgetCheckResult } from "../db";
-import { earliestReadyAtForModel } from "./pool";
+import { earliestReadyAtForModel, isRequestDependentLimitError } from "./pool";
 import { isRecord } from "./types";
 
 /**
@@ -278,6 +278,337 @@ export function describeVendorError(
     message: `${label} could not accept that request.`,
     shouldRetry: false,
   };
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * True when an upstream vendor error payload mentions any Hub account identity (id, label, email,
+ * org/workspace/project) or generic email / org-proj-acct id / billing / credit / plan /
+ * subscription / organisation-settings / disabled-access wording.
+ *
+ * Used by BOTH HTTP error passthrough (400/404/413/422/request-dependent 429) and SSE stream
+ * error filtering so request errors reach tools unchanged while account details never leak.
+ */
+export function mentionsAccountBehindHub(rawText: string, knownAccountTokens: readonly string[] = []): boolean {
+  if (!rawText || !rawText.trim()) return false;
+
+  // 1. Check every known Hub account identifier (id, label, email, vendor accountId, projectId, org).
+  const lower = rawText.toLowerCase();
+  for (const token of knownAccountTokens) {
+    const clean = token.trim();
+    if (clean.length < 3) continue;
+    const cleanLower = clean.toLowerCase();
+    if (!lower.includes(cleanLower)) continue;
+    // Short/word-like tokens (e.g. a short admin label like "Sub" or "Dev") require non-alphanumeric boundaries
+    // so they never collide with normal vendor error words like "max_tokens" or "subject".
+    const looksStructuredId = /[@/_.:-]/.test(clean) || clean.length >= 10;
+    if (looksStructuredId) return true;
+    const bounded = new RegExp(`(?<![a-z0-9])${escapeRegExp(cleanLower)}(?![a-z0-9])`, "i");
+    if (bounded.test(rawText)) return true;
+  }
+
+  // 2. Any email address or GCP service account.
+  if (/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/i.test(rawText)) return true;
+
+  // 3. Any org-/proj-/acct-/ws-/acc-/tenant-/key-like identifier or GCP `projects/<id>` / `organizations/<id>`.
+  if (
+    /\b(?:org|proj|acct|ws|acc|workspace|tenant|cust|cus|team)[-_][a-z0-9][a-z0-9_-]{2,}\b/i.test(rawText) ||
+    /\b(?:projects|organizations)\/[a-z0-9][a-z0-9_.:-]{2,}/i.test(rawText) ||
+    /\b(?:sk-ant-|sk-proj-|sk-live-|AIza[0-9A-Za-z_-]{10})/i.test(rawText)
+  ) {
+    return true;
+  }
+
+  // 4. Billing, credit, plan, subscription, organisation/workspace settings, or disabled/suspended access.
+  if (
+    /\b(?:billing|credit\s+balance|out\s+of\s+credit|credits?\s+(?:depleted|exhausted|remaining|too\s+low|balance)|payment\s+(?:required|method|failed|issue)|invoice|unpaid|past\s+due|spend(?:ing)?\s+limit|hard\s+limit)\b/i.test(
+      rawText,
+    ) ||
+    /\b(?:subscription|plan\s+(?:limit|tier|selection|type|upgrade|expired|inactive)|(?:free|pro|max|team|enterprise|business|personal)\s+plan|upgrade\s+your\s+plan)\b/i.test(
+      rawText,
+    ) ||
+    /\b(?:organi[sz]ation(?:'s)?|workspace(?:'s)?|tenant(?:'s)?)\b[^.\n]{0,60}\b(?:settings?|policy|policies|compliance|suspended|disabled|blocked|restricted|limit|quota|billing|tier|access|admin|owner|member|hook|spend|denied)\b/i.test(
+      rawText,
+    ) ||
+    /\b(?:organi[sz]ation|workspace|billing\s+account)\s+['"`]?[A-Za-z0-9]/i.test(rawText) ||
+    /\b(?:account|access|user|key|project)\s+(?:has\s+been\s+|is\s+)?(?:suspended|disabled|banned|terminated|revoked|deactivated|locked|restricted|blocked)\b/i.test(
+      rawText,
+    ) ||
+    /\b(?:ACCOUNT_DISABLED|BILLING_DISABLED|USER_SUSPENDED|ACCOUNT_SUSPENDED|PERMISSION_DENIED|IAM\s+denied|workspace_access_denied|workspace_owner_credits_depleted|workspace_member_credits_depleted|organization_spend_limit_exceeded|project_spend_limit_exceeded|api_key_spend_limit_exceeded|insufficient_quota|billing_hard_limit_reached|billing_not_active|credit_balance_too_low)\b/i.test(
+      rawText,
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+const PASSTHROUGH_REQUEST_ERROR_STATUSES = new Set([400, 404, 413, 422]);
+
+/**
+ * Single decision for HTTP vendor errors (>= 400):
+ * - 400, 404, 413, 422, and request-dependent 429: pass back the vendor's exact status, JSON shape,
+ *   type, code, param, details, and message UNCHANGED, UNLESS the text speaks about the account
+ *   behind the Hub (`mentionsAccountBehindHub`) or is not valid JSON.
+ * - 401, 402, 403, non-request-dependent 429, 5xx (and any redacted 4xx): plain Hub text in the
+ *   vendor's error JSON shape with the right status and `Retry-After`.
+ */
+export function buildSafeVendorErrorResponse(params: {
+  providerType: HubProviderType;
+  providerLabel: string;
+  upstreamStatus: number;
+  rawBody: string;
+  knownAccountTokens: readonly string[];
+  headers?: Headers;
+  retryAfterSec?: number | null;
+  resetAt?: string | null;
+  requestDependent429?: boolean;
+  onRedacted?: (brief: string) => void;
+}): Response {
+  const {
+    providerType,
+    providerLabel: label,
+    upstreamStatus,
+    rawBody,
+    knownAccountTokens,
+    headers,
+    retryAfterSec,
+    resetAt,
+    requestDependent429,
+    onRedacted,
+  } = params;
+
+  const eligibleForPassthrough =
+    PASSTHROUGH_REQUEST_ERROR_STATUSES.has(upstreamStatus) ||
+    (upstreamStatus === 429 && (requestDependent429 ?? isRequestDependentLimitError(rawBody)));
+
+  if (eligibleForPassthrough && rawBody.trim()) {
+    let isValidJsonError = false;
+    try {
+      const parsed: unknown = JSON.parse(rawBody);
+      isValidJsonError =
+        isRecord(parsed) ||
+        (Array.isArray(parsed) && parsed.length > 0 && isRecord(parsed[0]) && isRecord(parsed[0].error));
+    } catch {
+      isValidJsonError = false;
+    }
+    if (isValidJsonError && !mentionsAccountBehindHub(rawBody, knownAccountTokens)) {
+      const outHeaders = headers ? new Headers(headers) : new Headers();
+      outHeaders.set("content-type", "application/json; charset=utf-8");
+      if (upstreamStatus === 429) outHeaders.set("x-should-retry", "false");
+      return new Response(rawBody, { status: upstreamStatus, headers: outHeaders });
+    }
+  }
+
+  const brief = briefVendorError(rawBody);
+  if (brief) onRedacted?.(brief);
+
+  const desc = describeVendorError(label, upstreamStatus, rawBody, {
+    requestDependent429: upstreamStatus === 429 && (requestDependent429 ?? isRequestDependentLimitError(rawBody)),
+  });
+  return buildVendorErrorResponse({
+    providerType,
+    status: desc.status,
+    kind: desc.kind,
+    message: desc.message,
+    retryAfterSec,
+    resetAt,
+    shouldRetry: desc.shouldRetry,
+    headers,
+  });
+}
+
+const SAFE_STREAM_REQUEST_ERROR_TYPES = new Set([
+  "invalid_request_error",
+  "not_found_error",
+  "request_too_large",
+  "context_length_exceeded",
+  "invalid_prompt",
+  "invalid_image_request",
+  "invalid_audio_input",
+  "model_not_found",
+  "previous_response_not_found",
+  "tool_collision",
+  "content_policy_violation",
+  "string_above_max_length",
+  "invalid_encrypted_content",
+  "invalid_argument",
+  "not_found",
+  "out_of_range",
+]);
+
+function inferStreamErrorHttpStatus(errObj: Record<string, unknown>, rawText: string): number {
+  const numericCode = typeof errObj.code === "number" ? errObj.code : Number.NaN;
+  if (Number.isFinite(numericCode) && numericCode >= 400 && numericCode < 600) return numericCode;
+  const tag = String(errObj.code ?? errObj.type ?? errObj.status ?? "").trim().toLowerCase();
+  if (tag === "authentication_error" || tag === "unauthenticated") return 401;
+  if (tag === "permission_error" || tag === "permission_denied") return 403;
+  if (tag === "not_found_error" || tag === "not_found" || tag === "model_not_found") return 404;
+  if (tag === "request_too_large") return 413;
+  if (tag === "rate_limit_error" || tag === "rate_limit_exceeded" || tag === "usage_limit_reached" || tag === "resource_exhausted") {
+    return 429;
+  }
+  if (tag === "overloaded_error" || tag === "unavailable" || tag === "server_overloaded") return 503;
+  if (SAFE_STREAM_REQUEST_ERROR_TYPES.has(tag)) return 400;
+  if (isRequestDependentLimitError(rawText)) return 400;
+  return 500;
+}
+
+function isSafeStreamRequestError(errObj: Record<string, unknown>, rawText: string, knownAccountTokens: readonly string[]): boolean {
+  if (mentionsAccountBehindHub(rawText, knownAccountTokens)) return false;
+  const numericCode = typeof errObj.code === "number" ? errObj.code : Number.NaN;
+  if (Number.isFinite(numericCode)) {
+    if (PASSTHROUGH_REQUEST_ERROR_STATUSES.has(numericCode)) return true;
+    if (numericCode === 429 && isRequestDependentLimitError(rawText)) return true;
+    if (numericCode >= 400) return false;
+  }
+  const typeStr = typeof errObj.type === "string" ? errObj.type.trim().toLowerCase() : "";
+  const codeStr = typeof errObj.code === "string" ? errObj.code.trim().toLowerCase() : "";
+  const statusStr = typeof errObj.status === "string" ? errObj.status.trim().toLowerCase() : "";
+  if (
+    SAFE_STREAM_REQUEST_ERROR_TYPES.has(typeStr) ||
+    SAFE_STREAM_REQUEST_ERROR_TYPES.has(codeStr) ||
+    SAFE_STREAM_REQUEST_ERROR_TYPES.has(statusStr)
+  ) {
+    return true;
+  }
+  if ((typeStr === "rate_limit_error" || codeStr === "rate_limit_exceeded" || statusStr === "resource_exhausted") && isRequestDependentLimitError(rawText)) {
+    return true;
+  }
+  return false;
+}
+
+export interface StreamErrorSanitizeOptions {
+  providerType: HubProviderType;
+  providerLabel: string;
+  knownAccountTokens: readonly string[];
+  onAccountError?: (brief: string) => void;
+}
+
+/**
+ * Sanitize an in-stream JSON error payload (Claude `error`, Codex `response.failed` / `error`,
+ * Antigravity/Gemini `{ error: ... }`, OpenAI `{ error: ... }`).
+ * Safe request errors pass through UNCHANGED; account/billing/org/busy/5xx errors are rewritten to
+ * plain Hub text while keeping the vendor's event JSON shape.
+ */
+export function sanitizeVendorErrorJsonPayload(rawJson: string, opts: StreamErrorSanitizeOptions): string {
+  const trimmed = rawJson.trim();
+  if (!trimmed || trimmed === "[DONE]") return rawJson;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return rawJson;
+  }
+  if (!isRecord(parsed)) return rawJson;
+
+  // 1. Codex Responses `response.failed` event (`{ type: "response.failed", response: { ..., error: {...} } }`)
+  //    or buffered Codex failed response (`{ status: "failed", error: {...} }`).
+  if (parsed.type === "response.failed" && isRecord(parsed.response) && isRecord(parsed.response.error)) {
+    const errObj = parsed.response.error;
+    const errText = JSON.stringify(errObj);
+    if (isSafeStreamRequestError(errObj, errText, opts.knownAccountTokens)) return rawJson;
+    const brief = briefVendorError(errText);
+    if (brief) opts.onAccountError?.(brief);
+    const httpStatus = inferStreamErrorHttpStatus(errObj, errText);
+    const desc = describeVendorError(opts.providerLabel, httpStatus, errText);
+    return JSON.stringify({
+      ...parsed,
+      response: {
+        ...parsed.response,
+        error: {
+          code: desc.status === 429 ? "usage_limit_reached" : desc.kind,
+          message: desc.message,
+        },
+      },
+    });
+  }
+  if (parsed.status === "failed" && isRecord(parsed.error)) {
+    const errObj = parsed.error;
+    const errText = JSON.stringify(errObj);
+    if (isSafeStreamRequestError(errObj, errText, opts.knownAccountTokens)) return rawJson;
+    const brief = briefVendorError(errText);
+    if (brief) opts.onAccountError?.(brief);
+    const httpStatus = inferStreamErrorHttpStatus(errObj, errText);
+    const desc = describeVendorError(opts.providerLabel, httpStatus, errText);
+    return JSON.stringify({
+      ...parsed,
+      error: {
+        code: desc.status === 429 ? "usage_limit_reached" : desc.kind,
+        message: desc.message,
+      },
+    });
+  }
+
+  // 2. Top-level error object: Claude `{ type: "error", error: {...} }`, OpenAI/Codex `{ type: "error", error: {...} }`
+  //    or `{ type: "error", code, message }`, Gemini/Antigravity `{ error: { code, status, message, details } }`.
+  const isErrorEvent = parsed.type === "error" || isRecord(parsed.error);
+  if (!isErrorEvent) return rawJson;
+
+  const errObj = isRecord(parsed.error) ? parsed.error : parsed;
+  if (isSafeStreamRequestError(errObj, trimmed, opts.knownAccountTokens)) return rawJson;
+
+  const brief = briefVendorError(trimmed);
+  if (brief) opts.onAccountError?.(brief);
+  const httpStatus = inferStreamErrorHttpStatus(errObj, trimmed);
+  const desc = describeVendorError(opts.providerLabel, httpStatus, trimmed);
+
+  if (opts.providerType === "claude") {
+    return JSON.stringify({ type: "error", error: { type: desc.kind, message: desc.message } });
+  }
+  if (opts.providerType === "antigravity") {
+    return JSON.stringify({
+      error: {
+        code: desc.status,
+        status: grpcStatusForHttp(desc.status),
+        type: desc.kind,
+        message: desc.message,
+      },
+    });
+  }
+  if (opts.providerType === "codex") {
+    const code = desc.status === 429 ? "usage_limit_reached" : desc.kind;
+    if (parsed.type === "error" && !isRecord(parsed.error)) {
+      return JSON.stringify({ type: "error", code, message: desc.message });
+    }
+    return JSON.stringify({
+      ...(parsed.type === "error" ? { type: "error" } : {}),
+      error: { type: code, code, message: desc.message },
+    });
+  }
+  return JSON.stringify({ error: { type: desc.kind, code: desc.kind, message: desc.message } });
+}
+
+/**
+ * Sanitize one complete SSE event block (`event: ...\ndata: ...\n\n`).
+ * Fast-paths normal token deltas with zero JSON parsing overhead.
+ */
+export function sanitizeVendorSseEvent(eventText: string, opts: StreamErrorSanitizeOptions): string {
+  if (!eventText.includes("error") && !eventText.includes("response.failed")) return eventText;
+
+  const trailingMatch = /(\r?\n\r?\n)$/.exec(eventText);
+  const trailing = trailingMatch ? trailingMatch[1]! : "";
+  const body = trailing ? eventText.slice(0, -trailing.length) : eventText;
+  const lines = body.split(/\r?\n/);
+  const otherLines: string[] = [];
+  const dataLines: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+    else otherLines.push(line);
+  }
+  if (dataLines.length === 0) return eventText;
+
+  const joined = dataLines.join("\n");
+  const sanitized = sanitizeVendorErrorJsonPayload(joined, opts);
+  if (sanitized === joined) return eventText;
+
+  const outLines = [...otherLines, `data: ${sanitized}`];
+  return `${outLines.join("\n")}${trailing || "\n\n"}`;
 }
 
 const usd = (n: number): string => `$${n.toFixed(2)}`;

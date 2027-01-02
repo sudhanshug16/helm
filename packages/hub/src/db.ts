@@ -3608,6 +3608,47 @@ export class HubStore {
   }
 
   /**
+   * Collect identifying tokens (id, label, email, vendor account/org/workspace/project ids) across
+   * every provider account the Hub knows, so upstream error passthrough never leaks any account detail.
+   */
+  listAllAccountIdentityTokens(): string[] {
+    const rows = this.raw
+      .query("SELECT id, label, email, account_id, project_id, metadata_json FROM hub_provider_accounts")
+      .all() as {
+      id: string;
+      label: string;
+      email: string | null;
+      account_id: string | null;
+      project_id: string | null;
+      metadata_json: string;
+    }[];
+    const seen = new Set<string>();
+    const add = (raw: unknown) => {
+      if (typeof raw !== "string") return;
+      const trimmed = raw.trim();
+      if (trimmed.length >= 3) seen.add(trimmed);
+    };
+    for (const r of rows) {
+      add(r.id);
+      add(r.label);
+      add(r.email);
+      add(r.account_id);
+      add(r.project_id);
+      if (r.metadata_json && r.metadata_json !== "{}") {
+        try {
+          const meta = JSON.parse(r.metadata_json) as Record<string, unknown>;
+          add(meta.organizationUuid);
+          add(meta.organizationName);
+          add(meta.userId);
+        } catch {
+          // ignore malformed metadata
+        }
+      }
+    }
+    return [...seen];
+  }
+
+  /**
    * Accounts a request may use now, best first: the provider's first kind before the other one, then the account that
    * served the same session before, then the least recently used.
    */

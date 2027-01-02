@@ -35,6 +35,7 @@ import {
   buildCodexApiKeyRequest,
   buildCodexForwardRequest,
   buildOpenAiCompatForwardRequest,
+  buildSafeVendorErrorResponse,
   buildVendorErrorResponse,
   choosePoolAccounts,
   createAntigravitySseUnwrapStream,
@@ -73,6 +74,8 @@ import {
   refreshCodexToken,
   resolveAntigravityModelCandidate,
   REST_RECHECK_INTERVAL_MS,
+  sanitizeVendorErrorJsonPayload,
+  sanitizeVendorSseEvent,
   shouldRecheckLongRest,
   SingleflightRefreshLock,
   startAntigravityOAuth,
@@ -774,7 +777,12 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         for (const h of STRIPPED_RESPONSE_HEADERS) outHeaders.delete(h);
         attachHubHeaders(outHeaders);
 
-        // Single vendor error exit (R11-F2): never pass a raw upstream error body through to a member.
+        // Single vendor error exit:
+        // - 400, 404, 413, 422, and request-dependent 429 pass back the vendor's exact JSON shape,
+        //   status, type, code, param, details, and message UNCHANGED unless it mentions any account
+        //   detail behind the Hub.
+        // - 401, 402, 403, non-request-dependent 429, 5xx (and any account-leaking 4xx): plain Hub text
+        //   in the vendor's shape; original kept on the admin page / server log.
         if (upstream.status >= 400) {
           const ttftMs = Date.now() - startedAt;
           const rawErr = await upstream.text().catch(() => "");
@@ -784,19 +792,35 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
           }
           const retryHdr = upstream.headers.get("retry-after")?.trim();
           const retrySec = retryHdr && /^\d+(?:\.\d+)?$/.test(retryHdr) ? Number(retryHdr) : undefined;
-          const desc = describeVendorError(providerLabel(provider), upstream.status, rawErr, {
-            requestDependent429: upstream.status === 429 && isRequestDependentLimitError(rawErr),
-          });
-          return buildVendorErrorResponse({
+          const knownAccountTokens = ctx.store.listAllAccountIdentityTokens();
+          return buildSafeVendorErrorResponse({
             providerType: provider.type,
-            status: desc.status,
-            kind: desc.kind,
-            message: desc.message,
+            providerLabel: providerLabel(provider),
+            upstreamStatus: upstream.status,
+            rawBody: rawErr,
+            knownAccountTokens,
             retryAfterSec: retrySec,
-            shouldRetry: desc.shouldRetry,
             headers: outHeaders,
+            onRedacted: (brief) => {
+              if (accountId && brief) {
+                ctx.store.markProviderAccountError(accountId, `HTTP ${upstream.status}: ${brief}`);
+              }
+            },
           });
         }
+
+        const streamKnownTokens = ctx.store.listAllAccountIdentityTokens();
+        const streamSanitizeOpts = {
+          providerType: provider.type,
+          providerLabel: providerLabel(provider),
+          knownAccountTokens: streamKnownTokens,
+          onAccountError: (brief: string) => {
+            ctx.log(`upstream ${provider.slug} stream error redacted: ${brief}`);
+            if (accountId && brief) {
+              ctx.store.markProviderAccountError(accountId, `Stream error: ${brief}`);
+            }
+          },
+        };
 
         // 1. Live models catalog adaptation (Antigravity `:fetchAvailableModels` or Codex `/backend-api/codex/models`).
         if (plan.adaptAntigravityModelsList || plan.adaptCodexModelsList) {
@@ -824,12 +848,13 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         if (plan.bufferCodexSseToJson) {
           const buffered = await bufferCodexSseResponse(upstream);
           const ttftMs = Date.now() - startedAt;
-          const text = await buffered.text();
+          let text = await buffered.text();
           try {
             accumulateUsage(acc, JSON.parse(text));
           } catch {
             // non-JSON body
           }
+          text = sanitizeVendorErrorJsonPayload(text, streamSanitizeOpts);
           recordUsageOnce(accountId, { statusCode: buffered.status, startedAt, ttftMs });
           const bufferedHeaders = new Headers(buffered.headers);
           for (const h of STRIPPED_RESPONSE_HEADERS) bufferedHeaders.delete(h);
@@ -840,7 +865,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
 
         const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
 
-        // 3. Streaming SSE passthrough (with optional Antigravity `v1internal` envelope unwrapping).
+        // 3. Streaming SSE passthrough (with optional Antigravity `v1internal` envelope unwrapping + stream error filter).
         if (contentType.includes("text/event-stream") && upstream.body) {
           const sourceStream = plan.unwrapAntigravitySse ? createAntigravitySseUnwrapStream(upstream.body) : upstream.body;
           let ttftMs: number | null = null;
@@ -848,6 +873,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
           const stream = meteredStream(sourceStream, acc, {
             finishAnswersMs: ctx.finishAnswersMs,
             hideUsage: plan.hideUsage,
+            sanitizeSseEvent: (ev) => sanitizeVendorSseEvent(ev, streamSanitizeOpts),
             onFirstByte: () => { ttftMs = Date.now() - startedAt; },
             onCancel: () => { releaseInUse?.(); },
             onEnd: () => {
@@ -871,6 +897,9 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
             accumulateUsage(acc, JSON.parse(text));
           } catch {
             // non-JSON body despite header
+          }
+          if (text.includes('"error"')) {
+            text = sanitizeVendorErrorJsonPayload(text, streamSanitizeOpts);
           }
           if (!isModelDiscoveryRequest) {
             recordUsageOnce(accountId, { statusCode: upstream.status, startedAt, ttftMs });
