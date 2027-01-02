@@ -1,19 +1,5 @@
 namespace helmd_blood
 
-extern service NativeProxy {
-    fn pick_free_port() -> u16 = "hproxy_pick_free_port"
-    fn run_supervisor(
-        bind_host: std.ffi.CStr,
-        public_port: u16,
-        upstream_port: u16,
-        worker_port: u16,
-        self_exe: std.ffi.CStr,
-        data_dir: std.ffi.CStr,
-        db_path: std.ffi.CStr,
-        allow_fault_inject: i32,
-    ) -> i32 = "hproxy_run_supervisor"
-}
-
 priv struct CliOpts {
     worker_mode: bool = false
     host: str = "127.0.0.1"
@@ -62,11 +48,11 @@ priv fn parse_args(args: Vec<str>) -> CliOpts {
     opts
 }
 
-priv fn json_resp(status: u16, move raw: str) -> http.Response {
+pub fn json_resp(status: u16, move raw: str) -> http.Response {
     http.Response.text(status, move raw).with_content_type("application/json")
 }
 
-priv layer WorkerExchange(cfg: AuthConfig, started_ns: i64, allow_fault_inject: bool): http.Exchange needs { helmd_sqlite.NativeDb, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+priv layer WorkerExchange(cfg: AuthConfig, started_ns: i64, allow_fault_inject: bool): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/_worker_ping", 1u32)?
         b.add(.Get, "/health", 2u32)?
@@ -84,7 +70,10 @@ priv layer WorkerExchange(cfg: AuthConfig, started_ns: i64, allow_fault_inject: 
         }
         if meta.route_id == 4u32 {
             let auth_h = req.header("authorization")
-            let host_h = req.header("host")
+            let host_h: Option<str> = match req.header("x-helm-orig-host") {
+                .Some(oh) => .Some(oh),
+                .None => req.header("host"),
+            }
             let orig_h = req.header("origin")
             let sfs_h = req.header("sec-fetch-site")
             let caller_opt = authenticate(cfg, auth_h, host_h, orig_h, sfs_h)
@@ -92,51 +81,28 @@ priv layer WorkerExchange(cfg: AuthConfig, started_ns: i64, allow_fault_inject: 
                 return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
             }
             let _ = body
-            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-            let (status, resp_json) = handle_blood_rpc(cfg, started_ns, allow_fault_inject, caller, raw_body)
+            let (status, resp_json) = handle_blood_rpc(cfg, started_ns, allow_fault_inject, caller, req.body_bytes())
             return http.Outcome.Reply(json_resp(status, move resp_json))
         }
         http.Outcome.Reply(http.Response.text(404u16, "not found"))
     }
 }
 
-priv fn run_worker(opts: CliOpts) needs { std.sys.Host, helmd_sqlite.NativeDb, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict } {
-    let owner_tok = std.sys.Env.var("HELM_TOKEN") ?? load_token_from_credentials(opts.data_dir, "ownerToken")
-    let mesh_tok = std.sys.Env.var("HELM_MESH_TOKEN") ?? load_token_from_credentials(opts.data_dir, "meshToken")
-    let allow_fault = (std.sys.Env.var("HELM_BLOOD_ALLOW_FAULT_INJECT") ?? "") == "1"
-    let cfg = AuthConfig {
-        owner_token: owner_tok,
-        mesh_token: mesh_tok,
-        data_dir: opts.data_dir.clone(),
-        db_path: opts.db_path.clone(),
-        public_port: opts.public_port,
+priv fn parse_bind_addr(host: str) -> u32 {
+    if host == "0.0.0.0" {
+        return std.sys.Ipv4Addr.UNSPECIFIED.bits()
     }
-    let started_ns = std.sys.Clock.wall().ns
-    let sigs = std.sys.Signals.open([.Int, .Term])?
-    defer sigs.close() ?? ()
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: opts.port })?
-    defer http.ServerHandle.release(move handle)
-    provide { WorkerExchange(cfg, started_ns, allow_fault), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-        srv.run_on_signals(sigs)?
+    match (try std.sys.Ipv4Addr.parse(host)) {
+        .Ok(ip) => ip.bits(),
+        .Err(_) => http.LOOPBACK,
     }
 }
 
-priv fn wait_upstream_health(port: u16) -> bool needs { std.sys.Host, http.HostLookup, tls.Tls } {
-    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    let url = "http://127.0.0.1:${port}/health"
-    for _i in 0u64..300u64 {
-        let ok: bool = provide { http.ClientFetch(fetch_cfg) } {
-            try {
-                let r = http.Client.execute(http.ClientRequest.get(url))?
-                r.status == 200u16
-            } catch {
-                _ => false
-            }
-        }
-        if ok { return true }
-        std.sys.Clock.sleep(std.time.millis(30))
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => std.num.parse_u64(v) ?? fallback,
+        .None => fallback,
     }
-    false
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
@@ -149,20 +115,45 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
         return
     }
     if opts.worker_mode {
-        provide { std.sys.Host, helmd_sqlite.NativeDb, crypto.awslc.Sys, crypto.awslc.Live } {
-            run_worker(opts)?
+        provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+            let owner_tok = std.sys.Env.var("HELM_TOKEN") ?? load_token_from_credentials(opts.data_dir, "ownerToken")
+            let mesh_tok = std.sys.Env.var("HELM_MESH_TOKEN") ?? load_token_from_credentials(opts.data_dir, "meshToken")
+            let allow_fault = (std.sys.Env.var("HELM_BLOOD_ALLOW_FAULT_INJECT") ?? "") == "1"
+            let cfg = AuthConfig {
+                owner_token: owner_tok,
+                mesh_token: mesh_tok,
+                data_dir: opts.data_dir.clone(),
+                db_path: opts.db_path.clone(),
+                public_port: opts.public_port,
+            }
+            let started_ns = std.sys.Clock.wall().ns
+            let sigs = std.sys.Signals.open([.Int, .Term])?
+            defer sigs.close() ?? ()
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+                port: opts.port,
+                max_conns: 256u64,
+                config: http.Config {
+                    max_head: 16_384u64,
+                    max_body: 4u64 * 1024u64 * 1024u64,
+                },
+            })?
+            defer http.ServerHandle.release(move handle)
+            provide { WorkerExchange(cfg, started_ns, allow_fault), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                srv.run_on_signals(sigs)?
+            }
         }
         return
     }
 
-    provide { std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, NativeProxy } {
-        let upstream_port = NativeProxy.pick_free_port()
-        let worker_port = NativeProxy.pick_free_port()
-        if upstream_port == 0u16 || worker_port == 0u16 || upstream_port == 4242u16 || worker_port == 4242u16 {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let upstream_port = pick_free_port()
+        let worker_port = pick_free_port()
+        if upstream_port == 0u16 || worker_port == 0u16 || upstream_port == 4242u16 || worker_port == 4242u16 || upstream_port == worker_port {
             std.sys.Stdio.eprintln("helmd-blood: failed to pick internal ports")
             return
         }
 
+        // 1. Start TypeScript upstream on internal loopback port
         let bun_path = std.sys.Env.var("HELM_BLOOD_BUN") ?? opts.bun_bin
         let cli_path = std.sys.Env.var("HELM_BLOOD_UPSTREAM_CLI") ?? opts.upstream_cli
         let cmd = std.sys.command(bun_path)
@@ -188,22 +179,106 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
         let upstream_child = std.sys.spawn_io(cmd, spawn_opts)?
         defer std.sys.IoChild.abort(move upstream_child)
 
-        if !wait_upstream_health(upstream_port) {
+        if !wait_http_ping(upstream_port, "/health", 300u64, 30i64) {
             std.sys.Stdio.eprintln("helmd-blood: upstream TypeScript helmd failed to start on port ${upstream_port}")
             return
         }
 
+        // 2. Start isolated Blood worker on internal loopback port
         let self_exe = std.sys.Process.self_path()?
-        let allow_fault: i32 = if (std.sys.Env.var("HELM_BLOOD_ALLOW_FAULT_INJECT") ?? "") == "1" { 1i32 } else { 0i32 }
-        let rc: i32 = provide { std.mem.Arena } {
-            let c_host = std.ffi.CStr.from_str(opts.host)?
-            let c_self = std.ffi.CStr.from_str(self_exe)?
-            let c_data = std.ffi.CStr.from_str(opts.data_dir)?
-            let c_db = std.ffi.CStr.from_str(opts.db_path)?
-            NativeProxy.run_supervisor(c_host, opts.port, upstream_port, worker_port, c_self, c_data, c_db, allow_fault)
+        let worker_sup = WorkerSupervisor.new(WorkerConfig {
+            self_exe,
+            worker_port,
+            public_port: opts.port,
+            data_dir: opts.data_dir.clone(),
+            db_path: opts.db_path.clone(),
+        })
+        defer WorkerSupervisor.shutdown(move worker_sup)
+
+        if !worker_sup.ensure_started() {
+            std.sys.Stdio.eprintln("helmd-blood: isolated Blood worker failed to start on port ${worker_port}")
+            return
         }
-        if rc != 0i32 {
-            std.sys.Stdio.eprintln("helmd-blood: supervisor exited with code ${rc}")
+
+        // 3. Start single-thread Poller WebSocket splice multiplexer (zero per-conn threads!)
+        let ws_mux_res = try WsMux.start()
+        let ws_mux = match move ws_mux_res {
+            .Ok(m) => move m,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("helmd-blood: WsMux.start failed: ${e.kind.message()} (${e.path})")
+                return
+            },
         }
+        defer WsMux.shutdown(move ws_mux)
+
+        let idle_ms = env_u64("HELM_BLOOD_IDLE_MS", 15_000u64)
+        let read_progress_ms = env_u64("HELM_BLOOD_READ_PROGRESS_MS", 5_000u64)
+        let max_head = env_u64("HELM_BLOOD_MAX_HEAD", 16_384u64)
+        let allow_fault = (std.sys.Env.var("HELM_BLOOD_ALLOW_FAULT_INJECT") ?? "") == "1"
+
+        let srv_cfg = http.ServerConfig {
+            addr: parse_bind_addr(opts.host),
+            port: opts.port,
+            max_conns: 1024u64,
+            config: http.Config {
+                max_head,
+                max_body: 64u64 * 1024u64 * 1024u64,
+                idle_ms,
+                read_progress_ms,
+                write_ms: 30_000u64,
+            },
+        }
+
+        let shared = SupervisorShared {
+            public_port: opts.port,
+            upstream_port,
+            worker_port,
+            allow_fault_inject: allow_fault,
+            next_flight: std.sync.Atomic.new(0u64),
+            pending_upgrades: std.sync.Mutex.new(Map.new<u64, PendingUpgrade>()),
+        }
+        defer SupervisorShared.shutdown(move shared)
+
+        let pipe_cfg = http.PipeConfig {
+            client: http.ClientReactorConfig {
+                allow_http: true,
+                allow_private_ips: true,
+                max_idle_per_host: 16u64,
+                max_idle_total: 32u64,
+                idle_pool_timeout_ms: 60_000u64,
+            },
+            max_in_flight: 1024u64,
+        }
+
+        run_front_door_loop(move srv_cfg, pipe_cfg, shared, worker_sup, ws_mux)?
+    }
+}
+
+priv fn run_front_door_loop(
+    move srv_cfg: http.ServerConfig,
+    pipe_cfg: http.PipeConfig,
+    shared: view SupervisorShared,
+    worker_sup: view WorkerSupervisor,
+    ws_mux: view WsMux,
+) needs { std.sys.Host, http.HostLookup, tls.Tls } fails { std.sys.IoError, http.RouteConflict } {
+    let sigs_res = try std.sys.Signals.open([.Int, .Term])
+    let sigs = match move sigs_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("helmd-blood: Signals.open failed: ${e.kind.message()}")
+            fail e
+        },
+    }
+    defer sigs.close() ?? ()
+    let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
+    defer http.ServerHandle.release(move handle)
+    provide {
+        FrontDoorExchange(shared, worker_sup, ws_mux),
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.Live(pipe_cfg),
+    } {
+        srv.run_on_signals(sigs)?
     }
 }

@@ -138,3 +138,105 @@ pub fn rpc_ok_raw(id: str, result_json: str) -> str {
     let escaped_id = std.json.encode(id)
     "{\"id\":${escaped_id},\"ok\":true,\"result\":${result_json}}"
 }
+
+/// Result of strict RFC 8259 top-level RPC envelope parsing shared by BOTH the front-door
+/// supervisor and the isolated Blood worker, so they can never disagree on `method` or `id`.
+pub enum RpcEnvelopeParse {
+    /// Valid top-level JSON object with unique `id` and `method` strings.
+    Ok {
+        id: str
+        method: str
+        params_is_obj: bool
+        params_raw: str
+    },
+    /// Top-level JSON object contained a duplicate `"method"` or `"id"` key (RFC 8259 ambiguity).
+    DuplicateKey(str),
+    /// Not a valid RPC envelope JSON object (malformed JSON, trailing junk, missing or non-string id/method).
+    Invalid,
+}
+
+/// Strictly parses a `POST /api/rpc` body using `std.json.Pull`:
+/// - Scans ONLY top-level object keys (depth 1); `"method"` inside any string value or nested object is ignored.
+/// - Decodes JSON string escapes in keys (`\u006dethod` == `method`).
+/// - Rejects duplicate top-level `"method"` or `"id"` keys with `RpcEnvelopeParse.DuplicateKey`.
+/// - Rejects trailing non-whitespace bytes after the root JSON object.
+pub fn parse_rpc_envelope_strict(raw: [u8]) -> RpcEnvelopeParse {
+    let p = std.json.Pull.new(raw)
+    if (try p.enter_object()) is .Err(_) {
+        return .Invalid
+    }
+    let scratch = std.bytes.Bytes.with_capacity(64u64)
+    let seen_id = false
+    let seen_method = false
+    let seen_params = false
+    let id = ""
+    let method = ""
+    let params_is_obj = true
+    let params_raw = "{}"
+
+    while true {
+        scratch.clear()
+        let key_res = try p.next_field_key_bytes(mut scratch)
+        let key_opt = match key_res {
+            .Ok(opt) => opt,
+            .Err(_) => return .Invalid,
+        }
+        let .Some(kb) = key_opt else { break }
+        let key = std.text.from_utf8_slice(kb) ?? return .Invalid
+        if key == "method" {
+            if seen_method {
+                return .DuplicateKey("method")
+            }
+            seen_method = true
+            let m_res = try p.read_str()
+            method = match m_res {
+                .Ok(s) => s,
+                .Err(_) => return .Invalid,
+            }
+        } else if key == "id" {
+            if seen_id {
+                return .DuplicateKey("id")
+            }
+            seen_id = true
+            let id_res = try p.read_str()
+            id = match id_res {
+                .Ok(s) => s,
+                .Err(_) => return .Invalid,
+            }
+        } else if key == "params" {
+            if seen_params {
+                return .DuplicateKey("params")
+            }
+            seen_params = true
+            let kind_res = try p.peek_kind()
+            let k = match kind_res {
+                .Ok(kd) => kd,
+                .Err(_) => return .Invalid,
+            }
+            params_is_obj = k is .Object
+            let raw_res = try p.read_raw()
+            match raw_res {
+                .Ok(rb) => {
+                    params_raw = std.text.from_utf8_slice(rb) ?? return .Invalid
+                },
+                .Err(_) => return .Invalid,
+            }
+        } else {
+            if (try p.skip_value()) is .Err(_) {
+                return .Invalid
+            }
+        }
+    }
+
+    // Reject trailing garbage after closing '}'
+    let next_res = try p.next_doc()
+    match next_res {
+        .Ok(.None) => (),
+        _ => return .Invalid,
+    }
+
+    if !seen_method || method.len() == 0u64 {
+        return .Invalid
+    }
+    .Ok { id, method, params_is_obj, params_raw }
+}

@@ -285,18 +285,21 @@ async function main(): Promise<void> {
 
     for (let i = 0; i < trapCount; i++) {
       const t0 = performance.now();
-      const trapRes = await helmd.rpcRaw("_test.trap", {});
+      const trapResp = await fetch(`${helmd.baseUrl}/api/rpc`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${helmd.ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ id: `tr_${i}`, method: "_test.trap", params: {} }),
+      });
       const dtMs = performance.now() - t0;
       endToEndMs.push(dtMs);
 
-      assert(trapRes.status === 500, `trap #${i + 1}: expected HTTP 500, got ${trapRes.status}`);
-      assert(trapRes.body.ok === false, `trap #${i + 1}: expected ok:false`);
-      const errObj = trapRes.body.error as { code?: string; message?: string; restartUs?: number; restarts?: number } | undefined;
-      assert(errObj?.message?.includes("worker trapped and recovered") === true,
-        `trap #${i + 1}: unexpected error body: ${JSON.stringify(trapRes.body)}`);
-      if (typeof errObj?.restartUs === "number") {
-        restartUsList.push(errObj.restartUs);
-      }
+      assert(trapResp.status === 500, `trap #${i + 1}: expected HTTP 500, got ${trapResp.status}`);
+      assert(trapResp.headers.get("x-helm-worker-recovered") === "1", `trap #${i + 1}: missing x-helm-worker-recovered header`);
+      const us = Number(trapResp.headers.get("x-helm-worker-restart-us") ?? "0");
+      if (us > 0) restartUsList.push(us);
 
       // Immediately verify next Blood request succeeds on respawned worker
       const h2 = await helmd.http("GET", "/health", { caller: "none" });

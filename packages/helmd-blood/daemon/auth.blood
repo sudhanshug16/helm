@@ -33,7 +33,7 @@ priv fn is_own_host(host: str, port: u16) -> bool {
     h == "127.0.0.1:${port}" || h == "localhost:${port}" || h == "helm.localhost:${port}" || h == "[::1]:${port}"
 }
 
-priv fn lookup_paired_device(cfg: AuthConfig, token: str) -> Option<CallerKind> needs { helmd_sqlite.NativeDb } {
+priv fn lookup_paired_device(cfg: AuthConfig, token: str) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
     if !token.starts_with("hp_") { return .None }
     let digest = std.crypto.sha256(std.bytes.of_str(token).view_of())
     let hash_hex = std.enc.hex_str(digest)
@@ -62,7 +62,7 @@ priv fn lookup_paired_device(cfg: AuthConfig, token: str) -> Option<CallerKind> 
     }
 }
 
-pub fn authenticate(cfg: AuthConfig, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.NativeDb } {
+pub fn authenticate(cfg: AuthConfig, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
     if auth_header is .Some(ah) {
         if extract_bearer(ah) is .Some(tok) {
             if safe_eq_str(tok, cfg.owner_token) { return .Some(.Owner) }

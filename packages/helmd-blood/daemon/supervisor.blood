@@ -1,0 +1,623 @@
+namespace helmd_blood
+
+priv const WORKER_FLIGHT_TAG: u64 = 1u64
+priv const UPSTREAM_FLIGHT_TAG: u64 = 2u64
+
+pub fn pick_free_port() -> u16 needs { std.sys.Net } {
+    for _i in 0u64..16u64 {
+        let lres = try std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )
+        match move lres {
+            .Ok(fd) => {
+                let p = std.sys.Net.local_port(fd) ?? 0u16
+                std.sys.Net.close_quiet(move fd)
+                if p != 0u16 && p != 4242u16 {
+                    return p
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    0u16
+}
+
+priv fn wait_http_ping(port: u16, path: str, max_iters: u64, sleep_ms: i64) -> bool needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let url = "http://127.0.0.1:${port}${path}"
+    for _i in 0u64..max_iters {
+        let ok: bool = provide { http.ClientFetch(fetch_cfg) } {
+            try {
+                let r = http.Client.execute(http.ClientRequest.get(url))?
+                r.status == 200u16
+            } catch {
+                _ => false
+            }
+        }
+        if ok { return true }
+        std.sys.Clock.sleep(std.time.millis(sleep_ms))
+    }
+    false
+}
+
+priv struct WorkerState {
+    pub child: Option<std.sys.IoChild> = .None
+    pub restarts: u64 = 0u64
+    pub last_restart_us: u64 = 0u64
+}
+
+pub struct WorkerConfig {
+    pub self_exe: str
+    pub worker_port: u16
+    pub public_port: u16
+    pub data_dir: str
+    pub db_path: str
+}
+
+pub linear struct WorkerSupervisor {
+    pub cfg: WorkerConfig
+    pub mu: std.sync.Mutex<WorkerState>
+}
+
+pub fn WorkerSupervisor.new(move cfg: WorkerConfig) -> WorkerSupervisor {
+    WorkerSupervisor {
+        cfg: move cfg,
+        mu: std.sync.Mutex.new(WorkerState {}),
+    }
+}
+
+priv fn spawn_worker_child(cfg: WorkerConfig) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(cfg.self_exe)
+    std.sys.arg(mut cmd, "--worker")
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, std.text.show(cfg.worker_port))
+    std.sys.arg(mut cmd, "--public-port")
+    std.sys.arg(mut cmd, std.text.show(cfg.public_port))
+    std.sys.arg(mut cmd, "--host")
+    std.sys.arg(mut cmd, "127.0.0.1")
+    std.sys.arg(mut cmd, "--data-dir")
+    std.sys.arg(mut cmd, cfg.data_dir)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, cfg.db_path)
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let res = try std.sys.spawn_io(cmd, opts)
+    match res {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}
+
+pub fn WorkerSupervisor.ensure_started(sup: view WorkerSupervisor) -> bool needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let taken: Option<std.sys.IoChild> = std.sync.Mutex.with(sup.mu) { mut st =>
+        st.child.take()
+    }
+    let need_spawn: bool = match move taken {
+        .Some(c) => {
+            let exited = (try c.try_wait()) is .Ok(.Some(_))
+            if exited {
+                std.sys.IoChild.abort(move c)
+                true
+            } else {
+                let discard = std.sync.Mutex.with(sup.mu) { mut st =>
+                    std.mem.replace(mut st.child, .Some(move c))
+                }
+                match move discard {
+                    .Some(dc) => std.sys.IoChild.abort(move dc),
+                    .None => (),
+                }
+                false
+            }
+        },
+        .None => true,
+    }
+    if !need_spawn { return true }
+    sup.respawn_now().0
+}
+
+/// Respawns the isolated Blood worker, waits for `/_worker_ping` 200, and returns `(ok, restart_us, restarts)`.
+pub fn WorkerSupervisor.respawn_now(sup: view WorkerSupervisor) -> (bool, u64, u64) needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let t0 = std.sys.Clock.now()
+    let old: Option<std.sys.IoChild> = std.sync.Mutex.with(sup.mu) { mut st =>
+        st.child.take()
+    }
+    match move old {
+        .Some(oc) => std.sys.IoChild.abort(move oc),
+        .None => (),
+    }
+    let nc = spawn_worker_child(sup.cfg)
+    let spawned = nc is .Some(_)
+    let raced: Option<std.sys.IoChild> = std.sync.Mutex.with(sup.mu) { mut st =>
+        std.mem.replace(mut st.child, move nc)
+    }
+    match move raced {
+        .Some(rc) => std.sys.IoChild.abort(move rc),
+        .None => (),
+    }
+    if !spawned { return (false, 0u64, 0u64) }
+    let ready = wait_http_ping(sup.cfg.worker_port, "/_worker_ping", 2000u64, 1i64)
+    let now_ns = std.sys.Clock.now()
+    let dt_ns = if now_ns > t0 { now_ns - t0 } else { 0u64 }
+    let dt_us = dt_ns / 1000u64
+    let restarts: u64 = std.sync.Mutex.with(sup.mu) { mut st =>
+        st.restarts += 1u64
+        st.last_restart_us = dt_us
+        st.restarts
+    }
+    (ready, dt_us, restarts)
+}
+
+/// Checks if the worker died; if so respawns immediately and returns `.Some((restart_us, restarts))`.
+pub fn WorkerSupervisor.respawn_if_dead(sup: view WorkerSupervisor) -> Option<(u64, u64)> needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let taken: Option<std.sys.IoChild> = std.sync.Mutex.with(sup.mu) { mut st =>
+        st.child.take()
+    }
+    let dead: bool = match move taken {
+        .Some(c) => {
+            let exited = (try c.try_wait()) is .Ok(.Some(_))
+            if exited {
+                std.sys.IoChild.abort(move c)
+                true
+            } else {
+                let discard = std.sync.Mutex.with(sup.mu) { mut st =>
+                    std.mem.replace(mut st.child, .Some(move c))
+                }
+                match move discard {
+                    .Some(dc) => std.sys.IoChild.abort(move dc),
+                    .None => (),
+                }
+                false
+            }
+        },
+        .None => true,
+    }
+    if !dead { return .None }
+    let (ok, us, cnt) = sup.respawn_now()
+    if ok { .Some((us, cnt)) } else { .None }
+}
+
+pub fn WorkerSupervisor.shutdown(move sup: WorkerSupervisor) needs { std.sys.Process } {
+    let WorkerSupervisor { cfg: _, mu } = move sup
+    let st = std.sync.Mutex.into_inner(move mu)
+    let WorkerState { child, .. } = move st
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
+    }
+}
+
+priv fn is_blood_rpc_method(m: str, allow_fault_inject: bool) -> bool {
+    m == "system.health"
+        || m == "quietTime.get"
+        || m == "quietTime.set"
+        || m == "runPlacement.get"
+        || m == "runPlacement.set"
+        || (allow_fault_inject && m == "_test.trap")
+}
+
+priv fn is_hop_by_hop_header(lower: str) -> bool {
+    lower == "connection"
+        || lower == "keep-alive"
+        || lower == "proxy-connection"
+        || lower == "transfer-encoding"
+        || lower == "upgrade"
+        || lower == "te"
+        || lower == "trailer"
+        || lower == "content-length"
+        || lower == "host"
+        || lower == "x-helm-orig-host"
+}
+
+priv fn rewrite_exact_loopback_origin(val: str, public_port: u16, upstream_port: u16) -> str {
+    let v = val.trim()
+    let lv = std.text.ascii_lower_str(v.clone())
+    if lv == "http://127.0.0.1:${public_port}" {
+        return "http://127.0.0.1:${upstream_port}"
+    }
+    if lv == "http://localhost:${public_port}" {
+        return "http://localhost:${upstream_port}"
+    }
+    if lv == "http://helm.localhost:${public_port}" {
+        return "http://helm.localhost:${upstream_port}"
+    }
+    if lv == "http://[::1]:${public_port}" {
+        return "http://[::1]:${upstream_port}"
+    }
+    v.clone()
+}
+
+priv fn build_target_url(target_port: u16, req: http.Request) -> str {
+    let p = std.text.from_utf8_slice(req.path()) ?? "/"
+    let q = std.text.from_utf8_slice(req.query()) ?? ""
+    if q.len() > 0u64 {
+        "http://127.0.0.1:${target_port}${p}?${q}"
+    } else {
+        "http://127.0.0.1:${target_port}${p}"
+    }
+}
+
+priv fn request_header_lines_slice(req: http.Request) -> [u8] from { req } {
+    let sp = req.head.headers
+    let off = sp.off.to_u64()
+    let end = off + sp.len.to_u64()
+    if end <= req.rx.len() {
+        req.rx.view_range(off, end)
+    } else {
+        b""
+    }
+}
+
+/// Iterates raw HTTP header lines from a validated `http.Request` header slice (`Name: Value\r\n`).
+priv fn collect_request_headers(hdr_bytes: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0u64
+    let n = hdr_bytes.len()
+    while i < n {
+        let line_start = i
+        while i < n && hdr_bytes[i] != 10u8 {
+            i += 1u64
+        }
+        let line_end = i
+        if i < n && hdr_bytes[i] == 10u8 { i += 1u64 }
+        if line_end > line_start && hdr_bytes[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        if line_end <= line_start { continue }
+        // Split at first ':'
+        let colon = line_start
+        while colon < line_end && hdr_bytes[colon] != 58u8 {
+            colon += 1u64
+        }
+        if colon <= line_start || colon >= line_end { continue }
+        let name = std.text.from_utf8_slice(hdr_bytes[line_start..colon]) ?? continue
+        let val_start = colon + 1u64
+        while val_start < line_end && (hdr_bytes[val_start] == 32u8 || hdr_bytes[val_start] == 9u8) {
+            val_start += 1u64
+        }
+        let val_end = line_end
+        while val_end > val_start && (hdr_bytes[val_end - 1u64] == 32u8 || hdr_bytes[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+        let val = std.text.from_utf8_slice(hdr_bytes[val_start..val_end]) ?? continue
+        out.push((name, val))
+    }
+    out
+}
+
+priv fn build_piped_request(
+    req: http.Request,
+    hdrs: Vec<(str, str)>,
+    target_port: u16,
+    public_port: u16,
+    to_worker: bool,
+) -> http.ClientRequest {
+    let url = build_target_url(target_port, req)
+    let cr = http.ClientRequest.new(req.method(), url)
+    // Forward original public Host to worker via internal header (stripped from client input above)
+    if to_worker {
+        if req.header("host") is .Some(h) {
+            let _ = try cr.headers.set("x-helm-orig-host", h)
+        }
+    }
+    for i in 0u64..hdrs.len() {
+        let (name, val) = hdrs[i].clone()
+        let lower = std.text.ascii_lower_str(name.clone())
+        if is_hop_by_hop_header(lower) { continue }
+        let out_val = if !to_worker && lower == "origin" {
+            rewrite_exact_loopback_origin(val, public_port, target_port)
+        } else {
+            val
+        }
+        let _ = try cr.headers.append(name, out_val)
+    }
+    let body_slice = req.body_bytes()
+    if body_slice.len() > 0u64 {
+        cr = cr.with_bytes_body(body_slice.to_vec())
+    }
+    cr
+}
+
+priv struct PendingUpgrade {
+    pub up_raw_fd: i32
+    pub up_trailing: Vec<u8>
+}
+
+priv struct UpgradeOutcome {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub up_raw_fd: i32
+    pub up_trailing: Vec<u8>
+}
+
+/// Performs a clean HTTP/1.1 WebSocket Upgrade handshake against TS upstream using Blood's `std.sys.Net`
+/// and `http.parse_reply_head` (zero C HTTP parsing).
+priv fn handshake_ws_upstream(
+    req: http.Request,
+    hdrs: Vec<(str, str)>,
+    public_port: u16,
+    upstream_port: u16,
+) -> Option<UpgradeOutcome> needs { std.sys.Net } {
+    let fd_res = try std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(upstream_port),
+        .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }),
+    )
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+
+    let p = std.text.from_utf8_slice(req.path()) ?? "/"
+    let q = std.text.from_utf8_slice(req.query()) ?? ""
+    let target = if q.len() > 0u64 { "${p}?${q}" } else { p }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("GET ${target} HTTP/1.1\r\n")
+    out.push_str("Host: 127.0.0.1:${upstream_port}\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    for i in 0u64..hdrs.len() {
+        let (name, val) = hdrs[i].clone()
+        let lower = std.text.ascii_lower_str(name.clone())
+        if lower == "host" || lower == "connection" || lower == "upgrade" || lower == "x-helm-orig-host" {
+            continue
+        }
+        let ov = if lower == "origin" {
+            rewrite_exact_loopback_origin(val, public_port, upstream_port)
+        } else {
+            val
+        }
+        out.push_str("${name}: ${ov}\r\n")
+    }
+    out.push_str("\r\n")
+
+    if (try std.sys.Net.send(fd, out.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    // Read response head from TS upstream (up to 32 KiB)
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let head_end: u64 = 0u64
+    while rx.len() < 32_768u64 {
+        let r = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+        let got = match r {
+            .Ok(n) => n,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            },
+        }
+        if got == 0u64 { break }
+        let v = rx.view_of()
+        let start = if rx.len() > got + 3u64 { rx.len() - got - 3u64 } else { 0u64 }
+        for j in start..rx.len() {
+            if j + 3u64 < rx.len() && v[j] == 13u8 && v[j + 1u64] == 10u8 && v[j + 2u64] == 13u8 && v[j + 3u64] == 10u8 {
+                head_end = j + 4u64
+                break
+            }
+        }
+        if head_end > 0u64 { break }
+    }
+    if head_end == 0u64 {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    let parsed_res = try http.parse_reply_head(rx.view_range(0u64, head_end), false)
+    let parsed = match parsed_res {
+        .Ok(rh) => rh,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    let resp_hdrs = collect_request_headers(std.bytes.of_str(parsed.headers).view_of())
+    let trailing = if rx.len() > head_end {
+        rx.view_range(head_end, rx.len()).to_vec()
+    } else {
+        []
+    }
+
+    if parsed.status == 101u16 {
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let raw_fd = std.os.into_raw(move fd)
+        return .Some(UpgradeOutcome {
+            status: 101u16,
+            headers: resp_hdrs,
+            body: [],
+            up_raw_fd: raw_fd,
+            up_trailing: trailing,
+        })
+    }
+
+    // Non-101 rejection (e.g. 401/403 from TS upstream): read remaining body if Content-Length specified
+    let body_buf = std.bytes.Bytes.with_capacity(1024u64)
+    if trailing.len() > 0u64 {
+        body_buf.push_bytes(trailing.view_of())
+    }
+    match parsed.framing {
+        .Sized { len: cl } => {
+            let cap_cl = if cl > 65_536u64 { 65_536u64 } else { cl }
+            while body_buf.len() < cap_cl {
+                let r = try std.sys.Net.recv_upto(fd, mut body_buf, cap_cl - body_buf.len())
+                match r {
+                    .Ok(n) => if n == 0u64 { break },
+                    .Err(_) => break,
+                }
+            }
+        },
+        _ => (),
+    }
+    std.sys.Net.close_quiet(move fd)
+    .Some(UpgradeOutcome {
+        status: parsed.status,
+        headers: resp_hdrs,
+        body: body_buf.view_of().to_vec(),
+        up_raw_fd: -1i32,
+        up_trailing: [],
+    })
+}
+
+pub linear struct SupervisorShared {
+    pub public_port: u16
+    pub upstream_port: u16
+    pub worker_port: u16
+    pub allow_fault_inject: bool
+    pub next_flight: std.sync.Atomic<u64>
+    pub pending_upgrades: std.sync.Mutex<Map<u64, PendingUpgrade>>
+}
+
+pub fn SupervisorShared.shutdown(move s: SupervisorShared) needs { std.sys.Net } {
+    let SupervisorShared { pending_upgrades, .. } = move s
+    let m = std.sync.Mutex.into_inner(move pending_upgrades)
+    m.for_each { _k, up =>
+        close_raw_fd(up.up_raw_fd)
+    }
+}
+
+pub layer FrontDoorExchange(
+    shared: SupervisorShared,
+    worker_sup: view WorkerSupervisor,
+    ws_mux: view WsMux,
+): http.Exchange needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let pol = http.RoutePolicy {
+            max_body: .Some(64u64 * 1024u64 * 1024u64),
+            encoding: .Encoded,
+        }
+        b.add(.Get, "/", 1u32, pol)?
+        b.add(.Get, "/*rest", 2u32, pol)?
+        b.add(.Post, "/", 3u32, pol)?
+        b.add(.Post, "/*rest", 4u32, pol)?
+        b.add(.Put, "/", 5u32, pol)?
+        b.add(.Put, "/*rest", 6u32, pol)?
+        b.add(.Delete, "/", 7u32, pol)?
+        b.add(.Delete, "/*rest", 8u32, pol)?
+        b.add(.Patch, "/", 9u32, pol)?
+        b.add(.Patch, "/*rest", 10u32, pol)?
+        b.add(.Options, "/", 11u32, pol)?
+        b.add(.Options, "/*rest", 12u32, pol)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let head = req.head()
+        let hdr_bytes = request_header_lines_slice(req)
+        let hdrs = collect_request_headers(hdr_bytes)
+
+        // 1. WebSocket Upgrade -> handshake with TS upstream, hand off to single-thread Poller WsMux!
+        if head.upgrade {
+            let up_opt = handshake_ws_upstream(req, hdrs, shared.public_port, shared.upstream_port)
+            let .Some(up) = up_opt else {
+                return http.Outcome.Reply(json_resp(502u16, r#"{"error":"upstream ws handshake failed"}"#))
+            }
+            if up.status != 101u16 {
+                let r = http.Response.bytes(up.status, move up.body)
+                for i in 0u64..up.headers.len() {
+                    let (n, v) = up.headers[i].clone()
+                    let ln = std.text.ascii_lower_str(n.clone())
+                    if ln == "content-type" {
+                        r = r.with_content_type(v)
+                    } else if ln != "content-length" && ln != "connection" && ln != "transfer-encoding" {
+                        r = r.with_added_header(n, v)
+                    }
+                }
+                return http.Outcome.Reply(move r)
+            }
+            let fid = shared.next_flight.fetch_add(1u64, .Relaxed) + 100u64
+            let rhead = http.ResponseHead.new(101u16)
+            for i in 0u64..up.headers.len() {
+                let (n, v) = up.headers[i].clone()
+                let ln = std.text.ascii_lower_str(n.clone())
+                if ln == "upgrade" || ln == "connection" || ln == "sec-websocket-accept" || ln == "sec-websocket-protocol" || ln == "sec-websocket-extensions" {
+                    let _ = try rhead.headers.append(n, v)
+                }
+            }
+            std.sync.Mutex.with(shared.pending_upgrades) { mut m =>
+                m.insert(fid, PendingUpgrade { up_raw_fd: up.up_raw_fd, up_trailing: up.up_trailing })
+            }
+            return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
+        }
+
+        let path = std.text.from_utf8_slice(req.path()) ?? "/"
+
+        // 2. Unauthenticated GET /health or GET /api/health -> isolated Blood worker via keep-alive PipeLane
+        if req.method() is .Get && (path == "/health" || path == "/api/health") {
+            let has_auth = req.header("authorization") is .Some(_)
+            let has_orig = req.header("origin") is .Some(_)
+            let has_sfs = req.header("sec-fetch-site") is .Some(_)
+            if !has_auth && !has_orig && !has_sfs {
+                let _ = worker_sup.ensure_started()
+                let cr = build_piped_request(req, hdrs, shared.worker_port, shared.public_port, true)
+                return http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(WORKER_FLIGHT_TAG) }
+            }
+        }
+
+        // 3. POST /api/rpc -> STRICT shared RFC 8259 envelope parse (never disagrees with worker!)
+        if req.method() is .Post && path == "/api/rpc" {
+            let parsed = helmd_protocol.parse_rpc_envelope_strict(req.body_bytes())
+            match parsed {
+                .DuplicateKey(k) => {
+                    return http.Outcome.Reply(json_resp(400u16, helmd_protocol.rpc_error_json("", "bad_request", "duplicate key: ${k}")))
+                },
+                .Ok { method, .. } => {
+                    if is_blood_rpc_method(method, shared.allow_fault_inject) {
+                        let _ = worker_sup.ensure_started()
+                        let cr = build_piped_request(req, hdrs, shared.worker_port, shared.public_port, true)
+                        return http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(WORKER_FLIGHT_TAG) }
+                    }
+                },
+                .Invalid => (),
+            }
+        }
+
+        // 4. Everything else -> pass-through to TypeScript upstream via shared-poller PipeLane.Live (keep-alive pooled!)
+        let cr = build_piped_request(req, hdrs, shared.upstream_port, shared.public_port, false)
+        http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(UPSTREAM_FLIGHT_TAG) }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        // If isolated Blood worker trapped (exit 101) mid-request, PipeLane emits 502;
+        // detect dead worker immediately, respawn it (~3-4 ms), and report clean 500 + recovery headers!
+        if head.status == 502u16 {
+            if worker_sup.respawn_if_dead() is .Some((restart_us, restarts)) {
+                head.status = 500u16
+                let _ = try head.headers.set("x-helm-worker-recovered", "1")
+                let _ = try head.headers.set("x-helm-worker-restart-us", std.text.show(restart_us))
+                let _ = try head.headers.set("x-helm-worker-restarts", std.text.show(restarts))
+            }
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let fid = flight.raw()
+        let up_opt: Option<PendingUpgrade> = std.sync.Mutex.with(shared.pending_upgrades) { mut m =>
+            m.remove(fid)
+        }
+        let .Some(up) = up_opt else {
+            return .Some(move detached)
+        }
+        let (cfd, cbuf) = http.DetachedConn.into_fd(move detached)
+        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+        let c_raw = std.os.into_raw(move cfd)
+        let ok = ws_mux.add(WsPairInit {
+            client_raw_fd: c_raw,
+            client_init: cbuf.view_of().to_vec(),
+            upstream_raw_fd: up.up_raw_fd,
+            upstream_init: up.up_trailing,
+        })
+        if !ok {
+            close_raw_fd(c_raw)
+            close_raw_fd(up.up_raw_fd)
+        }
+        .None
+    }
+}

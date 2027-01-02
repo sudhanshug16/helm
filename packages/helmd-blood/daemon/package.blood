@@ -11,17 +11,4 @@ Package {
         Dep { name: "crypto", source: .Blood }
         Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
     ]
-    ffi: Ffi {
-        symbols: ["hproxy_*"]
-        common: Link {
-            c_sources: ["proxy_shim.c"]
-            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
-        }
-        linux: Link {
-            ld_flags: ["-pthread"]
-        }
-        macos: Link {
-            ld_flags: ["-pthread"]
-        }
-    }
 }

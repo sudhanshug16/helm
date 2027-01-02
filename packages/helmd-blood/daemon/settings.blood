@@ -31,7 +31,7 @@ priv fn random_op_id() -> str needs { std.sys.Random } {
     out.to_str() ?? "op_00000000000000000000000000"
 }
 
-priv fn read_pod_id(db: helmd_sqlite.Db) -> str needs { helmd_sqlite.NativeDb } {
+priv fn read_pod_id(db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite } {
     db.query_text("SELECT value FROM local_meta WHERE key = ?1", "pod_id") ?? "pod_00000000000000000000000000"
 }
 
@@ -84,7 +84,7 @@ priv fn is_valid_iana_tz(tz: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Commit a replicated setting row into `op_log`, `sync_entity_state`, and `settings` with valid HLC + SHA-256 chain.
-priv fn commit_setting(db: helmd_sqlite.Db, key: str, value_json: str) -> bool needs { helmd_sqlite.NativeDb, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+priv fn commit_setting(db: helmd_sqlite.Db, key: str, value_json: str) -> bool needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     let pod_id = read_pod_id(db)
     let now_ts = std.sys.Clock.wall()
     let now_ms = now_ts.ns / 1_000_000i64
@@ -141,7 +141,7 @@ priv fn commit_setting(db: helmd_sqlite.Db, key: str, value_json: str) -> bool n
     rc == 0i32
 }
 
-pub fn handle_unauth_health(db_path: str, started_ns: i64) -> str needs { helmd_sqlite.NativeDb, std.sys.Clock } {
+pub fn handle_unauth_health(db_path: str, started_ns: i64) -> str needs { helmd_sqlite.Sqlite, std.sys.Clock } {
     let db_res = try helmd_sqlite.Db.open(db_path, true)
     let pod_id: str = match db_res {
         .Ok(db) => {
@@ -176,17 +176,17 @@ pub fn handle_blood_rpc(
     started_ns: i64,
     allow_fault_inject: bool,
     caller: CallerKind,
-    raw_body: str,
-) -> (u16, str) needs { helmd_sqlite.NativeDb, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    let id: str = try {
-        std.json.Cursor.new(raw_body).field("id")?.as_str()?
-    } catch {
-        _ => ""
-    }
-    let method: str = try {
-        std.json.Cursor.new(raw_body).field("method")?.as_str()?
-    } catch {
-        _ => ""
+    raw_body: [u8],
+) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    // Shared strict RFC 8259 parser — identical to the front-door supervisor!
+    let (id, method, params_is_obj, params_raw): (str, str, bool, str) = match helmd_protocol.parse_rpc_envelope_strict(raw_body) {
+        .DuplicateKey(k) => {
+            return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "duplicate key: ${k}"))
+        },
+        .Invalid => {
+            return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "invalid RPC envelope"))
+        },
+        .Ok { id, method, params_is_obj, params_raw } => (id, method, params_is_obj, params_raw),
     }
     if id.len() == 0u64 || method.len() == 0u64 {
         return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "invalid RPC envelope"))
@@ -206,20 +206,10 @@ pub fn handle_blood_rpc(
         }
     }
 
-    // Extract params cursor check: params must be an object (or omitted/empty)
-    let params_is_obj: bool = try {
-        let c = std.json.Cursor.new(raw_body)
-        let pr = try c.field("params")
-        match pr {
-            .Ok(pc) => pc.kind()? is .Object,
-            .Err(_) => true,
-        }
-    } catch {
-        _ => false
-    }
     if !params_is_obj {
         return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "params must be an object"))
     }
+    let _ = params_raw
 
     if method == "system.health" {
         let db_res = try helmd_sqlite.Db.open(cfg.db_path, true)

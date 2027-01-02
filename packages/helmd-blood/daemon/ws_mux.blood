@@ -1,0 +1,388 @@
+namespace helmd_blood
+
+priv const WS_WAKE_TOKEN: u64 = 1u64
+priv const WS_PAIR_BUF_CAP: u64 = 262_144u64
+priv const WS_READ_CHUNK: u64 = 16_384u64
+
+pub struct WsPairInit {
+    pub client_raw_fd: i32
+    pub client_init: Vec<u8>
+    pub upstream_raw_fd: i32
+    pub upstream_init: Vec<u8>
+}
+
+priv struct WsPair {
+    active: bool = false
+    c_fd: i32 = -1i32
+    u_fd: i32 = -1i32
+    c_eof: bool = false
+    u_eof: bool = false
+    c_shut_wr: bool = false
+    u_shut_wr: bool = false
+    c2u: std.bytes.Bytes = std.bytes.Bytes.new()
+    c2u_off: u64 = 0u64
+    u2c: std.bytes.Bytes = std.bytes.Bytes.new()
+    u2c_off: u64 = 0u64
+}
+
+priv fn buf_pending(b: std.bytes.Bytes, off: u64) -> u64 {
+    if off >= b.len() { 0u64 } else { b.len() - off }
+}
+
+priv fn buf_compact(mut b: std.bytes.Bytes, mut off: u64) {
+    if off == 0u64 { return }
+    if off >= b.len() {
+        b.clear()
+        off = 0u64
+        return
+    }
+    if off >= 32_768u64 && off * 2u64 >= b.len() {
+        let rest = b.view_range(off, b.len()).to_vec()
+        b.clear()
+        b.push_bytes(rest.view_of())
+        off = 0u64
+    }
+}
+
+priv fn fd_interest(want_read: bool, want_write: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.empty()
+    if want_read { i = i.with(.Readable) }
+    if want_write { i = i.with(.Writable) }
+    i
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn shutdown_write_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        let _ = try std.sys.Net.shutdown_write(fd)
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+priv fn recv_raw_nonblock(raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> i64 needs { std.sys.Net } {
+    if raw < 0i32 || max_bytes == 0u64 { return 0i64 }
+    let fd = std.os.from_raw(raw)
+    let res = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(n) => n.to_i64(),
+        .Err(err) => {
+            if err.kind is .WouldBlock || err.kind.is_interrupted() {
+                -2i64
+            } else {
+                -1i64
+            }
+        },
+    }
+}
+
+priv fn send_raw_nonblock(raw: i32, tx: std.bytes.Bytes, from: u64) -> i64 needs { std.sys.Net } {
+    if raw < 0i32 || from >= tx.len() { return 0i64 }
+    let fd = std.os.from_raw(raw)
+    let res = try std.sys.Net.send_from(fd, tx, from)
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(n) => n.to_i64(),
+        .Err(err) => {
+            if err.kind is .WouldBlock || err.kind.is_interrupted() {
+                -2i64
+            } else {
+                -1i64
+            }
+        },
+    }
+}
+
+priv fn close_pair(mut p: std.sys.Poller, mut pair: WsPair) needs { std.sys.Poll, std.sys.Net } {
+    if !pair.active { return }
+    if pair.c_fd >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut p, pair.c_fd)
+        close_raw_fd(pair.c_fd)
+        pair.c_fd = -1i32
+    }
+    if pair.u_fd >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut p, pair.u_fd)
+        close_raw_fd(pair.u_fd)
+        pair.u_fd = -1i32
+    }
+    pair.c2u.clear()
+    pair.u2c.clear()
+    pair.c2u_off = 0u64
+    pair.u2c_off = 0u64
+    pair.active = false
+}
+
+priv fn sync_pair_interests(mut p: std.sys.Poller, slot: u64, pair: WsPair) needs { std.sys.Poll } {
+    if !pair.active { return }
+    let c_tok = std.sys.Token { raw: (slot + 1u64) * 2u64 }
+    let u_tok = std.sys.Token { raw: (slot + 1u64) * 2u64 + 1u64 }
+    let c_want_r = !pair.c_eof && buf_pending(pair.c2u, pair.c2u_off) < WS_PAIR_BUF_CAP
+    let c_want_w = buf_pending(pair.u2c, pair.u2c_off) > 0u64
+    let u_want_r = !pair.u_eof && buf_pending(pair.u2c, pair.u2c_off) < WS_PAIR_BUF_CAP
+    let u_want_w = buf_pending(pair.c2u, pair.c2u_off) > 0u64
+
+    if pair.c_fd >= 0i32 {
+        if c_want_r || c_want_w {
+            let _ = try std.sys.Poll.modify(mut p, pair.c_fd, c_tok, fd_interest(c_want_r, c_want_w))
+        } else {
+            let _ = try std.sys.Poll.deregister(mut p, pair.c_fd)
+        }
+    }
+    if pair.u_fd >= 0i32 {
+        if u_want_r || u_want_w {
+            let _ = try std.sys.Poll.modify(mut p, pair.u_fd, u_tok, fd_interest(u_want_r, u_want_w))
+        } else {
+            let _ = try std.sys.Poll.deregister(mut p, pair.u_fd)
+        }
+    }
+}
+
+priv fn flush_and_check_pair(mut p: std.sys.Poller, slot: u64, mut pair: WsPair) needs { std.sys.Poll, std.sys.Net } {
+    if !pair.active { return }
+    // Flush c2u -> u_fd
+    while buf_pending(pair.c2u, pair.c2u_off) > 0u64 {
+        let w = send_raw_nonblock(pair.u_fd, pair.c2u, pair.c2u_off)
+        if w > 0i64 {
+            pair.c2u_off += w.to_u64()
+            buf_compact(mut pair.c2u, mut pair.c2u_off)
+        } else if w == -2i64 {
+            break
+        } else {
+            close_pair(mut p, mut pair)
+            return
+        }
+    }
+    if pair.c_eof && buf_pending(pair.c2u, pair.c2u_off) == 0u64 && !pair.u_shut_wr {
+        shutdown_write_raw(pair.u_fd)
+        pair.u_shut_wr = true
+    }
+
+    // Flush u2c -> c_fd
+    while buf_pending(pair.u2c, pair.u2c_off) > 0u64 {
+        let w = send_raw_nonblock(pair.c_fd, pair.u2c, pair.u2c_off)
+        if w > 0i64 {
+            pair.u2c_off += w.to_u64()
+            buf_compact(mut pair.u2c, mut pair.u2c_off)
+        } else if w == -2i64 {
+            break
+        } else {
+            close_pair(mut p, mut pair)
+            return
+        }
+    }
+    if pair.u_eof && buf_pending(pair.u2c, pair.u2c_off) == 0u64 && !pair.c_shut_wr {
+        shutdown_write_raw(pair.c_fd)
+        pair.c_shut_wr = true
+    }
+
+    if pair.c_shut_wr && pair.u_shut_wr {
+        close_pair(mut p, mut pair)
+        return
+    }
+    sync_pair_interests(mut p, slot, pair)
+}
+
+priv struct MuxThreadArgs {
+    pub poller: std.sys.Poller
+    pub rx: std.sync.Receiver<WsPairInit>
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Single-threaded `std.sys.Poller` WebSocket splice loop (handles 300+ open connections on ONE thread).
+priv fn run_ws_mux_loop(move args: MuxThreadArgs) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    let MuxThreadArgs { poller, rx, stop } = move args
+    defer std.sync.Receiver.release(move rx)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let pairs: Vec<WsPair> = []
+    let free_slots: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256u64)
+
+    while std.sync.Shared.with(stop, |a| a.load(.Acquire)) == 0u64 {
+        // Drain newly added WS pairs from channel
+        while true {
+            match rx.try_recv() {
+                .Ok(init) => {
+                    let slot: u64 = if free_slots.len() > 0u64 {
+                        free_slots.pop() ?? pairs.len()
+                    } else {
+                        let s = pairs.len()
+                        pairs.push(WsPair {})
+                        s
+                    }
+                    let c2u = std.bytes.Bytes.with_capacity(4096u64)
+                    if init.client_init.len() > 0u64 {
+                        c2u.push_bytes(init.client_init.view_of())
+                    }
+                    let u2c = std.bytes.Bytes.with_capacity(4096u64)
+                    if init.upstream_init.len() > 0u64 {
+                        u2c.push_bytes(init.upstream_init.view_of())
+                    }
+                    let pair = WsPair {
+                        active: true,
+                        c_fd: init.client_raw_fd,
+                        u_fd: init.upstream_raw_fd,
+                        c2u,
+                        u2c,
+                    }
+                    let c_tok = std.sys.Token { raw: (slot + 1u64) * 2u64 }
+                    let u_tok = std.sys.Token { raw: (slot + 1u64) * 2u64 + 1u64 }
+                    let r1 = try std.sys.Poll.register(mut poller, pair.c_fd, c_tok, fd_interest(true, buf_pending(pair.u2c, 0u64) > 0u64))
+                    let r2 = try std.sys.Poll.register(mut poller, pair.u_fd, u_tok, fd_interest(true, buf_pending(pair.c2u, 0u64) > 0u64))
+                    if r1 is .Err(_) || r2 is .Err(_) {
+                        close_pair(mut poller, mut pair)
+                        free_slots.push(slot)
+                    } else {
+                        pairs[slot] = pair
+                        flush_and_check_pair(mut poller, slot, mut pairs[slot])
+                        if !pairs[slot].active {
+                            free_slots.push(slot)
+                        }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+
+        let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(500_000_000u64))
+        let count = match wait_res {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+
+        for i in 0u64..count {
+            let ev = events[i]
+            let raw_tok = ev.token.raw
+            if raw_tok < 2u64 { continue }
+            let slot = (raw_tok / 2u64) - 1u64
+            let is_up = (raw_tok & 1u64) == 1u64
+            if slot >= pairs.len() || !pairs[slot].active { continue }
+
+            if ev.error {
+                close_pair(mut poller, mut pairs[slot])
+                free_slots.push(slot)
+                continue
+            }
+
+            if !is_up {
+                // Client socket ready
+                if ev.readable || ev.hangup {
+                    let room = if buf_pending(pairs[slot].c2u, pairs[slot].c2u_off) < WS_PAIR_BUF_CAP {
+                        WS_PAIR_BUF_CAP - buf_pending(pairs[slot].c2u, pairs[slot].c2u_off)
+                    } else { 0u64 }
+                    let cap_read = if room < WS_READ_CHUNK { room } else { WS_READ_CHUNK }
+                    if cap_read > 0u64 {
+                        let n = recv_raw_nonblock(pairs[slot].c_fd, mut pairs[slot].c2u, cap_read)
+                        if n == 0i64 {
+                            pairs[slot].c_eof = true
+                        } else if n == -1i64 {
+                            close_pair(mut poller, mut pairs[slot])
+                            free_slots.push(slot)
+                            continue
+                        }
+                    }
+                }
+            } else {
+                // Upstream socket ready
+                if ev.readable || ev.hangup {
+                    let room = if buf_pending(pairs[slot].u2c, pairs[slot].u2c_off) < WS_PAIR_BUF_CAP {
+                        WS_PAIR_BUF_CAP - buf_pending(pairs[slot].u2c, pairs[slot].u2c_off)
+                    } else { 0u64 }
+                    let cap_read = if room < WS_READ_CHUNK { room } else { WS_READ_CHUNK }
+                    if cap_read > 0u64 {
+                        let n = recv_raw_nonblock(pairs[slot].u_fd, mut pairs[slot].u2c, cap_read)
+                        if n == 0i64 {
+                            pairs[slot].u_eof = true
+                        } else if n == -1i64 {
+                            close_pair(mut poller, mut pairs[slot])
+                            free_slots.push(slot)
+                            continue
+                        }
+                    }
+                }
+            }
+
+            flush_and_check_pair(mut poller, slot, mut pairs[slot])
+            if !pairs[slot].active {
+                free_slots.push(slot)
+            }
+        }
+    }
+
+    // Shutdown: close all open pairs cleanly
+    for i in 0u64..pairs.len() {
+        if pairs[i].active {
+            close_pair(mut poller, mut pairs[i])
+        }
+    }
+    0u64
+}
+
+pub linear struct WsMux {
+    ch: std.sync.Channel<WsPairInit>
+    tx: std.sync.Sink<WsPairInit>
+    waker: std.sys.Waker
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<u64>
+}
+
+pub fn WsMux.start() -> WsMux needs { std.sys.Threads, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: WS_WAKE_TOKEN })?
+
+    let ch = std.sync.Channel.unbounded<WsPairInit>()
+    let tx = ch.sink()
+    let rx = std.sync.Channel.with_receiver(ch) { r => r.share() }
+
+    let stop = std.sync.Shared.new_atomic(0u64)
+    let stop_for_thread = std.sync.Shared.share(stop)
+    let args = MuxThreadArgs { poller: move poller, rx: move rx, stop: move stop_for_thread }
+    let spawn_res = std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, |move a| {
+        run_ws_mux_loop(move a)
+    })
+    let thread = match move spawn_res {
+        .Ok(t) => move t,
+        .Err(se) => {
+            let MuxThreadArgs { poller: old_p, rx: old_rx, stop: old_stop } = move se.arg
+            let _ = try std.sys.Poll.close(mut old_p)
+            std.sync.Receiver.release(move old_rx)
+            std.sync.Shared.release_atomic(move old_stop)
+            std.sys.Waker.release(move waker)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Sink.release(move tx)
+            std.sync.Channel.release(move ch)
+            fail std.sys.io_of(std.os.ENOMEM, "failed to spawn ws mux thread")
+        },
+    }
+    WsMux { ch: move ch, tx: move tx, waker: move waker, stop: move stop, thread: move thread }
+}
+
+pub fn WsMux.add(mux: view WsMux, move init: WsPairInit) -> bool {
+    let ok = mux.tx.send(move init) is .Ok(_)
+    if ok {
+        mux.waker.wake()
+    }
+    ok
+}
+
+pub fn WsMux.shutdown(move mux: WsMux) {
+    let WsMux { ch, tx, waker, stop, thread } = move mux
+    std.sync.Shared.with(stop, |a| a.store(1u64, .Release))
+    tx.close()
+    waker.wake()
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop)
+    std.sys.Waker.release(move waker)
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move ch)
+}
