@@ -487,6 +487,11 @@ pub fn AcpMuxHost.connect_with_env(
                     if (try meta.opt_bool("steering")) is .Ok(.Some(true)) { host.handle.supports_steering_ext = true }
                 }
             }
+            if (try rc.opt_field("_meta")) is .Ok(.Some(mc)) {
+                if (try mc.opt_field("steering")) is .Ok(.Some(sc)) {
+                    if (try sc.opt_bool("supported")) is .Ok(.Some(true)) { host.handle.supports_steering_ext = true }
+                }
+            }
             if (try rc.opt_field("agentInfo")) is .Ok(.Some(ai)) {
                 if (try ai.opt_str("name")) is .Ok(.Some(nm)) { host.handle.agent_name = nm }
             }
@@ -861,9 +866,16 @@ pub fn AcpMuxHandle.run_turn_live(
                         }
                     } else if utype == "agent_thought_chunk" {
                         emit_turn_ev(mut events, live_tx, .Summary("Thinking…"))
+                    } else if utype == "plan" {
+                        emit_turn_ev(mut events, live_tx, .Summary("Plan updated"))
                     } else if utype == "usage_update" {
                         if (try u.opt_field("cost")) is .Ok(.Some(cc)) {
-                            if (try cc.opt_f64("amount")) is .Ok(.Some(amt)) { cost_usd = amt }
+                            let cur_s = match (try cc.opt_str("currency")) { .Ok(.Some(v)) => std.text.ascii_lower_str(v), _ => "usd" }
+                            if cur_s == "usd" {
+                                if json_opt_f64(cc, "amount") is .Some(amt) {
+                                    if amt > cost_usd { cost_usd = amt }
+                                }
+                            }
                         }
                     } else if utype == "tool_call" || utype == "tool_call_update" {
                         started_work = true
@@ -922,6 +934,7 @@ pub fn AcpMuxHandle.run_turn_live(
                         tool_map.insert(tcid.clone(), rec.clone())
                         let place = order.add_tool(tcid)
                         emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                        if utype == "tool_call" { emit_turn_ev(mut events, live_tx, .Summary(title)) }
                     }
                 },
             }
