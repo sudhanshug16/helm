@@ -5,7 +5,17 @@ import {
 } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { parseChatDebugUri, plainErrorMessage, type Attachment } from "@helm/protocol";
+import {
+  classifyMarkdownImage,
+  detectSpoofedLink,
+  hasBidiControls,
+  parseChatDebugUri,
+  plainErrorMessage,
+  safePublicWebUrl,
+  stripBidiControls,
+  type Attachment,
+  type SpoofedLinkInfo,
+} from "@helm/protocol";
 import {
   addPendingAttachments, filesFromClipboard, removePendingAttachments, retryPendingAttachment, useFileDrop, usePendingAttachments, type UploadFile,
 } from "../lib/attachments";
@@ -215,17 +225,55 @@ export function Modal({ title, description, children, onClose, width = 520, bare
   </dialog>;
 }
 
-/** `url` must have passed `validWebUrl` or `externalAppUrl`. */
+/** `url` must have passed `validWebUrl`, `safePublicWebUrl`, or `externalAppUrl`. */
 export function ExternalLink({ url, children, className, title }: { url: string; children: ReactNode; className?: string; title?: string }) {
   return <a href={url} target="_blank" rel="noreferrer" className={className} title={title}>{children}</a>;
 }
 
-/** Inline `data:image/*` URIs render as previews; anything else stays a link (the app CSP never loads remote images). */
-export function safeImageSource(src: unknown): { kind: "inline"; src: string } | { kind: "link"; url: string } | undefined {
+function SpoofedExternalLink({ url, spoofed, children }: { url: string; spoofed: SpoofedLinkInfo; children: ReactNode }) {
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      title={url}
+      data-spoofed-link={spoofed.targetHost}
+      onClick={(e) => {
+        const msg = `Open ${spoofed.targetHost}?\n\nThis link says "${spoofed.label}", but it leads to ${spoofed.targetHost}.\n\n${url}`;
+        if (typeof globalThis.confirm === "function" && !globalThis.confirm(msg)) {
+          e.preventDefault();
+        }
+      }}
+    >
+      {children}
+      <span className="ml-1 text-2xs text-warn" data-spoofed-target>({spoofed.targetHost})</span>
+    </a>
+  );
+}
+
+/**
+ * Classifies a Markdown image source using the shared `@helm/protocol` safety rules:
+ * - Safe inline `data:image/*` (<= 2 MB and <= 4,096 px) -> renders as a preview.
+ * - Oversized `data:image/*` -> `{ kind: "too_large" }` (never renders an `<img>`).
+ * - Public non-local `http(s)://` URL -> stays a link (the app CSP never loads remote images).
+ * - Local/LAN/loopback addresses, credentials, BiDi/controls, or disallowed schemes -> `undefined`.
+ */
+export function safeImageSource(
+  src: unknown,
+): { kind: "inline"; src: string } | { kind: "link"; url: string; host: string } | { kind: "too_large"; reason: "bytes" | "dimensions" } | undefined {
   if (typeof src !== "string") return undefined;
-  if (/^data:image\/(png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=\s]+$/i.test(src)) return { kind: "inline", src };
-  const url = validWebUrl(src);
-  return url ? { kind: "link", url } : undefined;
+  const decision = classifyMarkdownImage(src);
+  if (decision.kind === "inline") return { kind: "inline", src: decision.src };
+  if (decision.kind === "external") return { kind: "link", url: decision.url, host: decision.host };
+  if (decision.kind === "too_large") return { kind: "too_large", reason: decision.reason };
+  return undefined;
+}
+
+function markdownLinkUrl(href: string | undefined): string | undefined {
+  if (!href) return undefined;
+  const trimmed = href.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed) || hasBidiControls(trimmed)) return undefined;
+  return safePublicWebUrl(trimmed) ?? (convertSlackDeepLink(trimmed) ? trimmed : undefined) ?? externalAppUrl(trimmed)?.url;
 }
 
 /** `language-ts` → `ts`; anything else (no class, `hljs`, …) → `code`. */
@@ -262,21 +310,28 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
 
 const markdownComponents: Components = {
   pre: MarkdownPre,
-  a: ({ href, children }) => {
+  a: ({ href, node, children }) => {
     // A chat Helm links to (`helm://chat/thread/<id>`) opens in place.
-    if (href && parseChatDebugUri(href)) return <a href={href} onClick={(e) => { e.preventDefault(); useHelmStore.getState().openDeepLink(href); }}>{children}</a>;
-    const url = href && (validWebUrl(href) ?? (convertSlackDeepLink(href) ? href.trim() : undefined) ?? externalAppUrl(href)?.url);
-    return url ? <ExternalLink url={url}>{children}</ExternalLink> : <span>{children}</span>;
+    if (href && !hasBidiControls(href) && parseChatDebugUri(href)) {
+      return <a href={href} onClick={(e) => { e.preventDefault(); useHelmStore.getState().openDeepLink(href); }}>{children}</a>;
+    }
+    const url = markdownLinkUrl(href);
+    if (!url) return <span>{children}</span>;
+    const labelText = hastText(node as HastLike | undefined);
+    const spoofed = detectSpoofedLink(labelText, url);
+    if (spoofed) return <SpoofedExternalLink url={url} spoofed={spoofed}>{children}</SpoofedExternalLink>;
+    return <ExternalLink url={url}>{children}</ExternalLink>;
   },
   img: ({ src, alt }) => {
     const source = safeImageSource(src);
-    const label = alt?.trim() || "Image";
+    const label = stripBidiControls(alt?.trim() || "Image");
     if (source?.kind === "inline") return <img src={source.src} alt={label} loading="lazy" className="markdown-image" />;
+    if (source?.kind === "too_large") {
+      return <span className="text-fg-3" data-image-too-large={source.reason}>Image is too large to show here</span>;
+    }
     if (source?.kind === "link") {
-      let host = source.url;
-      try { host = new URL(source.url).host; } catch { /* validWebUrl already parsed it */ }
       return <ExternalLink url={source.url} className="markdown-image-link" title={source.url}>
-        <ImageIcon size={12} aria-hidden /><span className="truncate">{label}</span><span className="text-fg-3">{host}</span>
+        <ImageIcon size={12} aria-hidden /><span className="truncate">{label}</span><span className="text-fg-3">{source.host}</span>
       </ExternalLink>;
     }
     return <span>{label}</span>;
@@ -287,10 +342,19 @@ const markdownComponents: Components = {
   table: ({ children }) => <div className="markdown-table"><table>{children}</table></div>,
 };
 const remarkPlugins = [remarkGfm];
-/** Default sanitizing, except inline `data:image/*` previews and validated desktop-app links (`slack://`, `t3-thread://`, …). */
+/** Default sanitizing, except validated inline `data:image/*` previews, public web URLs, and validated desktop-app links (`slack://`, `t3-thread://`, …). */
 const urlTransform: UrlTransform = (url, key, node) => {
-  if (key === "src" && node.tagName === "img" && safeImageSource(url)?.kind === "inline") return url;
-  if (key === "href" && node.tagName === "a" && (convertSlackDeepLink(url) || externalAppUrl(url) || parseChatDebugUri(url))) return url.trim();
+  if (key === "src" && node.tagName === "img") {
+    const source = safeImageSource(url);
+    if (source?.kind === "inline") return source.src;
+    if (source?.kind === "link") return source.url;
+    if (source?.kind === "too_large") return url;
+    return "";
+  }
+  if (key === "href" && node.tagName === "a") {
+    if (!hasBidiControls(url) && parseChatDebugUri(url)) return url.trim();
+    return markdownLinkUrl(url) ?? "";
+  }
   return defaultUrlTransform(url);
 };
 
@@ -301,7 +365,7 @@ const markdownOptions = { skipHtml: true, remarkPlugins, components: markdownCom
  * its options are constants, so the elements it returns depend only on the text. Links, Copy buttons and images are
  * components inside those elements: they still render, and hold their own state, on every mount.
  */
-export const markdownCache = createTextCache((text) => ReactMarkdown({ ...markdownOptions, children: text }),
+export const markdownCache = createTextCache((text) => ReactMarkdown({ ...markdownOptions, children: stripBidiControls(text) }),
   { maxEntries: 300, maxChars: 500_000, maxTextChars: 20_000 });
 
 /**
@@ -310,11 +374,12 @@ export const markdownCache = createTextCache((text) => ReactMarkdown({ ...markdo
  */
 export const Markdown = memo(function Markdown({ content, className, cached = false }: { content: string; className?: string; cached?: boolean }) {
   return <div className={cx("markdown", className)}>
-    {cached ? markdownCache.get(content) : <ReactMarkdown {...markdownOptions}>{content}</ReactMarkdown>}
+    {cached ? markdownCache.get(content) : <ReactMarkdown {...markdownOptions}>{stripBidiControls(content)}</ReactMarkdown>}
   </div>;
 });
 
 export function validWebUrl(value: string) {
+  if (/[\u0000-\u001f\u007f]/.test(value) || hasBidiControls(value)) return undefined;
   try {
     const url = new URL(value);
     return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : undefined;

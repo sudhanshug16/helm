@@ -3,15 +3,15 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createElement } from "react";
-import { Text } from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import { newId, type PodId, type TriggerId, type TriggerView } from "@helm/protocol";
-import { openScreen } from "./helpers/screen";
 import { resetNative } from "./helpers/native-mocks";
+import { newId, type PodId, type TriggerId, type TriggerView } from "@helm/protocol";
 import { FakeSocket, healthFixture, installRpc, runFixture } from "./helpers/fixtures";
 
 setDefaultTimeout(30_000);
 
+const { Text } = await import("react-native");
+const { default: AsyncStorage } = await import("@react-native-async-storage/async-storage");
+const { openScreen } = await import("./helpers/screen");
 const { ThemeProvider, THEME_MODE_KEY, useTheme } = await import("../lib/theme");
 const { default: AppsScreen } = await import("../../app/(tabs)/apps");
 const { pod } = await import("../lib/helm");

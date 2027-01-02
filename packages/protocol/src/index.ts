@@ -55,6 +55,7 @@ export * from "./apps-runtime";
 export * from "./apps-rpc";
 export * from "./app-capabilities";
 export * from "./safe-image";
+export * from "./markdown-safety";
 export * from "./url-secrets";
 export * from "./locks";
 export * from "./plain-error";

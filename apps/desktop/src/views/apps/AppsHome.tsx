@@ -18,7 +18,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppId, AppRemovedNotice, AppSummary, HubAppId, HubCatalogueApp, IssueReport } from "@helm/protocol";
+import { stripBidiControls, validateDataImageUri, type AppId, type AppRemovedNotice, type AppSummary, type HubAppId, type HubCatalogueApp, type IssueReport } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { useDraft } from "../../lib/drafts";
 import { MenuButton, MenuItem } from "./MenuButton";
@@ -135,11 +135,11 @@ export function AppsHome(props: AppsHomeProps) {
   const totalVisible = yours.length + fromCompany.length + moreFromCompany.length;
 
   const renderAppRow = (app: AppSummary, idx: number, total: number, isCompany: boolean) => {
-    const rawNewsWords = app.news?.words?.trim() ?? "";
+    const rawNewsWords = stripBidiControls(app.news?.words?.trim() ?? "");
     const hasMeaningfulNews = Boolean(app.hasNews && rawNewsWords && rawNewsWords !== "Everything is up to date.");
     const hasDot = app.conflictCount > 0 || hasMeaningfulNews;
     const isRenaming = renaming?.id === app.id;
-    const aboutLine = app.about || `Updated ${formatRelativeTime(app.updatedAt, now)}`;
+    const aboutLine = stripBidiControls(app.about || `Updated ${formatRelativeTime(app.updatedAt, now)}`);
     const updateLine = app.conflictCount > 0
       ? "Needs your choice"
       : hasMeaningfulNews
@@ -564,9 +564,11 @@ export function AppsHome(props: AppsHomeProps) {
               <div className="flex flex-col gap-2" data-section="from-company">
                 <div className="flex items-center gap-2 px-0.5">
                   {companyIconTrimmed && (
-                    companyIconTrimmed.startsWith("data:image/")
-                      ? <img src={companyIconTrimmed} alt="" className="size-4 rounded object-cover" />
-                      : <span aria-hidden className="text-xs">{companyIconTrimmed}</span>
+                    companyIconTrimmed.startsWith("data:")
+                      ? (validateDataImageUri(companyIconTrimmed).ok
+                        ? <img src={companyIconTrimmed} alt="" className="size-4 rounded object-cover" />
+                        : null)
+                      : <span aria-hidden className="text-xs">{stripBidiControls(companyIconTrimmed)}</span>
                   )}
                   <h2 className="section-title">{companyDisplay ? `From ${companyDisplay}` : "From your company"}</h2>
                   <span className="text-2xs text-fg-3 tnum">{fromCompany.length}</span>

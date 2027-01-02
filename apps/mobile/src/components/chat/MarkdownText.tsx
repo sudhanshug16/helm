@@ -1,16 +1,14 @@
 import { Fragment, memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { Alert, Dimensions, Image, Linking, Modal, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { router, type Href } from "expo-router";
-import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
-import { copyText } from "../../lib/clipboard";
-import { pod } from "../../lib/helm";
-import { fontWeight, monoFont, radius, typeScale, useThemeColors, type ThemeColors } from "../../lib/theme";
 import {
   analyzeNativeMarkdown,
   classifyMarkdownImage,
   detectSpoofedLink,
   isFenceClose,
   matchFenceOpen,
+  parseChatDebugUri,
+  parseHubJoinLink,
   safeLinkUrl,
   stripBidiControls,
   stripFenceIndent,
@@ -20,7 +18,10 @@ import {
   type PreparedNativeMarkdown,
   type SpoofedLinkInfo,
   type TooLargeMarkdownImage,
-} from "./markdown-safety";
+} from "@helm/protocol";
+import { copyText } from "../../lib/clipboard";
+import { pod } from "../../lib/helm";
+import { fontWeight, monoFont, radius, typeScale, useThemeColors, type ThemeColors } from "../../lib/theme";
 
 export {
   classifyMarkdownImage,

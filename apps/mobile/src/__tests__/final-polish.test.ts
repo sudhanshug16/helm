@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import "./helpers/native-mocks";
-import { threadFixture } from "./helpers/fixtures";
-import { buildSingleRowModel } from "../lib/chat-list-model";
-import { DictationController, createNativeCapture, type DictationPod } from "../lib/dictation";
 import { android } from "./helpers/native-mocks";
+import { threadFixture } from "./helpers/fixtures";
+import type { DictationPod } from "../lib/dictation";
+
+const { buildSingleRowModel } = await import("../lib/chat-list-model");
+const { DictationController, createNativeCapture } = await import("../lib/dictation");
 
 const mobileRoot = join(import.meta.dir, "..", "..");
 

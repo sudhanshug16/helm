@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { LogIn } from "lucide-react";
-import { toPlainError, type DaemonSystemOutput, type HubAgentMode, type HubMasterTemplate, type HubStatus, type HubTemplateChecklistItem, type HubTemplateCommand } from "@helm/protocol";
+import { stripBidiControls, toPlainError, validateDataImageUri, type DaemonSystemOutput, type HubAgentMode, type HubMasterTemplate, type HubStatus, type HubTemplateChecklistItem, type HubTemplateCommand } from "@helm/protocol";
 import { encode } from "uqr";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -64,11 +64,13 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
       {invite ? <>
         <div className="flex items-center gap-2.5">
           {invite.hubIcon && (
-            invite.hubIcon.startsWith("data:image/")
-              ? <img src={invite.hubIcon} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />
-              : <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-base">{invite.hubIcon}</span>
+            invite.hubIcon.startsWith("data:")
+              ? (validateDataImageUri(invite.hubIcon).ok
+                ? <img src={invite.hubIcon} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />
+                : null)
+              : <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-base">{stripBidiControls(invite.hubIcon)}</span>
           )}
-          <p className="text-sm text-fg">Join <span className="font-semibold">{invite.hubName}</span> at <span className="font-mono">{hostOf(invite.hubUrl)}</span> as {invite.name || invite.email}{invite.name && <span className="text-fg-3"> ({invite.email})</span>}?</p>
+          <p className="text-sm text-fg">Join <span className="font-semibold">{stripBidiControls(invite.hubName)}</span> at <span className="font-mono">{stripBidiControls(hostOf(invite.hubUrl))}</span> as {stripBidiControls(invite.name || invite.email)}{invite.name && <span className="text-fg-3"> ({stripBidiControls(invite.email)})</span>}?</p>
         </div>
         <p className="text-xs text-fg-2">Helm keeps your chats, tasks, files and secrets in sync through this company server. Join only if you know this address.</p>
         {invite.commands.length
@@ -94,7 +96,7 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
 /** The commands a company's template runs on this computer, in full: an admin of the Hub chose them. */
 export function CommandList({ commands }: { commands: HubTemplateCommand[] }) {
   return <ul className="flex flex-col gap-1">
-    {commands.map(({ name, command }, i) => <li key={i} className="min-w-0"><span className="font-medium text-fg">{name}</span> <code className="font-mono break-all whitespace-pre-wrap text-fg selectable">{command}</code></li>)}
+    {commands.map(({ name, command }, i) => <li key={i} className="min-w-0"><span className="font-medium text-fg">{stripBidiControls(name)}</span> <code className="font-mono break-all whitespace-pre-wrap text-fg selectable">{stripBidiControls(command)}</code></li>)}
   </ul>;
 }
 

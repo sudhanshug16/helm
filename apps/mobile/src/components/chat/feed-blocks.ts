@@ -1,28 +1,26 @@
 import {
   groupMessageParts,
+  isFenceClose,
   liveParts,
+  matchFenceOpen,
+  matchListItemStart,
   plainText,
   runningCommands,
+  stripContainerIndent,
+  stripOneBlockquoteMarker,
   type AgentRun,
   type ChatUi,
+  type FenceOpen,
   type MessageBlock,
   type MessageId,
   type MessagePart,
+  type SecretRequest,
   type ThreadId,
   type ThreadMessage,
   type TimelineRow,
 } from "@helm/protocol";
 import type { LiveStream } from "../../lib/stream-store";
 import type { OutboxEntry } from "../../lib/outbox";
-import type { SecretRequest } from "@helm/protocol";
-import {
-  isFenceClose,
-  matchFenceOpen,
-  matchListItemStart,
-  stripContainerIndent,
-  stripOneBlockquoteMarker,
-  type FenceOpen,
-} from "./markdown-safety";
 
 export type TranscriptItem =
   | TimelineRow

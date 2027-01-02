@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { Download, ExternalLink, FileText, ImageIcon, Maximize2, X } from "lucide-react";
 import {
   readField,
+  stripBidiControls,
   studioImageSource,
+  validateDataImageUri,
   type AppMediaComponent,
   type ComponentId,
 } from "@helm/protocol";
@@ -19,18 +21,21 @@ import type { AppPageContext } from "./types";
 function resolveSafeUrl(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
-  if (/^data:image\/(png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=\s]+$/i.test(trimmed)) return trimmed;
+  if (/^data:image\//i.test(trimmed)) {
+    const check = validateDataImageUri(trimmed);
+    return check.ok ? check.uri : undefined;
+  }
   return studioImageSource(trimmed);
 }
 
 function fileNameFromUrl(url: string, fallback: string): string {
-  if (url.startsWith("data:")) return fallback;
+  if (url.startsWith("data:")) return stripBidiControls(fallback);
   try {
     const u = new URL(url);
     const seg = u.pathname.split("/").filter(Boolean).pop();
-    return seg ? decodeURIComponent(seg) : fallback;
+    return stripBidiControls(seg ? decodeURIComponent(seg) : fallback);
   } catch {
-    return fallback;
+    return stripBidiControls(fallback);
   }
 }
 
@@ -63,7 +68,7 @@ export function MediaPart({
   const rawBound = row && component.valueField ? readField(row, component.valueField) : undefined;
   const altBound = row && component.altField ? readField(row, component.altField) : undefined;
   const url = resolveSafeUrl(rawBound) ?? resolveSafeUrl(component.src);
-  const alt = typeof altBound === "string" && altBound.trim() ? altBound.trim() : component.label;
+  const alt = stripBidiControls(typeof altBound === "string" && altBound.trim() ? altBound.trim() : component.label);
   const height = component.height ?? 220;
 
   useEffect(() => {

@@ -7,6 +7,7 @@ import {
   readField,
   rowIdOf,
   statusTone,
+  stripBidiControls,
   ulid,
   type AppActionValue,
   type AppDoc,
@@ -279,7 +280,7 @@ export function formatCellText(
   if (Array.isArray(value)) {
     return value.length > 0 ? value.map((v) => formatCellText(v, format, nowMs, numberStyle)).join(", ") : EMPTY_MARK;
   }
-  if (typeof value === "object") return JSON.stringify(value);
+  if (typeof value === "object") return stripBidiControls(JSON.stringify(value));
   if (typeof value === "boolean") return value ? "Yes" : "No";
   switch (format) {
     case "number":
@@ -287,16 +288,16 @@ export function formatCellText(
     case "date":
       return formatDateHuman(value, nowMs);
     case "datetime":
-      return formatDateTimeHuman(value, nowMs)?.inline ?? String(value);
+      return stripBidiControls(formatDateTimeHuman(value, nowMs)?.inline ?? String(value));
     case "badge":
-      return humanizeState(String(value));
+      return stripBidiControls(humanizeState(String(value)));
     default:
-      return String(value);
+      return stripBidiControls(String(value));
   }
 }
 
 export function initialsOf(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
+  const parts = stripBidiControls(name).trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "?";
   return parts
     .slice(0, 2)

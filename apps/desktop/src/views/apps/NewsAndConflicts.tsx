@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { HelpCircle, History, RotateCcw, Sparkles, X } from "lucide-react";
-import type { AppNewsBannerDto, AppOrigin, Conflict } from "@helm/protocol";
+import { stripBidiControls, type AppNewsBannerDto, type AppOrigin, type Conflict } from "@helm/protocol";
 import { cx, Spinner } from "../../components/ui";
 import { describeConflictValue, mapConflictChoice } from "./app-helpers";
 
@@ -58,7 +58,7 @@ export function NewsAndConflicts({
           className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-info/25 bg-info-soft/70 px-3.5 py-2 text-xs text-fg"
         >
           <Sparkles size={13} className="shrink-0 text-info" />
-          <span className="min-w-0 flex-1 leading-relaxed">{news.words}</span>
+          <span className="min-w-0 flex-1 leading-relaxed">{stripBidiControls(news.words)}</span>
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"

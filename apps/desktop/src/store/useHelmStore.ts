@@ -2,7 +2,7 @@ import { backgroundOrigin } from "../lib/background-page";
 import { isBrowserTab, navigateStandalone, openPlaceTab, tabIsNewChat, tabThread } from "../lib/browser-tab-flag";
 import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
-  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, looksTechnicalError, normalizeMessageOrder, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, toPlainError, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, looksTechnicalError, normalizeMessageOrder, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, stripBidiControls, toPlainError, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ChatUi, type ClientUpdateRegistration, type ComputerFacts, type ConnectorConfig, type HelmStreamEvent, type LiveMessage, type MessageOrder, type MessageOrderEntry,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type RunComputer, type Task, type TaskId,
@@ -1920,7 +1920,7 @@ export function failedRunNotice(run: Pick<AgentRun, "error">) {
  * move behind the toast's collapsed "Details" toggle.
  */
 export function formatToastNotice(raw: string): { text: string; details?: string } {
-  const trimmed = raw.trim();
+  const trimmed = stripBidiControls(raw).trim();
   if (!trimmed) return { text: "Something went wrong." };
   const hasManyLines = trimmed.split(/\r?\n/).length > 3;
   const technical = looksTechnicalError(trimmed);
