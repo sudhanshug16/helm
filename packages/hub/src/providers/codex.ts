@@ -512,7 +512,6 @@ export function buildCodexApiKeyRequest(params: {
 }): UpstreamForwardPlan {
   const path = codexApiPath(params.path, params.method, params.bodyBytes);
   const headers = cloneSanitizedHeaders(params.incomingHeaders);
-  for (const name of [...headers.keys()]) if (name.startsWith("chatgpt-")) headers.delete(name);
   headers.set("authorization", `Bearer ${params.apiKey}`);
   const query = new URLSearchParams(params.search ?? "");
   // The Codex CLI asks for ChatGPT's own model list with it; the public API does not know it.

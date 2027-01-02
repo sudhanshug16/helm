@@ -1,4 +1,4 @@
-import { cleanDeviceName, ClientProofSchema, hashPhoneProof, HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
+import { cleanDeviceName, ClientProofSchema, hashPhoneProof, HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, isPooledProviderType, type HubDevice, type HubPooledProviderType } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -337,6 +337,14 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.get("/api/admin/users", admin, (c) => {
     const since = monthStart();
     const keys = ctx.store.listKeys();
+    const providersById = new Map(ctx.store.listProviders().map((p) => [p.id, p]));
+    const joinedAddresses: Record<string, HubPooledProviderType> = {};
+    for (const addr of ctx.store.listProviderAddresses()) {
+      const prov = providersById.get(addr.providerId);
+      if (prov && isPooledProviderType(prov.type)) {
+        joinedAddresses[addr.slug] = prov.type;
+      }
+    }
     const users = ctx.store.listUsers().map((u) => {
       const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(u.id);
       return {
@@ -346,7 +354,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
         usage: ctx.store.usageTotals(since, u.id),
       };
     });
-    return c.json({ users, since });
+    return c.json({ users, since, joinedAddresses });
   });
 
   app.patch("/api/admin/users/:id", admin, async (c) => {

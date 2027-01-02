@@ -862,6 +862,7 @@ CREATE TABLE IF NOT EXISTS hub_chat_accounts (
   PRIMARY KEY (user_id, provider_id, chat)
 );
 CREATE INDEX IF NOT EXISTS idx_hub_chat_accounts_account_used ON hub_chat_accounts(account_id, used_at);
+CREATE INDEX IF NOT EXISTS idx_hub_chat_accounts_user_used ON hub_chat_accounts(user_id, used_at);
 CREATE INDEX IF NOT EXISTS idx_hub_chat_accounts_used ON hub_chat_accounts(used_at);
 
 CREATE TABLE IF NOT EXISTS hub_account_limits (
@@ -915,6 +916,8 @@ function migrateProviderPools(db: Database): void {
     .all() as ProviderRow[];
 
   const oldSlugToCanonical = new Map<string, HubPooledProviderType>();
+  const enabledSlugsByType = new Map<HubPooledProviderType, string[]>();
+  const enabledAccountSourcesByType = new Map<HubPooledProviderType, Set<string>[]>();
   const nowMs = Date.now();
 
   const parseObj = <T>(raw: string | null, fallback: T): T => {
@@ -951,7 +954,15 @@ function migrateProviderPools(db: Database): void {
       metadata: Record<string, unknown>;
       label: string;
       disabled: number;
+      sourceSlug: string;
+      sourceEnabled: boolean;
     }
+
+    enabledSlugsByType.set(
+      type,
+      rows.filter((r) => r.enabled === 1).map((r) => r.slug),
+    );
+    const enabledAccountSources: Set<string>[] = [];
 
     const collected: MigratingAccount[] = [];
     for (const r of rows) {
@@ -977,7 +988,7 @@ function migrateProviderPools(db: Database): void {
             label = connName;
           }
         }
-        collected.push({ row: acc, metadata, label, disabled });
+        collected.push({ row: acc, metadata, label, disabled, sourceSlug: r.slug, sourceEnabled: r.enabled === 1 });
       }
     }
 
@@ -1044,6 +1055,13 @@ function migrateProviderPools(db: Database): void {
     for (const cluster of clusters) {
       cluster.sort(compareWinner);
       const winner = cluster[0]!;
+      if (winner.disabled === 0) {
+        const sources = new Set<string>();
+        for (const member of cluster) {
+          if (member.sourceEnabled && member.row.disabled === 0) sources.add(member.sourceSlug);
+        }
+        enabledAccountSources.push(sources);
+      }
       let label = winner.label;
       let email = winner.row.email;
       let accountId = winner.row.account_id;
@@ -1098,6 +1116,8 @@ function migrateProviderPools(db: Database): void {
         disabled: winner.disabled,
       });
     }
+
+    enabledAccountSourcesByType.set(type, enabledAccountSources);
 
     // Merge provider-level config for the kept row.
     const keptConfig: HubProviderConfig = { ...parseObj<HubProviderConfig>(kept.config_json, {}) };
@@ -1166,7 +1186,13 @@ function migrateProviderPools(db: Database): void {
     db.query("UPDATE hub_usage_logs SET provider = ? WHERE provider = ?").run(canonical, oldSlug);
   }
 
-  // Remap user allowed_providers_json entries from old pooled slugs to canonical types, deduplicated.
+  // Remap user allowed_providers_json entries from old pooled slugs to canonical types ONLY when
+  // doing so never grants wider access than before:
+  // - Empty list (`[]`) stays `[]` ("all").
+  // - A limited list gets the pooled type only when the user had at least one enabled connection
+  //   of that type AND every switched-on account now in the pool was reachable for them before.
+  // - Otherwise the old slug stays as-is (it matches nothing, so they have no access and the list
+  //   never becomes empty).
   if (oldSlugToCanonical.size > 0) {
     const users = db.query("SELECT id, allowed_providers_json FROM hub_users").all() as {
       id: string;
@@ -1175,6 +1201,36 @@ function migrateProviderPools(db: Database): void {
     for (const u of users) {
       const list = parseObj<string[]>(u.allowed_providers_json, []);
       if (!Array.isArray(list) || list.length === 0) continue;
+
+      const userAllowedPreMigration = (slug: string, type: HubPooledProviderType): boolean => {
+        const accepted = new Set([
+          "*",
+          slug,
+          type,
+          `llm:${slug}`,
+          `llm/${slug}`,
+          `llm:${type}`,
+          `llm/${type}`,
+          `p:${slug}`,
+          `p/${slug}`,
+        ]);
+        return list.some((entry) => accepted.has(entry));
+      };
+
+      const canUpgradeType = new Map<HubPooledProviderType, boolean>();
+      for (const type of HUB_POOLED_PROVIDER_TYPES) {
+        const enabledSlugs = enabledSlugsByType.get(type) ?? [];
+        if (!enabledSlugs.some((slug) => userAllowedPreMigration(slug, type))) {
+          canUpgradeType.set(type, false);
+          continue;
+        }
+        const enabledSources = enabledAccountSourcesByType.get(type) ?? [];
+        const everyEnabledAccountReachable = enabledSources.every((sourceSlugs) =>
+          [...sourceSlugs].some((slug) => userAllowedPreMigration(slug, type)),
+        );
+        canUpgradeType.set(type, everyEnabledAccountReachable);
+      }
+
       let changed = false;
       const next: string[] = [];
       const seen = new Set<string>();
@@ -1182,11 +1238,12 @@ function migrateProviderPools(db: Database): void {
         let mapped = raw;
         const direct = oldSlugToCanonical.get(raw);
         if (direct) {
-          mapped = direct;
+          if (canUpgradeType.get(direct)) mapped = direct;
         } else {
           const m = /^(p|llm)([:/])(.+)$/.exec(raw);
-          if (m && oldSlugToCanonical.has(m[3]!)) {
-            mapped = `${m[1]}${m[2]}${oldSlugToCanonical.get(m[3]!)!}`;
+          const canonical = m ? oldSlugToCanonical.get(m[3]!) : undefined;
+          if (m && canonical && canUpgradeType.get(canonical)) {
+            mapped = `${m[1]}${m[2]}${canonical}`;
           }
         }
         if (mapped !== raw) changed = true;
@@ -2293,6 +2350,9 @@ const toTotals = (r: UsageAggRow | null | undefined): UsageTotals => {
 // Store
 // ---------------------------------------------------------------------------
 
+/** Maximum remembered chat-to-account rows kept per person (oldest evicted first). */
+export const MAX_CHATS_PER_USER = 20_000;
+
 export class HubStore {
   readonly raw: Database;
   readonly syncCloud: HubSyncCloudStore;
@@ -2304,6 +2364,8 @@ export class HubStore {
     this.raw.exec("PRAGMA foreign_keys = ON");
     this.raw.exec("PRAGMA busy_timeout = 5000");
     this.migrate();
+    // Ensure per-user LRU index exists even on databases migrated to v23 earlier.
+    this.raw.exec("CREATE INDEX IF NOT EXISTS idx_hub_chat_accounts_user_used ON hub_chat_accounts(user_id, used_at)");
     this.syncCloud = new HubSyncCloudStore(this.raw);
   }
 
@@ -3346,8 +3408,16 @@ export class HubStore {
   /**
    * Persist which account answered a chat. Writes immediately when the account changed or is new;
    * throttles `used_at` updates to at most once a minute when the chat stayed on the same account.
+   * Keeps at most `maxPerUser` (default 20,000) remembered chats per person, oldest evicted first.
    */
-  setChatAccount(userId: string, providerId: string, chatHash: string, accountId: string, now: Date = new Date()): boolean {
+  setChatAccount(
+    userId: string,
+    providerId: string,
+    chatHash: string,
+    accountId: string,
+    now: Date = new Date(),
+    maxPerUser: number = MAX_CHATS_PER_USER,
+  ): boolean {
     const nowMs = now.getTime();
     const existing = this.raw
       .query("SELECT account_id, used_at FROM hub_chat_accounts WHERE user_id = ? AND provider_id = ? AND chat = ?")
@@ -3364,6 +3434,26 @@ export class HubStore {
          ON CONFLICT(user_id, provider_id, chat) DO UPDATE SET account_id = excluded.account_id, used_at = excluded.used_at`,
       )
       .run({ userId, providerId, chat: chatHash, accountId, usedAt: ts });
+
+    if (!existing && maxPerUser > 0) {
+      const count = (
+        this.raw.query("SELECT COUNT(*) AS n FROM hub_chat_accounts WHERE user_id = ?").get(userId) as { n: number }
+      ).n;
+      const excess = count - maxPerUser;
+      if (excess > 0) {
+        this.raw
+          .query(
+            `DELETE FROM hub_chat_accounts
+             WHERE rowid IN (
+               SELECT rowid FROM hub_chat_accounts
+               WHERE user_id = ?
+               ORDER BY used_at ASC, rowid ASC
+               LIMIT ?
+             )`,
+          )
+          .run(userId, excess);
+      }
+    }
     return true;
   }
 
