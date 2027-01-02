@@ -26,6 +26,7 @@ interface Session {
   id: string;
   socket: HubSocket;
   authed: boolean;
+  authToken?: string;
   tabs: Map<number, DelegatedTab>;
   pendingPing?: string;
   pingTimer?: ReturnType<typeof setInterval>;
@@ -104,6 +105,15 @@ export class ArdiaHub {
     }
   }
 
+  /** Close any session that authenticated specifically with `token` (leaving `chromeToken` sessions untouched). */
+  disconnectByToken(token: string): void {
+    for (const [socket, session] of this.sessions) {
+      if (session.authed && session.authToken && safeEqual(session.authToken, token)) {
+        try { socket.close(4004, "Main key rotated"); } catch { /* closing */ }
+      }
+    }
+  }
+
   open(socket: HubSocket): void {
     const session: Session = { id: `chs_${newId("command").slice(4)}`, socket, authed: false, tabs: new Map() };
     session.helloTimer = setTimeout(() => {
@@ -160,6 +170,7 @@ export class ArdiaHub {
       }
       clearTimeout(session.helloTimer);
       session.authed = true;
+      session.authToken = msg.token;
       this.send(session, { type: "auth_ok", podId: this.opts.podId, sessionId: session.id });
       session.pingTimer = setInterval(() => {
         if (session.pendingPing) {

@@ -211,4 +211,44 @@ describe("mergePhoneDevices", () => {
       { id: "key_legacy_unknown", label: "CPH2745", through: "hub.example.com", lastUsedAt: "2027-01-01T12:00:00.000Z" },
     ]);
   });
+
+  test("never merges two phones by name alone when clientId is missing", () => {
+    const { phones } = mergePhoneDevices({
+      directDevices: [
+        {
+          id: "dev_direct_op13",
+          name: "OnePlus 13",
+          kind: "phone",
+          podId: POD_AIR,
+          createdAt: "2027-01-01T10:00:00.000Z",
+          lastUsedAt: "2027-01-02T09:00:00.000Z",
+        },
+      ],
+      hubDevices: [
+        {
+          id: "key_hub_op13",
+          label: "OnePlus 13",
+          kind: "device",
+          deviceKind: "phone",
+          prefix: "hk_op13",
+          createdAt: "2027-01-01T09:00:00.000Z",
+          lastUsedAt: "2027-01-02T10:00:00.000Z",
+        },
+      ],
+      hubHost: "hub.example.com",
+      podNames: { [POD_AIR]: "MacBook Air" },
+      selfPodId: POD_AIR,
+      selfPodName: "MacBook Air",
+    });
+
+    expect(phones).toHaveLength(2);
+    expect(phones[0]).toMatchObject({
+      name: "OnePlus 13",
+      ways: [{ kind: "hub", id: "key_hub_op13", through: "hub.example.com" }],
+    });
+    expect(phones[1]).toMatchObject({
+      name: "OnePlus 13",
+      ways: [{ kind: "direct", id: "dev_direct_op13", through: "MacBook Air", podId: POD_AIR }],
+    });
+  });
 });

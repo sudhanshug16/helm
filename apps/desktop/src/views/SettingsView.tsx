@@ -318,13 +318,18 @@ export function PodsPanel() {
     setBusyRow(`phone:${phone.key}`);
     try {
       const pendingComputers: string[] = [];
+      const rotatedLegacyPods = new Set<string>();
       let signedOutHub = false;
       for (const way of phone.ways) {
-        if (way.legacyFullAccess) continue;
+        if (way.pendingRemoval) continue;
         if (way.kind === "hub") {
           await callSystem("hub.devices.signOut", { id: way.id });
           signedOutHub = true;
         } else {
+          if (way.legacyFullAccess && way.podId) {
+            if (rotatedLegacyPods.has(way.podId)) continue;
+            rotatedLegacyPods.add(way.podId);
+          }
           const res = await callSystem("mesh.devices.remove", { id: way.id });
           if (Array.isArray(res.devices)) setPairedDevices(res.devices);
           if (res.pending) pendingComputers.push(way.through);
@@ -587,96 +592,147 @@ export function PodsPanel() {
             {phones.map((phone) => {
               const lastSeen = phone.lastUsedAt ? formatRelativeTime(phone.lastUsedAt, now) : "";
               const waysText = phone.ways.map((way) => `through ${way.through}`).join(" · ");
-              const hasRevocable = phone.ways.some((way) => !way.legacyFullAccess);
-              const allPending = hasRevocable && phone.ways.filter((way) => !way.legacyFullAccess).every((way) => way.pendingRemoval);
+              const hasEditable = phone.ways.some((way) => !way.legacyFullAccess);
+              const allPending = phone.ways.length > 0 && phone.ways.every((way) => way.pendingRemoval);
+              const legacyComputers = [...new Set(phone.ways.filter((way) => way.legacyFullAccess).map((way) => way.through))];
+              const legacyComputersText =
+                legacyComputers.length <= 1
+                  ? (legacyComputers[0] ?? "this computer")
+                  : `${legacyComputers.slice(0, -1).join(", ")} and ${legacyComputers.at(-1)}`;
+              const isConfirmingLegacy = phone.legacyFullAccess && !allPending && confirmingPhone === phone.key;
               const isRenaming = renamingPhone?.key === phone.key;
               const busy = busyRow === `phone:${phone.key}`;
-              return <li key={phone.key} data-phone-row={phone.key} className="group flex flex-wrap items-center gap-3 px-4 py-3">
-                <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
-                  <Smartphone size={14} />
-                </span>
-                <div className="min-w-[180px] flex-1">
-                  {isRenaming ? (
-                    <form
-                      className="flex flex-wrap items-center gap-1.5"
-                      onSubmit={(e) => { e.preventDefault(); void savePhoneRename(phone, renamingPhone.value); }}
-                    >
-                      <input
-                        className="field h-7 min-w-[140px] max-w-[240px] flex-1 px-2 text-xs"
-                        value={renamingPhone.value}
-                        maxLength={80}
-                        autoFocus
-                        aria-label={`New name for ${phone.name}`}
-                        onChange={(e) => setRenamingPhone({ key: phone.key, value: e.target.value })}
-                        onKeyDown={(e) => { if (e.key === "Escape") setRenamingPhone(undefined); }}
-                      />
-                      <button type="submit" className="btn btn-primary h-7 px-2 text-xs" disabled={busy || !renamingPhone.value.trim()}>Save</button>
-                      <button type="button" className="btn h-7 px-2 text-xs" onClick={() => setRenamingPhone(undefined)}>Cancel</button>
-                    </form>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-sm font-medium text-fg">{phone.name}</span>
-                      {phone.legacyFullAccess && <Pill tone="warn">Old pairing: full access. Pair again.</Pill>}
-                    </div>
-                  )}
-                  <p className="mt-0.5 text-2xs text-fg-3">
-                    <span>{waysText}</span>
-                    <span> · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Paired"}</span>
-                  </p>
-                  {phone.pendingComputers.length > 0 && (
-                    <p className="mt-0.5 text-2xs text-warn">
-                      Will sign out when {phone.pendingComputers.join(", ")} is back.
+              return <li key={phone.key} data-phone-row={phone.key} className="group flex flex-col gap-2.5 px-4 py-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
+                    <Smartphone size={14} />
+                  </span>
+                  <div className="min-w-[180px] flex-1">
+                    {isRenaming ? (
+                      <form
+                        className="flex flex-wrap items-center gap-1.5"
+                        onSubmit={(e) => { e.preventDefault(); void savePhoneRename(phone, renamingPhone.value); }}
+                      >
+                        <input
+                          className="field h-7 min-w-[140px] max-w-[240px] flex-1 px-2 text-xs"
+                          value={renamingPhone.value}
+                          maxLength={80}
+                          autoFocus
+                          aria-label={`New name for ${phone.name}`}
+                          onChange={(e) => setRenamingPhone({ key: phone.key, value: e.target.value })}
+                          onKeyDown={(e) => { if (e.key === "Escape") setRenamingPhone(undefined); }}
+                        />
+                        <button type="submit" className="btn btn-primary h-7 px-2 text-xs" disabled={busy || !renamingPhone.value.trim()}>Save</button>
+                        <button type="button" className="btn h-7 px-2 text-xs" onClick={() => setRenamingPhone(undefined)}>Cancel</button>
+                      </form>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-medium text-fg">{phone.name}</span>
+                        {phone.legacyFullAccess && <Pill tone="warn">Old pairing: full access. Pair again.</Pill>}
+                      </div>
+                    )}
+                    <p className="mt-0.5 text-2xs text-fg-3">
+                      <span>{waysText}</span>
+                      <span> · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Paired"}</span>
                     </p>
-                  )}
+                    {phone.pendingComputers.length > 0 && (
+                      <p className="mt-0.5 text-2xs text-warn">
+                        Will sign out when {phone.pendingComputers.join(", ")} is back.
+                      </p>
+                    )}
+                  </div>
+                  <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+                    {hasEditable && !allPending && !isRenaming && (
+                      <button
+                        type="button"
+                        className="icon-btn size-7 opacity-50 group-hover:opacity-100 focus-visible:opacity-100"
+                        title="Rename phone"
+                        aria-label={`Rename ${phone.name}`}
+                        disabled={!!busyRow}
+                        onClick={() => setRenamingPhone({ key: phone.key, value: phone.name })}
+                      >
+                        <Pencil size={12} />
+                      </button>
+                    )}
+                    {allPending ? (
+                      <Pill tone="warn">Pending</Pill>
+                    ) : phone.legacyFullAccess ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn h-7 px-2.5 text-xs"
+                          disabled={!!busyRow}
+                          onClick={() => setAddingPhone(true)}
+                        >
+                          Pair again
+                        </button>
+                        {!isConfirmingLegacy && (
+                          <button
+                            type="button"
+                            className="btn h-7 px-2.5 text-xs"
+                            aria-label={`Sign out ${phone.name}`}
+                            disabled={!!busyRow}
+                            onClick={() => setConfirmingPhone(phone.key)}
+                          >
+                            {busy ? <Spinner size={11} /> : null} Sign out
+                          </button>
+                        )}
+                      </>
+                    ) : confirmingPhone === phone.key ? (
+                      <button
+                        type="button"
+                        className="btn btn-danger h-7 px-2.5 text-xs"
+                        autoFocus
+                        disabled={!!busyRow}
+                        onBlur={() => setConfirmingPhone(undefined)}
+                        title="Immediately stops this phone from accessing Helm"
+                        onClick={() => void signOutPhone(phone)}
+                      >
+                        {busy ? <Spinner size={11} /> : null} Sign out?
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn h-7 px-2.5 text-xs"
+                        aria-label={`Sign out ${phone.name}`}
+                        disabled={!!busyRow}
+                        onClick={() => setConfirmingPhone(phone.key)}
+                      >
+                        {busy ? <Spinner size={11} /> : null} Sign out
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="ml-auto flex shrink-0 items-center gap-1.5">
-                  {hasRevocable && !allPending && !isRenaming && (
-                    <button
-                      type="button"
-                      className="icon-btn size-7 opacity-50 group-hover:opacity-100 focus-visible:opacity-100"
-                      title="Rename phone"
-                      aria-label={`Rename ${phone.name}`}
-                      disabled={!!busyRow}
-                      onClick={() => setRenamingPhone({ key: phone.key, value: phone.name })}
-                    >
-                      <Pencil size={12} />
-                    </button>
-                  )}
-                  {!hasRevocable ? (
-                    <button
-                      type="button"
-                      className="btn h-7 px-2.5 text-xs"
-                      disabled={!!busyRow}
-                      onClick={() => setAddingPhone(true)}
-                    >
-                      Pair again
-                    </button>
-                  ) : allPending ? (
-                    <Pill tone="warn">Pending</Pill>
-                  ) : confirmingPhone === phone.key ? (
-                    <button
-                      type="button"
-                      className="btn btn-danger h-7 px-2.5 text-xs"
-                      autoFocus
-                      disabled={!!busyRow}
-                      onBlur={() => setConfirmingPhone(undefined)}
-                      title="Immediately stops this phone from accessing Helm"
-                      onClick={() => void signOutPhone(phone)}
-                    >
-                      {busy ? <Spinner size={11} /> : null} Sign out?
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn h-7 px-2.5 text-xs"
-                      aria-label={`Sign out ${phone.name}`}
-                      disabled={!!busyRow}
-                      onClick={() => setConfirmingPhone(phone.key)}
-                    >
-                      {busy ? <Spinner size={11} /> : null} Sign out
-                    </button>
-                  )}
-                </div>
+                {isConfirmingLegacy && (
+                  <div
+                    role="alertdialog"
+                    aria-label={`Sign out old pairing on ${legacyComputersText}`}
+                    data-legacy-confirm={phone.key}
+                    className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-warn/30 bg-warn/5 px-3 py-2.5"
+                  >
+                    <p className="min-w-[200px] flex-1 text-xs text-fg-2">
+                      Signs out every phone that was paired the old way with <span className="font-medium text-fg">{legacyComputersText}</span>. Phones paired with a code stay signed in.
+                    </p>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        className="btn h-7 px-2.5 text-xs"
+                        disabled={!!busyRow}
+                        onClick={() => setConfirmingPhone(undefined)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger h-7 px-2.5 text-xs"
+                        disabled={!!busyRow}
+                        onClick={() => void signOutPhone(phone)}
+                      >
+                        {busy ? <Spinner size={11} /> : null} Sign out
+                      </button>
+                    </div>
+                  </div>
+                )}
               </li>;
             })}
           </ul>

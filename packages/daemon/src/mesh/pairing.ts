@@ -99,6 +99,8 @@ export interface PairingStoreOptions {
   now?: () => number;
   /** Optional replicated `core.settings` mirror for non-secret device metadata & revocations (never tokens or hashes). */
   replicatedSettings?: ReplicatedSettingsSink;
+  /** SHA-256 of this computer's current `ownerToken` so legacy full-access rows clear automatically after rotation/crash recovery. */
+  currentOwnerTokenHash?: () => string;
 }
 
 export interface RemoveDeviceResult {
@@ -107,6 +109,15 @@ export interface RemoveDeviceResult {
   local: boolean;
   /** Owning computer's podId when known. */
   podId?: PodId;
+  /** True when this record represents an old full-access pairing (uses the computer's main key). */
+  legacyFullAccess?: boolean;
+}
+
+export interface DeviceMeta {
+  found: boolean;
+  local: boolean;
+  podId?: PodId;
+  legacyFullAccess: boolean;
 }
 
 interface PairedDeviceRow {
@@ -118,6 +129,7 @@ interface PairedDeviceRow {
   client_id: string | null;
   name_custom: number;
   legacy_full_access: number;
+  owner_token_hash: string | null;
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -139,13 +151,16 @@ export class PairingStore {
   private readonly podId?: PodId;
   private readonly now: () => number;
   private readonly replicated?: ReplicatedSettingsSink;
+  private readonly currentOwnerTokenHash?: () => string;
   private readonly lastReplicatedTouch = new Map<string, number>();
+  private pendingLegacyRotation = false;
   private closed = false;
 
   constructor(opts: PairingStoreOptions = {}) {
     this.podId = opts.podId;
     this.now = opts.now ?? (() => Date.now());
     this.replicated = opts.replicatedSettings;
+    this.currentOwnerTokenHash = opts.currentOwnerTokenHash;
     const dbPath = opts.dbPath ?? (opts.dataDir ? join(opts.dataDir, "pairing.sqlite") : ":memory:");
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
@@ -183,7 +198,8 @@ export class PairingStore {
         pod_id TEXT,
         client_id TEXT,
         name_custom INTEGER NOT NULL DEFAULT 0,
-        legacy_full_access INTEGER NOT NULL DEFAULT 0
+        legacy_full_access INTEGER NOT NULL DEFAULT 0,
+        owner_token_hash TEXT
       );
     `);
     this.ensureColumns();
@@ -198,23 +214,49 @@ export class PairingStore {
     if (!cols.has("client_id")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN client_id TEXT;");
     if (!cols.has("name_custom")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;");
     if (!cols.has("legacy_full_access")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN legacy_full_access INTEGER NOT NULL DEFAULT 0;");
+    if (!cols.has("owner_token_hash")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN owner_token_hash TEXT;");
+  }
+
+  /** True when a replicated sign-out for a local old pairing arrived while this computer was off and still needs main-key rotation. */
+  hasPendingLegacyRotation(): boolean {
+    return this.pendingLegacyRotation;
   }
 
   /** Apply pending replicated revocations and republish local device metadata with `podId`. */
   private reconcileOnStart(): void {
-    if (!this.replicated) return;
+    const ownerHash = this.currentOwnerTokenHash?.();
     const rows = this.db
       .query(
-        `SELECT id, name, kind, token_hash, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
+        `SELECT id, name, kind, token_hash, pod_id, client_id, name_custom, legacy_full_access, owner_token_hash, created_at, last_used_at, revoked_at
          FROM paired_devices`,
       )
       .all() as PairedDeviceRow[];
     for (const row of rows) {
       if (row.revoked_at) continue;
-      if (this.isRevokedReplicated(row.id)) {
+      if (row.legacy_full_access === 1) {
+        // If `ownerToken` already rotated (e.g. crash right after writing credentials.json), clear the old row now.
+        if (ownerHash && row.owner_token_hash && row.owner_token_hash !== ownerHash) {
+          const nowIso = new Date(this.now()).toISOString();
+          this.db.query(`UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(nowIso, row.id);
+          if (this.replicated) {
+            const podId = (row.pod_id ?? this.podId) as PodId | undefined;
+            if (!this.isRevokedReplicated(row.id)) {
+              this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${row.id}`, { id: row.id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
+            }
+            this.ackRevocation(row.id, podId);
+          }
+          continue;
+        }
+        // A remote computer asked to sign out this old pairing while we were offline: daemon must rotate `ownerToken`.
+        if (this.isRevokedReplicated(row.id)) {
+          this.pendingLegacyRotation = true;
+          continue;
+        }
+      } else if (this.isRevokedReplicated(row.id)) {
         this.applyReplicatedRevocation(row.id);
         continue;
       }
+      if (!this.replicated) continue;
       const existing = this.replicated.get<Record<string, unknown> | null>(`${REPLICATED_DEVICE_PREFIX}${row.id}`, null);
       const podId = row.pod_id ?? this.podId;
       const needsPublish =
@@ -496,20 +538,21 @@ export class PairingStore {
 
     const existing = this.db
       .query(
-        `SELECT id, name, kind, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
+        `SELECT id, name, kind, pod_id, client_id, name_custom, legacy_full_access, owner_token_hash, created_at, last_used_at, revoked_at
          FROM paired_devices WHERE id = ?`,
       )
       .get(id) as PairedDeviceRow | null;
 
+    const ownerHash = this.currentOwnerTokenHash?.() ?? null;
     const nowIso = new Date(nowMs).toISOString();
     if (!existing) {
       const displayName = cleanName || "Phone (old pairing)";
       this.db
         .query(
-          `INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at, pod_id, client_id, name_custom, legacy_full_access)
-           VALUES (?, ?, 'phone', ?, ?, ?, ?, ?, 0, 1)`,
+          `INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at, pod_id, client_id, name_custom, legacy_full_access, owner_token_hash)
+           VALUES (?, ?, 'phone', ?, ?, ?, ?, ?, 0, 1, ?)`,
         )
-        .run(id, displayName, `legacy:${id}`, nowIso, nowIso, this.podId ?? null, cleanClientId);
+        .run(id, displayName, `legacy:${id}`, nowIso, nowIso, this.podId ?? null, cleanClientId, ownerHash);
       this.lastReplicatedTouch.set(id, nowMs);
       this.syncReplicatedDevice({
         id,
@@ -528,16 +571,17 @@ export class PairingStore {
     const nextName = cleanName && !existing.name_custom ? cleanName : existing.name;
     const changedName = nextName !== existing.name;
     const changedClient = Boolean(cleanClientId && cleanClientId !== existing.client_id);
+    const changedOwnerHash = Boolean(ownerHash && ownerHash !== existing.owner_token_hash);
     const revokingCleared = existing.revoked_at !== null;
-    if (!revokingCleared && !changedName && !changedClient && lastMs && nowMs - lastMs < LAST_USED_THROTTLE_MS) {
+    if (!revokingCleared && !changedName && !changedClient && !changedOwnerHash && lastMs && nowMs - lastMs < LAST_USED_THROTTLE_MS) {
       return;
     }
 
     this.db
       .query(
-        `UPDATE paired_devices SET name = ?, client_id = COALESCE(?, client_id), last_used_at = ?, revoked_at = NULL WHERE id = ?`,
+        `UPDATE paired_devices SET name = ?, client_id = COALESCE(?, client_id), last_used_at = ?, owner_token_hash = COALESCE(?, owner_token_hash), revoked_at = NULL WHERE id = ?`,
       )
-      .run(nextName, cleanClientId, nowIso, id);
+      .run(nextName, cleanClientId, nowIso, ownerHash, id);
 
     const lastRep = this.lastReplicatedTouch.get(id) ?? 0;
     if (revokingCleared || changedName || changedClient || nowMs - lastRep >= REPLICATED_LAST_USED_THROTTLE_MS) {
@@ -620,13 +664,17 @@ export class PairingStore {
     const byId = new Map<string, PairedDevice>();
     const rows = this.db
       .query(
-        `SELECT id, name, kind, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
+        `SELECT id, name, kind, pod_id, client_id, name_custom, legacy_full_access, owner_token_hash, created_at, last_used_at, revoked_at
          FROM paired_devices ORDER BY created_at DESC`,
       )
       .all() as PairedDeviceRow[];
     const revokedLocally = new Set<string>();
     for (const row of rows) {
-      if (row.revoked_at || this.isRevokedReplicated(row.id)) {
+      // A local old full-access pairing disappears only once `revoked_at` is set (after this computer's main key rotated).
+      const isHidden = row.legacy_full_access === 1
+        ? Boolean(row.revoked_at)
+        : Boolean(row.revoked_at || this.isRevokedReplicated(row.id));
+      if (isHidden) {
         revokedLocally.add(row.id);
         continue;
       }
@@ -676,6 +724,83 @@ export class PairingStore {
     return [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  /** Inspect whether `id` is known, local or remote, and whether it is an old full-access pairing. */
+  getDeviceMeta(id: string): DeviceMeta {
+    const localRow = this.db
+      .query(`SELECT id, pod_id, legacy_full_access FROM paired_devices WHERE id = ?`)
+      .get(id) as { id: string; pod_id: string | null; legacy_full_access: number } | null;
+    if (localRow) {
+      return {
+        found: true,
+        local: true,
+        podId: (localRow.pod_id ?? this.podId) as PodId | undefined,
+        legacyFullAccess: localRow.legacy_full_access === 1,
+      };
+    }
+    if (this.replicated) {
+      const rep = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null);
+      if (rep) {
+        const podId = rep.podId as PodId | undefined;
+        return {
+          found: true,
+          local: !podId || podId === this.podId,
+          ...(podId ? { podId } : {}),
+          legacyFullAccess: Boolean(rep.legacyFullAccess),
+        };
+      }
+    }
+    return { found: false, local: false, legacyFullAccess: false };
+  }
+
+  /** True when `id` is an active local old full-access pairing on this computer (needs main-key rotation to sign out). */
+  isLocalUnrevokedLegacyDevice(id: string): boolean {
+    const row = this.db
+      .query(`SELECT id FROM paired_devices WHERE id = ? AND legacy_full_access = 1 AND revoked_at IS NULL`)
+      .get(id) as { id: string } | null;
+    return row !== null;
+  }
+
+  /**
+   * Mark every active local old full-access pairing on this computer as revoked and acked.
+   * Called ONLY after this computer's main key (`ownerToken`) has been atomically rotated.
+   */
+  revokeAllLocalLegacyDevices(nowMs = this.now()): string[] {
+    const nowIso = new Date(nowMs).toISOString();
+    const rows = this.db
+      .query(`SELECT id, pod_id FROM paired_devices WHERE legacy_full_access = 1 AND revoked_at IS NULL`)
+      .all() as { id: string; pod_id: string | null }[];
+    this.pendingLegacyRotation = false;
+    const revokedIds: string[] = [];
+    for (const row of rows) {
+      this.db.query(`UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(nowIso, row.id);
+      revokedIds.push(row.id);
+      const podId = (row.pod_id ?? this.podId) as PodId | undefined;
+      if (this.replicated) {
+        if (!this.isRevokedReplicated(row.id)) {
+          this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${row.id}`, { id: row.id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
+        }
+        this.ackRevocation(row.id, podId, nowMs);
+      }
+    }
+    return revokedIds;
+  }
+
+  /** Mark every replicated old full-access pairing owned by `podId` as pending removal until that computer rotates its main key. */
+  markRemoteLegacyPending(podId: PodId, nowMs = this.now()): string[] {
+    if (!this.replicated) return [];
+    const nowIso = new Date(nowMs).toISOString();
+    const ids: string[] = [];
+    for (const rec of this.readReplicatedDevices()) {
+      if (!rec.legacyFullAccess || rec.podId !== podId || rec.revokedAt) continue;
+      if (this.isRevocationAcked(rec.id)) continue;
+      if (!this.isRevokedReplicated(rec.id)) {
+        this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${rec.id}`, { id: rec.id, revokedAt: nowIso, podId });
+      }
+      ids.push(rec.id);
+    }
+    return ids;
+  }
+
   /**
    * Revoke a device locally (if it lives on this computer) and/or write the replicated revocation tombstone
    * so the owning computer revokes it immediately or as soon as it comes back online.
@@ -683,8 +808,8 @@ export class PairingStore {
   removeDevice(id: string, nowMs = this.now()): RemoveDeviceResult {
     const nowIso = new Date(nowMs).toISOString();
     const localRow = this.db
-      .query(`SELECT id, pod_id, revoked_at FROM paired_devices WHERE id = ?`)
-      .get(id) as { id: string; pod_id: string | null; revoked_at: string | null } | null;
+      .query(`SELECT id, pod_id, legacy_full_access, revoked_at FROM paired_devices WHERE id = ?`)
+      .get(id) as { id: string; pod_id: string | null; legacy_full_access: number; revoked_at: string | null } | null;
 
     if (localRow) {
       const localRes = this.db
@@ -699,7 +824,12 @@ export class PairingStore {
           this.replicated.set(`${REPLICATED_REVOKED_ACK_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
         }
       }
-      return { removed: localRes.changes > 0, local: true, ...(podId ? { podId } : {}) };
+      return {
+        removed: localRes.changes > 0,
+        local: true,
+        ...(podId ? { podId } : {}),
+        ...(localRow.legacy_full_access === 1 ? { legacyFullAccess: true } : {}),
+      };
     }
 
     if (this.replicated) {
@@ -715,9 +845,19 @@ export class PairingStore {
           if (!this.isRevocationAcked(id)) {
             this.replicated.set(`${REPLICATED_REVOKED_ACK_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
           }
-          return { removed: !alreadyRevoked, local: true, ...(podId ? { podId } : {}) };
+          return {
+            removed: !alreadyRevoked,
+            local: true,
+            ...(podId ? { podId } : {}),
+            ...(rep.legacyFullAccess ? { legacyFullAccess: true } : {}),
+          };
         }
-        return { removed: !alreadyRevoked || !this.isRevocationAcked(id), local: false, podId };
+        return {
+          removed: !alreadyRevoked || !this.isRevocationAcked(id),
+          local: false,
+          podId,
+          ...(rep.legacyFullAccess ? { legacyFullAccess: true } : {}),
+        };
       }
     }
 

@@ -562,6 +562,8 @@ export const DaemonSystemMethods = {
       /** True when the device is paired on another computer that is currently offline (will be revoked when it comes back). */
       pending: z.boolean().optional(),
       pendingPodId: PodId.optional(),
+      /** All device ids revoked together (e.g. every legacy full-access pairing on a computer whose main key rotated). */
+      revokedIds: z.array(z.string()).optional(),
       devices: z.array(PairedDevice),
     }),
     "Revoke a paired device's access token immediately and disconnect it.",

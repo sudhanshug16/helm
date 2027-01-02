@@ -305,10 +305,6 @@ function isGenericPhoneLabel(name: string): boolean {
   return GENERIC_PHONE_NAME.test(name.trim());
 }
 
-function normalizePhoneName(name: string): string {
-  return name.trim().toLowerCase().replace(/\s+/g, " ");
-}
-
 export interface MergePhoneDevicesInput {
   /** Direct pairings from `mesh.devices.list` (this computer + replicated from other own computers + detected old full-key pairings). */
   directDevices: readonly PairedDevice[];
@@ -401,30 +397,14 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
   }[] = [];
 
   for (const cand of candidates) {
-    const candNorm = normalizePhoneName(cand.name);
     const candGeneric = isGenericPhoneLabel(cand.name);
-
-    let match = cand.clientId
+    // Merge only by identical clientId, never by name: a person can own two phones of the same model.
+    const match = cand.clientId
       ? groups.find((g) => g.clientId && g.clientId === cand.clientId)
       : undefined;
 
-    if (!match && !candGeneric) {
-      match = groups.find((g) => {
-        if (cand.clientId && g.clientId && cand.clientId !== g.clientId) return false;
-        if (normalizePhoneName(g.name) !== candNorm) return false;
-        // Merge across different ways (e.g. Hub + direct, or two different computers).
-        const sameWay = g.ways.some(
-          (w) =>
-            w.kind === cand.way.kind &&
-            (w.kind === "hub" || (w.podId && cand.way.podId ? w.podId === cand.way.podId : w.through === cand.way.through)),
-        );
-        return !sameWay;
-      });
-    }
-
     if (match) {
       match.ways.push(cand.way);
-      if (!match.clientId && cand.clientId) match.clientId = cand.clientId;
       if (isGenericPhoneLabel(match.name) && !candGeneric) match.name = cand.name;
     } else {
       groups.push({
