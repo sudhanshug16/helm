@@ -20,7 +20,7 @@ import {
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { requireKeyId, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
+import { requireKeyId, requireUser, sha256Hex, stoppedMeanwhile, type HubEnv } from "../auth";
 import { receiveUpload, withBlob } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
@@ -164,9 +164,12 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       return c.json({ error: "A phone key cannot announce as a computer." }, 403);
     }
     // A computer's row on the Hub belongs to the key that announced it first. Another key may take it over
-    // only when the old key is no longer active (revoked/deleted), or for legacy rows with no recorded key_id.
+    // when the old key is no longer active, for legacy rows with no recorded key_id, or when it is the same
+    // computer signed in again: it shows the secret that only this computer has.
     const existingPeer = ctx.store.syncCloud.getMeshPeer(user.id, body.data.podId);
-    if (existingPeer?.keyId && existingPeer.keyId !== keyId) {
+    const proofHash = body.data.computerProof ? sha256Hex(body.data.computerProof) : null;
+    const sameComputer = proofHash !== null && existingPeer?.proofHash === proofHash;
+    if (existingPeer?.keyId && existingPeer.keyId !== keyId && !sameComputer) {
       const ownerKey = ctx.store.getApiKey(existingPeer.keyId);
       if (ownerKey && ownerKey.revokedAt === null) {
         const detail = `${body.data.podId} (attempted by ${callingKey.label}, owned by ${ownerKey.label})`;
@@ -193,6 +196,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       ...(body.data.browsers !== undefined ? { browsers: body.data.browsers } : {}),
       ...(body.data.harnesses !== undefined ? { harnesses: body.data.harnesses } : {}),
       alwaysOn: trustedAlwaysOn,
+      proofHash,
     });
     const peers = ctx.store.syncCloud.listMeshPeers(user.id);
     return c.json({ meshToken, peers });

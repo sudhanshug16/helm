@@ -205,6 +205,33 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     expect(afterSignOut.devices.find((d) => d.id === phoneKeyId)).toBeUndefined();
   });
 
+  test("a computer that signs in to the Hub again with a key of its own is not refused while the old key still works", async () => {
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-again-"), adminKey: "hka_test", log: () => {} });
+    hubs.push(hub);
+    const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
+    const user = hub.store.createUser({ email: "again@example.com", name: "Again", role: "member", allowedProviders: [], monthlyTokenLimit: null });
+    // Two computers signed in with one shared key; then one of them gets its own.
+    const shared = issueApiKey(hub.store, user.id, "shared", "device");
+    const own = issueApiKey(hub.store, user.id, "MacBook Air", "device");
+    const air = await startPod("MacBook Air", { allowLoopbackHubMesh: true });
+    const studio = await startPod("Mac Studio", { allowLoopbackHubMesh: true });
+    for (const pod of [air, studio]) {
+      await pod.rpc("hub.configure", { config: { url: hubUrl, enabled: true }, apiKey: shared.key });
+      expect(await pod.daemon.hubSync.announceMesh()).not.toBeNull();
+    }
+    await air.rpc("hub.configure", { config: { url: hubUrl, enabled: true }, apiKey: own.key });
+    const directory = await air.daemon.hubSync.announceMesh();
+    expect(directory?.peers.map((p) => p.podId).sort()).toEqual([air.daemon.core.podId, studio.daemon.core.podId].sort());
+    expect(hub.store.syncCloud.getMeshPeer(user.id, air.daemon.core.podId)?.keyId).toBe(own.record.id);
+    // The other computer cannot take the Air's place with what it knows.
+    const taken = await fetch(`${hubUrl}/api/mesh/announce`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${shared.key}`, "content-type": "application/json" },
+      body: JSON.stringify({ podId: air.daemon.core.podId, podName: "Air", advertiseUrl: "", currentMeshToken: studio.daemon.config.meshToken }),
+    });
+    expect(taken.status).toBe(403);
+  });
+
   test("direct pairings replicate without tokens or hashes, and sign-out from another computer works both online and offline", async () => {
     const sharedMeshToken = "hmt_cross_computer_signout_test_token_1234567890";
     const studioDataDir = tempDir("helm-studio-offline-");

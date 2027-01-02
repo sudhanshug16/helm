@@ -81,6 +81,7 @@ export interface HubMeshSyncHooks {
     harnesses?: PodHarness[];
     alwaysOn?: boolean;
     currentMeshToken: string;
+    computerProof: string;
   };
   applyDirectory: (directory: HubMeshDirectoryResponse) => Promise<void> | void;
 }
@@ -413,6 +414,7 @@ export class HubSyncRelay {
         podId: this.deps.core.podId,
         podName: self.podName,
         advertiseUrl: self.advertiseUrl,
+        computerProof: self.computerProof,
         ...(self.tailscaleIp ? { tailscaleIp: self.tailscaleIp } : {}),
         os: self.os,
         arch: self.arch,

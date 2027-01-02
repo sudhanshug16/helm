@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HubDeviceSchema, HubMeshPeerSchema, parseHubJoinLink } from "@helm/protocol";
+import { computerProof, HubDeviceSchema, HubMeshPeerSchema, parseHubJoinLink } from "@helm/protocol";
 import { issueApiKey, sha256Hex } from "../auth";
 import { HUB_MIGRATIONS } from "../db";
 import { createHubServer, type HubServer } from "../server";
@@ -413,5 +413,36 @@ describe("Hub migration 21 -> 22, device kind/name tracking, mesh peer facts, an
     });
     expect(restoredAnn.status).toBe(200);
     expect(hub.store.syncCloud.getMeshPeer(user.id, "pod_restored_1")?.keyId).toBe(restoredKey.record.id);
+  });
+
+  test("the same computer signed in again keeps its place while its old sign-in still works; a wrong or missing proof does not", async () => {
+    const hub = makeHub();
+    const user = hub.store.createUser({ email: "again@example.com", name: "Again", role: "member", allowedProviders: [], monthlyTokenLimit: null });
+    const shared = issueApiKey(hub.store, user.id, "shared", "device");
+    const own = issueApiKey(hub.store, user.id, "MacBook Air", "device");
+    const stranger = issueApiKey(hub.store, user.id, "Stranger", "device");
+    const proof = computerProof("pod_air", "only-the-air-knows");
+    const announce = (key: string, computerProof?: string) =>
+      call(hub, "POST", "/api/mesh/announce", {
+        key,
+        body: { podId: "pod_air", podName: "Air", advertiseUrl: "http://100.64.0.10:4242", ...(computerProof ? { computerProof } : {}) },
+      });
+    expect((await announce(shared.key)).status).toBe(200); // before the update: no proof yet
+    expect((await announce(shared.key, proof)).status).toBe(200);
+
+    expect((await announce(stranger.key)).status).toBe(403);
+    expect((await announce(stranger.key, computerProof("pod_air", "a guess"))).status).toBe(403);
+    expect(hub.store.syncCloud.getMeshPeer(user.id, "pod_air")?.keyId).toBe(shared.record.id);
+
+    const again = await announce(own.key, proof);
+    expect(again.status).toBe(200);
+    expect(hub.store.syncCloud.getMeshPeer(user.id, "pod_air")?.keyId).toBe(own.record.id);
+    // Neither the proof nor its digest is told to anybody.
+    const stored = hub.store.syncCloud.getMeshPeer(user.id, "pod_air")!.proofHash!;
+    expect(stored).not.toBe(proof);
+    for (const text of [JSON.stringify(again.json), JSON.stringify((await call(hub, "GET", "/api/me/keys", { key: own.key })).json)]) {
+      expect(text).not.toContain(proof);
+      expect(text).not.toContain(stored);
+    }
   });
 });

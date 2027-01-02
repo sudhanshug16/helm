@@ -63,6 +63,7 @@ import {
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
+  computerProof,
   sanitizeOutboundAppText,
   toolValueBudget,
   type HelmServerFrame,
@@ -901,6 +902,7 @@ export class HelmDaemon {
             ...(this.harnessesChecked || !this.opts.probeHarnesses ? { harnesses: this.harnessAccess.list() } : {}),
             ...(alwaysOn ? { alwaysOn: true } : {}),
             currentMeshToken: this.config.meshToken,
+            computerProof: computerProof(this.core.podId, this.config.chromeToken),
           };
         },
         applyDirectory: (directory) => this.applyHubMeshDirectory(directory),

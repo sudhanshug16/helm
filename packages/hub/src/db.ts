@@ -837,6 +837,7 @@ UPDATE hub_api_keys SET device_kind = 'computer'
 ALTER TABLE hub_mesh_peers ADD COLUMN browsers_json TEXT;
 ALTER TABLE hub_mesh_peers ADD COLUMN harnesses_json TEXT;
 ALTER TABLE hub_mesh_peers ADD COLUMN always_on INTEGER;
+ALTER TABLE hub_mesh_peers ADD COLUMN proof_hash TEXT;
 `,
   },
 ];
