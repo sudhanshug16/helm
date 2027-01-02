@@ -83,6 +83,25 @@ pub fn authenticate(cfg: AuthConfig, helm_db: helmd_sqlite.Db, auth_header: Opti
     .None
 }
 
+pub fn authenticate_allow_query_token(
+    cfg: AuthConfig,
+    helm_db: helmd_sqlite.Db,
+    raw_query: [u8],
+    auth_header: Option<str>,
+    host_header: Option<str>,
+    origin_header: Option<str>,
+    sec_fetch_site: Option<str>,
+) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
+    if auth_header is .None {
+        if query_param(raw_query, "token") is .Some(qt) {
+            if safe_eq_str(qt, cfg.owner_token) { return .Some(.Owner) }
+            if cfg.mesh_token.len() > 0u64 && safe_eq_str(qt, cfg.mesh_token) { return .Some(.Computer) }
+            return lookup_paired_device(cfg, helm_db, qt)
+        }
+    }
+    authenticate(cfg, helm_db, auth_header, host_header, origin_header, sec_fetch_site)
+}
+
 pub fn load_token_from_credentials(data_dir: str, field: str) -> str needs { std.sys.Fs } {
     let path = "${data_dir}/credentials.json"
     let raw_opt: Option<str> = try std.sys.Fs.read_text(path)

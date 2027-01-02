@@ -58,15 +58,21 @@ priv layer WorkerExchange(
     pod_id: str,
     started_ns: i64,
     allow_fault_inject: bool,
-): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Env, std.sys.Clock } {
+): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/_worker_ping", 1u32)?
         b.add(.Get, "/health", 2u32)?
         b.add(.Get, "/api/health", 3u32)?
         b.add(.Post, "/api/rpc", 4u32)?
+        b.add(.Get, "/api/files/list", 5u32)?
+        b.add(.Get, "/api/files/content", 6u32)?
+        b.add(.Get, "/api/attachments/{id}", 7u32)?
+        b.add(.Get, "/clips/{id}/video", 8u32)?
+        b.add(.Get, "/clips/{id}/thumb", 9u32)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let _ = body
         if meta.route_id == 1u32 {
             return http.Outcome.Reply(http.Response.text(200u16, "ok"))
         }
@@ -74,21 +80,54 @@ priv layer WorkerExchange(
             let json = handle_unauth_health(pod_id, started_ns)
             return http.Outcome.Reply(json_resp(200u16, move json))
         }
+        let auth_h = req.header("authorization")
+        let host_h: Option<str> = match req.header("x-helm-orig-host") {
+            .Some(oh) => .Some(oh),
+            .None => req.header("host"),
+        }
+        let orig_h = req.header("origin")
+        let sfs_h = req.header("sec-fetch-site")
+
         if meta.route_id == 4u32 {
-            let auth_h = req.header("authorization")
-            let host_h: Option<str> = match req.header("x-helm-orig-host") {
-                .Some(oh) => .Some(oh),
-                .None => req.header("host"),
-            }
-            let orig_h = req.header("origin")
-            let sfs_h = req.header("sec-fetch-site")
             let caller_opt = authenticate(cfg, helm_db, auth_h, host_h, orig_h, sfs_h)
             let .Some(caller) = caller_opt else {
                 return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
             }
-            let _ = body
             let (status, resp_json) = handle_blood_rpc(helm_db, pod_id, started_ns, allow_fault_inject, caller, req.body_bytes())
             return http.Outcome.Reply(json_resp(status, move resp_json))
+        }
+        if meta.route_id == 5u32 {
+            let .Some(_) = authenticate(cfg, helm_db, auth_h, host_h, orig_h, sfs_h) else {
+                return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            return http.Outcome.Reply(handle_files_list(helm_db, req.query()))
+        }
+        if meta.route_id == 6u32 {
+            let .Some(_) = authenticate_allow_query_token(cfg, helm_db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+                return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            return http.Outcome.Reply(handle_files_content(helm_db, req.query()))
+        }
+        if meta.route_id == 7u32 {
+            let .Some(_) = authenticate_allow_query_token(cfg, helm_db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+                return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            let id = req.param(0u64) ?? ""
+            return http.Outcome.Reply(handle_attachment_get(cfg.data_dir, id))
+        }
+        if meta.route_id == 8u32 {
+            let id = req.param(0u64) ?? ""
+            if verify_clip_access(cfg, helm_db, id, req.query(), auth_h, host_h, orig_h, sfs_h) is .Some(err_resp) {
+                return http.Outcome.Reply(move err_resp)
+            }
+            return http.Outcome.Reply(handle_clip_video(cfg.data_dir, id, req.header("range")))
+        }
+        if meta.route_id == 9u32 {
+            let id = req.param(0u64) ?? ""
+            if verify_clip_access(cfg, helm_db, id, req.query(), auth_h, host_h, orig_h, sfs_h) is .Some(err_resp) {
+                return http.Outcome.Reply(move err_resp)
+            }
+            return http.Outcome.Reply(handle_clip_thumb(cfg.data_dir, id))
         }
         http.Outcome.Reply(http.Response.text(404u16, "not found"))
     }

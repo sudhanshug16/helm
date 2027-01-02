@@ -1,0 +1,478 @@
+namespace helmd_blood
+
+priv const MAX_MEDIA_READ_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Resolve the local Cloud folder path matching `defaultCloudFolderPath`:
+/// `HELM_CLOUD_WORKSPACE_DIR` env -> `<HOME>/Helm/Cloud`.
+pub fn resolve_cloud_folder(helm_db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite, std.sys.Env } {
+    if std.sys.Env.var("HELM_CLOUD_WORKSPACE_DIR") is .Some(v) {
+        let t = v.trim()
+        if t.len() > 0u64 { return t.clone() }
+    }
+    if helm_db.get_setting("local.hub.config") is .Some(raw) {
+        let cf: Option<str> = try {
+            .Some(std.json.Cursor.new(raw).field("cloudFolderPath")?.as_str()?)
+        } catch {
+            _ => .None
+        }
+        if cf is .Some(p) {
+            let pt = p.trim()
+            if pt.len() > 0u64 { return pt.clone() }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "${home}/Helm/Cloud"
+}
+
+/// Canonicalize a relative POSIX path matching `normalizeRelativePosixPath` (rejects `..`, `.`, leading `/`, drive letters, controls).
+pub fn normalize_rel_posix_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 || trimmed.len() > 1024u64 { return .None }
+    // Replace backslashes with '/' and reject control chars
+    let norm = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+        if b == 92u8 { norm.push_byte(47u8) } else { norm.push_byte(b) }
+    }
+    let s = norm.to_str() ?? return .None
+    if s.starts_with("/") { return .None }
+    if s.len() >= 2u64 && s.byte(1u64) == 58u8 {
+        let c0 = s.byte(0u64)
+        if (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) {
+            return .None
+        }
+    }
+    let raw_parts = s.split("/")
+    let clean_parts: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        let p = raw_parts[i].clone()
+        if p.len() == 0u64 { continue }
+        if p == "." || p == ".." { return .None }
+        clean_parts.push(p)
+    }
+    if clean_parts.len() == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..clean_parts.len() {
+        if i > 0u64 { out.push_byte(47u8) }
+        out.push_str(clean_parts[i])
+    }
+    let res: Option<str> = try out.to_str()
+    res
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && s.byte(start) == 47u8 { start += 1u64 }
+    while end > start && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    s[start..end].clone()
+}
+
+priv fn should_ignore_sync_name(name: str) -> bool {
+    if name == ".DS_Store" || name == "Thumbs.db" || name == "desktop.ini"
+        || name == ".git" || name == ".svn" || name == ".hg"
+        || name == ".Spotlight-V100" || name == ".Trashes"
+        || name == ".fseventsd" || name == ".helm-sync"
+    {
+        return true
+    }
+    if name.starts_with("._") || name.starts_with(".nfs") || name.ends_with(".tmp") || name.ends_with(".crdownload") {
+        return true
+    }
+    false
+}
+
+priv fn mime_for_filename(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name.clone())
+    if lower.ends_with(".txt") { return "text/plain" }
+    if lower.ends_with(".md") || lower.ends_with(".markdown") { return "text/markdown" }
+    if lower.ends_with(".json") { return "application/json" }
+    if lower.ends_with(".csv") { return "text/csv" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html" }
+    if lower.ends_with(".css") { return "text/css" }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") { return "text/javascript" }
+    if lower.ends_with(".xml") { return "application/xml" }
+    if lower.ends_with(".pdf") { return "application/pdf" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".webm") { return "video/webm" }
+    if lower.ends_with(".mp4") { return "video/mp4" }
+    if lower.ends_with(".mp3") { return "audio/mpeg" }
+    if lower.ends_with(".wav") { return "audio/wav" }
+    if lower.ends_with(".m4a") { return "audio/mp4" }
+    "application/octet-stream"
+}
+
+priv fn is_inline_safe_mime(mime: str) -> bool {
+    if mime.starts_with("image/") && mime != "image/svg+xml" { return true }
+    if mime.starts_with("audio/") || mime.starts_with("video/") { return true }
+    if mime == "application/pdf" || mime == "application/json" { return true }
+    if mime.starts_with("text/") && mime != "text/html" && mime != "text/javascript" && mime != "text/ecmascript" && mime != "text/xml" && mime != "text/xsl" {
+        return true
+    }
+    false
+}
+
+priv fn sanitize_ascii_filename(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b > 126u8 || b == 34u8 || b == 92u8 || b == 37u8 {
+            out.push_byte(95u8) // '_'
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let res: Option<str> = try out.to_str()
+    res ?? "file"
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn rfc5987_encode(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() * 2u64)
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_upper_nibble((b >> 4u8) & 15u8))
+            out.push_byte(hex_upper_nibble(b & 15u8))
+        }
+    }
+    let res: Option<str> = try out.to_str()
+    res ?? "file"
+}
+
+priv fn apply_attachment_headers(move r: http.Response, name: str, mime: str) -> http.Response {
+    let ct = if mime.starts_with("text/") { "${mime}; charset=utf-8" } else { mime.clone() }
+    let disp_kind = if is_inline_safe_mime(mime) { "inline" } else { "attachment" }
+    let ascii = sanitize_ascii_filename(name)
+    let enc = rfc5987_encode(name)
+    let disp = "${disp_kind}; filename=\"${ascii}\"; filename*=UTF-8''${enc}"
+    r.with_content_type(ct)
+        .with_header("content-disposition", disp)
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("cache-control", "private, max-age=86400")
+        .with_header("x-frame-options", "DENY")
+}
+
+/// Parse a single query parameter from a raw query string (e.g. `path=a%2Fb&token=xyz`).
+pub fn query_param(raw_query: [u8], key: str) -> Option<str> {
+    if raw_query.len() == 0u64 { return .None }
+    let qstr = std.text.from_utf8_slice(raw_query) ?? return .None
+    let pairs_res = try http.parse_query_pairs(qstr)
+    let pairs = match pairs_res {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key {
+            return .Some(pairs[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_safe_id(id: str, prefix: str) -> bool {
+    if !id.starts_with(prefix) { return false }
+    if id.len() < 8u64 || id.len() > 80u64 { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Check that no path component under `root` along `rel_clean` is a symlink.
+priv fn check_no_symlink_components(root: str, rel_clean: str) -> bool needs { std.sys.Fs } {
+    let parts = rel_clean.split("/")
+    let cur = root.clone()
+    for i in 0u64..parts.len() {
+        cur = "${cur}/${parts[i]}"
+        let st_res = try std.sys.Fs.stat(cur)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink { return false }
+            },
+            .Err(_) => return true,
+        }
+    }
+    true
+}
+
+/// `GET /api/files/list` — directory listing matching `listWorkspaceDirectory` byte-for-byte.
+pub fn handle_files_list(helm_db: helmd_sqlite.Db, raw_query: [u8]) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Env, std.sys.Fs } {
+    let root = resolve_cloud_folder(helm_db)
+    let raw_dir = query_param(raw_query, "path") ?? ""
+    let trimmed_dir = raw_dir.trim()
+    let target_dir = root.clone()
+    let clean_prefix = ""
+    if trimmed_dir.len() > 0u64 {
+        let .Some(clean) = normalize_rel_posix_path(trimmed_dir.clone()) else {
+            return json_resp(400u16, r#"{"error":"invalid directory path"}"#).with_header("x-frame-options", "DENY")
+        }
+        if !check_no_symlink_components(root, clean) {
+            return json_resp(400u16, r#"{"error":"invalid directory path"}"#).with_header("x-frame-options", "DENY")
+        }
+        target_dir = "${root}/${clean}"
+        clean_prefix = clean
+    }
+
+    let dir_out = trim_slashes(raw_dir)
+    let st_res = try std.sys.Fs.stat(target_dir)
+    match st_res {
+        .Err(_) => {
+            let empty_json = "{\"dir\":${std.json.encode(dir_out)},\"folderPath\":${std.json.encode(root)},\"entries\":[]}"
+            return json_resp(200u16, move empty_json).with_header("x-frame-options", "DENY")
+        },
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                return json_resp(400u16, r#"{"error":"path is not a directory"}"#).with_header("x-frame-options", "DENY")
+            }
+        },
+    }
+
+    let list_res = try std.sys.Fs.list(target_dir)
+    let dirents = match list_res {
+        .Ok(ds) => ds,
+        .Err(_) => [],
+    }
+
+    // Separate dirs and files (std.sys.Fs.list already sorts by name!) -> dirs first, then files
+    let dirs_json: Vec<str> = []
+    let files_json: Vec<str> = []
+    for i in 0u64..dirents.len() {
+        let d = dirents[i].clone()
+        if d.kind is .Symlink { continue }
+        if should_ignore_sync_name(d.name) { continue }
+        let rel = if clean_prefix.len() > 0u64 { "${clean_prefix}/${d.name}" } else { d.name.clone() }
+        let abs = "${target_dir}/${d.name}"
+        let fst_res = try std.sys.Fs.stat(abs)
+        let .Ok(fst) = fst_res else { continue }
+        if fst.kind is .Symlink { continue }
+        let mtime_ms = fst.modified.ns / 1_000_000i64
+        if fst.kind is .Dir {
+            let item = "{\"name\":${std.json.encode(d.name)},\"path\":${std.json.encode(rel)},\"kind\":\"dir\",\"sizeBytes\":0,\"mtimeMs\":${mtime_ms}}"
+            dirs_json.push(item)
+        } else if fst.kind is .File {
+            let mt = mime_for_filename(d.name)
+            let item = "{\"name\":${std.json.encode(d.name)},\"path\":${std.json.encode(rel)},\"kind\":\"file\",\"sizeBytes\":${fst.len},\"mtimeMs\":${mtime_ms},\"mimeType\":${std.json.encode(mt)}}"
+            files_json.push(item)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"dir\":")
+    out.push_str(std.json.encode(dir_out))
+    out.push_str(",\"folderPath\":")
+    out.push_str(std.json.encode(root))
+    out.push_str(",\"entries\":[")
+    let first = true
+    for i in 0u64..dirs_json.len() {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str(dirs_json[i])
+    }
+    for i in 0u64..files_json.len() {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str(files_json[i])
+    }
+    out.push_str("]}")
+    let body = out.to_str() ?? "{}"
+    json_resp(200u16, move body).with_header("x-frame-options", "DENY")
+}
+
+/// `GET /api/files/content` — symlink-safe workspace file read.
+pub fn handle_files_content(helm_db: helmd_sqlite.Db, raw_query: [u8]) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Env, std.sys.Fs } {
+    let raw_path = query_param(raw_query, "path") ?? ""
+    let .Some(clean) = normalize_rel_posix_path(raw_path) else {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#).with_header("x-frame-options", "DENY")
+    }
+    let root = resolve_cloud_folder(helm_db)
+    if !check_no_symlink_components(root, clean) {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#).with_header("x-frame-options", "DENY")
+    }
+    let abs = "${root}/${clean}"
+    let st_res = try std.sys.Fs.stat(abs)
+    let .Ok(st) = st_res else {
+        return json_resp(404u16, r#"{"error":"file not found"}"#).with_header("x-frame-options", "DENY")
+    }
+    if !(st.kind is .File) {
+        return json_resp(404u16, r#"{"error":"file not found"}"#).with_header("x-frame-options", "DENY")
+    }
+    let bytes_res = try std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_MEDIA_READ_BYTES)
+    let .Ok(b) = bytes_res else {
+        return json_resp(404u16, r#"{"error":"file not found"}"#).with_header("x-frame-options", "DENY")
+    }
+    let parts = clean.split("/")
+    let leaf = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { "file" }
+    let mime = mime_for_filename(leaf)
+    let r = http.Response.bytes(200u16, b.view_of().to_vec())
+    apply_attachment_headers(move r, leaf, mime)
+}
+
+/// `GET /api/attachments/:id` — reads `<dataDir>/attachments/<id>.meta.json` and `<file>`.
+pub fn handle_attachment_get(data_dir: str, id: str) -> http.Response needs { std.sys.Fs } {
+    if !is_safe_id(id, "att_") {
+        return json_resp(404u16, r#"{"error":"attachment not found"}"#).with_header("x-frame-options", "DENY")
+    }
+    let meta_path = "${data_dir}/attachments/${id}.meta.json"
+    let raw_meta_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
+    let .Some(raw_meta) = raw_meta_opt else {
+        return json_resp(404u16, r#"{"error":"attachment not found"}"#).with_header("x-frame-options", "DENY")
+    }
+    let file_name: str = try { std.json.Cursor.new(raw_meta).field("file")?.as_str()? } catch { _ => "" }
+    let disp_name: str = try { std.json.Cursor.new(raw_meta).field("name")?.as_str()? } catch { _ => "attachment.bin" }
+    let mime: str = try { std.json.Cursor.new(raw_meta).field("mimeType")?.as_str()? } catch { _ => "application/octet-stream" }
+    if file_name.len() == 0u64 || file_name.contains("/") || file_name.contains("\\") || file_name.contains("..") {
+        return json_resp(404u16, r#"{"error":"attachment not found"}"#).with_header("x-frame-options", "DENY")
+    }
+    let abs = "${data_dir}/attachments/${file_name}"
+    let bytes_res = try std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_MEDIA_READ_BYTES)
+    let .Ok(b) = bytes_res else {
+        return json_resp(404u16, r#"{"error":"attachment not found"}"#).with_header("x-frame-options", "DENY")
+    }
+    let r = http.Response.bytes(200u16, b.view_of().to_vec())
+    apply_attachment_headers(move r, disp_name, mime)
+}
+
+/// Verifies clip auth: either matching `?share=<secret>` in `meta.json`, or `COMPUTERS` caller (Owner/Computer; Phone -> 403).
+pub fn verify_clip_access(
+    cfg: AuthConfig,
+    helm_db: helmd_sqlite.Db,
+    clip_id: str,
+    raw_query: [u8],
+    auth_h: Option<str>,
+    host_h: Option<str>,
+    orig_h: Option<str>,
+    sfs_h: Option<str>,
+) -> Option<http.Response> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    // 1. Check per-clip ?share=<secret> first (constant-time compare)
+    if is_safe_id(clip_id, "clp_") {
+        if query_param(raw_query, "share") is .Some(share) {
+            let meta_path = "${cfg.data_dir}/clips/${clip_id}/meta.json"
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
+            if raw_opt is .Some(raw_meta) {
+                let expected: str = try { std.json.Cursor.new(raw_meta).field("shareSecret")?.as_str()? } catch { _ => "" }
+                if expected.len() > 0u64 && share.len() > 0u64
+                    && std.crypto.ct_eq(std.bytes.of_str(share).view_of(), std.bytes.of_str(expected).view_of())
+                {
+                    return .None // authorized via share link!
+                }
+            }
+        }
+    }
+    // 2. Otherwise require COMPUTERS scope (Bearer or ?token= or own-page loopback; Phone -> 403)
+    let caller_opt = authenticate_allow_query_token(cfg, helm_db, raw_query, auth_h, host_h, orig_h, sfs_h)
+    let .Some(caller) = caller_opt else {
+        return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+    }
+    if caller is .Phone {
+        return .Some(json_resp(403u16, r#"{"error":"A paired phone cannot do this."}"#).with_header("x-frame-options", "DENY"))
+    }
+    .None
+}
+
+/// `GET /clips/:id/video` — serves full 200 or `Range: bytes=start-end` -> 206 Partial Content via `pread`!
+pub fn handle_clip_video(data_dir: str, clip_id: str, range_hdr: Option<str>) -> http.Response needs { std.sys.Fs } {
+    if !is_safe_id(clip_id, "clp_") {
+        return http.Response.text(404u16, "Clip video not found").with_header("x-frame-options", "DENY")
+    }
+    let dir = "${data_dir}/clips/${clip_id}"
+    let meta_opt: Option<str> = try std.sys.Fs.read_text("${dir}/meta.json")
+    let .Some(raw_meta) = meta_opt else {
+        return http.Response.text(404u16, "Clip video not found").with_header("x-frame-options", "DENY")
+    }
+    let mime: str = try { std.json.Cursor.new(raw_meta).field("mimeType")?.as_str()? } catch { _ => "video/webm" }
+    let mime_eff = if mime.len() > 0u64 { mime } else { "video/webm" }
+
+    // Locate video file (matches ClipsService.videoFilePath)
+    let video_path = ""
+    let cands: [str; 2] = ["${dir}/video.webm", "${dir}/video.mp4"]
+    if mime_eff.contains("mp4") {
+        let p = "${dir}/video.mp4"
+        if (try std.sys.Fs.stat(p)) is .Ok(st) && st.kind is .File { video_path = p }
+    }
+    if video_path.len() == 0u64 {
+        for i in 0u64..2u64 {
+            if (try std.sys.Fs.stat(cands[i])) is .Ok(st) && st.kind is .File {
+                video_path = cands[i].clone()
+                break
+            }
+        }
+    }
+    if video_path.len() == 0u64 {
+        return http.Response.text(404u16, "Clip video not found").with_header("x-frame-options", "DENY")
+    }
+
+    let st_res = try std.sys.Fs.stat(video_path)
+    let .Ok(st) = st_res else {
+        return http.Response.text(404u16, "Clip video not found").with_header("x-frame-options", "DENY")
+    }
+    let size = st.len
+
+    if range_hdr is .Some(rh) {
+        match http.parse_byte_range(rh, size) {
+            .Satisfied(br) => {
+                let chunk_len = br.end - br.start
+                let fd_res = try std.sys.Fs.open(video_path, .ReadNonBlockNoFollow)
+                let fd = match move fd_res {
+                    .Ok(f) => move f,
+                    .Err(_) => return http.Response.text(404u16, "Clip video not found"),
+                }
+                let slice_res = try std.sys.Fs.read_exact_at(fd, br.start, chunk_len)
+                std.sys.Fs.close_quiet(move fd)
+                let .Ok(bytes) = slice_res else {
+                    return http.Response.text(500u16, "Failed to read clip range")
+                }
+                let end_incl = br.end - 1u64
+                return http.Response.bytes(206u16, move bytes)
+                    .with_content_type(mime_eff)
+                    .with_header("accept-ranges", "bytes")
+                    .with_header("cache-control", "private, max-age=3600")
+                    .with_header("content-range", "bytes ${br.start}-${end_incl}/${size}")
+            },
+            .Unsatisfiable | .Ignore => {
+                return http.Response.text(416u16, "Range Not Satisfiable")
+                    .with_header("content-range", "bytes */${size}")
+            },
+            .None => (),
+        }
+    }
+
+    let bytes_res = try std.sys.Fs.read_regular_bounded_nofollow(video_path, MAX_MEDIA_READ_BYTES)
+    let .Ok(b) = bytes_res else {
+        return http.Response.text(404u16, "Clip video not found")
+    }
+    http.Response.bytes(200u16, b.view_of().to_vec())
+        .with_content_type(mime_eff)
+        .with_header("accept-ranges", "bytes")
+        .with_header("cache-control", "private, max-age=3600")
+}
+
+/// `GET /clips/:id/thumb` — reads `<dataDir>/clips/<id>/thumb.png`.
+pub fn handle_clip_thumb(data_dir: str, clip_id: str) -> http.Response needs { std.sys.Fs } {
+    if !is_safe_id(clip_id, "clp_") {
+        return http.Response.text(404u16, "Thumbnail not found").with_header("x-frame-options", "DENY")
+    }
+    let p = "${data_dir}/clips/${clip_id}/thumb.png"
+    let bytes_res = try std.sys.Fs.read_regular_bounded_nofollow(p, 10u64 * 1024u64 * 1024u64)
+    let .Ok(b) = bytes_res else {
+        return http.Response.text(404u16, "Thumbnail not found").with_header("x-frame-options", "DENY")
+    }
+    http.Response.bytes(200u16, b.view_of().to_vec())
+        .with_content_type("image/png")
+        .with_header("cache-control", "private, max-age=3600")
+}

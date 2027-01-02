@@ -165,14 +165,22 @@ pub fn WorkerSupervisor.respawn_now(sup: view WorkerSupervisor) -> (bool, u64, u
     (ready, dt_us, restarts)
 }
 
-/// Checks if the worker died; if so respawns immediately and returns `.Some((restart_us, restarts))`.
+/// Checks if the worker died (waiting briefly for kernel process teardown after socket EOF);
+/// if so respawns immediately and returns `.Some((restart_us, restarts))`.
 pub fn WorkerSupervisor.respawn_if_dead(sup: view WorkerSupervisor) -> Option<(u64, u64)> needs { std.sys.Host, http.HostLookup, tls.Tls } {
     let taken: Option<std.sys.IoChild> = std.sync.Mutex.with(sup.mu) { mut st =>
         st.child.take()
     }
     let dead: bool = match move taken {
         .Some(c) => {
-            let exited = (try c.try_wait()) is .Ok(.Some(_))
+            let exited: bool = false
+            for _attempt in 0u64..40u64 {
+                if (try c.try_wait()) is .Ok(.Some(_)) {
+                    exited = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
             if exited {
                 std.sys.IoChild.abort(move c)
                 true
@@ -302,7 +310,7 @@ priv fn collect_request_headers(hdr_bytes: [u8]) -> Vec<(str, str)> {
     out
 }
 
-/// Fast zero-scan request builder for Blood worker routes (only forwards auth/origin/host/content-type).
+/// Fast zero-scan request builder for Blood worker routes (forwards auth/origin/host/range/content-type).
 priv fn build_worker_piped_request(
     req: http.Request,
     worker_port: u16,
@@ -321,6 +329,9 @@ priv fn build_worker_piped_request(
     }
     if req.header("sec-fetch-site") is .Some(s) {
         let _ = try cr.headers.set("sec-fetch-site", s)
+    }
+    if req.header("range") is .Some(rg) {
+        let _ = try cr.headers.set("range", rg)
     }
     if with_body {
         if req.header("content-type") is .Some(ct) {
@@ -600,6 +611,21 @@ pub layer FrontDoorExchange(
                     let _ = worker_sup.ensure_started()
                 }
                 let cr = http.ClientRequest.get("http://127.0.0.1:${shared.worker_port}${path}")
+                return http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(WORKER_FLIGHT_TAG) }
+            }
+        }
+
+        // 2b. Wave 1 Group 4A read HTTP routes: files list/content, attachments get, clips video (+Range) & thumb
+        if req.method() is .Get {
+            let is_media_read = path == "/api/files/list"
+                || path == "/api/files/content"
+                || path.starts_with("/api/attachments/")
+                || (path.starts_with("/clips/") && (path.ends_with("/video") || path.ends_with("/thumb")))
+            if is_media_read {
+                if std.sync.Shared.with(worker_sup.alive, |a| a.load(.Acquire)) == 0u64 {
+                    let _ = worker_sup.ensure_started()
+                }
+                let cr = build_worker_piped_request(req, shared.worker_port, false)
                 return http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(WORKER_FLIGHT_TAG) }
             }
         }
