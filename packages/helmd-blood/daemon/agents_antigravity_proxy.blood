@@ -301,6 +301,30 @@ priv fn ag_extract_presented_grant(req: http.Request, q_key_opt: Option<str>) ->
     .Ok(first)
 }
 
+priv fn ag_extract_query_key_only(raw_query: [u8]) -> Option<str> {
+    let qstr = std.text.from_utf8_slice(raw_query) ?? ""
+    if qstr.len() == 0u64 { return .None }
+    let rem = qstr
+    while rem.len() > 0u64 {
+        let (part, rest) = match (try rem.find("&")) {
+            .Ok(ai) => {
+                let rb = std.bytes.of_str(rem.clone())
+                (
+                    std.text.from_utf8_slice(rb.view_of()[0u64..ai]) ?? "",
+                    std.text.from_utf8_slice(rb.view_of()[(ai + 1u64)..rb.len()]) ?? "",
+                )
+            },
+            .Err(_) => (rem.clone(), ""),
+        }
+        rem = rest
+        if part.starts_with("key=") {
+            let pb = std.bytes.of_str(part)
+            return .Some(std.text.from_utf8_slice(pb.view_of()[4u64..pb.len()]) ?? "")
+        }
+    }
+    .None
+}
+
 /// Main HTTP handler for `ALL /api/internal/antigravity-proxy/*`.
 pub fn handle_antigravity_proxy_http(
     mut st: AloneState,
@@ -328,38 +352,21 @@ pub fn handle_antigravity_proxy_http(
         }
     }
 
-    // 2. Body size cap (20 MiB -> 413)
-    let body_bytes = req.body_bytes()
-    if body_bytes.len() > AG_PROXY_MAX_BODY_BYTES {
-        return ag_error_resp(413u16, "Request body exceeds 20 MiB limit")
-    }
-
-    // 3. Path & method allowlist
-    let upstream_rel = match ag_validate_path_and_method(req.method(), ctx.path.clone()) {
-        .Ok(p) => p,
-        .Err((sc, msg)) => return ag_error_resp(sc, msg),
-    }
-
-    // 4. Query allowlist (extract `?key=` and strip it from upstream query)
-    let (q_key_opt, fwd_q) = match ag_validate_query(req.method(), req.query()) {
-        .Ok(pair) => pair,
-        .Err((sc, msg)) => return ag_error_resp(sc, msg),
-    }
-
-    // 5. Extract grant token
-    let presented_grant = match ag_extract_presented_grant(req.clone(), q_key_opt) {
+    // 2. Authenticate grant BEFORE path/method/query validation (prevents unauth enumeration & matches wire contract)
+    let raw_q_key_opt = ag_extract_query_key_only(req.query())
+    let presented_grant = match ag_extract_presented_grant(req.clone(), raw_q_key_opt) {
         .Ok(g) => g,
         .Err((sc, msg)) => return ag_error_resp(sc, msg),
     }
 
-    // 6. Verify active Hub connection RIGHT NOW (grants die immediately when Hub is left or key rotated!)
+    // 3. Verify active Hub connection RIGHT NOW (grants die immediately when Hub is left or key rotated!)
     let .Some((live_hub_url, live_hub_key, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
         ag_proxy_revoke_all(st.eng.db)
         return ag_error_resp(401u16, "Hub disconnected; Antigravity proxy grants revoked")
     }
     let live_kfp = ag_sha256_hex(live_hub_key.clone())
 
-    // 7. Constant-time lookup of presented grant against active non-revoked grants
+    // 4. Constant-time lookup of presented grant against active non-revoked grants
     let presented_hash = ag_sha256_hex(presented_grant)
     let matched_valid = false
     let matched_thread = ""
@@ -395,6 +402,24 @@ pub fn handle_antigravity_proxy_http(
     }
     if !matched_valid {
         return ag_error_resp(401u16, "Invalid or revoked Antigravity proxy grant")
+    }
+
+    // 5. Body size cap (20 MiB -> 413)
+    let body_bytes = req.body_bytes()
+    if body_bytes.len() > AG_PROXY_MAX_BODY_BYTES {
+        return ag_error_resp(413u16, "Request body exceeds 20 MiB limit")
+    }
+
+    // 6. Path & method allowlist
+    let upstream_rel = match ag_validate_path_and_method(req.method(), ctx.path.clone()) {
+        .Ok(p) => p,
+        .Err((sc, msg)) => return ag_error_resp(sc, msg),
+    }
+
+    // 7. Query allowlist (extract `?key=` and strip it from upstream query)
+    let (_, fwd_q) = match ag_validate_query(req.method(), req.query()) {
+        .Ok(pair) => pair,
+        .Err((sc, msg)) => return ag_error_resp(sc, msg),
     }
 
     // 8. Forward to Hub upstream with real Hub key injected ONLY here (never in child env!)
