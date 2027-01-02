@@ -25,7 +25,7 @@
  *     --agent-device /path/to/agent-device \
  *     --db /private/tmp/helm-home-XXXX/world-XXXX/helm.db \
  *     --runs 3 \
- *     --out /tmp/helm-resume/mobile/before-real
+ *     --out /tmp/helm-feel
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
