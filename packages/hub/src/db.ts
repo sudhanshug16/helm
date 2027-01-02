@@ -2293,18 +2293,19 @@ export class HubStore {
     return this.getApiKey(id);
   }
 
-  /** Update a device's own metadata (kind, clientId, and label unless the user manually renamed it). */
+  /** Update a device's own metadata (kind when unset, clientId, and label unless the user manually renamed it). */
   updateApiKeyDeviceInfo(
     id: string,
-    patch: { label?: string; deviceKind?: "phone" | "computer"; clientId?: string; auto?: boolean },
+    patch: { label?: string; deviceKind?: "phone"; clientId?: string; auto?: boolean },
   ): HubApiKey | null {
     const existing = this.getApiKey(id);
     if (!existing || existing.revokedAt !== null) return null;
     const cleanedLabel = patch.label !== undefined ? cleanDeviceName(patch.label) : "";
     const nextLabel = cleanedLabel && (!patch.auto || !existing.labelCustom) ? cleanedLabel : existing.label;
     const nextLabelCustom = cleanedLabel && !patch.auto ? 1 : existing.labelCustom ? 1 : 0;
+    // Device kind is immutable once established; only an unclassified device key may self-report as "phone".
     const nextDeviceKind =
-      patch.deviceKind && (!existing.deviceKind || !patch.auto) ? patch.deviceKind : existing.deviceKind;
+      existing.deviceKind ?? (patch.deviceKind === "phone" && existing.kind === "device" ? "phone" : null);
     const nextClientId = patch.clientId ?? existing.clientId;
     this.raw
       .query("UPDATE hub_api_keys SET label = ?, label_custom = ?, device_kind = ?, client_id = ? WHERE id = ?")

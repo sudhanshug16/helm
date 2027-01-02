@@ -188,14 +188,27 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, CurrentDevicePatchSchema);
     if (!body.ok) return body.response;
     const keyId = requireKeyId(c);
+    const existing = ctx.store.getApiKey(keyId);
+    if (!existing || existing.revokedAt !== null) return c.json({ error: "key not found" }, 404);
+
+    const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(user.id);
+    const effectiveKind = existing.deviceKind ?? (peerPods.has(existing.id) ? "computer" : null);
+    if (body.data.kind !== undefined) {
+      if (effectiveKind !== null && body.data.kind !== effectiveKind) {
+        return c.json({ error: "A device key cannot change its device kind." }, 403);
+      }
+      if (effectiveKind === null && body.data.kind !== "phone") {
+        return c.json({ error: "Computers are identified when Helm connects, not by a self-claim." }, 403);
+      }
+    }
+
     const updated = ctx.store.updateApiKeyDeviceInfo(keyId, {
       ...(body.data.label ? { label: body.data.label } : {}),
-      ...(body.data.kind ? { deviceKind: body.data.kind } : {}),
+      ...(body.data.kind === "phone" ? { deviceKind: "phone" } : {}),
       ...(body.data.clientId ? { clientId: body.data.clientId } : {}),
       ...(body.data.auto !== undefined ? { auto: body.data.auto } : {}),
     });
     if (!updated) return c.json({ error: "key not found" }, 404);
-    const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(user.id);
     return c.json({ key: { ...publicKey(updated, peerPods.get(updated.id) ?? null), current: true } });
   });
 

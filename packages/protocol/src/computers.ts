@@ -317,19 +317,30 @@ export interface MergePhoneDevicesInput {
   /** Local computer's podId and display name (fallback when a direct device omits `podId`). */
   selfPodId?: string;
   selfPodName?: string;
+  /**
+   * Pod ids currently shown in the Computers list. When provided, any active Hub key that is
+   * NOT represented in the Computers list (including a `deviceKind: "computer"` key with no
+   * matching pod row, or an unlinked cloud key) is placed in `otherSignIns` so no active key
+   * can ever vanish from the UI.
+   */
+  computerPodIds?: Iterable<string>;
+  /** Whether an always-on cloud container row is currently shown in the Computers list (default true when `computerPodIds` is omitted). */
+  hasCloudPod?: boolean;
 }
 
 /**
  * Combine every phone of this person (direct pairings on this computer, direct pairings on other
- * own computers, and phones joined through the Hub) into one deduplicated list, and place legacy
- * unclassified Hub keys (not belonging to any computer in `hub_mesh_peers`) under `otherSignIns`.
+ * own computers, and phones joined through the Hub) into one deduplicated list, and place every
+ * remaining active Hub key not represented in Computers under `otherSignIns`.
  */
 export function mergePhoneDevices(input: MergePhoneDevicesInput): {
   phones: UnifiedPhone[];
   otherSignIns: OtherSignIn[];
 } {
-  const { directDevices, hubDevices = [], hubHost, podNames = {}, selfPodId, selfPodName } = input;
+  const { directDevices, hubDevices = [], hubHost, podNames = {}, selfPodId, selfPodName, computerPodIds, hasCloudPod } = input;
   const hubThrough = hubHost?.trim() || "Helm Hub";
+  const shownPods = computerPodIds ? new Set(computerPodIds) : undefined;
+  const cloudInComputers = hasCloudPod ?? (shownPods === undefined);
 
   interface Candidate {
     name: string;
@@ -341,11 +352,13 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
   const otherSignIns: OtherSignIn[] = [];
 
   for (const device of hubDevices) {
-    if (device.kind === "cloud") continue;
-    if (device.current) continue;
-    if (device.deviceKind === "computer" || device.podId) continue;
+    const representedInComputers =
+      Boolean(device.current) ||
+      Boolean(device.podId && (!shownPods || shownPods.has(device.podId))) ||
+      (device.kind === "cloud" && cloudInComputers);
+    if (representedInComputers) continue;
 
-    if (device.deviceKind === "phone") {
+    if (device.kind === "device" && device.deviceKind === "phone") {
       candidates.push({
         name: device.label.trim() || "Phone",
         ...(device.clientId ? { clientId: device.clientId } : {}),

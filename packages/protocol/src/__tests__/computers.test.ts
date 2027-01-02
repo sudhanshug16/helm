@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  cleanDeviceName,
   formatComputerFacts,
   mergePhoneDevices,
   resolveComputerFacts,
+  sanitizeDeviceName,
   type HubDevice,
   type PairedDevice,
   type PodId,
@@ -250,5 +252,74 @@ describe("mergePhoneDevices", () => {
       name: "OnePlus 13",
       ways: [{ kind: "direct", id: "dev_direct_op13", through: "MacBook Air", podId: POD_AIR }],
     });
+  });
+
+  test("property: every active Hub key of any kind appears in exactly one of Computers, Phones, or Other sign-ins", () => {
+    // Deterministic PRNG (Mulberry32) so property checks are reproducible on every CI machine.
+    let seed = 0x5eed1234;
+    const rand = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
+
+    const kinds = ["device", "cloud"] as const;
+    const deviceKinds = ["phone", "computer", null, undefined] as const;
+    const possiblePods = [POD_AIR, POD_STUDIO, POD_CLOUD, "pod_01MISSING000000000000000", null] as const;
+
+    for (let trial = 0; trial < 40; trial++) {
+      const computerPodIds = new Set<string>([POD_AIR, ...(rand() > 0.4 ? [POD_STUDIO] : []), ...(rand() > 0.4 ? [POD_CLOUD] : [])]);
+      const hasCloudPod = computerPodIds.has(POD_CLOUD);
+      const count = 4 + Math.floor(rand() * 8);
+      const hubDevices: HubDevice[] = [];
+      for (let i = 0; i < count; i++) {
+        const kind = pick(kinds);
+        const deviceKind = kind === "cloud" ? null : pick(deviceKinds);
+        const podId = pick(possiblePods);
+        hubDevices.push({
+          id: `key_${trial}_${i}`,
+          label: `Key ${i}`,
+          kind,
+          ...(deviceKind !== undefined ? { deviceKind } : {}),
+          podId,
+          current: i === 0,
+          prefix: `hk_${i}`,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          lastUsedAt: "2027-01-02T00:00:00.000Z",
+        });
+      }
+
+      const { phones, otherSignIns } = mergePhoneDevices({
+        directDevices: [],
+        hubDevices,
+        hubHost: "hub.example.com",
+        computerPodIds,
+        hasCloudPod,
+      });
+
+      const phoneIds = new Set(phones.flatMap((p) => p.ways.filter((w) => w.kind === "hub").map((w) => w.id)));
+      const otherIds = new Set(otherSignIns.map((o) => o.id));
+
+      for (const key of hubDevices) {
+        const inComputers =
+          Boolean(key.current) ||
+          Boolean(key.podId && computerPodIds.has(key.podId)) ||
+          (key.kind === "cloud" && hasCloudPod);
+        const inPhones = phoneIds.has(key.id);
+        const inOther = otherIds.has(key.id);
+        const memberships = Number(inComputers) + Number(inPhones) + Number(inOther);
+        expect(memberships, `trial=${trial} key=${JSON.stringify(key)}`).toBe(1);
+      }
+    }
+  });
+
+  test("sanitizeDeviceName strips control chars, ANSI escapes, BiDi overrides, collapses to one line, caps at 80, and falls back", () => {
+    expect(sanitizeDeviceName("iPhone\r\n\x1b[31mFAKE\x1b[0m\u202egnp.exe\x00", "Phone")).toBe("iPhone FAKEgnp.exe");
+    expect(sanitizeDeviceName("  \t\r\n\x1b[2J\u202e\x00  ", "Phone")).toBe("Phone");
+    expect(sanitizeDeviceName("", "Computer")).toBe("Computer");
+    expect(cleanDeviceName("\r\n\x00")).toBe("");
+    expect(sanitizeDeviceName("A".repeat(120), "Phone")).toHaveLength(80);
   });
 });

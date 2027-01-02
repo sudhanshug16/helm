@@ -287,6 +287,8 @@ export function PodsPanel() {
     podNames: mergedPodNames,
     selfPodId: selfId,
     selfPodName,
+    computerPodIds: allPodIds,
+    hasCloudPod: alwaysOnIds.length > 0,
   });
 
   const changePlacement = (next: RunPlacement) => void savingOrder.run(async () => {
