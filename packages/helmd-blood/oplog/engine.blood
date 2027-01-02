@@ -128,6 +128,7 @@ pub struct OpLogEngine {
     pub pod_id: str
     pub hlc_state: HlcParts
     pub col_cache: Map<str, Map<str, bool>>
+    pub maintain_search_index: bool
 }
 
 pub fn OpLogEngine.open(path: str, pod_id: str) -> Result<OpLogEngine, str> needs { helmd_sqlite.Sqlite } {
@@ -157,6 +158,7 @@ pub fn OpLogEngine.open(path: str, pod_id: str) -> Result<OpLogEngine, str> need
         pod_id: pod_id.clone(),
         hlc_state,
         col_cache: Map.new(),
+        maintain_search_index: false,
     })
 }
 
@@ -306,7 +308,7 @@ pub fn OpLogEngine.commit(
         eng.hlc_state = saved_hlc
         return .Err("failed to insert op_log row")
     }
-    let projected = materialize_op(eng.db, mut eng.col_cache, hlc_str, kind.clone(), entity_id.clone(), table.clone(), fields)
+    let projected = materialize_op(eng.db, mut eng.col_cache, hlc_str, kind.clone(), entity_id.clone(), table.clone(), fields, eng.maintain_search_index)
     if !projected {
         if nested_tx { let _ = eng.db.exec("ROLLBACK TO SAVEPOINT helmd_oplog_commit; RELEASE SAVEPOINT helmd_oplog_commit") }
         else { let _ = eng.db.exec("ROLLBACK") }
@@ -668,12 +670,12 @@ pub fn OpLogEngine.apply_remote_ops(
             }
         }
 
-        let _ = materialize_op(eng.db, mut eng.col_cache, op.hlc, op.kind, op.entity_id, table, fields)
+        let _ = materialize_op(eng.db, mut eng.col_cache, op.hlc, op.kind, op.entity_id, table, fields, eng.maintain_search_index)
         applied += 1i64
     }
 
     if applied > 0i64 {
-        reproject_pending(eng.db, mut eng.col_cache)
+        reproject_pending(eng.db, mut eng.col_cache, eng.maintain_search_index)
     }
     let _ = eng.db.exec(if nested_tx { "RELEASE SAVEPOINT helmd_oplog_apply" } else { "COMMIT" })
     ApplyResult { applied, duplicates, skipped, rejected }

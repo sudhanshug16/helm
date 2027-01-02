@@ -1,0 +1,177 @@
+namespace helmd_oplog
+
+/// Acquire `<dataDir>/helmd.lock` via SQLite `BEGIN EXCLUSIVE`, matching `packages/daemon/src/util/data-folder-lock.ts`.
+/// OS releases the lock automatically on crash / SIGKILL on macOS, Linux, and Windows.
+pub fn data_folder_lock_acquire(data_dir: str, wait_ms: i64) -> Option<helmd_sqlite.Db> needs { helmd_sqlite.Sqlite } {
+    let lock_path = "${data_dir}/helmd.lock"
+    let .Ok(db) = (try helmd_sqlite.Db.open(lock_path, false)) else { return .None }
+    let wt = if wait_ms < 0i64 { 0i64 } else { wait_ms }
+    let _ = db.exec("PRAGMA busy_timeout = ${wt}")
+    if db.exec("BEGIN EXCLUSIVE") != 0i32 {
+        helmd_sqlite.Db.close(db)
+        return .None
+    }
+    .Some(db)
+}
+
+pub fn data_folder_lock_release(db: helmd_sqlite.Db) needs { helmd_sqlite.Sqlite } {
+    let _ = db.exec("ROLLBACK")
+    helmd_sqlite.Db.close(db)
+}
+
+/// Strip markdown emphasis / heading markers & collapse whitespace for `message_search` FTS5 indexing.
+pub fn clean_indexable_text(content: str, attachments_json: str) -> str {
+    let trimmed = content.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 32u64)
+    let bv = std.bytes.of_str(trimmed.clone())
+    let b = bv.view_of()
+    let i: u64 = 0u64
+    let n = b.len()
+    let prev_space = true
+    while i < n {
+        let c = b[i]
+        // Skip inline markdown decoration bytes (`*`, `_`, `` ` ``, `#`) when standing as formatting
+        if c == 96u8 || c == 42u8 {
+            i += 1u64
+            continue
+        }
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+            i += 1u64
+            continue
+        }
+        out.push_byte(c)
+        prev_space = false
+        i += 1u64
+    }
+    // Also append attachment filenames if any
+    if attachments_json.len() > 2u64 && attachments_json != "[]" {
+        let ab = std.bytes.of_str(attachments_json)
+        let ac = std.json.Cursor.new(ab.view_of())
+        while true {
+            match (try ac.next_elem()) {
+                .Ok(.Some(el)) => {
+                    if (try el.opt_str("name")) is .Ok(.Some(nm)) {
+                        if nm.len() > 0u64 {
+                            if !prev_space { out.push_byte(32u8) }
+                            out.push_str(nm)
+                            prev_space = false
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+    bytes_to_str(out).trim().clone()
+}
+
+pub fn index_message_row(
+    db: helmd_sqlite.Db,
+    message_id: str,
+    thread_id: str,
+    content: str,
+    attachments_json: str,
+    created_at: str,
+) needs { helmd_sqlite.Sqlite } {
+    if thread_id.len() == 0u64 || created_at.len() == 0u64 { return }
+    let plain = clean_indexable_text(content, attachments_json)
+    if plain.len() == 0u64 {
+        let _ = db.exec_params("DELETE FROM message_search WHERE message_id = ?", "[${std.json.encode(message_id)}]")
+        return
+    }
+    let pb = std.bytes.Bytes.with_capacity(plain.len() + 128u64)
+    pb.push_byte(91u8)
+    pb.push_str(std.json.encode(message_id))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(thread_id))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(plain))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(created_at))
+    pb.push_byte(93u8)
+    let _ = db.exec_params(
+        "INSERT INTO message_search (message_id, thread_id, plain_text, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET plain_text = excluded.plain_text, created_at = excluded.created_at",
+        bytes_to_str(pb),
+    )
+}
+
+pub fn delete_from_search_index(db: helmd_sqlite.Db, message_id: str) needs { helmd_sqlite.Sqlite } {
+    let _ = db.exec_params("DELETE FROM message_search WHERE message_id = ?", "[${std.json.encode(message_id)}]")
+}
+
+/// One-time rebuild of `message_search` + `message_search_fts` when `local_meta['message_search_v1']` is absent.
+/// Mirrors `ThreadRepository.rebuildSearchIndex()` in `packages/core/src/repositories/threads.ts`.
+pub fn ensure_message_search_index(db: helmd_sqlite.Db) -> i64 needs { helmd_sqlite.Sqlite } {
+    if db.get_local_meta("message_search_v1") is .Some(v) {
+        if v.len() > 0u64 { return 0i64 }
+    }
+    let has_any = db_exists_row(db, "SELECT 1 FROM thread_messages LIMIT 1", "[]")
+        || db_exists_row(db, "SELECT 1 FROM task_messages LIMIT 1", "[]")
+    if !has_any {
+        let _ = db.exec("DELETE FROM message_search")
+        let _ = db.exec_params("INSERT OR REPLACE INTO local_meta (key, value) VALUES (?, ?)", "[\"message_search_v1\",\"1\"]")
+        return 0i64
+    }
+    if db.exec("BEGIN IMMEDIATE") != 0i32 { return 0i64 }
+    let _ = db.exec("DROP TRIGGER IF EXISTS message_search_ai; DROP TRIGGER IF EXISTS message_search_ad; DROP TRIGGER IF EXISTS message_search_au; DELETE FROM message_search;")
+
+    let indexed: i64 = 0i64
+    let tables: Vec<str> = ["thread_messages", "task_messages"]
+    for t_i in 0u64..tables.len() {
+        let tbl = tables[t_i].clone()
+        // Page through rows in chunks of 2,000 by rowid so 20k+ messages stay tiny in RAM!
+        let last_rid: i64 = 0i64
+        while true {
+            let sp = "[${std.text.show(last_rid)}]"
+            let .Some(rb) = db.query_rows_bin(
+                "SELECT rowid, id, thread_id, content, attachments_json, created_at FROM ${tbl} WHERE rowid > ? ORDER BY rowid LIMIT 2000",
+                sp,
+            ) else { break }
+            let rv = rb.view_of()
+            if rv.len() < 8u64 { break }
+            let nrows = bin_u32(rv, 0u64).to_u64()
+            if nrows == 0u64 { break }
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (rid, p0) = bin_i64(rv, pos)
+                let (mid, p1) = bin_str(rv, p0)
+                let (tid, p2) = bin_str(rv, p1)
+                let (cnt, p3) = bin_str(rv, p2)
+                let (att, p4) = bin_str(rv, p3)
+                let (cat, p5) = bin_str(rv, p4)
+                pos = p5
+                last_rid = rid
+                let plain = clean_indexable_text(cnt, att)
+                if plain.len() > 0u64 {
+                    let pb = std.bytes.Bytes.with_capacity(plain.len() + 128u64)
+                    pb.push_byte(91u8)
+                    pb.push_str(std.json.encode(mid))
+                    pb.push_byte(44u8)
+                    pb.push_str(std.json.encode(tid))
+                    pb.push_byte(44u8)
+                    pb.push_str(std.json.encode(plain))
+                    pb.push_byte(44u8)
+                    pb.push_str(std.json.encode(cat))
+                    pb.push_byte(93u8)
+                    if db.exec_params(
+                        "INSERT OR REPLACE INTO message_search (message_id, thread_id, plain_text, created_at) VALUES (?, ?, ?, ?)",
+                        bytes_to_str(pb),
+                    ) == 0i32 {
+                        indexed += 1i64
+                    }
+                }
+            }
+            if nrows < 2000u64 { break }
+        }
+    }
+    let _ = db.exec(
+        "INSERT INTO message_search_fts(message_search_fts) VALUES('rebuild'); CREATE TRIGGER IF NOT EXISTS message_search_ai AFTER INSERT ON message_search BEGIN INSERT INTO message_search_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END; CREATE TRIGGER IF NOT EXISTS message_search_ad AFTER DELETE ON message_search BEGIN INSERT INTO message_search_fts(message_search_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); END; CREATE TRIGGER IF NOT EXISTS message_search_au AFTER UPDATE OF plain_text ON message_search BEGIN INSERT INTO message_search_fts(message_search_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); INSERT INTO message_search_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END;"
+    )
+    let _ = db.exec_params("INSERT OR REPLACE INTO local_meta (key, value) VALUES (?, ?)", "[\"message_search_v1\",\"1\"]")
+    let _ = db.exec("COMMIT")
+    indexed
+}

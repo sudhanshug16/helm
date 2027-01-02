@@ -561,6 +561,7 @@ pub fn project_entity(
     doc_in: Map<str, FieldVal>,
     clocks: Map<str, str>,
     deleted_hlc: Option<str>,
+    maintain_search_index: bool = false,
 ) -> bool needs { helmd_sqlite.Sqlite } {
     let .Some(pk) = synced_table_pk(table.clone()) else { return false }
     let max_clock = ""
@@ -575,9 +576,12 @@ pub fn project_entity(
     }
     if deleted_hlc is .Some(dh) {
         if dh.len() > 0u64 && dh > max_clock {
-            let pkv = pk_value(table.clone(), entity_id)
+            let pkv = pk_value(table.clone(), entity_id.clone())
             let pjson = "[${std.json.encode(pkv)}]"
             let rc = db.exec_params("DELETE FROM ${table} WHERE ${pk} = ?", pjson)
+            if rc == 0i32 && maintain_search_index && (table == "thread_messages" || table == "task_messages") {
+                delete_from_search_index(db, entity_id)
+            }
             return rc == 0i32
         }
     }
@@ -701,6 +705,13 @@ pub fn project_entity(
         sql.push_str("DO NOTHING")
     }
     let rc = db.exec_params(bytes_to_str(sql), bytes_to_str(params))
+    if rc == 0i32 && maintain_search_index && (table == "thread_messages" || table == "task_messages") {
+        let tid = match (try doc.get("thread_id")) { .Ok(.Str(s)) => s, _ => "" }
+        let cnt = match (try doc.get("content")) { .Ok(.Str(s)) => s, _ => "" }
+        let att = match (try doc.get("attachments_json")) { .Ok(.Str(s)) => s, _ => "[]" }
+        let cat = match (try doc.get("created_at")) { .Ok(.Str(s)) => s, _ => "" }
+        index_message_row(db, entity_id, tid, cnt, att, cat)
+    }
     rc == 0i32
 }
 
@@ -713,6 +724,7 @@ pub fn materialize_op(
     entity_id: str,
     table: str,
     fields: Map<str, FieldVal>,
+    maintain_search_index: bool = false,
 ) -> bool needs { helmd_sqlite.Sqlite } {
     let .Some(pk) = synced_table_pk(table.clone()) else { return false }
     let doc: Map<str, FieldVal> = Map.new()
@@ -760,7 +772,7 @@ pub fn materialize_op(
     }
     doc.insert(pk, .Str(pk_value(table.clone(), entity_id.clone())))
 
-    let projected = project_entity(db, mut col_cache, table.clone(), entity_id.clone(), doc.clone(), clocks.clone(), deleted_hlc.clone())
+    let projected = project_entity(db, mut col_cache, table.clone(), entity_id.clone(), doc.clone(), clocks.clone(), deleted_hlc.clone(), maintain_search_index)
     let doc_json = encode_fields_map_canonical(doc)
     let clocks_json = encode_clocks_map_json(clocks)
     let up = std.bytes.Bytes.with_capacity(doc_json.len() + clocks_json.len() + 128u64)
@@ -791,6 +803,7 @@ pub fn materialize_op(
 pub fn reproject_pending(
     db: helmd_sqlite.Db,
     mut col_cache: Map<str, Map<str, bool>>,
+    maintain_search_index: bool = false,
 ) needs { helmd_sqlite.Sqlite } {
     for _pass in 0u64..8u64 {
         let .Some(pb) = db.query_rows_bin("SELECT entity_id, tbl, doc_json, clocks_json, deleted_hlc FROM sync_entity_state WHERE projected = 0", "[]") else {
@@ -816,7 +829,7 @@ pub fn reproject_pending(
                 .Err(_) => Map.new(),
             }
             let clocks = parse_clocks_map(cj)
-            let ok = project_entity(db, mut col_cache, tbl, eid.clone(), doc, clocks, dh)
+            let ok = project_entity(db, mut col_cache, tbl, eid.clone(), doc, clocks, dh, maintain_search_index)
             if ok {
                 let _ = db.exec_params("UPDATE sync_entity_state SET projected = 1 WHERE entity_id = ?", "[${std.json.encode(eid)}]")
                 progress = true

@@ -1,14 +1,22 @@
 #!/usr/bin/env bun
 /**
- * Parallel wire-contract suite runner.
- * Runs the 3 independent test groups concurrently (max 3 processes on shared host).
+ * Wire-contract suite runner supporting 3 targets:
+ *   - default (TS helmd):         bun tests/wire-contract/run.ts
+ *   - front-door (Blood + TS):    HELMD_CMD="packages/helmd-blood/target/helmd-blood --bun $(which bun)" bun tests/wire-contract/run.ts
+ *   - alone (Blood standalone):   bun tests/wire-contract/run.ts alone
  *
- * Usage:
- *   bun tests/wire-contract/run.ts
- *   HELMD_CMD='["packages/helmd-blood/target/helmd-blood"]' bun tests/wire-contract/run.ts
  *   UPDATE_SNAPSHOTS=1 bun tests/wire-contract/run.ts
  */
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { runAloneScorecard } from "./alone-scorecard";
+
+const target = process.argv[2] ?? "default";
+const REPO_ROOT = resolve(import.meta.dir, "../..");
+const envExtra: Record<string, string> = {};
+if (target === "alone") {
+  envExtra.HELMD_CMD = JSON.stringify([join(REPO_ROOT, "packages/helmd-blood/target/helmd-blood"), "--alone"]);
+  await runAloneScorecard(true);
+}
 
 const GROUPS = [
   "g1_health_auth.test.ts",
@@ -19,32 +27,32 @@ const GROUPS = [
 const dir = import.meta.dir;
 const t0 = performance.now();
 
-const results = await Promise.all(
-  GROUPS.map(async (file) => {
-    const start = performance.now();
-    const proc = Bun.spawn([process.execPath, "test", join(dir, file)], {
-      env: {
-        ...process.env,
-        HELM_TAILSCALE: "0",
-        TMPDIR: process.env.TMPDIR || "/private/tmp",
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return {
-      file,
-      code,
-      ms: Math.round(performance.now() - start),
-      stdout,
-      stderr,
-    };
-  }),
-);
+const results = [];
+for (const file of GROUPS) {
+  const start = performance.now();
+  const proc = Bun.spawn([process.execPath, "test", join(dir, file)], {
+    env: {
+      ...process.env,
+      ...envExtra,
+      HELM_TAILSCALE: "0",
+      TMPDIR: process.env.TMPDIR || "/private/tmp",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  results.push({
+    file,
+    code,
+    ms: Math.round(performance.now() - start),
+    stdout,
+    stderr,
+  });
+}
 
 let failed = 0;
 for (const r of results) {

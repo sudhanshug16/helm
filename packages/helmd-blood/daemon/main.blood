@@ -2,6 +2,7 @@ namespace helmd_blood
 
 priv struct CliOpts {
     worker_mode: bool = false
+    alone_mode: bool = false
     tz_check_mode: bool = false
     host: str = "127.0.0.1"
     port: u16 = 0u16
@@ -21,6 +22,8 @@ priv fn parse_args(args: Vec<str>) -> CliOpts {
         let a = args[i].clone()
         if a == "--worker" {
             opts.worker_mode = true
+        } else if a == "--alone" {
+            opts.alone_mode = true
         } else if a == "--tz-check" {
             opts.tz_check_mode = true
         } else if a == "--host" && i + 1u64 < args.len() {
@@ -199,6 +202,12 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
                 out.push_byte(10u8)
             }
             let _ = try std.sys.Stdio.write_out(out.view_of())
+        }
+        return
+    }
+    if opts.alone_mode {
+        provide { std.sys.Host, std.sys.Threads.Live, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+            run_alone_server(opts)
         }
         return
     }

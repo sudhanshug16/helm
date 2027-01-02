@@ -115,63 +115,58 @@ priv fn handle_command(mut eng: OpLogEngine, line: [u8]) -> bool needs { helmd_s
     true
 }
 
-pub fn main() {
-    provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live } {
-        let args = std.os.args()
-        if args.len() < 2u64 {
-            std.sys.Stdio.eprintln("usage: helmd-oplog-driver <db_path> <pod_id>")
+pub fn run_cli(args: Vec<str>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: helmd-oplog-driver <db_path> <pod_id>")
+        return
+    }
+    let db_path = args[0u64].clone()
+    let pod_id = args[1u64].clone()
+    let eng = match OpLogEngine.open(db_path, pod_id) {
+        .Ok(e) => e,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("helmd-oplog-driver open failed: ${err}")
             return
-        }
-        let db_path = args[0u64].clone()
-        let pod_id = args[1u64].clone()
-        let eng = match OpLogEngine.open(db_path, pod_id) {
-            .Ok(e) => e,
-            .Err(err) => {
-                std.sys.Stdio.eprintln("helmd-oplog-driver open failed: ${err}")
-                return
-            },
-        }
-        defer eng.close()
+        },
+    }
+    defer eng.close()
 
-        let buf = std.bytes.Bytes.with_capacity(65536u64)
-        let running = true
-        while running {
-            // Drain all complete '\n'-delimited lines in `buf`
-            let start: u64 = 0u64
-            let bv = buf.view_of()
-            let n = bv.len()
-            for i in 0u64..n {
-                if bv[i] == 10u8 {
-                    let end = if i > start && bv[i - 1u64] == 13u8 { i - 1u64 } else { i }
-                    if end > start {
-                        if !handle_command(mut eng, bv[start..end]) {
-                            running = false
-                            break
-                        }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let running = true
+    while running {
+        let start: u64 = 0u64
+        let bv = buf.view_of()
+        let n = bv.len()
+        for i in 0u64..n {
+            if bv[i] == 10u8 {
+                let end = if i > start && bv[i - 1u64] == 13u8 { i - 1u64 } else { i }
+                if end > start {
+                    if !handle_command(mut eng, bv[start..end]) {
+                        running = false
+                        break
                     }
-                    start = i + 1u64
                 }
+                start = i + 1u64
             }
-            if !running { break }
-            if start > 0u64 {
-                let rem = std.bytes.Bytes.with_capacity(if n > start { n - start + 4096u64 } else { 4096u64 })
-                if start < n { rem.push_bytes(bv[start..n]) }
-                buf = rem
-            }
-            let chunk = std.bytes.Bytes.with_capacity(16384u64)
-            let got = match (try std.sys.Stdio.read_in(mut chunk)) {
-                .Ok(g) => g,
-                .Err(_) => 0u64,
-            }
-            if got == 0u64 {
-                // Process trailing line without newline if any
-                let tail = buf.view_of()
-                if tail.len() > 0u64 {
-                    let _ = handle_command(mut eng, tail)
-                }
-                break
-            }
-            buf.push_bytes(chunk.view_of())
         }
+        if !running { break }
+        if start > 0u64 {
+            let rem = std.bytes.Bytes.with_capacity(if n > start { n - start + 4096u64 } else { 4096u64 })
+            if start < n { rem.push_bytes(bv[start..n]) }
+            buf = rem
+        }
+        let chunk = std.bytes.Bytes.with_capacity(16384u64)
+        let got = match (try std.sys.Stdio.read_in(mut chunk)) {
+            .Ok(g) => g,
+            .Err(_) => 0u64,
+        }
+        if got == 0u64 {
+            let tail = buf.view_of()
+            if tail.len() > 0u64 {
+                let _ = handle_command(mut eng, tail)
+            }
+            break
+        }
+        buf.push_bytes(chunk.view_of())
     }
 }

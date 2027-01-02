@@ -4,6 +4,7 @@ Workspace {
         "sqlite"
         "protocol"
         "oplog"
+        "oplog-driver"
         "daemon"
     ]
     grants: [

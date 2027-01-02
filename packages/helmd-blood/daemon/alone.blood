@@ -1,0 +1,591 @@
+namespace helmd_blood
+
+/// Generate a prefixed ULID using `std.sys.Clock` + `std.sys.Random`.
+pub fn alone_new_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let rbytes: Vec<u8> = match (try std.sys.Random.bytes(10u64)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let z: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            z
+        },
+    }
+    let u = helmd_oplog.make_ulid(now_ms, rbytes.view_of())
+    "${prefix}_${u}"
+}
+
+pub fn alone_random_token(prefix: str) -> str needs { std.sys.Random } {
+    let rbytes: Vec<u8> = match (try std.sys.Random.bytes(24u64)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let z: Vec<u8> = []
+            for _i in 0u64..24u64 { z.push(0u8) }
+            z
+        },
+    }
+    let hex = std.enc.hex_str(rbytes.view_of())
+    "${prefix}${hex}"
+}
+
+pub fn alone_now_iso() -> str needs { std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    helmd_oplog.format_iso_utc_ms(now_ms)
+}
+
+/// Write `<dataDir>/credentials.json` atomically (`tmp` + `rename`, mode 0600 via `create_file` / write).
+pub fn write_credentials_atomic(data_dir: str, owner_tok: str, chrome_tok: str, mesh_tok: str) -> bool needs { std.sys.Fs } {
+    let path = "${data_dir}/credentials.json"
+    let tmp = "${data_dir}/.credentials.json.tmp"
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\n  \"ownerToken\": ")
+    out.push_str(std.json.encode(owner_tok))
+    out.push_str(",\n  \"chromeToken\": ")
+    out.push_str(std.json.encode(chrome_tok))
+    out.push_str(",\n  \"meshToken\": ")
+    out.push_str(std.json.encode(mesh_tok))
+    out.push_str("\n}\n")
+    let wres = try std.sys.Fs.write(tmp.clone(), out.view_of().to_vec())
+    if !(wres is .Ok(_)) { return false }
+    let rres = try std.sys.Fs.rename(tmp, path)
+    rres is .Ok(_)
+}
+
+/// Ensure `<dataDir>/credentials.json` exists and return `(owner, chrome, mesh, owner_pinned, mesh_pinned)`.
+pub fn load_or_create_credentials(data_dir: str) -> (str, str, str, bool, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let env_owner = std.sys.Env.var("HELM_TOKEN")
+    let env_chrome = std.sys.Env.var("HELM_CHROME_TOKEN")
+    let env_mesh = std.sys.Env.var("HELM_MESH_TOKEN")
+    let owner_pinned = env_owner is .Some(_)
+    let mesh_pinned = env_mesh is .Some(_)
+
+    let file_owner = load_token_from_credentials(data_dir.clone(), "ownerToken")
+    let file_chrome = load_token_from_credentials(data_dir.clone(), "chromeToken")
+    let file_mesh = load_token_from_credentials(data_dir.clone(), "meshToken")
+
+    let need_write = file_owner.len() == 0u64 || file_chrome.len() == 0u64 || file_mesh.len() == 0u64
+    let eff_file_owner = if file_owner.len() > 0u64 { file_owner } else {
+        match env_owner.clone() { .Some(v) => v, .None => alone_random_token("helm_") }
+    }
+    let eff_file_chrome = if file_chrome.len() > 0u64 { file_chrome } else {
+        match env_chrome.clone() { .Some(v) => v, .None => alone_random_token("hch_") }
+    }
+    let eff_file_mesh = if file_mesh.len() > 0u64 { file_mesh } else {
+        match env_mesh.clone() { .Some(v) => v, .None => alone_random_token("hmesh_") }
+    }
+    if need_write {
+        let _ = write_credentials_atomic(data_dir, eff_file_owner.clone(), eff_file_chrome.clone(), eff_file_mesh.clone())
+    }
+
+    let owner = env_owner ?? eff_file_owner
+    let chrome = env_chrome ?? eff_file_chrome
+    let mesh = env_mesh ?? eff_file_mesh
+    (owner, chrome, mesh, owner_pinned, mesh_pinned)
+}
+
+/// Initialize `<dataDir>/pairing.sqlite` with the exact schema & upgrades from `packages/daemon/src/mesh/pairing.ts`.
+pub fn init_pairing_db(data_dir: str) -> Option<helmd_sqlite.Db> needs { helmd_sqlite.Sqlite } {
+    let path = "${data_dir}/pairing.sqlite"
+    let .Ok(db) = (try helmd_sqlite.Db.open(path, false)) else { return .None }
+    let _ = db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;")
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS pair_tickets (id TEXT PRIMARY KEY, ticket_hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, cancelled_at TEXT, device_id TEXT, device_name TEXT); CREATE TABLE IF NOT EXISTS paired_devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT, pod_id TEXT, client_id TEXT, client_proof_hash TEXT, name_custom INTEGER NOT NULL DEFAULT 0, legacy_full_access INTEGER NOT NULL DEFAULT 0, owner_token_hash TEXT);"
+    )
+    // Upgrade older pairing.sqlite files missing newer columns
+    let cols: Map<str, bool> = Map.new()
+    if db.query_rows_bin("PRAGMA table_info(paired_devices)", "[]") is .Some(bv) {
+        let v = bv.view_of()
+        if v.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(v, 0u64).to_u64()
+            let ncols = helmd_oplog.bin_u32(v, 4u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let p0 = helmd_oplog.bin_skip(v, pos)
+                let (cname, p1) = helmd_oplog.bin_str(v, p0)
+                cols.insert(cname, true)
+                let cur = p1
+                for _c in 2u64..ncols { cur = helmd_oplog.bin_skip(v, cur) }
+                pos = cur
+            }
+        }
+    }
+    if !((try cols.get("pod_id")) is .Ok(_)) { let _ = db.exec("ALTER TABLE paired_devices ADD COLUMN pod_id TEXT;") }
+    if !((try cols.get("client_id")) is .Ok(_)) { let _ = db.exec("ALTER TABLE paired_devices ADD COLUMN client_id TEXT;") }
+    if !((try cols.get("client_proof_hash")) is .Ok(_)) { let _ = db.exec("ALTER TABLE paired_devices ADD COLUMN client_proof_hash TEXT;") }
+    if !((try cols.get("name_custom")) is .Ok(_)) { let _ = db.exec("ALTER TABLE paired_devices ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;") }
+    if !((try cols.get("legacy_full_access")) is .Ok(_)) { let _ = db.exec("ALTER TABLE paired_devices ADD COLUMN legacy_full_access INTEGER NOT NULL DEFAULT 0;") }
+    if !((try cols.get("owner_token_hash")) is .Ok(_)) { let _ = db.exec("ALTER TABLE paired_devices ADD COLUMN owner_token_hash TEXT;") }
+    .Some(db)
+}
+
+/// Seed canonical Helm agent (`DEFAULT_MAIN_AGENT_ID`), `role_main` thread, and `agents.defaultRoleId`
+/// on an empty op log (matching `HelmCore` with `seedDefaults: true`).
+priv fn seed_defaults_if_empty(mut eng: helmd_oplog.OpLogEngine) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    if eng.db.get_local_meta("seeded_defaults") is .Some(v) {
+        if v.len() > 0u64 { return }
+    }
+    let has_ops = helmd_oplog.db_exists_row(eng.db, "SELECT 1 FROM op_log LIMIT 1", "[]")
+    let has_roles = helmd_oplog.db_exists_row(eng.db, "SELECT 1 FROM agent_roles LIMIT 1", "[]")
+    if !has_ops && !has_roles {
+        let now_iso = alone_now_iso()
+        let role_fields = std.bytes.Bytes.with_capacity(512u64)
+        role_fields.push_str("{\"id\":")
+        role_fields.push_str(std.json.encode(helmd_oplog.DEFAULT_MAIN_AGENT_ID))
+        role_fields.push_str(",\"slug\":\"helm\",\"name\":\"Helm\",\"description\":\"Your main Helm assistant.\",\"kind\":\"permanent\",\"default_domain\":\"hybrid\",\"system_instructions\":\"You are Helm, a helpful personal AI assistant.\",\"model_config_json\":\"{}\",\"allowed_tools_json\":\"[\\\"*\\\"]\",\"allowed_mcp_servers_json\":\"[\\\"*\\\"]\",\"policy_profile_json\":\"{\\\"name\\\":\\\"helm\\\",\\\"defaults\\\":{},\\\"rules\\\":[]}\",\"auto_archive_side_chats\":1,\"is_default_pack\":0,\"created_at\":")
+        role_fields.push_str(std.json.encode(now_iso.clone()))
+        role_fields.push_str(",\"updated_at\":")
+        role_fields.push_str(std.json.encode(now_iso.clone()))
+        role_fields.push_byte(125u8)
+        let _ = eng.commit("agent_roles", helmd_oplog.DEFAULT_MAIN_AGENT_ID, "upsert", helmd_oplog.bytes_to_str(role_fields), true, .None, .None)
+
+        let def_set = "{\"key\":\"agents.defaultRoleId\",\"value_json\":${std.json.encode("\"${helmd_oplog.DEFAULT_MAIN_AGENT_ID}\"")},\"updated_at\":${std.json.encode(now_iso.clone())}}"
+        let _ = eng.commit("settings", "setting:agents.defaultRoleId", "upsert", def_set, true, .None, .None)
+
+        let main_thr_id = "thr_00000000000000000000000001"
+        let thr_fields = "{\"id\":${std.json.encode(main_thr_id)},\"role_id\":${std.json.encode(helmd_oplog.DEFAULT_MAIN_AGENT_ID)},\"title\":\"Helm\",\"kind\":\"role_main\",\"status\":\"active\",\"created_at\":${std.json.encode(now_iso.clone())},\"updated_at\":${std.json.encode(now_iso)}}"
+        let _ = eng.commit("threads", main_thr_id, "upsert", thr_fields, true, .None, .None)
+    }
+    let _ = eng.db.exec_params("INSERT OR REPLACE INTO local_meta (key, value) VALUES (?, ?)", "[\"seeded_defaults\",\"1\"]")
+}
+
+/// Authoritative RPC caller scope table matching `packages/daemon/src/rpc/access.ts`.
+/// Returns `"owner"`, `"computers"`, or `"all"`. Default for undeclared methods: `"computers"` (never phone!).
+pub fn alone_rpc_scope(method: str) -> str {
+    if method == "runs.continue_here"
+        || method == "power.sleeping"
+        || method == "power.woke"
+        || method == "browser.pairing"
+        || method == "slack.session.sync"
+    {
+        return "owner"
+    }
+    if method == "system.health"
+        || method.starts_with("skills.")
+        || method.starts_with("habits.")
+        || method.starts_with("projects.")
+        || method.starts_with("tasks.")
+        || method.starts_with("threads.")
+        || method == "agents.list"
+        || method == "runs.list"
+        || method == "runs.get"
+        || method == "runs.cancel"
+        || method == "runPlacement.get"
+        || method == "quietTime.get"
+        || method == "quietTime.set"
+        || method.starts_with("memory.matters.")
+        || method == "mesh.pods.list"
+        || method == "mesh.cursor"
+        || method.starts_with("triggers.")
+        || method == "board.dispatch"
+        || method == "run.dispatch"
+        || method == "system.diagnostics"
+        || method == "browser.apps.list"
+        || method == "ai.readiness"
+        || method == "mesh.status"
+        || method == "mesh.sync"
+        || method == "mesh.sync_status"
+        || method == "mesh.devices.remove"
+        || method == "mesh.devices.rename"
+        || method == "agents.stand_in"
+        || method.starts_with("dictation.")
+        || method == "secrets.requests.list"
+        || method == "secrets.requests.submit"
+        || method == "secrets.requests.cancel"
+        || method == "secrets.set"
+        || method == "secrets.list"
+        || method.starts_with("chats.")
+        || method == "hub.status"
+        || method == "hub.test"
+        || method == "hub.syncNow"
+        || method == "hub.files.status"
+        || method == "hub.sync.fleetStatus"
+        || method == "hub.files.syncNow"
+        || method.starts_with("issues.")
+        || method.starts_with("apps.")
+        || method.starts_with("company.")
+    {
+        return "all"
+    }
+    "computers"
+}
+
+pub fn alone_caller_allowed(scope: str, caller: CallerKind) -> bool {
+    if scope == "owner" { return caller is .Owner }
+    if scope == "computers" { return (caller is .Owner) || (caller is .Computer) }
+    true
+}
+
+pub fn alone_not_implemented_rpc(id: str, method: str) -> (u16, str) {
+    (200u16, helmd_protocol.rpc_error_json(id, "not_in_blood_yet", "${method} is not implemented in helmd-blood --alone yet"))
+}
+
+pub fn alone_not_implemented_http(path: str) -> http.Response {
+    json_resp(501u16, "{\"error\":\"not_in_blood_yet\",\"path\":${std.json.encode(path)}}")
+}
+
+/// Shared mutable state for `helmd-blood --alone` (single RW owner of `helm.db` and `pairing.sqlite`).
+pub struct AloneState {
+    pub cfg: AuthConfig
+    pub eng: helmd_oplog.OpLogEngine
+    pub pairing_db: helmd_sqlite.Db
+    pub pod_id: str
+    pub started_ns: i64
+    pub data_dir: str
+    pub chrome_token: str
+}
+
+priv fn alone_ct_eq(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+/// Authenticate a mesh route (`x-helm-mesh-token` or Bearer matching `meshToken` / `ownerToken`).
+priv fn auth_mesh_route(cfg: AuthConfig, req: http.Request) -> bool needs { std.sys.Fs } {
+    let eff_owner = if cfg.owner_token_pinned { cfg.owner_token.clone() } else {
+        let f = load_token_from_credentials(cfg.data_dir.clone(), "ownerToken")
+        if f.len() > 0u64 { f } else { cfg.owner_token.clone() }
+    }
+    let eff_mesh = if cfg.mesh_token_pinned { cfg.mesh_token.clone() } else {
+        let f = load_token_from_credentials(cfg.data_dir.clone(), "meshToken")
+        if f.len() > 0u64 { f } else { cfg.mesh_token.clone() }
+    }
+    if req.header("x-helm-mesh-token") is .Some(mt) {
+        let t = mt.trim().clone()
+        if t.len() > 0u64 && ((eff_mesh.len() > 0u64 && alone_ct_eq(t.clone(), eff_mesh.clone())) || (eff_owner.len() > 0u64 && alone_ct_eq(t, eff_owner.clone()))) {
+            return true
+        }
+    }
+    if req.header("authorization") is .Some(ah) {
+        if extract_bearer_pub(ah) is .Some(tok) {
+            if (eff_mesh.len() > 0u64 && alone_ct_eq(tok.clone(), eff_mesh)) || (eff_owner.len() > 0u64 && alone_ct_eq(tok, eff_owner)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn extract_bearer_pub(h: str) -> Option<str> {
+    let t = h.trim()
+    if t.len() < 7u64 { return .None }
+    let tb = std.bytes.of_str(t)
+    let bv = tb.view_of()
+    let pre = std.text.from_utf8_slice(bv[0..7]) ?? ""
+    if std.text.ascii_lower_str(pre) != "bearer " { return .None }
+    let tok = (std.text.from_utf8_slice(bv[7..bv.len()]) ?? "").trim().clone()
+    if tok.len() == 0u64 { .None } else { .Some(tok) }
+}
+
+priv fn handle_alone_health_full(st: view AloneState) -> str needs { std.sys.Clock, helmd_sqlite.Sqlite } {
+    let now_ns = std.sys.Clock.wall().ns
+    let up_s = if now_ns > st.started_ns { (now_ns - st.started_ns) / 1_000_000_000i64 } else { 0i64 }
+    let uv: i64 = helmd_oplog.LATEST_SCHEMA_VERSION
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"version\":\"0.2.28-blood-alone\",\"podId\":")
+    out.push_str(std.json.encode(st.pod_id.clone()))
+    out.push_str(",\"uptimeSeconds\":")
+    out.push_str(std.text.show(up_s))
+    out.push_str(",\"schemaVersion\":")
+    out.push_str(std.text.show(uv))
+    out.push_str(",\"mode\":\"alone\",\"harnesses\":[],\"hub\":{\"connected\":false}}")
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn dispatch_alone_rpc(
+    mut st: AloneState,
+    caller: CallerKind,
+    auth_h: Option<str>,
+    body: [u8],
+) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let parsed = helmd_protocol.parse_rpc_envelope_strict(body)
+    let (id, method, params_raw) = match parsed {
+        .Ok { id, method, params_is_obj: _, params_raw } => (id, method, params_raw),
+        .DuplicateKey(k) => return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "duplicate key: ${k}")),
+        .Invalid => return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "invalid rpc envelope")),
+    }
+    let scope = alone_rpc_scope(method.clone())
+    if !alone_caller_allowed(scope, caller) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "forbidden", "Caller is not allowed to invoke ${method}"))
+    }
+
+    // Already-implemented Wave 1 read RPCs run directly on `st.eng.db` (zero proxy hop!)
+    if method == "system.health"
+        || method == "quietTime.get"
+        || method == "runPlacement.get"
+        || method == "projects.list"
+        || method == "tasks.list"
+        || method == "tasks.get"
+        || method == "threads.list"
+        || method == "threads.get"
+        || method == "threads.messages"
+        || method == "threads.message"
+        || method == "threads.changes"
+        || method == "threads.search"
+        || method == "threads.find"
+        || method == "memory.matters.list"
+        || method == "memory.matters.get"
+        || method == "memory.matters.search"
+        || method == "triggers.list"
+    {
+        return handle_blood_rpc(st.eng.db, st.pod_id.clone(), st.started_ns, 0u16, false, caller, auth_h, body)
+    }
+
+    let _ = params_raw
+    alone_not_implemented_rpc(id, method)
+}
+
+priv fn handle_alone_http(
+    mut st: AloneState,
+    mut req: http.Request,
+    path: str,
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let auth_h = req.header("authorization")
+    let host_h = req.header("host")
+    let orig_h = req.header("origin")
+    let sfs_h = req.header("sec-fetch-site")
+
+    // 1. Public health endpoints: minimal unauth shape vs full owner shape
+    if req.method() is .Get && (path == "/health" || path == "/api/health") {
+        if authenticate(st.cfg.clone(), st.eng.db, auth_h.clone(), host_h.clone(), orig_h.clone(), sfs_h.clone()) is .Some(c) {
+            if c is .Owner {
+                return json_resp(200u16, handle_alone_health_full(st))
+            }
+        }
+        return json_resp(200u16, handle_unauth_health(st.pod_id.clone(), st.started_ns))
+    }
+
+    // 2. POST /api/rpc
+    if req.method() is .Post && path == "/api/rpc" {
+        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h.clone(), host_h.clone(), orig_h.clone(), sfs_h.clone()) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        let (status, rj) = dispatch_alone_rpc(mut st, caller, auth_h, req.body_bytes())
+        return json_resp(status, move rj)
+    }
+
+    // 3. Wave 1 HTTP media reads (already native Blood!)
+    if req.method() is .Get && path == "/api/files/list" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
+        }
+        return handle_files_list(st.eng.db, req.query())
+    }
+    if req.method() is .Get && path == "/api/files/content" {
+        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
+        }
+        return handle_files_content(st.eng.db, req.query())
+    }
+    if req.method() is .Get && path.starts_with("/api/attachments/") {
+        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
+        }
+        let pb = std.bytes.of_str(path.clone())
+        let att_id = std.text.from_utf8_slice(pb.view_of()[17u64..pb.view_of().len()]) ?? ""
+        return handle_attachment_get(st.data_dir.clone(), att_id)
+    }
+    if req.method() is .Get && path.starts_with("/clips/") && path.ends_with("/video") {
+        let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
+        }
+        if caller is .Phone {
+            return json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY")
+        }
+        let pb = std.bytes.of_str(path.clone())
+        let bv = pb.view_of()
+        let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
+        return handle_clip_video(st.data_dir.clone(), cid, req.header("range"))
+    }
+    if req.method() is .Get && path.starts_with("/clips/") && path.ends_with("/thumb") {
+        let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
+        }
+        if caller is .Phone {
+            return json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY")
+        }
+        let pb = std.bytes.of_str(path.clone())
+        let bv = pb.view_of()
+        let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
+        return handle_clip_thumb(st.data_dir.clone(), cid)
+    }
+
+    // 4. Auth/scope enforcement for not-yet-implemented routes before returning `501 not_in_blood_yet`
+    if path.starts_with("/api/mesh/") {
+        if !auth_mesh_route(st.cfg.clone(), req) {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        return alone_not_implemented_http(path)
+    }
+    if path.starts_with("/api/desktop/") {
+        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        if !(caller is .Owner) {
+            return json_resp(403u16, r#"{"error":"forbidden"}"#)
+        }
+        return alone_not_implemented_http(path)
+    }
+    if path == "/api/clips/upload" || path.starts_with("/clips/") || path == "/v1/debug/chat" || path == "/mcp" || path.starts_with("/mcp/") {
+        let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        if caller is .Phone {
+            return json_resp(403u16, r#"{"error":"forbidden"}"#)
+        }
+        return alone_not_implemented_http(path)
+    }
+    if path.starts_with("/api/files/") || path == "/api/attachments/upload" || path.starts_with("/api/events/android") || path == "/ws" || path == "/ws/events" {
+        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        return alone_not_implemented_http(path)
+    }
+    alone_not_implemented_http(path)
+}
+
+priv layer AloneExchange(
+    state: view std.sync.Mutex<AloneState>,
+): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let pol = http.RoutePolicy { max_body: .Some(64u64 * 1024u64 * 1024u64) }
+        b.add(.Get, "/", 1u32, pol)?
+        b.add(.Get, "/*rest", 2u32, pol)?
+        b.add(.Post, "/", 3u32, pol)?
+        b.add(.Post, "/*rest", 4u32, pol)?
+        b.add(.Put, "/", 5u32, pol)?
+        b.add(.Put, "/*rest", 6u32, pol)?
+        b.add(.Delete, "/", 7u32, pol)?
+        b.add(.Delete, "/*rest", 8u32, pol)?
+        b.add(.Patch, "/", 9u32, pol)?
+        b.add(.Patch, "/*rest", 10u32, pol)?
+        b.add(.Options, "/", 11u32, pol)?
+        b.add(.Options, "/*rest", 12u32, pol)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let path = std.text.from_utf8_slice(req.path()) ?? "/"
+        let resp: http.Response = std.sync.Mutex.with(state) { mut st =>
+            handle_alone_http(mut st, mut req, path)
+        }
+        http.Outcome.Reply(move resp)
+    }
+}
+
+priv fn run_alone_bound(
+    state: view std.sync.Mutex<AloneState>,
+    port: u16,
+    pod_id: str,
+) needs { std.sys.Host, helmd_sqlite.Sqlite, http.HostLookup, tls.Tls } {
+    let sigs = match (try std.sys.Signals.open([.Int, .Term])) {
+        .Ok(s) => move s,
+        .Err(_) => return,
+    }
+    defer sigs.close() ?? ()
+
+    let _: Option<()> = try {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            port,
+            max_conns: 512u64,
+            config: http.Config {
+                max_head: 16_384u64,
+                max_body: 64u64 * 1024u64 * 1024u64,
+            },
+        })?
+        defer http.ServerHandle.release(move handle)
+
+        std.sys.Stdio.eprintln("helmd-blood --alone listening on http://127.0.0.1:${port} (pod ${pod_id})")
+        provide { AloneExchange(state), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            srv.run_on_signals(sigs)?
+        }
+    }
+}
+
+/// Entry point for `helmd-blood --alone`: Blood stands completely alone with NO TypeScript child!
+pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, helmd_sqlite.Sqlite, http.HostLookup, tls.Tls } {
+    if opts.port == 0u16 || opts.data_dir.len() == 0u64 {
+        std.sys.Stdio.eprintln("helmd-blood --alone requires --port <p> --data-dir <dir>")
+        return
+    }
+    let _ = try std.sys.Fs.make_dir_all(opts.data_dir.clone())
+
+    // 1. Acquire `<dataDir>/helmd.lock` (`BEGIN EXCLUSIVE`), preventing any dual-writer with TS or another Blood process!
+    let .Some(lock_db) = helmd_oplog.data_folder_lock_acquire(opts.data_dir.clone(), 10_000i64) else {
+        std.sys.Stdio.eprintln("helmd-blood --alone: data folder ${opts.data_dir} is already locked by another Helm process")
+        return
+    }
+    defer helmd_oplog.data_folder_lock_release(lock_db)
+
+    // 2. Load or generate `<dataDir>/credentials.json`
+    let (owner_tok, chrome_tok, mesh_tok, owner_pinned, mesh_pinned) = load_or_create_credentials(opts.data_dir.clone())
+    let db_path = if opts.db_path.len() > 0u64 { opts.db_path.clone() } else { "${opts.data_dir}/helm.db" }
+
+    // 3. Open `helm.db` RW (ONLY writer!), run Schema 0..27 migrations atomically
+    let helm_db = match (try helmd_sqlite.Db.open(db_path.clone(), false)) {
+        .Ok(d) => d,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("helmd-blood --alone: failed to open db: ${e.message}")
+            return
+        },
+    }
+    match helmd_oplog.migrate_helm_db(helm_db) {
+        .Ok(_) => (),
+        .Err(err) => {
+            helmd_sqlite.Db.close(helm_db)
+            std.sys.Stdio.eprintln("helmd-blood --alone: migration failed: ${err}")
+            return
+        },
+    }
+
+    // 4. Load or generate `pod_id` in `local_meta`
+    let pod_id = match helm_db.get_local_meta("pod_id") {
+        .Some(p) => if p.len() > 0u64 { p } else { alone_new_id("pod") },
+        .None => {
+            let np = alone_new_id("pod")
+            let _ = helm_db.exec_params("INSERT OR REPLACE INTO local_meta (key, value) VALUES (?, ?)", "[\"pod_id\",${std.json.encode(np.clone())}]")
+            np
+        },
+    }
+    // Close initial bootstrap handle and open live `OpLogEngine` with `maintain_search_index = true`
+    helmd_sqlite.Db.close(helm_db)
+
+    let eng = match helmd_oplog.OpLogEngine.open(db_path.clone(), pod_id.clone()) {
+        .Ok(e) => e,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("helmd-blood --alone: OpLogEngine.open failed: ${err}")
+            return
+        },
+    }
+    eng.maintain_search_index = true
+    let _ = helmd_oplog.ensure_message_search_index(eng.db)
+    seed_defaults_if_empty(mut eng)
+
+    // 5. Initialize `pairing.sqlite`
+    let .Some(pairing_db) = init_pairing_db(opts.data_dir.clone()) else {
+        eng.close()
+        std.sys.Stdio.eprintln("helmd-blood --alone: failed to init pairing.sqlite")
+        return
+    }
+
+    let cfg = AuthConfig {
+        owner_token: owner_tok,
+        mesh_token: mesh_tok,
+        owner_token_pinned: owner_pinned,
+        mesh_token_pinned: mesh_pinned,
+        data_dir: opts.data_dir.clone(),
+        db_path: db_path.clone(),
+        public_port: opts.port,
+    }
+    let started_ns = std.sys.Clock.wall().ns
+    let state = std.sync.Mutex.new(AloneState {
+        cfg,
+        eng,
+        pairing_db,
+        pod_id: pod_id.clone(),
+        started_ns,
+        data_dir: opts.data_dir.clone(),
+        chrome_token: chrome_tok,
+    })
+
+    run_alone_bound(state, opts.port, pod_id)
+    let final_st = std.sync.Mutex.into_inner(move state)
+    helmd_sqlite.Db.close(final_st.pairing_db)
+    final_st.eng.close()
+}

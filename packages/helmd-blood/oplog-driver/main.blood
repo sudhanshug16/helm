@@ -1,0 +1,8 @@
+namespace helmd_oplog_driver
+
+pub fn main() {
+    provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live } {
+        let args = std.os.args()
+        helmd_oplog.run_cli(args)
+    }
+}
