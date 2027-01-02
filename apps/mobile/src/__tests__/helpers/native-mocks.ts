@@ -72,16 +72,78 @@ const host = (name: string) => Object.assign(
 );
 mock.module("react-native", () => ({
   Platform: platform,
+  AccessibilityInfo: {
+    isReduceMotionEnabled: async () => false,
+    addEventListener: () => ({ remove: () => undefined }),
+  },
   Alert: { alert: () => undefined },
   AppState: { currentState: "active", addEventListener: () => ({ remove: () => undefined }) },
   Share: { share: async () => ({ action: "sharedAction" }), sharedAction: "sharedAction" },
   Linking: { openURL: async () => undefined },
-  StyleSheet: { create: <T,>(styles: T) => styles, hairlineWidth: 1 },
+  StyleSheet: {
+    create: <T,>(styles: T) => styles,
+    hairlineWidth: 1,
+    absoluteFill: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
+  },
   useColorScheme: () => "dark",
   useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
   View: host("View"), Text: host("Text"), Image: host("Image"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
   KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), Switch: host("Switch"), FlatList: host("FlatList"),
+}));
+mock.module("react-native-svg", () => {
+  const Svg = host("Svg");
+  return {
+    default: Svg,
+    Svg,
+    Path: host("Path"),
+    Circle: host("Circle"),
+    Rect: host("Rect"),
+    Line: host("Line"),
+    Polyline: host("Polyline"),
+    Polygon: host("Polygon"),
+    G: host("G"),
+  };
+});
+export const hapticCalls: { method: string; args: unknown[] }[] = [];
+mock.module("expo-haptics", () => ({
+  ImpactFeedbackStyle: { Light: "light", Medium: "medium", Heavy: "heavy" },
+  NotificationFeedbackType: { Success: "success", Warning: "warning", Error: "error" },
+  impactAsync: async (...args: unknown[]) => { hapticCalls.push({ method: "impact", args }); },
+  selectionAsync: async (...args: unknown[]) => { hapticCalls.push({ method: "selection", args }); },
+  notificationAsync: async (...args: unknown[]) => { hapticCalls.push({ method: "notification", args }); },
+}));
+mock.module("react-native-gesture-handler", () => {
+  const chain = () => {
+    const g: Record<string, (...a: unknown[]) => unknown> = {};
+    for (const k of ["enabled", "activeOffsetY", "activeOffsetX", "failOffsetX", "failOffsetY", "onStart", "onUpdate", "onEnd", "onFinalize"]) {
+      g[k] = () => g;
+    }
+    return g;
+  };
+  return {
+    GestureHandlerRootView: host("GestureHandlerRootView"),
+    GestureDetector: host("GestureDetector"),
+    Gesture: { Pan: chain, Tap: chain, LongPress: chain, Simultaneous: () => chain(), Race: () => chain() },
+  };
+});
+mock.module("react-native-reanimated", () => {
+  const AnimatedView = host("AnimatedView");
+  return {
+    default: { View: AnimatedView, Text: host("AnimatedText"), ScrollView: host("AnimatedScrollView") },
+    Easing: { out: (fn: unknown) => fn, cubic: (x: number) => x, quad: (x: number) => x },
+    runOnJS: (fn: (...args: unknown[]) => unknown) => fn,
+    useSharedValue: <T,>(initial: T) => ({ value: initial }),
+    useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
+    withTiming: <T,>(value: T, _config?: unknown, cb?: () => void) => { cb?.(); return value; },
+    withSpring: <T,>(value: T) => value,
+  };
+});
+mock.module("react-native-keyboard-controller", () => ({
+  KeyboardProvider: host("KeyboardProvider"),
+  KeyboardStickyView: host("KeyboardStickyView"),
+  KeyboardAwareScrollView: host("KeyboardAwareScrollView"),
+  useKeyboardState: () => false,
 }));
 mock.module("react-native-safe-area-context", () => ({
   SafeAreaView: host("SafeAreaView"), useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
@@ -142,6 +204,7 @@ export function resetNative() {
   secure.clear();
   androidCalls.length = 0;
   androidListeners.clear();
+  hapticCalls.length = 0;
   platform.OS = "ios";
   android.isSupported = false;
   device.deviceName = "Pixel 9";
