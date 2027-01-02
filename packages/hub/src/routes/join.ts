@@ -61,7 +61,8 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
       ...(body.data.clientProof ? { clientProof: body.data.clientProof } : {}),
     });
     if ("error" in accepted) return c.json({ error: accepted.error }, accepted.status ?? 410);
-    return c.json({ hubUrl: ctx.publicUrl, email: accepted.user.email, name: accepted.user.name, apiKey: { ...publicKey(accepted.record), key: accepted.key } }, 201);
+    const createdByLabel = accepted.record.createdByKeyId ? (ctx.store.getApiKey(accepted.record.createdByKeyId)?.label ?? null) : null;
+    return c.json({ hubUrl: ctx.publicUrl, email: accepted.user.email, name: accepted.user.name, apiKey: { ...publicKey(accepted.record, null, createdByLabel), key: accepted.key } }, 201);
   });
 
   /* Who has joined, who is active and what each person spends. Counts and times only. */

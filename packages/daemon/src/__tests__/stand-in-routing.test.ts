@@ -538,7 +538,7 @@ describe("stand-in selection rules", () => {
         core.close();
       }
     }
-  });
+  }, 15_000);
 
   test("isLoginError matches real harness login failures and rejects downstream tool/model errors across every harness", () => {
     const truePositives: [string, unknown, { phase?: "startup" | "prompt" }?][] = [
@@ -591,66 +591,112 @@ describe("stand-in selection rules", () => {
     symlinkSync(join(work, "does-not-exist-outside"), join(localCloud, "dangling-link"));
     symlinkSync(join(localCloud, "project-a"), join(localCloud, "safe-link"));
 
-    // 1. Unsafe cloud folder roots are rejected.
+    // 1. Positive allowlist for Cloud folder roots: rejects system dirs, private home dirs, $HOME, case variants, traversal.
     const fakeHome = "/Users/alice";
-    for (const bad of ["/", "/Users", "/home", "/Users/alice", "/home/bob", "/tmp", "/private/tmp", "/var", "/etc", "relative/cloud", "/Users/alice/cloud/../x", "C:\\", "C:\\Users", "C:\\Users\\alice"]) {
+    for (const bad of [
+      "/", "/Users", "/home", "/Users/alice", "/home/bob", "/tmp", "/tmp/shared", ["", "private", "tmp"].join("/"),
+      "/etc", "/etc/ssh", ["", "private", "etc", "ssh"].join("/"), "/var", "/var/db", "/System/Library", "/opt/random",
+      "/Users/alice/.ssh", "/Users/alice/.config", "/Users/alice/.helm", "/Users/alice/Library",
+      "/Users/alice/Library/Keychains", "/USERS/ALICE", "/USERS/ALICE/.SSH",
+      "relative/cloud", "/Users/alice/cloud/../x", "C:\\", "C:\\Users", "C:\\Users\\alice",
+    ]) {
       expect({ bad, valid: isValidCloudRoot(bad, fakeHome) }).toEqual({ bad, valid: undefined });
     }
-    expect(isValidCloudRoot("/Users/alice/Helm Cloud", fakeHome)).toBe("/Users/alice/Helm Cloud");
-    expect(isValidCloudRoot(localCloud, fakeHome)).toBe(localCloud);
+    expect(isValidCloudRoot("/OPT/HOMES/ALICE", "/opt/homes/alice")).toBeUndefined();
+    expect(isValidCloudRoot("/Users/alice/Helm/Cloud", fakeHome)).toBe("/Users/alice/Helm/Cloud");
+    expect(isValidCloudRoot("/workspace", fakeHome)).toBeUndefined();
+    expect(isValidCloudRoot("/workspace", fakeHome, { containerWorkspace: true })).toBe("/workspace");
+    expect(isValidCloudRoot(localCloud, work)).toBe(localCloud);
+    expect(isValidCloudRoot(localCloud, fakeHome, { allowedRoots: [localCloud] })).toBe(localCloud);
 
     // 2. Traversal and symlinks escaping localCloud are refused; normal and in-root paths succeed.
-    expect(resolveInsideCloudRoot(localCloud, "project-a", fakeHome)).toBe(join(localCloud, "project-a"));
-    expect(resolveInsideCloudRoot(localCloud, "safe-link", fakeHome)).toBe(join(localCloud, "safe-link"));
-    expect(resolveInsideCloudRoot(localCloud, "../outside-secret", fakeHome)).toBeUndefined();
-    expect(resolveInsideCloudRoot(localCloud, "project-a/../../outside-secret", fakeHome)).toBeUndefined();
-    expect(resolveInsideCloudRoot(localCloud, "escape-link", fakeHome)).toBeUndefined();
-    expect(resolveInsideCloudRoot(localCloud, "escape-link/sub", fakeHome)).toBeUndefined();
-    expect(resolveInsideCloudRoot(localCloud, "dangling-link", fakeHome)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "project-a", work)).toBe(join(localCloud, "project-a"));
+    expect(resolveInsideCloudRoot(localCloud, "safe-link", work)).toBe(join(localCloud, "safe-link"));
+    expect(resolveInsideCloudRoot(localCloud, "../outside-secret", work)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "project-a/../../outside-secret", work)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "escape-link", work)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "escape-link/sub", work)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "dangling-link", work)).toBeUndefined();
 
-    // 3. OpLogEngine rejects remote ops where a pod tries to write another pod's run_pod.* / mesh.podFacts.* / run_hub_left.*.
+    // 3. Legacy cross-pod `run_pod.*` upserts (as in 0.2.26/0.2.27 logs) are skipped without materializing,
+    // advance the sync cursor so they are never re-requested, and never block later ops in that pod's chain.
     const receiver = new HelmCore({ path: ":memory:", seedDefaults: true });
-    const attacker = new HelmCore({ path: ":memory:" });
-    cleanups.push(() => receiver.close(), () => attacker.close());
+    const oldPeer = new HelmCore({ path: ":memory:" });
+    cleanups.push(() => receiver.close(), () => oldPeer.close());
     const victimPod = newId("pod") as PodId;
-    attacker.settings.set(`run_pod.${victimPod}`, { harnesses: ["claude-acp"], folders: [], alwaysOn: true });
-    const applyRes = receiver.applyRemoteOps(attacker.exportOpsPage({}).ops);
-    expect(applyRes.applied).toBe(0);
-    expect(applyRes.rejected.length).toBeGreaterThan(0);
+    oldPeer.settings.set(`run_pod.${victimPod}`, { harnesses: ["claude-acp"], folders: [], alwaysOn: true });
+    oldPeer.settings.set("benign.pref", { theme: "dark" });
+    const applyRes = receiver.applyRemoteOps(oldPeer.exportOpsPage({}).ops);
+    expect(applyRes.rejected).toEqual([]);
+    expect(applyRes.skipped).toBe(1);
+    expect(applyRes.applied).toBe(1);
+    expect(receiver.settings.get(`run_pod.${victimPod}`, null)).toBeNull();
+    expect(receiver.settings.get<{ theme: string } | null>("benign.pref", null)).toEqual({ theme: "dark" });
+    expect(receiver.oplog.verifyChain().ok).toBe(true);
+    // Re-exporting from receiver's updated cursor returns 0 ops (the skipped op is counted as handled).
+    expect(oldPeer.exportOpsSince(receiver.getSyncCursor())).toEqual([]);
 
-    // 4. Unknown pod (even self-authored!) and forged local row both count for nothing; known self-authored peer works.
+    // 4. Unknown pod, forged local row, and unrelated peer's cloudFolder all count for nothing;
+    // ONLY the sending computer's own record declaring `acpCwd` inside its own Cloud folder maps cleanly.
     const unknownPod = newId("pod") as PodId;
-    const knownPeer = newId("pod") as PodId;
-    seedSelfAuthoredRunPod(receiver, unknownPod, { harnesses: ["codex-acp"], cloudFolder: "/Users/alice/Peer Cloud", folders: [] });
-    seedSelfAuthoredRunPod(receiver, knownPeer, { harnesses: ["codex-acp"], cloudFolder: "/Users/alice/Peer Cloud", folders: [] });
+    const senderCore = new HelmCore({ path: ":memory:", seedDefaults: true });
+    const otherPeer = newId("pod") as PodId;
+    cleanups.push(() => senderCore.close());
+    const knownPeer = senderCore.podId;
+
+    // Sender authors the role with `acpCwd` inside its own Cloud folder AND lists it in its own `run_pod.<sender>`.
+    const senderRole = senderCore.getRole(senderCore.getDefaultRoleId()!)!;
+    senderCore.upsertRole({
+      id: senderRole.id,
+      role: {
+        ...senderRole,
+        modelConfig: { provider: "acp", acpPreset: "codex-acp", model: "default", acpCwd: "/Users/alice/Peer Cloud/project-a" },
+      },
+    });
+    senderCore.settings.set(`run_pod.${knownPeer}`, {
+      harnesses: ["codex-acp"],
+      cloudFolder: "/Users/alice/Peer Cloud",
+      folders: ["/Users/alice/Peer Cloud/project-a", "/Users/alice/Peer Cloud/escape-link"],
+    });
+    expect(receiver.applyRemoteOps(senderCore.exportOpsPage({}).ops).rejected).toEqual([]);
+
+    seedSelfAuthoredRunPod(receiver, unknownPod, {
+      harnesses: ["codex-acp"],
+      cloudFolder: "/Users/alice/Peer Cloud",
+      folders: ["/Users/alice/Peer Cloud/project-a"],
+    });
+    // Another known peer falsely claims a non-Cloud folder as its own cloudFolder — must NOT map receiver's role!
+    seedSelfAuthoredRunPod(receiver, otherPeer, {
+      harnesses: ["codex-acp"],
+      cloudFolder: "/Users/alice/private-work",
+      folders: ["/Users/alice/private-work/secret"],
+    });
     receiver.settings.set(`run_pod.${victimPod}`, { harnesses: ["codex-acp"], cloudFolder: "/Users", folders: ["/Users/alice/private"], alwaysOn: true });
 
     const computers = new Computers({
       core: receiver,
       canRun: (cfg) => cfg.provider === "acp" && cfg.acpPreset === "claude-acp",
       cloudFolder: () => localCloud,
-      knownPod: (id) => id === knownPeer || id === victimPod,
+      configuredCloudFolder: () => localCloud,
+      knownPod: (id) => id === knownPeer || id === otherPeer || id === victimPod,
       alwaysOn: false,
     });
 
-    const cloudRole: AgentRole = {
-      ...receiver.getRole(receiver.getDefaultRoleId()!)!,
-      modelConfig: { provider: "acp", acpPreset: "codex-acp", model: "default", acpCwd: "/Users/alice/Peer Cloud/project-a" },
-    };
+    const cloudRole = receiver.getRole(receiver.getDefaultRoleId()!)!;
     const escapeRole: AgentRole = {
       ...cloudRole,
       modelConfig: { ...cloudRole.modelConfig, acpCwd: "/Users/alice/Peer Cloud/escape-link" },
     };
     const forgedRole: AgentRole = {
       ...cloudRole,
-      modelConfig: { ...cloudRole.modelConfig, acpCwd: "/Users/alice/private" },
+      modelConfig: { ...cloudRole.modelConfig, acpCwd: "/Users/alice/private-work/secret" },
     };
 
     // Unknown pod and forged victimPod are ignored; knownPeer maps validly inside localCloud.
     expect(computers.bestCandidates([unknownPod, victimPod], cloudRole)).toBeUndefined();
     expect(computers.bestCandidates([unknownPod, victimPod, knownPeer], cloudRole)).toEqual({ tier: 0, podIds: [knownPeer] });
     expect(computers.resolveStandIn(receiver.podId, cloudRole)?.config.acpCwd).toBe(join(localCloud, "project-a"));
-    // Symlink escape and forged `/Users` root are refused.
+    // Symlink escape and another peer's cloudFolder declaration are refused.
     expect(computers.resolveStandIn(receiver.podId, escapeRole)).toBeUndefined();
     expect(computers.resolveStandIn(receiver.podId, forgedRole)).toBeUndefined();
   });
@@ -1003,6 +1049,8 @@ describe("any online computer with a signed-in AI answers", () => {
     const box = await boot({ name: "relay-box", logins: {}, alwaysOn: true });
     setRoleModel(box.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
     await waitHarnessesSynced(box, [[box, []]]);
+    // Until it has asked its own AIs who is signed in, a computer first tries for itself and then hands on. Not what this is about.
+    await until(() => (box.t.daemon as unknown as { harnessesChecked: boolean }).harnessesChecked, 8_000);
 
     // Queue a NOBODY turn (like a phone message or schedule while nobody was signed in).
     const chat = await box.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Race" });

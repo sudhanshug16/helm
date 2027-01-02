@@ -20,7 +20,7 @@ import {
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { requireKeyId, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
+import { requireKeyId, requireUser, sha256Hex, stoppedMeanwhile, type HubEnv } from "../auth";
 import { receiveUpload, withBlob } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
@@ -163,6 +163,24 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     if (callingKey.deviceKind === "phone") {
       return c.json({ error: "A phone key cannot announce as a computer." }, 403);
     }
+    // A computer's row on the Hub belongs to the key that announced it first. Another key may take it over
+    // when the old key is no longer active, for legacy rows with no recorded key_id, or when it is the same
+    // computer signed in again: it shows the secret that only this computer has.
+    const existingPeer = ctx.store.syncCloud.getMeshPeer(user.id, body.data.podId);
+    const proofHash = body.data.computerProof ? sha256Hex(body.data.computerProof) : null;
+    const sameComputer = proofHash !== null && existingPeer?.proofHash === proofHash;
+    if (existingPeer?.keyId && existingPeer.keyId !== keyId && !sameComputer) {
+      const ownerKey = ctx.store.getApiKey(existingPeer.keyId);
+      if (ownerKey && ownerKey.revokedAt === null) {
+        const detail = `${body.data.podId} (attempted by ${callingKey.label}, owned by ${ownerKey.label})`;
+        ctx.auth.audit(c, "Refused a computer announce for an already-claimed pod", { user, detail });
+        ctx.log(`refused /api/mesh/announce for user ${user.id}: ${detail}`);
+        return c.json(
+          { error: "Another active key already owns this computer on the Hub. Sign out the old key first." },
+          403,
+        );
+      }
+    }
     const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
     ctx.store.markKeyAsComputerIfUnset(keyId);
     // Only the user's cloud container key (`kind === "cloud"`) may report `alwaysOn: true`.
@@ -178,6 +196,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       ...(body.data.browsers !== undefined ? { browsers: body.data.browsers } : {}),
       ...(body.data.harnesses !== undefined ? { harnesses: body.data.harnesses } : {}),
       alwaysOn: trustedAlwaysOn,
+      proofHash,
     });
     const peers = ctx.store.syncCloud.listMeshPeers(user.id);
     return c.json({ meshToken, peers });

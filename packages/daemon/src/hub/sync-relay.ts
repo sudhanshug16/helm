@@ -81,6 +81,7 @@ export interface HubMeshSyncHooks {
     harnesses?: PodHarness[];
     alwaysOn?: boolean;
     currentMeshToken: string;
+    computerProof: string;
   };
   applyDirectory: (directory: HubMeshDirectoryResponse) => Promise<void> | void;
 }
@@ -413,6 +414,7 @@ export class HubSyncRelay {
         podId: this.deps.core.podId,
         podName: self.podName,
         advertiseUrl: self.advertiseUrl,
+        computerProof: self.computerProof,
         ...(self.tailscaleIp ? { tailscaleIp: self.tailscaleIp } : {}),
         os: self.os,
         arch: self.arch,
@@ -802,7 +804,7 @@ export class HubSyncRelay {
         received += ops.length;
         pulled += res.applied;
         needsReload ||= !!res.needsReload;
-        if (!data.hasMore || (res.applied === 0 && res.duplicates === 0)) break;
+        if (!data.hasMore || (res.applied === 0 && res.duplicates === 0 && !res.skipped)) break;
       }
     } finally {
       // Once per pull, and also when a later page failed: the pages before it are applied.

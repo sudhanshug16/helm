@@ -79,8 +79,9 @@ const CurrentDevicePatchSchema = z.strictObject({
   message: "provide at least one field to update",
 });
 
-export const publicKey = (k: HubApiKey, podId?: string | null): HubDevice => {
+export const publicKey = (k: HubApiKey, podId?: string | null, createdByLabel?: string | null): HubDevice => {
   const effectiveDeviceKind = k.kind === "cloud" ? null : (k.deviceKind ?? (podId ? "computer" : null));
+  const cleanCreator = createdByLabel ? cleanDeviceName(createdByLabel) : "";
   return {
     id: k.id,
     label: k.label,
@@ -89,6 +90,7 @@ export const publicKey = (k: HubApiKey, podId?: string | null): HubDevice => {
     ...(podId ? { podId } : { podId: null }),
     ...(k.clientId ? { clientId: k.clientId } : { clientId: null }),
     ...(k.clientProofHash ? { clientProofHash: k.clientProofHash } : { clientProofHash: null }),
+    ...(cleanCreator ? { createdByLabel: cleanCreator } : { createdByLabel: null }),
     prefix: k.prefix,
     createdAt: k.createdAt,
     lastUsedAt: k.lastUsedAt,
@@ -164,8 +166,15 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     c.header("Cache-Control", "no-store");
     const mine = requireKeyId(c);
     const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(user.id);
+    const allUserKeys = ctx.store.listKeys(user.id);
+    const labelsById = new Map(allUserKeys.map((k) => [k.id, k.label]));
     return c.json({
-      keys: ctx.store.activeKeys(user.id).map((k) => ({ ...publicKey(k, peerPods.get(k.id) ?? null), current: k.id === mine })),
+      keys: allUserKeys
+        .filter((k) => k.revokedAt === null)
+        .map((k) => ({
+          ...publicKey(k, peerPods.get(k.id) ?? null, k.createdByKeyId ? (labelsById.get(k.createdByKeyId) ?? null) : null),
+          current: k.id === mine,
+        })),
     });
   });
 
@@ -173,15 +182,29 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.post("/api/me/keys", ctx.auth.requireAuth(), async (c) => {
     const user = requireOwnDevice(c);
     if (user instanceof Response) return user;
+    const callerId = requireKeyId(c);
+    const caller = ctx.store.getApiKey(callerId);
+    if (!caller || caller.revokedAt !== null) return c.json({ error: "key not found" }, 401);
+    const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(user.id);
+    const callerKind = caller.deviceKind ?? (peerPods.has(caller.id) ? "computer" : null);
+    if (callerKind === "phone") {
+      return c.json({ error: "A phone cannot create keys for other devices." }, 403);
+    }
     const body = await parseJsonBody(c, DeviceSchema);
     if (!body.ok) return body.response;
+    // Never pre-stamp `deviceKind: "computer"` via `/api/me/keys`: computers are identified when Helm connects
+    // and announces its own podId, and a key made by another key can never claim more than its maker.
+    if (body.data.kind === "computer") {
+      return c.json({ error: "Computers are identified when Helm connects, not when a key is made." }, 403);
+    }
     // `clientId` / `clientProof` count only as told by the device holding that key, never planted by another caller.
     const { record, key } = issueApiKey(ctx.store, user.id, body.data.label, "device", {
       ...(body.data.kind ? { deviceKind: body.data.kind } : {}),
+      createdByKeyId: caller.id,
     });
     ctx.auth.audit(c, "Made a key for a device", { user, detail: record.label });
     c.header("Cache-Control", "no-store");
-    return c.json({ apiKey: { ...publicKey(record), key } }, 201);
+    return c.json({ apiKey: { ...publicKey(record, null, caller.label), key } }, 201);
   });
 
   /** Self-report device kind/name/clientId/proof for the calling device's own key (e.g. a phone updating on start). */
@@ -261,8 +284,14 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.post("/api/me/invites", ctx.auth.requireAuth(), (c) => {
     const user = requireOwnDevice(c);
     if (user instanceof Response) return user;
+    const callerId = requireKeyId(c);
+    const caller = ctx.store.getApiKey(callerId);
+    if (!caller || caller.revokedAt !== null) return c.json({ error: "key not found" }, 401);
+    if (caller.deviceKind === "phone") {
+      return c.json({ error: "A phone cannot create invite links for other devices." }, 403);
+    }
     c.header("Cache-Control", "no-store");
-    const invite = makeInvite(ctx, user.id, DEVICE_INVITE_TTL_MS, requireKeyId(c));
+    const invite = makeInvite(ctx, user.id, DEVICE_INVITE_TTL_MS, callerId);
     ctx.auth.audit(c, "Made an invite for another device", { user });
     return c.json({ invite }, 201);
   });
@@ -337,11 +366,14 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.get("/api/admin/users", admin, (c) => {
     const since = monthStart();
     const keys = ctx.store.listKeys();
+    const labelsById = new Map(keys.map((k) => [k.id, k.label]));
     const users = ctx.store.listUsers().map((u) => {
       const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(u.id);
       return {
         ...userView(u),
-        keys: keys.filter((k) => k.userId === u.id && k.revokedAt === null).map((k) => publicKey(k, peerPods.get(k.id) ?? null)),
+        keys: keys
+          .filter((k) => k.userId === u.id && k.revokedAt === null)
+          .map((k) => publicKey(k, peerPods.get(k.id) ?? null, k.createdByKeyId ? (labelsById.get(k.createdByKeyId) ?? null) : null)),
         invite: ctx.store.getInvite(u.id),
         usage: ctx.store.usageTotals(since, u.id),
       };
