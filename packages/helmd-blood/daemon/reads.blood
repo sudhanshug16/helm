@@ -801,7 +801,7 @@ pub fn rpc_tasks_get(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str
         .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid key")),
     }
     let rows_json: str = if id_opt is .Some(tid) {
-        if !is_valid_id_prefix(tid, "tsk_") {
+        if !is_valid_id_prefix(tid, "task_") {
             return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid task id"))
         }
         let sp = SqlParams.new()
@@ -1603,7 +1603,7 @@ priv fn thread_search_tokens(query: str) -> Vec<str> {
         if i > start {
             let end = if i - start > 64u64 { start + 64u64 } else { i }
             // Keep UTF-8 boundary when truncating
-            while end > start && (b[end] & 192u8) == 128u8 { end -= 1u64 }
+            while end > start && end < b.len() && (b[end] & 192u8) == 128u8 { end -= 1u64 }
             if (try std.text.from_utf8_slice(b[start..end])) is .Ok(tok) {
                 if !((try seen.get(tok)) is .Ok(_)) {
                     seen.insert(tok.clone(), true)

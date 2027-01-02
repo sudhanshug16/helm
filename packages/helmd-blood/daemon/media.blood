@@ -261,7 +261,7 @@ pub fn handle_files_list(helm_db: helmd_sqlite.Db, raw_query: [u8]) -> http.Resp
         let fst_res = try std.sys.Fs.stat(abs)
         let .Ok(fst) = fst_res else { continue }
         if fst.kind is .Symlink { continue }
-        let mtime_ms = fst.modified.ns / 1_000_000i64
+        let mtime_ms = (fst.modified.ns + 500_000i64) / 1_000_000i64
         if fst.kind is .Dir {
             let item = "{\"name\":${std.json.encode(d.name)},\"path\":${std.json.encode(rel)},\"kind\":\"dir\",\"sizeBytes\":0,\"mtimeMs\":${mtime_ms}}"
             dirs_json.push(item)

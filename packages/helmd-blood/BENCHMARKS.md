@@ -106,3 +106,64 @@ After replacing `proxy_shim.c` with pure-Blood `http.BoundServer` + `http.PipeLa
 
 Key finding: the Blood worker itself (`0.076 ms` `quietTime.get`, `0.100 ms` `/health`) is **23–37% faster than TypeScript at p50**. Through the 2-hop supervised front door, Blood-served reads dropped **5.7x** (`1.048 ms → 0.185 ms`) and already beat TypeScript at p95 (`0.295 ms` vs `0.460 ms`); the remaining `+0.022 ms` to `+0.075 ms` on tiny 1-row reads is purely the second loopback TCP hop required for process-level trap isolation.
 
+---
+
+## Round 2 / Part 4: Wave 1 Reads at Realistic Scale (macOS `darwin/arm64`)
+
+Measured via `bun run tests/wire-contract/wave1-scale-bench.ts` (under `nice`) on a single throwaway Schema-26 SQLite database seeded with realistic made-up data: **20 projects (16 active, 4 archived), 450 threads (400 active, 50 archived), 560 tasks with breadcrumbs, 1 chat thread with 20,000 messages (FTS5 indexed), 30 triggers, 100 memory matters (up to 15 events each, FTS5 indexed), 15 Cloud files (incl. 128 KiB), 1 clip (512 KiB + PNG thumb), and 1 attachment (256 KiB)**. Both standalone TS `helmd` and 2-hop supervised `helmd-blood` were run sequentially on the **exact same database**.
+
+### Byte-for-Byte Parity (26 Migrated Wave 1 Read Endpoints)
+
+- **25 / 26 exact byte-for-byte match** (`GET /api/files/list`, `GET /api/files/content`, `GET /api/attachments/:id`, `GET /clips/:id/video` full & `206 Range`, `GET /clips/:id/thumb`, `projects.list`, `tasks.list`, `tasks.get`, `threads.list`, `threads.get`, `threads.messages` p1 & offset 5,000 in 20k chat, `threads.message`, `threads.changes` 72.7 KiB full snapshot, `threads.search`, `threads.find`, `memory.matters.list`, `memory.matters.get`, `memory.matters.search` empty & hybrid FTS5+384-dim `HashEmbedder`).
+- **1 / 26 exact JSON match** (`triggers.list`, 13,817 B vs 13,817 B — identical values and length; `when` object key order from stored `when_json`).
+- **0 failures.**
+
+### Memory After Realistic-Scale Workload (macOS `footprint` & `ps` RSS)
+
+| Process / Group | `phys_footprint` (MiB) | RSS (MiB) |
+| --- | ---: | ---: |
+| Standalone TypeScript `helmd` (quiet / loaded runs) | 80.00 – 129.00 | 164.67 – 184.41 |
+| `helmd-blood` supervisor | 1.95 – 1.98 | 4.22 – 4.23 |
+| `helmd-blood` isolated Blood worker (`--worker`) | 8.22 – 8.80 | 11.58 – 12.16 |
+| **Blood front door + worker total** | **10.17 – 10.78** | **15.80 – 16.39** |
+| `helmd-blood` idle TS upstream child | 58.00 – 61.00 | 87.72 – 93.19 |
+| Total `helmd-blood` tree | 69.78 – 71.17 | 105.84 – 108.99 |
+
+### Realistic-Scale Latency (Quiet-Host Run, p50 / p95 in ms — 2-hop supervised `helmd-blood` vs 1-hop TS `helmd`)
+
+| Endpoint | TS p50 / p95 (ms) | Blood p50 / p95 (ms) | Speedup (p50) |
+| --- | ---: | ---: | ---: |
+| `GET /api/files/list` | 0.512 / 1.627 | 0.652 / 3.055 | 0.79x |
+| `GET /api/files/content` (128 KiB) | 0.513 / 1.137 | 1.031 / 1.350 | 0.50x |
+| `GET /api/attachments/:id` (256 KiB) | 0.660 / 1.022 | 1.251 / 1.824 | 0.53x |
+| `GET /clips/:id/video` (512 KiB) | 1.841 / 4.554 | 2.449 / 3.775 | 0.75x |
+| `GET /clips/:id/video` `Range` 64 KiB | 0.710 / 2.228 | **0.536 / 1.050** | **1.33x** |
+| `GET /clips/:id/thumb` | 0.191 / 0.320 | 0.244 / 0.497 | 0.78x |
+| `projects.list` (active) | 0.202 / 0.375 | 0.308 / 0.673 | 0.66x |
+| `tasks.list` (560 tasks, p1) | 0.942 / 1.357 | **0.849 / 1.063** | **1.11x** |
+| `tasks.list` (`query: "T-42"`) | 0.722 / 0.983 | **0.518 / 0.681** | **1.39x** |
+| `tasks.get` (by key `T-42`) | 0.172 / 0.388 | 0.201 / **0.249** | 0.86x |
+| `threads.list` (450 threads, p1) | 0.705 / 1.922 | **0.621 / 0.823** | **1.14x** |
+| `threads.get` | 0.146 / 0.220 | 0.194 / 0.318 | 0.75x |
+| `threads.messages` (20k chat, p1) | 0.384 / 0.555 | 0.406 / 0.564 | 0.94x |
+| `threads.messages` (20k chat, off=5000) | 0.550 / 0.686 | 0.578 / 0.738 | 0.95x |
+| `threads.changes` (72.7 KiB full snapshot) | 1.466 / 1.816 | **1.403 / 1.557** | **1.04x** |
+| `threads.search` (FTS5 across 20k) | 0.334 / 0.558 | **0.312** / 0.701 | **1.07x** |
+| `threads.find` (FTS5 in 20k chat) | 0.230 / 0.363 | 0.416 / 0.727 | 0.55x |
+| `triggers.list` (30 triggers) | 1.719 / 2.144 | **1.323 / 1.921** | **1.30x** |
+| `memory.matters.list` (100 matters) | 0.462 / 0.657 | 0.642 / 0.798 | 0.72x |
+| `memory.matters.get` (15 events) | 0.260 / 0.384 | 0.345 / 0.674 | 0.75x |
+| `memory.matters.search` (hybrid FTS5+vec) | 0.825 / 1.551 | 1.882 / 2.292 | 0.44x |
+
+> Note on shared-host load: under heavy CPU contention from sibling processes (`nice` yielding), both runtimes slow down, while Blood keeps noticeably tighter p95 tails (no GC pauses — e.g., `threads.changes` p95 `9.77 ms` vs TS `27.01 ms`, `triggers.list` p95 `9.25 ms` vs `31.52 ms`, `memory.matters.search` p95 `5.63 ms` vs `21.49 ms`).
+
+### Known Gaps & What Is Not Good Yet
+
+1. **2-hop loopback copy overhead on 128–512 KiB media reads (`0.50–0.75x` vs TS):** Binary responses (`files/content`, `attachments/:id`, full `clips/:id/video`) currently traverse `worker -> supervisor -> client` over two TCP sockets, whereas TS writes directly from one socket. Streaming directly or moving verified read-only media serving into a zero-copy path / Unix domain socket will recover that overhead.
+2. **Double JSON encode/decode in `sqlite/shim.c -> reads.blood` and hex-encoded vector blobs:** `hdb_query_rows_json` encodes SQLite columns to a JSON array and Blood re-parses each cell via `std.json.Cursor`; on `memory.matters.search (hybrid)`, reading 100 cached 384-dim `Float32Array` blobs as 3 KiB hex strings adds ~1 ms (making hybrid search `1.88 ms` vs TS `0.83 ms`). Binary row framing or a native dot-product/BLOB accessor in `helmd_sqlite` will push hybrid search and list reads well ahead of TS.
+3. **`triggers.list` IANA timezones & live `Desk` `waits`:** Blood's `triggers.list` implements full 5-field cron parsing, `whenInWords`, `runOn`, and `lastRun`, with `nextDue` computed in UTC. Non-UTC IANA DST rules (`America/New_York`, `Europe/Berlin`, etc.) and live multi-pod/Hub `waits` strings (which depend on TS's in-memory `Desk` reachability state) are not yet computed in Blood.
+4. **Optional presentation-budget params still fall through to TS:** `threads.list` with `includeQuestions`/`includeNotices`, `threads.messages`/`threads.changes` with `toolPreviewChars`/`toolBudgetChars`/`toolRowBudgetChars`, and `threads.message` with `toolCallId` route to TS upstream until `chat-view.ts` formatting moves to Blood.
+5. **Orphaned child processes on `SIGKILL`:** If the supervisor is killed with `SIGKILL` (untrappable), the `--worker` and TS upstream children remain alive until reaped externally; Wave 2 should add a parent-death watch (`kqueue` `EVFILT_PROC NOTE_EXIT` on macOS, `PR_SET_PDEATHSIG` on Linux) inside the worker.
+6. **Supervisor trap surface:** While zero SQLite, zero business logic, and zero user scripts run in the supervisor, a Blood runtime trap (`bounds_check`, overflow, OOM) inside `pkg/http`, `supervisor.blood`, or `ws_mux.blood` would still terminate the supervisor process (exit `101`).
+
+
