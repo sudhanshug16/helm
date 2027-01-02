@@ -10,7 +10,7 @@
  * user tool dirs.
  */
 import { existsSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { resolveHomeDir } from "./home-dir";
 import { posix, win32 } from "node:path";
 
 /** Homebrew / system prefixes appended on POSIX when missing (harmless if absent). */
@@ -80,7 +80,7 @@ export function buildChildPath(
   basePath: string | undefined,
   command?: string,
   platform: NodeJS.Platform = process.platform,
-  home: string | undefined = homedir(),
+  home: string | undefined = resolveHomeDir(),
   options?: { prefixDirs?: readonly string[] },
 ): string {
   const p = platform === "win32" ? win32 : posix;
@@ -131,6 +131,6 @@ export function childEnv(
 ): Record<string, string> {
   const out = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) as Record<string, string>;
   const key = pathKey(out, platform);
-  out[key] = buildChildPath(out[key], command, platform, out.HOME || out.USERPROFILE || homedir());
+  out[key] = buildChildPath(out[key], command, platform, resolveHomeDir(out));
   return out;
 }

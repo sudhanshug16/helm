@@ -28,7 +28,7 @@ import {
 } from "@helm/protocol";
 import { decodeMcpResult } from "../automations/runner";
 import type { McpToolInfo } from "../tools/mcp-client";
-import { AppMcpDoorError, callAppMcpTool, type AppMcpTarget } from "./mcp-door";
+import { AppMcpDoorError, callAppMcpTool, mapDoorErrorCode, type AppMcpTarget } from "./mcp-door";
 import { toAppSummary } from "./store-service";
 import { toolUiMeta } from "./schema-watch";
 import { classifyMcpFailure, extractStructuredError, matchAppConnections, runAppPage, type SourcesRuntimeDeps } from "./sources";
@@ -920,8 +920,7 @@ export async function fetchRecordHistory(
       if (e.code === "tool_missing" || e.code === "not_read_only") {
         return { items: [] };
       }
-      if (e.code === "needs_signin") throw new HelmError("unauthorized", e.message);
-      throw new HelmError("forbidden", e.message);
+      throw new HelmError(mapDoorErrorCode(e.code).helmCode, e.message);
     }
     const err = classifyMcpFailure(label, e);
     throw new HelmError(err.kind === "not_signed_in" ? "unauthorized" : "unavailable", err.message);
@@ -986,8 +985,7 @@ export async function fetchRecordComments(
       if (e.code === "tool_missing" || e.code === "not_read_only") {
         return { items: [] };
       }
-      if (e.code === "needs_signin") throw new HelmError("unauthorized", e.message);
-      throw new HelmError("forbidden", e.message);
+      throw new HelmError(mapDoorErrorCode(e.code).helmCode, e.message);
     }
     const err = classifyMcpFailure(label, e);
     throw new HelmError(err.kind === "not_signed_in" ? "unauthorized" : "unavailable", err.message);

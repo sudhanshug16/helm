@@ -240,6 +240,8 @@ export class AppRuntimeService {
         core: this.core,
         mcp: this.requireMcp(),
         mcpOAuth: this.deps.mcpOAuth,
+        automationStore: this.deps.automationStore,
+        loadScript: this.deps.loadScript,
         answerCache: this.answerCache,
         schemaWatch: this.schemaWatch,
         ledger: this.actionLedger,

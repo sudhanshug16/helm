@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, Filter, FolderOpen, GitBranch, GitPullRequest, Laptop, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
 import {
   chatPreview, draftChatTitle, earliestOwnerMessage, isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, searchSnippet,
   type Attachment, type Project, type ThreadSearchHit, type AgentRole, type RunOn, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId,
@@ -376,7 +376,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
               onClick={onToggleProjectContext}
               title={projectContextExpanded ? "Hide project context & memories" : "Show project context & memories"}
               className={cx(
-                "inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors",
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-colors",
                 projectContextExpanded
                   ? "border-line-2 bg-active text-fg"
                   : "border-line bg-surface text-fg-2 hover:border-line-2 hover:bg-hover hover:text-fg",
@@ -393,7 +393,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
               aria-label={`Edit project ${project.name}`}
               title={`Edit ${project.name}`}
               onClick={onEditProject}
-              className="icon-btn size-6 shrink-0"
+              className="icon-btn size-7 shrink-0"
             >
               <Pencil size={12} />
             </button>
@@ -506,21 +506,21 @@ export function ChatListToolbar({ selecting, total, selectedCount, unread, busy,
   onMarkAllRead: () => void;
 }) {
   const allSelected = total > 0 && selectedCount === total;
-  return <div data-chat-toolbar data-selecting={selecting || undefined} className="flex h-6 items-center gap-1">
+  return <div data-chat-toolbar data-selecting={selecting || undefined} className="flex h-7 items-center gap-1">
     {selecting ? <>
       <button type="button" role="checkbox" aria-checked={allSelected ? true : selectedCount ? "mixed" : false}
-        aria-label={allSelected ? "Clear selection" : "Select all chats"} className="grid size-6 place-items-center rounded-md hover:bg-hover"
+        aria-label={allSelected ? "Clear selection" : "Select all chats"} className="grid size-7 place-items-center rounded-md hover:bg-hover"
         onClick={() => onSelectAll(!allSelected)}>
         <SelectBox checked={allSelected} mixed={!allSelected && selectedCount > 0} />
       </button>
       <span data-selected-count className="tnum text-xs font-medium text-fg-2">{selectedCount} selected</span>
-      {!allSelected && total > 0 && <button type="button" className="btn btn-ghost h-6 px-1.5 text-xs" title="Select every chat in this view"
+      {!allSelected && total > 0 && <button type="button" className="btn btn-ghost h-7 px-2 text-xs" title="Select every chat in this view"
         onClick={() => onSelectAll(true)}>Select all ({total})</button>}
-      <button type="button" className="btn btn-ghost ml-auto h-6 px-1.5 text-xs" title="Leave selection (Esc)" onClick={onDone}><X size={12} /> Done</button>
+      <button type="button" className="btn btn-ghost ml-auto h-7 px-2 text-xs" title="Leave selection (Esc)" onClick={onDone}><X size={12} /> Done</button>
     </> : <>
-      <button type="button" className="btn btn-ghost h-6 px-1.5 text-xs text-fg-3" disabled={!total}
+      <button type="button" className="btn btn-ghost h-7 px-2 text-xs text-fg-3" disabled={!total}
         title="Select chats to mark read or archive in one go" onClick={onSelect}><ListChecks size={12} /> Select</button>
-      {unread > 0 && <button type="button" data-mark-all-read className="btn btn-ghost ml-auto h-6 px-1.5 text-xs" disabled={busy}
+      {unread > 0 && <button type="button" data-mark-all-read className="btn btn-ghost ml-auto h-7 px-2 text-xs" disabled={busy}
         title={`Mark ${unread} unread ${unread === 1 ? "chat" : "chats"} read`}
         onClick={onMarkAllRead}>{busyIcon(running, "mark_read", <CheckCheck size={12} />)} Mark all read</button>}
     </>}
@@ -590,6 +590,18 @@ export function AgentsView() {
   const [projectFilter, setProjectFilter] = useState<string>("");
   const [computerFilter, setComputerFilter] = useState<string>("");
   const [stateFilter, setStateFilter] = useState<"" | "working" | "waiting" | "failed" | "unread">("");
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const filterMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!filterMenuOpen) return;
+    const onPointerDown = (event: globalThis.MouseEvent) => {
+      if (filterMenuRef.current && !filterMenuRef.current.contains(event.target as Node)) setFilterMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setFilterMenuOpen(false); };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onPointerDown); document.removeEventListener("keydown", onKey); };
+  }, [filterMenuOpen]);
   const query = search.trim().toLowerCase();
   const [matches, setMatches] = useState<{ query: string; hits: ThreadSearchHit[]; failed?: boolean }>();
   const [limit, setLimit] = useState(60);
@@ -858,11 +870,11 @@ export function AgentsView() {
       </button>
       {!selecting && <div data-chat-row-actions className={cx("pointer-events-none absolute right-1 top-1 flex rounded-md opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-hover:pointer-events-auto group-focus-within:pointer-events-auto bg-hover")}>
         {archived
-          ? <button title="Unarchive chat" aria-label="Unarchive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => unarchive(thread))}><ArchiveRestore size={13} /></button>
-          : thread.unreadCount > 0 && <button title="Mark read" aria-label="Mark read" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => markThreadRead(thread.id))}><Check size={13} /></button>}
-        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => openTask(thread.taskId)}><ArrowUpRight size={13} /></button>}
-        <button title="Fork chat" aria-label="Fork chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${title}`, thread))}><GitBranch size={13} /></button>
-        {!archived && thread.kind !== "role_main" && !isCanonicalProjectThread(thread) && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => bulkUpdateThreads([thread.id], "archive"))}><Archive size={13} /></button>}
+          ? <button title="Unarchive chat" aria-label="Unarchive chat" className="icon-btn size-7" disabled={action.busy} onClick={() => void action.run(() => unarchive(thread))}><ArchiveRestore size={13} /></button>
+          : thread.unreadCount > 0 && <button title="Mark read" aria-label="Mark read" className="icon-btn size-7" disabled={action.busy} onClick={() => void action.run(() => markThreadRead(thread.id))}><Check size={13} /></button>}
+        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-7" onClick={() => openTask(thread.taskId)}><ArrowUpRight size={13} /></button>}
+        <button title="Fork chat" aria-label="Fork chat" className="icon-btn size-7" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${title}`, thread))}><GitBranch size={13} /></button>
+        {!archived && thread.kind !== "role_main" && !isCanonicalProjectThread(thread) && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-7" disabled={action.busy} onClick={() => void action.run(() => bulkUpdateThreads([thread.id], "archive"))}><Archive size={13} /></button>}
       </div>}
     </div>;
   };
@@ -914,45 +926,152 @@ export function AgentsView() {
             }} />
           {search && <button type="button" className="icon-btn absolute right-1 top-1 size-[22px]" aria-label="Clear search" onClick={() => setSearch("")}><X size={12} /></button>}
         </div>
-        {main && (() => {
-          const waiting = threadWaiting(pending, main);
-          const blocked = isWaiting(waiting);
-          return <button type="button" onClick={() => select(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
-            blocked ? "border-warn/50" : "border-transparent",
-            "text-fg-2 hover:bg-hover", blocked && "bg-warn/5")}><RoleAvatar slug={role?.slug} size="sm" />Main chat
-            <span className="ml-auto flex items-center gap-1.5">
-              <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
-              {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
-            </span></button>;
-        })()}
-        <Segmented label="Chat filter" size="sm" value={filter} onChange={setFilter} options={[
-          { value: "active", label: "Recent", ...(activeTotal > 0 && { count: activeTotal, title: `${activeTotal} ${activeTotal === 1 ? "chat" : "chats"}` }) },
-          { value: "unread", label: "Unread", ...(unreadTotal > 0 && { count: unreadTotal, title: `${unreadTotal} unread ${unreadTotal === 1 ? "chat" : "chats"}` }) },
-          { value: "archived", label: "Archived", ...(archivedTotal > 0 && { count: archivedTotal, title: `${archivedTotal} archived ${archivedTotal === 1 ? "chat" : "chats"}` }) },
-        ]} />
-        <div data-all-chats-filters className="flex flex-wrap items-center gap-1.5">
-          <select aria-label="Filter by project" className="field h-7 w-auto min-w-[120px] flex-1 text-xs" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
-            <option value="">All projects</option>
-            {activeProjectsList.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            {activeProjectsList.length > 0 && <option value="__none__">No project</option>}
-          </select>
-          <select aria-label="Filter by computer" className="field h-7 w-auto min-w-[125px] flex-1 text-xs" value={computerFilter} onChange={(e) => setComputerFilter(e.target.value)}>
-            <option value="">All computers</option>
-            {computerOptions.map((c) => <option key={c.podId} value={c.podId}>{c.label}</option>)}
-          </select>
-          <select aria-label="Filter by state" className="field h-7 w-auto min-w-[105px] flex-1 text-xs" value={stateFilter} onChange={(e) => setStateFilter(e.target.value as typeof stateFilter)}>
-            <option value="">All states</option>
-            <option value="working">Working</option>
-            <option value="waiting">Waiting</option>
-            <option value="failed">Failed</option>
-            <option value="unread">Unread</option>
-          </select>
-          {hasFacetFilter && (
-            <button type="button" className="btn btn-ghost h-7 px-2 text-xs text-fg-3" onClick={() => { setProjectFilter(""); setComputerFilter(""); setStateFilter(""); }}>
-              <X size={11} /> Clear
-            </button>
-          )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented label="Chat filter" value={filter} onChange={setFilter} options={[
+            { value: "active", label: "Recent", ...(activeTotal > 0 && { count: activeTotal, title: `${activeTotal} ${activeTotal === 1 ? "chat" : "chats"}` }) },
+            { value: "unread", label: "Unread", ...(unreadTotal > 0 && { count: unreadTotal, title: `${unreadTotal} unread ${unreadTotal === 1 ? "chat" : "chats"}` }) },
+            { value: "archived", label: "Archived", ...(archivedTotal > 0 && { count: archivedTotal, title: `${archivedTotal} archived ${archivedTotal === 1 ? "chat" : "chats"}` }) },
+          ]} />
+          <div className="ml-auto flex items-center gap-1.5">
+            {main && (() => {
+              const waiting = threadWaiting(pending, main);
+              const blocked = isWaiting(waiting);
+              return <button type="button" onClick={() => select(main)} data-waiting={blocked || undefined} className={cx(
+                "btn h-7 gap-1.5 px-2.5 text-xs",
+                blocked ? "border-warn/50 bg-warn/10 text-fg" : "text-fg-2",
+              )}><RoleAvatar slug={role?.slug} size="sm" /><span>Main chat</span>
+                <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
+                {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
+              </button>;
+            })()}
+            <div ref={filterMenuRef} className="relative" data-all-chats-filters>
+              {(() => {
+                const facetCount = Number(Boolean(projectFilter)) + Number(Boolean(computerFilter)) + Number(Boolean(stateFilter));
+                return <>
+                  <button
+                    type="button"
+                    data-all-chats-filter-trigger
+                    aria-haspopup="menu"
+                    aria-expanded={filterMenuOpen}
+                    onClick={() => setFilterMenuOpen((open) => !open)}
+                    className={cx("btn h-7 px-2.5 text-xs", facetCount > 0 && "border-info/50 bg-info-soft text-info")}
+                  >
+                    <Filter size={12} /> Filter{facetCount > 0 ? <span className="tnum">· {facetCount}</span> : null}
+                  </button>
+                  {filterMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Filter chats"
+                      data-all-chats-filter-menu
+                      className="popover absolute top-[calc(100%+6px)] right-0 z-40 flex max-h-[70vh] w-[260px] flex-col gap-3 overflow-y-auto p-3 text-xs animate-pop-in"
+                    >
+                      <div className="flex flex-col gap-1">
+                        <span className="section-title">Project</span>
+                        <button type="button" role="menuitemradio" aria-checked={!projectFilter} onClick={() => setProjectFilter("")}
+                          className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", !projectFilter ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                          <span className="flex-1 truncate">All projects</span>
+                          {!projectFilter && <Check size={12} />}
+                        </button>
+                        {activeProjectsList.map((p) => (
+                          <button key={p.id} type="button" role="menuitemradio" aria-checked={projectFilter === p.id}
+                            onClick={() => setProjectFilter(projectFilter === p.id ? "" : p.id)}
+                            className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", projectFilter === p.id ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                            <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: p.color }} />
+                            <span className="flex-1 truncate">{p.name}</span>
+                            {projectFilter === p.id && <Check size={12} />}
+                          </button>
+                        ))}
+                        {activeProjectsList.length > 0 && (
+                          <button type="button" role="menuitemradio" aria-checked={projectFilter === "__none__"}
+                            onClick={() => setProjectFilter(projectFilter === "__none__" ? "" : "__none__")}
+                            className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", projectFilter === "__none__" ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                            <span className="flex-1 truncate">No project</span>
+                            {projectFilter === "__none__" && <Check size={12} />}
+                          </button>
+                        )}
+                      </div>
+
+                      {computerOptions.length > 0 && (
+                        <div className="flex flex-col gap-1 border-t border-line pt-2.5">
+                          <span className="section-title">Computer</span>
+                          <button type="button" role="menuitemradio" aria-checked={!computerFilter} onClick={() => setComputerFilter("")}
+                            className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", !computerFilter ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                            <span className="flex-1 truncate">All computers</span>
+                            {!computerFilter && <Check size={12} />}
+                          </button>
+                          {computerOptions.map((c) => (
+                            <button key={c.podId} type="button" role="menuitemradio" aria-checked={computerFilter === c.podId}
+                              onClick={() => setComputerFilter(computerFilter === c.podId ? "" : c.podId)}
+                              className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", computerFilter === c.podId ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                              <Laptop size={12} className="shrink-0 text-fg-3" />
+                              <span className="flex-1 truncate">{c.label}</span>
+                              {computerFilter === c.podId && <Check size={12} />}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex flex-col gap-1 border-t border-line pt-2.5">
+                        <span className="section-title">State</span>
+                        {(
+                          [
+                            ["", "All states"],
+                            ["working", "Working"],
+                            ["waiting", "Waiting"],
+                            ["failed", "Failed"],
+                            ["unread", "Unread"],
+                          ] as const
+                        ).map(([val, label]) => (
+                          <button key={val || "all"} type="button" role="menuitemradio" aria-checked={stateFilter === val}
+                            onClick={() => setStateFilter(stateFilter === val ? "" : val)}
+                            className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", stateFilter === val ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                            <span className="flex-1 truncate">{label}</span>
+                            {stateFilter === val && <Check size={12} />}
+                          </button>
+                        ))}
+                      </div>
+
+                      {facetCount > 0 && (
+                        <button type="button" className="btn btn-ghost h-7 justify-center border-t border-line pt-2 text-xs text-fg-3"
+                          onClick={() => { setProjectFilter(""); setComputerFilter(""); setStateFilter(""); setFilterMenuOpen(false); }}>
+                          <X size={11} /> Clear filters
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </>;
+              })()}
+            </div>
+          </div>
         </div>
+        {hasFacetFilter && (
+          <div data-all-chats-filter-chips className="flex flex-wrap items-center gap-1.5">
+            {projectFilter && (
+              <button type="button" onClick={() => setProjectFilter("")}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-info/40 bg-info-soft px-2.5 text-xs text-info transition-colors hover:bg-info/20">
+                <span>Project: {projectFilter === "__none__" ? "No project" : (activeProjectsList.find((p) => p.id === projectFilter)?.name ?? "Project")}</span>
+                <X size={11} />
+              </button>
+            )}
+            {computerFilter && (
+              <button type="button" onClick={() => setComputerFilter("")}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-info/40 bg-info-soft px-2.5 text-xs text-info transition-colors hover:bg-info/20">
+                <span>Computer: {computerOptions.find((c) => c.podId === computerFilter)?.label ?? computerFilter}</span>
+                <X size={11} />
+              </button>
+            )}
+            {stateFilter && (
+              <button type="button" onClick={() => setStateFilter("")}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-info/40 bg-info-soft px-2.5 text-xs text-info transition-colors hover:bg-info/20">
+                <span>State: {stateFilter[0]!.toUpperCase() + stateFilter.slice(1)}</span>
+                <X size={11} />
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost h-7 px-2 text-xs text-fg-3" onClick={() => { setProjectFilter(""); setComputerFilter(""); setStateFilter(""); }}>
+              Clear all
+            </button>
+          </div>
+        )}
         <ChatListToolbar selecting={selecting} total={order.length} selectedCount={selected.ids.size} unread={markAllIds.length}
           busy={bulk.busy} running={running} onSelect={() => setSelecting(true)} onDone={exitSelection}
           onSelectAll={(all) => setSelection(all ? selectAllChats(order) : emptyChatSelection)} onMarkAllRead={() => runBulk(markAllIds, "mark_read")} />
@@ -1025,7 +1144,7 @@ export function AgentsView() {
                 <span>Session</span>
                 {liveSessionCount > 0 && <span className="tnum text-2xs font-medium text-fg-3">({liveSessionCount})</span>}
               </span>
-              <button type="button" className="icon-btn size-6" aria-label="Close session drawer" title="Close session drawer" onClick={() => setShowSession(false)}>
+              <button type="button" className="icon-btn size-7" aria-label="Close session drawer" title="Close session drawer" onClick={() => setShowSession(false)}>
                 <X size={13} />
               </button>
             </div>

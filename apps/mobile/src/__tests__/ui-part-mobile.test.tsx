@@ -4,6 +4,7 @@ import { newId, type ChatUi, type ChatUiId, type ThreadId } from "@helm/protocol
 import { installDom } from "./helpers/dom";
 
 const {
+  NativeBlocksView,
   UiPart,
   buildMobileSandboxDocument,
   isAllowedMobileSandboxUrl,
@@ -171,5 +172,46 @@ describe("Mobile UiPart (native blocks, sandboxed WebView, fallback)", () => {
     expect(txt).toContain("Out for delivery");
     expect(txt).toContain("Washing");
     expect(txt).not.toContain("OUT_FOR_DELIVERY");
+  });
+
+  test("NativeBlocksView renders filters (text + select chips) and calls onParamsChange on Apply", async () => {
+    const applied: Record<string, unknown>[] = [];
+    const view = await dom.mount(
+      <NativeBlocksView
+        spec={{
+          title: "Facilities Dispatch Board",
+          blocks: [
+            { type: "header", title: "Facilities Dispatch Board", subtitle: "Live queue" },
+            {
+              type: "filters",
+              fields: [
+                { name: "q", label: "Search", type: "text", placeholder: "Order…" },
+                {
+                  name: "days",
+                  label: "Window",
+                  type: "select",
+                  options: [
+                    { label: "Last 7 days", value: "7" },
+                    { label: "Last 30 days", value: "30" },
+                  ],
+                },
+              ],
+              values: { days: "30" },
+            },
+            { type: "metrics", items: [{ label: "Open orders", value: 4 }] },
+          ],
+        }}
+        params={{ days: "30" }}
+        onAction={() => undefined}
+        onParamsChange={(next) => applied.push(next)}
+      />,
+    );
+    const txt = view.text();
+    expect(txt).toContain("Facilities Dispatch Board");
+    expect(txt).toContain("Last 7 days");
+    expect(txt).toContain("Last 30 days");
+    expect(txt).toContain("Open orders");
+    expect(txt).toContain("Apply");
+    expect(txt).toContain("Reset");
   });
 });

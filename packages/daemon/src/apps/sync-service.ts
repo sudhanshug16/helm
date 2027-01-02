@@ -58,6 +58,7 @@ import {
   rememberWholeAppRecall,
   stripRecalledPartsFromDoc,
 } from "./recalls";
+import { reconcileLocalSharedScriptedPages } from "./legacy-migrate";
 import { toAppSummary, toVersionSummary } from "./store-service";
 import {
   combineCodeConflict,
@@ -663,17 +664,38 @@ export class AppSyncService {
 
     // Check catalogue-level recalls once using the shared wire schema.
     const recalledByHubId = new Map<string, HubRecalledApp>();
+    let catalogueHubIds: Set<string> | null = null;
     try {
       const cat = await hubApps.listCatalogue(signal);
+      catalogueHubIds = new Set<string>();
+      for (const item of cat.items) catalogueHubIds.add(item.hubAppId);
       for (const r of cat.recalls) {
         rememberWholeAppRecall(deps.core, r);
         recalledByHubId.set(r.hubAppId, r);
+        catalogueHubIds.add(r.hubAppId);
       }
       setup.clearErrorsFor("apps:catalogue");
     } catch (e) {
       const msg = scrubPlainWords(errorMessage(e), 180);
       deps.logger?.warn("apps catalogue check failed", { area: "apps-sync", error: msg });
       setup.recordErrorOnce("apps:catalogue", 0, msg || "Could not check your company app catalogue.");
+    }
+
+    // Reconcile any legacy local `shared/` scripted UI pages once we have the Hub's real catalogue:
+    // if the company Hub has the app, ensure ONE app only; if not, adopt locally as the person's own.
+    if (!input.appId && catalogueHubIds && deps.dataDir) {
+      for (const a of deps.core.apps.list({ includeDeleted: true })) {
+        if (a.origin?.hubAppId) catalogueHubIds.add(a.origin.hubAppId);
+      }
+      for (const item of deps.core.setupItems.list({ kind: "app" })) {
+        catalogueHubIds.add(item.itemId);
+      }
+      reconcileLocalSharedScriptedPages({
+        core: deps.core,
+        dataDir: deps.dataDir,
+        hubAppIds: catalogueHubIds,
+        logger: deps.logger,
+      });
     }
 
     for (const app of allApps) {

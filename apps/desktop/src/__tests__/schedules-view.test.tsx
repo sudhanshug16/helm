@@ -227,8 +227,9 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
     const pastFailedRun = makeRun({
       triggerId: failedSchedule.id,
       threadId: failedSchedule.threadId,
+      podId: laptop,
       status: "failed",
-      error: "API key expired",
+      error: "HTTP 429 rate limit exceeded: Anthropic API quota reached",
     });
     const api = triggersApi((async (method: string) => {
       if (method === "triggers.runNow") return { threadId: failedSchedule.threadId, runId: newId("run") };
@@ -244,6 +245,12 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
     expect(first.container.querySelector("[data-schedule-status]")?.textContent).toBe("Failed");
     expect(first.container.querySelector("[data-turn-open-chat]")?.textContent).toContain("Open chat");
     expect(first.container.querySelector("[data-turn-try-again]")?.textContent).toContain("Try again");
+    // Single creation button (no duplicate "+ New" alongside "+ By hand"), "This computer" wording, and plain failure text.
+    const newButtons = [...first.container.querySelectorAll("button")].filter((b) => b.getAttribute("aria-label") === "New schedule" || b.textContent?.trim() === "New");
+    expect(newButtons).toHaveLength(1);
+    expect(first.container.textContent).toContain("This computer");
+    expect(first.container.textContent).not.toContain("This machine");
+    expect(first.container.textContent).not.toContain("HTTP 429");
     await first.unmount();
 
     const second = await dom.mount(<SchedulesWorkspace api={api} initial={{ items: [failedSchedule, waitingSchedule], selectedId: waitingSchedule.id, runs: [waitingRun] }} />);

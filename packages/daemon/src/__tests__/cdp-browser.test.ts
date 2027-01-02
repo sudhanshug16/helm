@@ -196,6 +196,34 @@ test("Chromium is started without helmd's credentials", async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("agents' headless browser keeps the real keychain (no --use-mock-keychain), while mockKeychain adds it for pictures and tests", async () => {
+  expect(chromiumArgs("/persistent", true)).not.toContain("--use-mock-keychain");
+  expect(chromiumArgs("/persistent", true)).not.toContain("--password-store=basic");
+  expect(chromiumArgs("/persistent", true, { mockKeychain: true })).toContain("--use-mock-keychain");
+  expect(chromiumArgs("/persistent", true, { mockKeychain: true })).toContain("--password-store=basic");
+
+  const dir = mkdtempSync(join(tmpdir(), "helm-agent-browser-args-"));
+  try {
+    const binary = join(dir, "chromium");
+    const argsFile = join(dir, "argv.txt");
+    writeFileSync(binary, `#!/bin/sh\nprintf '%s\n' "$@" > "${argsFile}"\n`);
+    chmodSync(binary, 0o755);
+    const pod = new CdpBrowserPod({
+      profileDir: join(dir, "profile"),
+      headless: true,
+      env: { HELM_CHROMIUM_PATH: binary },
+      webApps: { listApps: () => [] },
+    });
+    await expect(pod.openTab()).rejects.toThrow("exited before opening DevTools");
+    const argv = readFileSync(argsFile, "utf8").split("\n");
+    expect(argv).toContain("--headless=new");
+    expect(argv).not.toContain("--use-mock-keychain");
+    expect(argv).not.toContain("--password-store=basic");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("app tabs deduplicate concurrently, pin, navigate, and prune closed targets", async () => {
   const { browser, transport } = fixture();
   const [first, second] = await Promise.all([

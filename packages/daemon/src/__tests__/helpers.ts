@@ -97,10 +97,13 @@ export async function startDaemon(
   }
   const url = daemon.url;
   let n = 0;
-  const rpcRaw = async (method: string, params?: unknown, headers: Record<string, string> = {}) => {
+  const rpcRaw = async (method: string, params?: unknown, headers?: Record<string, string>) => {
+    const reqHeaders: Record<string, string> = headers === undefined
+      ? { "content-type": "application/json", authorization: `Bearer ${OWNER_TOKEN}` }
+      : { "content-type": "application/json", ...headers };
     const res = await fetch(`${url}/api/rpc`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...headers },
+      headers: reqHeaders,
       body: JSON.stringify({ id: `t-${++n}`, method, params }),
     });
     return { status: res.status, body: (await res.json()) as any };
@@ -112,7 +115,9 @@ export async function startDaemon(
     url,
     rpcRaw,
     async rpc(method, params, headers) {
-      const { body } = await rpcRaw(method, params, headers);
+      const hasAuth = headers && Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+      const authHeaders = hasAuth ? headers : { authorization: `Bearer ${OWNER_TOKEN}`, ...headers };
+      const { body } = await rpcRaw(method, params, authHeaders);
       if (!body.ok) throw new Error(`${method}: ${body.error.code} ${body.error.message}`);
       return body.result;
     },
@@ -130,8 +135,9 @@ export function cleanupDirs(): void {
 export async function openStream(url: string, path = "/ws/events", headers?: Record<string, string>) {
   const frames: HelmServerFrame[] = [];
   const waiters: { pred: (f: HelmServerFrame) => boolean; resolve: (f: HelmServerFrame) => void }[] = [];
-  const ws = headers
-    ? new WebSocket(url.replace(/^http/, "ws") + path, { headers } as unknown as string[])
+  const resolvedHeaders = headers ?? (path.includes("token=") ? undefined : { authorization: `Bearer ${OWNER_TOKEN}` });
+  const ws = resolvedHeaders
+    ? new WebSocket(url.replace(/^http/, "ws") + path, { headers: resolvedHeaders } as unknown as string[])
     : new WebSocket(url.replace(/^http/, "ws") + path);
   ws.onmessage = (ev) => {
     const frame = HelmServerFrame.parse(JSON.parse(String(ev.data)));

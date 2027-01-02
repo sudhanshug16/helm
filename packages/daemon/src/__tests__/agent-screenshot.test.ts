@@ -55,7 +55,7 @@ async function launch(dir: string, { deviceScale, pageZoom }: { deviceScale: num
   // directly in the root: Chromium puts a socket there, and a socket's path has to stay under about 108 characters.
   writeFileSync(program, `#!/bin/sh\nunset DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS\nexport TMPDIR="${dirname(dir)}"\nexec "${executable}" --no-sandbox --disable-gpu --password-store=basic --use-mock-keychain --force-device-scale-factor=${deviceScale} "$@"\n`, { mode: 0o755 });
   // The first launch on a fresh machine reads Chromium from a cold disk and can time out.
-  return launchChromium(program, profile, true).catch(() => launchChromium(program, profile, true));
+  return launchChromium(program, profile, true, { mockKeychain: true }).catch(() => launchChromium(program, profile, true, { mockKeychain: true }));
 }
 
 describe.skipIf(!executable || process.platform === "win32")("agent screenshots on real Chromium", () => {

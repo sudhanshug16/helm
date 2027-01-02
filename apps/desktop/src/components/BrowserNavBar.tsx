@@ -31,7 +31,7 @@ export function BrowserNavBar({ activeSection, onNavigate, onOpenSearch }: {
       <button
         type="button"
         onClick={() => onNavigate({ place: "new-chat" })}
-        className="mr-1.5 flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-semibold text-fg hover:bg-hover"
+        className="mr-1.5 inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-xs font-semibold text-fg hover:bg-hover"
         title="Helm — New Chat"
       >
         <img src={logo} alt="" width={18} height={18} className="size-[18px] rounded-[4px]" draggable={false} />

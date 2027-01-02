@@ -218,12 +218,12 @@ export function MemoryView({ embedded = false }: { embedded?: boolean } = {}) {
   const body = <>
     {embedded && <div className="flex flex-wrap items-center justify-end gap-2">{controls}</div>}
     {problems.map((issue) => <CopyProblem key={issue.cause ?? issue.message} issue={issue} />)}
-    <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card">
+    <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card transition-[border-color,box-shadow] focus-within:border-[color-mix(in_srgb,var(--c-fg)_28%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-card)]">
       <Search size={16} className="text-fg-3" />
       <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={clearOnEscape(() => setQuery(""))}
-        placeholder="Search what Helm remembers — decisions, preferences, people…" className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
+        placeholder="Search what Helm remembers — decisions, preferences, people…" className="h-full min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
       {searching && <Spinner size={14} />}
-      {query && <button type="button" className="icon-btn size-6" aria-label="Clear search" title="Clear  Esc" onClick={() => setQuery("")}><X size={13} /></button>}
+      {query && <button type="button" className="icon-btn size-7" aria-label="Clear search" title="Clear  Esc" onClick={() => setQuery("")}><X size={13} /></button>}
     </label>
     <p className="section-title tnum">{results ? `${listed.length} ${listed.length === 1 ? "match" : "matches"}` : `${listed.length} ${listed.length === 1 ? "memory" : "memories"}`}</p>
     {listed.map((matter) => <MatterCard key={matter.id} matter={matter} open={openId === matter.id}

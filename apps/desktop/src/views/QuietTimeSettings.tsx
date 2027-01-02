@@ -130,7 +130,7 @@ export function QuietTimeSettings() {
           type="button"
           aria-expanded={showDetails}
           onClick={() => setShowDetails((v) => !v)}
-          className="inline-flex items-center gap-1 text-xs text-fg-3 transition-colors hover:text-fg"
+          className="inline-flex h-7 items-center gap-1 text-xs text-fg-3 transition-colors hover:text-fg"
         >
           {showDetails ? <ChevronDown size={12} /> : <ChevronRight size={12} />} Details
         </button>

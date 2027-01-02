@@ -78,11 +78,13 @@ afterAll(async () => {
   rmSync(work, { recursive: true, force: true });
 });
 
-async function upload(file: Blob | undefined, name?: string, headers: Record<string, string> = {}, fields: Record<string, string> = {}) {
+const AUTH = { authorization: `Bearer ${OWNER_TOKEN}` };
+
+async function upload(file: Blob | undefined, name?: string, headers?: Record<string, string>, fields: Record<string, string> = {}) {
   const form = new FormData();
   if (file) form.append("file", file, name);
   for (const [key, value] of Object.entries(fields)) form.append(key, value);
-  const res = await fetch(`${t.url}/api/attachments/upload`, { method: "POST", body: form, headers });
+  const res = await fetch(`${t.url}/api/attachments/upload`, { method: "POST", body: form, headers: headers ?? AUTH });
   return { status: res.status, body: (await res.json()) as { attachment: Attachment; error?: string } };
 }
 const uploadPng = async (name = "shot.png") => (await upload(new Blob([PNG], { type: "image/png" }), name)).body.attachment;
@@ -150,7 +152,7 @@ describe("attachment HTTP routes", () => {
     const { status, body } = await upload(new Blob([PNG], { type: "image/png" }), "shot.png");
     expect(status).toBe(201);
     expect(body.attachment).toMatchObject({ kind: "image", name: "shot.png", mimeType: "image/png", sizeBytes: PNG.length, url: `/api/attachments/${body.attachment.id}` });
-    const res = await fetch(`${t.url}${body.attachment.url}`);
+    const res = await fetch(`${t.url}${body.attachment.url}`, { headers: AUTH });
     expect(res.status).toBe(200);
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(PNG);
     expect(res.headers.get("content-type")).toBe("image/png");
@@ -161,9 +163,9 @@ describe("attachment HTTP routes", () => {
 
   test("`name` and `mimeType` fields win; scriptable types download, safe ones show inline", async () => {
     const disposition = async (name: string, mimeType: string) => {
-      const { attachment } = (await upload(new Blob(["x"]), "blob", {}, { name, mimeType })).body;
+      const { attachment } = (await upload(new Blob(["x"]), "blob", undefined, { name, mimeType })).body;
       expect(attachment).toMatchObject({ name, mimeType });
-      return (await fetch(`${t.url}${attachment.url}`)).headers.get("content-disposition")!;
+      return (await fetch(`${t.url}${attachment.url}`, { headers: AUTH })).headers.get("content-disposition")!;
     };
     for (const [name, type] of [["a.html", "text/html"], ["a.svg", "image/svg+xml"], ["a.js", "application/javascript"], ["b.js", "text/javascript"], ["a.xhtml", "application/xhtml+xml"], ["a.zip", "application/zip"]] as const) {
       expect(await disposition(name, type)).toStartWith("attachment;");
@@ -192,13 +194,13 @@ describe("attachment HTTP routes", () => {
   });
 
   test("bad input: missing file, empty file, oversize, unknown and traversal ids", async () => {
-    expect(await upload(undefined, undefined, {}, { name: "x" })).toMatchObject({ status: 400, body: { error: "missing file" } });
+    expect(await upload(undefined, undefined, undefined, { name: "x" })).toMatchObject({ status: 400, body: { error: "missing file" } });
     expect((await upload(new Blob([]), "empty.txt")).status).toBe(400);
-    expect((await fetch(`${t.url}/api/attachments/upload`, { method: "POST", body: "not multipart" })).status).toBe(400);
+    expect((await fetch(`${t.url}/api/attachments/upload`, { method: "POST", headers: AUTH, body: "not multipart" })).status).toBe(400);
     const big = await upload(new Blob([new Uint8Array(MAX_ATTACHMENT_BYTES + 1)]), "big.bin");
     expect(big.status).toBe(413);
     expect(big.body.error).toContain("25 MB");
-    for (const id of ["att_missing00", "..%2f..%2fetc%2fpasswd", "att_..%2f..%2fx", "%00"]) expect((await fetch(`${t.url}/api/attachments/${id}`)).status).toBe(404);
+    for (const id of ["att_missing00", "..%2f..%2fetc%2fpasswd", "att_..%2f..%2fx", "%00"]) expect((await fetch(`${t.url}/api/attachments/${id}`, { headers: AUTH })).status).toBe(404);
   });
 });
 

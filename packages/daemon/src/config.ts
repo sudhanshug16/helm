@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { hostname } from "node:os";
+import { resolveHomeDir } from "./util/home-dir";
 import { dirname, join } from "node:path";
 import { randomToken } from "./util/crypto";
 import type { LogLevel } from "./util/log";
@@ -148,14 +149,17 @@ const list = (v: string | undefined): string[] =>
     .filter(Boolean);
 
 /** The data of the person at this computer. A test that forgets to name a folder must fail, not work on it. */
-function realDataDir(): string {
-  if (process.env.NODE_ENV === "test") throw new Error("A test needs its own data folder: set dataDir or HELM_DATA_DIR.");
-  return join(homedir(), ".helm");
+function realDataDir(env: Record<string, string | undefined>): string {
+  const envHome = env.HOME?.trim() || env.USERPROFILE?.trim();
+  if (process.env.NODE_ENV === "test" && (env === process.env || !envHome)) {
+    throw new Error("A test needs its own data folder: set dataDir or HELM_DATA_DIR.");
+  }
+  return join(resolveHomeDir(env), ".helm");
 }
 
 /** Resolve configuration from env + overrides. Tokens auto-generate and persist under `dataDir`. */
 export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string, string | undefined> = process.env): DaemonConfig {
-  const dataDir = input.dataDir ?? env.HELM_DATA_DIR ?? realDataDir();
+  const dataDir = input.dataDir ?? env.HELM_DATA_DIR ?? realDataDir(env);
   const ownerToken = input.ownerToken || env.HELM_TOKEN || undefined;
   const chromeToken = input.chromeToken || env.HELM_CHROME_TOKEN || undefined;
   const meshToken = input.meshToken || env.HELM_MESH_TOKEN || undefined;

@@ -9,6 +9,7 @@ import {
   Badge, Banner, Button, ConnectPodCard, EmptyState, Feedback, Field, ListRow, ModalSheet, OfflineBanner, Screen, SectionHeader,
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
+import { CloseIcon, MicIcon, MoreIcon, PlusIcon, SearchIcon } from "../../src/components/Icons";
 import { formatElapsed, runStatusLabel } from "../../src/components/chat";
 import {
   errorText, useActiveRuns, useDictation, useHelm, useLastRuns, useOutbox, usePendingSecrets, usePolled, useRunPause, useThreadList,
@@ -299,8 +300,16 @@ export default function Chat() {
               <StatusDot tone="gold" />
             ) : null}
             <Badge count={thread.unreadCount} tone="accent" />
-            <Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${title}`} hitSlop={10} onPress={() => setActionThread(thread)}>
-              <Text style={{ color: c.muted, fontSize: 16, fontWeight: "800", letterSpacing: 1 }}>···</Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Actions for ${title}`}
+              onPress={() => setActionThread(thread)}
+              style={({ pressed }) => ({
+                minWidth: 44, minHeight: 44, marginRight: -10, alignItems: "center", justifyContent: "center",
+                opacity: pressed ? 0.6 : 1,
+              })}
+            >
+              <MoreIcon size={18} color={c.muted} />
             </Pressable>
           </View>
         }
@@ -310,8 +319,24 @@ export default function Chat() {
 
   const header = (
     <View style={s.row}>
-      <Button label="🎙 Talk" size="sm" tone="violet" disabled={!live || controller.busy} accessibilityLabel="Talk to agent" onPress={() => void startTalk()} />
-      <Button label="+" size="sm" tone="primary" disabled={!live || roles.length === 0} accessibilityLabel="New chat" onPress={openNewChat} style={{ minWidth: 40 }} />
+      <Button
+        icon={<MicIcon size={15} color={c.violet} />}
+        label="Talk"
+        size="sm"
+        tone="violet"
+        disabled={!live || controller.busy}
+        accessibilityLabel="Talk to agent"
+        onPress={() => void startTalk()}
+      />
+      <Button
+        icon={<PlusIcon size={16} color={c.primaryInk} />}
+        size="sm"
+        tone="primary"
+        disabled={!live || roles.length === 0}
+        accessibilityLabel="New chat"
+        onPress={openNewChat}
+        style={{ minWidth: 44, paddingHorizontal: 10 }}
+      />
     </View>
   );
 
@@ -334,15 +359,20 @@ export default function Chat() {
       onRefresh={live ? () => void onRefresh() : undefined}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 12 }}>
-        <Text style={{ color: c.muted, fontSize: 15 }}>⌕</Text>
+        <SearchIcon size={16} color={c.muted} />
         <TextInput
           value={search} onChangeText={setSearch} placeholder="Search chats and messages" placeholderTextColor={c.muted}
           accessibilityLabel="Search chats" autoCorrect={false} returnKeyType="search" editable={live}
           style={{ flex: 1, minHeight: 44, color: c.text, fontSize: 15 }}
         />
         {searching ? <ActivityIndicator size="small" color={c.muted} /> : search ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={10} onPress={() => setSearch("")}>
-            <Text style={{ color: c.muted, fontSize: 15, fontWeight: "700" }}>✕</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Clear search"
+            onPress={() => setSearch("")}
+            style={{ minWidth: 44, minHeight: 44, marginRight: -10, alignItems: "center", justifyContent: "center" }}
+          >
+            <CloseIcon size={14} color={c.muted} />
           </Pressable>
         ) : null}
       </View>

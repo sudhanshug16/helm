@@ -38,6 +38,8 @@ test "adding writes the plugin and a private address with its key" {
         assert in_place(p, saved)
         assert !taken(p)
         assert text(p.address()).contains("\"key\":\"k1\"")
+        sync_token(p, saved, "tok_owner_1")
+        assert text(p.address()).contains("\"token\":\"tok_owner_1\"")
         if !(std.os.target() is .Windows) { assert mode(p.address())? == 384 }
         // The person switches it on again; the rest they chose stays.
         assert !saved.turned_on && saved.permissions_seen && saved.login_set

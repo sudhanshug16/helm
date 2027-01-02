@@ -224,7 +224,7 @@ export function TaskStatusMenu({ task, size = 13, className, disabled = false, o
         }
       }}
       className={cx(
-        "inline-flex shrink-0 items-center justify-center rounded-md p-1 transition-[background-color,box-shadow] duration-100 hover:bg-hover hover:ring-1 hover:ring-line-2 focus-visible:ring-1 focus-visible:ring-line-2 focus-visible:outline-none disabled:opacity-50",
+        "inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-[background-color,box-shadow] duration-100 hover:bg-hover hover:ring-1 hover:ring-line-2 focus-visible:ring-1 focus-visible:ring-line-2 focus-visible:outline-none disabled:opacity-50",
         open && "bg-hover ring-1 ring-line-2",
         className,
       )}

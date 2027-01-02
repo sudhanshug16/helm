@@ -47,7 +47,7 @@ describe("owner auth accepts the shared mesh token", () => {
   test("a remote Desktop thin client reaches RPC with the mesh token over HTTP", async () => {
     const d = await startDaemon({ config: { allowLoopbackNoAuth: false } });
     started.push(d);
-    expect((await d.rpcRaw("system.health", {})).status).toBe(401);
+    expect((await d.rpcRaw("system.health", {}, {})).status).toBe(401);
     expect((await d.rpcRaw("system.health", {}, { authorization: `Bearer ${MESH_TOKEN}` })).status).toBe(200);
     expect((await d.rpcRaw("system.health", {}, { authorization: `Bearer ${OWNER_TOKEN}` })).status).toBe(200);
     expect((await d.rpcRaw("system.health", {}, { authorization: "Bearer not-a-token" })).status).toBe(401);

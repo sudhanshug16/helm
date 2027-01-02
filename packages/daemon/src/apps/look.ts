@@ -540,7 +540,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
   // Only show top-level pages (without required params) in the page tab strip so parameterized detail pages don't clutter nav.
   const navPages = pageEntries.filter(([, p]) => !Object.values(p.params ?? {}).some((pm) => pm.required));
   const showPageTabs = navPages.length > 1;
-  const missingConns = pageResult.connections.filter((c) => c.state === "missing" || c.state === "needs_signin");
+  const missingConns = pageResult.connections.filter((c) => c.state !== "matched");
 
   const renderPart = (cid: ComponentId, depth = 0): string => {
     if (depth > STUDIO_LIMITS.maxContainerDepth) return "";
@@ -758,6 +758,43 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
           <section class="card code-card" data-part="${escapeHtml(cid)}" data-part-type="code">
             ${c.title ? `<div class="part-head"><h2>${escapeHtml(c.title)}</h2></div>` : ""}
             <iframe class="code-frame" sandbox="${APP_SANDBOX_FLAGS}" allow="${APP_SANDBOX_ALLOW}" referrerpolicy="no-referrer" style="height:${c.height ?? 220}px" srcdoc="${escapeHtml(iframeDoc)}" title="${escapeHtml(c.title ?? "Custom view")}"></iframe>
+          </section>`;
+      }
+
+      case "blocks": {
+        const st = sources[c.query];
+        if (st?.status === "error") {
+          if (st.errorKind === "not_signed_in") {
+            return `
+              <section class="card empty-part" data-part="${escapeHtml(cid)}" data-part-type="blocks" data-empty="true">
+                ${c.title ? `<div class="part-head"><h2>${escapeHtml(c.title)}</h2></div>` : ""}
+                <div class="empty-box">${escapeHtml(st.errorMessage ?? c.errorText ?? "Sign in above to load this.")}</div>
+              </section>`;
+          }
+          return `
+            <section class="card" data-part="${escapeHtml(cid)}" data-part-type="blocks">
+              ${c.title ? `<div class="part-head"><h2>${escapeHtml(c.title)}</h2></div>` : ""}
+              <div class="empty-box">${escapeHtml(st.errorMessage ?? c.errorText ?? "Could not load this page.")}</div>
+            </section>`;
+        }
+        const spec = st?.data as { blocks?: { type: string; title?: string; subtitle?: string; items?: { label: string; value: unknown }[]; columns?: { key: string; label: string }[]; rows?: Record<string, unknown>[]; content?: string; message?: string }[] } | undefined;
+        const blocks = Array.isArray(spec?.blocks) ? spec.blocks : [];
+        const rendered = blocks.map((b) => {
+          if (b.type === "header") return `<div class="part-head"><h2>${escapeHtml(b.title ?? "")}</h2>${b.subtitle ? `<p class="muted">${escapeHtml(b.subtitle)}</p>` : ""}</div>`;
+          if (b.type === "metrics" && Array.isArray(b.items)) {
+            return `<div class="stats-grid">${b.items.map((m) => `<div class="stat-card"><div class="stat-label">${escapeHtml(m.label)}</div><div class="stat-val">${escapeHtml(String(m.value ?? ""))}</div></div>`).join("")}</div>`;
+          }
+          if (b.type === "table" && Array.isArray(b.columns)) {
+            const rows = Array.isArray(b.rows) ? b.rows.slice(0, 20) : [];
+            return `<div class="table-wrap"><table><thead><tr>${b.columns.map((col) => `<th>${escapeHtml(col.label)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${b.columns!.map((col) => `<td>${escapeHtml(String(r[col.key] ?? ""))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+          }
+          if (b.type === "markdown" && b.content) return `<div class="md">${escapeHtml(b.content)}</div>`;
+          if (b.type === "alert" && b.message) return `<div class="alert">${escapeHtml(b.message)}</div>`;
+          return "";
+        }).join("");
+        return `
+          <section class="card stack" data-part="${escapeHtml(cid)}" data-part-type="blocks">
+            ${rendered || `<div class="empty-box">${escapeHtml(c.emptyText ?? "No data to show.")}</div>`}
           </section>`;
       }
 
@@ -1213,7 +1250,7 @@ export class AppLookService {
     this.starting ??= (async () => {
       const prof = join(tmpdir(), `helm-app-look-${process.pid}-${Date.now()}`);
       this.profileDir = prof;
-      const transport = await launchChromium(binary, prof, true);
+      const transport = await launchChromium(binary, prof, true, { mockKeychain: true });
       transport.onClose(() => {
         if (this.transport === transport) this.transport = undefined;
       });

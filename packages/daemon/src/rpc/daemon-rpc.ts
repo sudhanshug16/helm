@@ -250,7 +250,7 @@ export const DaemonMethods = {
   }),
   "secrets.requests.cancel": system(DaemonSystemMethods["secrets.requests.cancel"], (p, d) => ({ request: d.secretRequests.cancel(p.id, p.reason) })),
   "secrets.set": system(DaemonSystemMethods["secrets.set"], (p, d) => {
-    d.secrets.set(p.name, p.value);
+    d.secrets.set(p.name, p.value, p.localOnly ? { localOnly: true } : undefined);
     d.reloadConnectors();
     return { ref: `secret:${p.name}` };
   }),
@@ -486,7 +486,7 @@ export const DaemonMethods = {
     d.logger.info("slack session cleared");
     return { ok: true as const };
   }),
-  "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names() })),
+  "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names(), localOnly: d.secrets.localOnlyNames() })),
   "secrets.delete": system(DaemonSystemMethods["secrets.delete"], (p, d) => {
     const existed = d.secrets.names().includes(p.name);
     if (existed) d.secrets.delete(p.name);

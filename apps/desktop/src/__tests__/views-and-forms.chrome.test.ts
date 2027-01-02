@@ -158,6 +158,8 @@ async function launchChrome(): Promise<{ proc: ReturnType<typeof Bun.spawn>; cdp
     CHROME_BIN!,
     "--headless=new",
     "--remote-debugging-port=0",
+    "--use-mock-keychain",
+    "--password-store=basic",
     `--user-data-dir=${userDataDir}`,
     "--no-first-run",
     "--no-default-browser-check",

@@ -115,19 +115,25 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
   </Modal>;
 }
 
-/** Local secrets on this pod: names only; values are write-only and never come back over RPC. */
+/** Write-only secrets: names only; values never come back over RPC. Synced secrets travel through your Hub unless marked local-only. */
 function SecretsPanel() {
   const { callSystem, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify })));
   const [names, setNames] = useState<string[]>();
+  const [localOnlyNames, setLocalOnlyNames] = useState<Set<string>>(() => new Set());
   const [loadError, setLoadError] = useState<string>();
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
+  const [localOnly, setLocalOnly] = useState(false);
   const [confirming, setConfirming] = useState<string>();
   const action = useAction();
   const load = async (signal?: AbortSignal) => {
     try {
       const result = await callSystem("secrets.list", {}, signal);
-      if (!signal?.aborted) { setNames(result.names); setLoadError(undefined); }
+      if (!signal?.aborted) {
+        setNames(result.names);
+        setLocalOnlyNames(new Set(result.localOnly ?? []));
+        setLoadError(undefined);
+      }
     } catch (error) {
       if (!signal?.aborted) setLoadError(errorText(error));
     }
@@ -139,11 +145,14 @@ function SecretsPanel() {
   }, [callSystem]);
   const validName = /^[\w./-]+$/.test(name.trim());
   return <Panel title="Secrets" icon={KeyRound} actions={names && <span className="text-xs text-fg-3 tnum">{names.length}</span>}>
+    <p className="border-b border-line px-4 py-2.5 text-xs leading-relaxed text-fg-3">
+      Saved for all your computers (through your Hub) by default. The company server can read synced secrets. Choose &ldquo;Only on this computer&rdquo; for keys you want to keep local.
+    </p>
     <form className="flex flex-wrap items-end gap-2 border-b border-line p-4" onSubmit={(event) => {
       event.preventDefault();
       const key = name.trim();
       void action.run(async () => {
-        const { ref } = await callSystem("secrets.set", { name: key, value });
+        const { ref } = await callSystem("secrets.set", { name: key, value, ...(localOnly ? { localOnly: true } : {}) });
         setValue("");
         setName("");
         await load();
@@ -155,22 +164,27 @@ function SecretsPanel() {
       <label className="label min-w-[180px] flex-[2]">Value<input className="field font-mono text-sm" type="password" value={value} onChange={(e) => setValue(e.target.value)}
         required placeholder="Write-only · never shown again" autoComplete="new-password" spellCheck={false} /></label>
       <button className="btn btn-primary h-8" disabled={action.busy || !validName || !value}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Plus size={12} />} Save</button>
+      <label className="mt-1 inline-flex basis-full cursor-pointer items-center gap-1.5 text-xs text-fg-2">
+        <input type="checkbox" className="size-3.5 accent-[var(--c-fg-2)]" checked={localOnly} onChange={(e) => setLocalOnly(e.target.checked)} />
+        <span>Only on this computer</span>
+      </label>
       {name.trim() && !validName && <p role="alert" className="basis-full text-2xs text-bad">Secret names can use letters, numbers, _, ., /, and - (no spaces).</p>}
     </form>
     {names ? names.length ? names.map((secret) => <Row key={secret} icon={KeyRound} title={secret} detail={`secret:${secret}`} mono>
+      {localOnlyNames.has(secret) && <Pill tone="quiet">Only on this computer</Pill>}
       <span className="font-mono text-2xs text-fg-3" aria-label="Value hidden">••••••••</span>
-      <button className="icon-btn size-6" title="Copy reference" aria-label={`Copy reference to ${secret}`} onClick={() => void action.run(async () => {
+      <button className="icon-btn size-7" title="Copy reference" aria-label={`Copy reference to ${secret}`} onClick={() => void action.run(async () => {
         await navigator.clipboard.writeText(`secret:${secret}`);
         notify(`Copied secret:${secret}`);
       })}><Copy size={12} /></button>
       {confirming === secret
-        ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={action.busy} onBlur={() => setConfirming(undefined)} onClick={() => void action.run(async () => {
+        ? <button className="btn btn-danger h-7 px-2.5 text-xs" autoFocus disabled={action.busy} onBlur={() => setConfirming(undefined)} onClick={() => void action.run(async () => {
           setConfirming(undefined);
           await callSystem("secrets.delete", { name: secret });
           await load();
           notify(`Deleted ${secret}`);
         })}>Delete?</button>
-        : <button className="icon-btn size-6 hover:text-bad" title="Delete secret" aria-label={`Delete ${secret}`} onClick={() => setConfirming(secret)}><Trash2 size={12} /></button>}
+        : <button className="icon-btn size-7 hover:text-bad" title="Delete secret" aria-label={`Delete ${secret}`} onClick={() => setConfirming(secret)}><Trash2 size={12} /></button>}
     </Row>) : <EmptyState compact icon={KeyRound} title="No secrets yet">Store API keys here and reference them as <span className="font-mono">secret:name</span> in agents, MCP servers and connectors.</EmptyState>
       : loadError ? <EmptyState compact title="Couldn’t load secrets">{loadError}</EmptyState> : <div className="grid h-24 place-items-center"><Spinner /></div>}
   </Panel>;
@@ -211,7 +225,7 @@ function HarnessesPanelBody() {
   const ready = agents?.filter((agent) => agent.available).length ?? 0;
   return <Panel title="ACP harnesses" icon={Bot} actions={<>
     {agents && <Pill tone={ready ? "ok" : "quiet"}>{ready} ready</Pill>}
-    <button className="btn h-6 px-2 text-xs" title="Rescan" aria-label="Rescan harnesses" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
+    <button className="btn h-7 px-2.5 text-xs" title="Rescan" aria-label="Rescan harnesses" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
       {rescan.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Rescan</button>
   </>}>
     {agents ? agents.map((agent) => {
@@ -306,7 +320,7 @@ export function IntegrationsSettings() {
 
   return <div className="flex flex-col gap-4">
     {developerMode && <DiagnosticsPanel />}
-    <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
+    <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-7 px-2.5 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
       {visibleConnectors.length ? visibleConnectors.map((item) => {
         const Icon = connectorIcons[item.kind] ?? Cable;
         const title = connectorLabel(item);
@@ -318,7 +332,7 @@ export function IntegrationsSettings() {
         ].filter(Boolean).join(" · ") || undefined;
         return <Row key={item.id} icon={Icon} title={title} detail={detail}>
           <Pill tone={connectorTone(item)}><CircleDot size={9} />{item.enabled ? textLabel(item.status) : "Disabled"}</Pill>
-          <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
+          <button className="btn btn-ghost h-7 px-2.5 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
       }) : <EmptyState compact icon={Cable} title="No connectors" action={<button className="btn h-7" onClick={() => setEditConnector("new")}><Plus size={12} /> Add connector</button>}>
         Connect Slack, GitHub, or Android to receive events. Choose what starts Helm in Apps › Schedules.</EmptyState>}
     </Panel>
@@ -332,7 +346,7 @@ export function IntegrationsSettings() {
     {developerMode && <T3CodeIntegrationPanel />}
 
     {developerMode && <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-      <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
+      <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-7 px-2.5 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
         {servers ? servers.length ? servers.map((server) => <div key={server.id} className="border-b border-line last:border-0">
           <div className="flex min-h-11 items-center gap-3 px-4 py-2">
             <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line bg-field text-fg-2"><Braces size={13} /></span>
@@ -354,15 +368,15 @@ export function IntegrationsSettings() {
                   notify(`Signed out of ${server.name || server.id}`);
                   await reloadMcp();
                 }} />}
-              <button className="btn btn-ghost h-6 px-2 text-xs" aria-label={`Edit ${server.name || server.id}`} onClick={() => setRegistering(server)}>Edit</button>
+              <button className="btn btn-ghost h-7 px-2.5 text-xs" aria-label={`Edit ${server.name || server.id}`} onClick={() => setRegistering(server)}>Edit</button>
               {removing === server.id
-                ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
+                ? <button className="btn btn-danger h-7 px-2.5 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
                   setRemoving(undefined);
                   const { ok } = await callSystem("mcp.servers.remove", { id: server.id });
                   useHelmStore.setState((state) => ({ mcpServers: state.mcpServers.filter((item) => item.id !== server.id) }));
                   notify(ok ? `Removed ${server.name || server.id}` : `${server.name || server.id} was already removed`);
                 })}>Remove?</button>
-                : <button className="icon-btn size-6 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
+                : <button className="icon-btn size-7 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
             </div>
           </div>
         </div>)

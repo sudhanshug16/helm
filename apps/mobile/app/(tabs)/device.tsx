@@ -6,6 +6,9 @@ import { parsePhonePairInput } from "@helm/protocol";
 import {
   Banner, Button, Chip, Feedback, Field, Panel, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
+import {
+  BrainIcon, BuildingIcon, ChevronRightIcon, FolderIcon, PencilIcon, SwitchIcon, VoiceWaveIcon,
+} from "../../src/components/Icons";
 import type { BridgePreferences } from "../../src/lib/android-bridge";
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { podSettings } from "../../src/lib/pod-address";
@@ -17,24 +20,23 @@ const THEMES = [{ value: "dark", label: "Dark" }, { value: "light", label: "Ligh
 
 /** A tappable hub card that opens a stack screen. */
 function HubCard({ icon, title, subtitle, onPress, accent, children }: {
-  icon: string; title: string; subtitle: string; onPress: () => void; accent?: string; children?: ReactNode;
+  icon: ReactNode; title: string; subtitle: string; onPress: () => void; accent?: string; children?: ReactNode;
 }) {
   const s = useUi();
   const c = useThemeColors();
-  const ink = accent ?? c.text;
   return (
     <Pressable accessibilityRole="button" accessibilityLabel={title} onPress={onPress}>
       {({ pressed }) => (
         <View style={[s.panel, { gap: 10, backgroundColor: pressed ? c.panelAlt : c.panel, borderColor: accent ? accent + "55" : c.line }]}>
           <View style={s.row}>
             <View style={{ width: 38, height: 38, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: c.panelAlt }}>
-              <Text style={{ fontSize: 18, color: ink }}>{icon}</Text>
+              {icon}
             </View>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{title}</Text>
               <Text style={s.muted} numberOfLines={2}>{subtitle}</Text>
             </View>
-            <Text style={{ color: c.muted, fontSize: 22 }}>›</Text>
+            <ChevronRightIcon size={16} color={c.muted} />
           </View>
           {children}
         </View>
@@ -198,7 +200,7 @@ export default function Device() {
       ) : null}
 
       {/* Voice & Dictation — flagship */}
-      <HubCard icon="◉" title="Voice & Dictation" accent={c.violet}
+      <HubCard icon={<VoiceWaveIcon size={18} color={c.violet} />} title="Voice & Dictation" accent={c.violet}
         subtitle="Voice keyboard, floating bubble & Talk to Agent from any app"
         onPress={() => router.push("/voice" as Href)}>
         <View style={s.actions}>
@@ -224,13 +226,13 @@ export default function Device() {
         </View>
       </HubCard>
 
-      <HubCard icon="◈" title="Memory" subtitle="What Helm remembers" onPress={() => router.push("/memory" as Href)} />
+      <HubCard icon={<BrainIcon size={18} color={c.text} />} title="Memory" subtitle="What Helm remembers" onPress={() => router.push("/memory" as Href)} />
 
-      <HubCard icon="▤" title="Cloud Files" subtitle="Browse, download & send files synced with ~/Helm/Cloud" onPress={() => router.push("/files" as Href)} />
+      <HubCard icon={<FolderIcon size={18} color={c.text} />} title="Cloud Files" subtitle="Browse, download & send files synced with ~/Helm/Cloud" onPress={() => router.push("/files" as Href)} />
 
-      <HubCard icon="⚑" title="Company" subtitle="Shared apps, what you changed, updates & go back" onPress={() => router.push("/company" as Href)} />
+      <HubCard icon={<BuildingIcon size={18} color={c.text} />} title="Company" subtitle="Shared apps, what you changed, updates & go back" onPress={() => router.push("/company" as Href)} />
 
-      <HubCard icon="⇄" title="Computers & Company" subtitle={connection.url ? `${activeComputerName} · ${pods.length} saved` : "Switch computers and check company status"}
+      <HubCard icon={<SwitchIcon size={18} color={c.text} />} title="Computers & Company" subtitle={connection.url ? `${activeComputerName} · ${pods.length} saved` : "Switch computers and check company status"}
         onPress={() => router.push("/pods" as Href)}>
         {connection.url ? (
           <>
@@ -250,7 +252,7 @@ export default function Device() {
       </HubCard>
       {connection.url && editConnection ? <Panel title="Computer connection">{pairForm}</Panel> : null}
 
-      <HubCard icon="✎" title="Skills" subtitle="On-demand runbooks for your agents" onPress={() => router.push("/skills" as Href)} />
+      <HubCard icon={<PencilIcon size={18} color={c.text} />} title="Skills" subtitle="On-demand runbooks for your agents" onPress={() => router.push("/skills" as Href)} />
 
       <Panel title="Appearance">
         <SegmentedControl options={THEMES} value={theme.mode} onChange={(mode: ThemeMode) => theme.setMode(mode)} />

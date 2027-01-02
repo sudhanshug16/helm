@@ -48,7 +48,8 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
     hubJoin: (link: string, agreed: string[]) => callSystem("hub.join", { link, agreed }),
     hubSyncNow: (signal?: AbortSignal) => callSystem("hub.syncNow", {}, signal),
     /** Store a secret value write-only in the pod's secret store; returns its `secret:` reference. */
-    secretsSet: (name: string, value: string, signal?: AbortSignal) => callSystem("secrets.set", { name, value }, signal),
+    secretsSet: (name: string, value: string, signal?: AbortSignal, opts?: { localOnly?: boolean }) =>
+      callSystem("secrets.set", { name, value, ...(opts?.localOnly ? { localOnly: true } : {}) }, signal),
     ...mcpOAuthApi(callSystem),
     issuesList: (params: Params<"issues.list"> = {}, signal?: AbortSignal) => callSystem("issues.list", params, signal),
     issuesCreate: (input: Params<"issues.create">, signal?: AbortSignal) => callSystem("issues.create", input, signal),

@@ -3,7 +3,7 @@ import {
   AlertTriangle, ArrowUpRight, CalendarClock, Check, ChevronDown, Clock, Laptop, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Square, Trash2, X, Zap,
 } from "lucide-react";
 import {
-  isTerminalRunStatus, NOBODY, type AgentRun, type RunOn, type TriggerDraft, type TriggerInput, type TriggerView, type When,
+  classifyAiFailure, isTerminalRunStatus, NOBODY, plainErrorMessage, type AgentRun, type RunOn, type TriggerDraft, type TriggerInput, type TriggerView, type When,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { describeRunStatus } from "../components/chat";
@@ -250,7 +250,7 @@ function ScheduleListItem({ item, active, status, computerLabel, onSelect }: {
         <Dot tone={status.tone} />
         <span className={cx("truncate text-sm font-medium", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>{item.name}</span>
       </span>
-      <span className="mt-0.5 block truncate text-xs text-fg-3">{item.say.trim() || item.inWords}</span>
+      <span className={cx("mt-0.5 block truncate text-xs", active ? "text-fg-2" : "text-fg-3")}>{item.say.trim() || item.inWords}</span>
       <span className="mt-1 flex flex-wrap items-center gap-1">
         <span className="truncate text-2xs text-fg-2 tnum">{nextLine}</span>
         {computerLabel && !status.waiting && <Pill className="h-[18px]">{computerLabel}</Pill>}
@@ -512,23 +512,27 @@ function TurnRow({ run, computerLabel, timeZone, pause, onOpenChat, onTryAgain, 
       </span>
       {!pause && run.startedAt && <span className="text-2xs text-fg-3 tnum">{runDuration(run)}</span>}
       <div className="ml-auto flex flex-wrap items-center gap-1">
-        {pause && onRunHere && <button type="button" data-turn-run-here className="btn h-6 px-2 text-xs" disabled={busy} onClick={onRunHere}>
+        {pause && onRunHere && <button type="button" data-turn-run-here className="btn h-7 px-2.5 text-xs" disabled={busy} onClick={onRunHere}>
           Run it here instead
         </button>}
-        {!terminal && onStop && <button type="button" data-turn-stop className="btn btn-ghost h-6 px-2 text-xs text-bad hover:bg-bad-soft" disabled={busy} onClick={onStop}>
+        {!terminal && onStop && <button type="button" data-turn-stop className="btn btn-ghost h-7 px-2.5 text-xs text-bad hover:bg-bad-soft" disabled={busy} onClick={onStop}>
           <Square size={9} fill="currentColor" /> Stop
         </button>}
-        {terminal && onTryAgain && <button type="button" data-turn-try-again className="btn btn-ghost h-6 px-2 text-xs text-fg-2 hover:text-fg" disabled={busy} onClick={onTryAgain}>
+        {terminal && onTryAgain && <button type="button" data-turn-try-again className="btn btn-ghost h-7 px-2.5 text-xs text-fg-2 hover:text-fg" disabled={busy} onClick={onTryAgain}>
           <RotateCcw size={11} /> Try again
         </button>}
-        <button type="button" data-turn-open-chat className="btn btn-ghost h-6 px-2 text-xs text-fg-2 hover:text-fg" onClick={onOpenChat}>
+        <button type="button" data-turn-open-chat className="btn btn-ghost h-7 px-2.5 text-xs text-fg-2 hover:text-fg" onClick={onOpenChat}>
           Open chat <ArrowUpRight size={11} />
         </button>
       </div>
     </div>
     {pause?.computer
       ? <p className="text-xs text-warn selectable">{pause.why}</p>
-      : status.detail && <p className={cx("text-xs selectable", status.tone === "bad" ? "text-bad" : status.tone === "warn" ? "text-warn" : "text-fg-3")}>{status.detail}</p>}
+      : status.detail && <p className={cx("text-xs selectable", status.tone === "bad" ? "text-bad" : status.tone === "warn" ? "text-warn" : "text-fg-3")}>
+          {run.status === "failed"
+            ? (classifyAiFailure(status.detail)?.summary ?? (plainErrorMessage(status.detail) || status.detail))
+            : status.detail}
+        </p>}
   </li>;
 }
 
@@ -619,7 +623,9 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
 
   const computerLabelFor = (podId?: string) => {
     if (!podId || podId === NOBODY) return undefined;
-    return computerName(podId, state);
+    if (podId === state.connectedPodId) return "This computer";
+    const name = computerName(podId, state);
+    return name === "This machine" ? "This computer" : name;
   };
   const runOnBadge = (runOn?: RunOn) => {
     if (!runOn) return undefined;
@@ -746,10 +752,10 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
             className="field h-9 w-full pr-3 pl-8 text-sm"
           />
         </div>
-        <button type="submit" className="btn btn-primary h-9 px-3 text-xs" disabled={drafting.busy || !quickPrompt.trim()}>
+        <button type="submit" className={cx("btn h-9 px-3 text-xs", quickPrompt.trim() && "btn-primary")} disabled={drafting.busy || !quickPrompt.trim()}>
           {drafting.busy ? <Spinner size={12} className="text-primary-ink" /> : <Sparkles size={12} />} Create
         </button>
-        <button type="button" className="btn h-9 px-2.5 text-xs" onClick={() => setEditing("new")}>
+        <button type="button" className="btn h-9 px-2.5 text-xs" aria-label="New schedule" title="Create a schedule by hand" onClick={() => setEditing("new")}>
           <Plus size={12} /> By hand
         </button>
       </form>
@@ -802,9 +808,6 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
             <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
             <input className="field h-7 pl-7 text-sm" type="search" aria-label="Search schedules" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
           </label>
-          <button type="button" className="btn h-7 px-2 text-xs" aria-label="New schedule" title="New schedule" onClick={() => setEditing("new")}>
-            <Plus size={12} strokeWidth={2.2} /> New
-          </button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
           {!items ? <div className="grid h-24 place-items-center"><Spinner /></div>
@@ -864,9 +867,9 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                     onChange={(enabled) => void header.run(() => toggleEnabled(selected, enabled))}
                     label={<span className="text-xs font-normal text-fg-2">{selected.enabled ? "On" : "Off"}</span>} />
                 </div>}
-                <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={header.busy}
+                <button type="button" className={cx("btn h-7 px-2.5 text-xs", !quickPrompt.trim() && "btn-primary")} disabled={header.busy}
                   onClick={() => void header.run(() => runNow(selected))}>
-                  {header.busy ? <Spinner size={11} className="text-primary-ink" /> : <Play size={11} />} Run now
+                  {header.busy ? <Spinner size={11} className={!quickPrompt.trim() ? "text-primary-ink" : undefined} /> : <Play size={11} />} Run now
                 </button>
                 <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => setEditing(selected)}>
                   <Pencil size={11} /> Edit

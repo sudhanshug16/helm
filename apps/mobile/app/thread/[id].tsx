@@ -4,6 +4,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { chatPreview, type AgentRole, type Thread, type ThreadId } from "@helm/protocol";
 import { runStatusLabel, ThreadConversation } from "../../src/components/chat";
+import { MoreIcon } from "../../src/components/Icons";
 import { BackHeader, EmptyState, ListRow, ModalSheet, StatusDot } from "../../src/components/ui";
 import { VOICE_ROUTE, chats, errorText, useHelm, useRunPause, useThreadLive } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
@@ -76,10 +77,10 @@ export default function ThreadScreen() {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             {run ? <StatusDot tone={run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
             <Pressable
-              accessibilityRole="button" accessibilityLabel="Chat actions" hitSlop={8} onPress={() => setMenu(true)}
-              style={({ pressed }) => ({ minWidth: 40, minHeight: 40, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+              accessibilityRole="button" accessibilityLabel="Chat actions" onPress={() => setMenu(true)}
+              style={({ pressed }) => ({ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
             >
-              <Text style={{ color: c.text, fontSize: 20, fontWeight: "800", letterSpacing: 1 }}>···</Text>
+              <MoreIcon size={18} color={c.text} />
             </Pressable>
           </View>
         }

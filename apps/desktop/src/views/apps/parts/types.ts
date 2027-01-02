@@ -258,6 +258,7 @@ export interface AppPageContext {
 
   getSource(queryId: QueryId): SourceView;
   setFilterValue(componentId: ComponentId, key: string, value: unknown, opts?: { debounce?: boolean }): void;
+  setFilterValues(componentId: ComponentId, values: Record<string, unknown>): void;
   clearFilters(componentId?: ComponentId): void;
   hasActiveFilters(): boolean;
   setTablePage(queryId: QueryId, page: number): void;
