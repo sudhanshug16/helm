@@ -551,7 +551,7 @@ const SCRIPT = `
     }
     return '<div class="usr-key-row" title="' + esc("Key " + k.prefix + "…, made " + until(k.createdAt)) + '">' +
       '<span class="usr-key-lbl">' + (k.label ? esc(k.label) : '<span class="muted">unnamed</span>') +
-        (k.kind === "cloud" ? ' <span class="badge">cloud container</span>' : k.deviceKind === "phone" ? ' <span class="badge">phone</span>' : k.deviceKind === "computer" ? ' <span class="badge">computer</span>' : "") + (k.current ? ' <span class="badge ok">this one</span>' : "") + "</span>" +
+        (k.kind === "cloud" ? ' <span class="badge">cloud container</span>' : k.deviceKind === "phone" ? ' <span class="badge">phone</span>' : k.deviceKind === "computer" ? ' <span class="badge">computer</span>' : "") + (k.current ? ' <span class="badge ok">this one</span>' : "") + (k.createdByLabel ? ' <span class="muted">· made by ' + esc(k.createdByLabel) + "</span>" : "") + "</span>" +
       '<span class="muted">' + (k.lastUsedAt ? "used " + ago(k.lastUsedAt) : "never used") + "</span>" +
       '<span class="usr-key-actions">' +
         (scope === "me" && k.kind !== "cloud" ? '<button type="button" class="btn small ghost" data-act="key-rename-open" data-key="' + esc(k.id) + '">Rename</button>' : "") +

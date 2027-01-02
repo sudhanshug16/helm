@@ -834,6 +834,7 @@ CREATE INDEX idx_hub_idempotency_created ON hub_idempotency(created_at);
 ALTER TABLE hub_api_keys ADD COLUMN device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('phone', 'computer'));
 ALTER TABLE hub_api_keys ADD COLUMN client_id TEXT;
 ALTER TABLE hub_api_keys ADD COLUMN client_proof_hash TEXT;
+ALTER TABLE hub_api_keys ADD COLUMN created_by_key_id TEXT;
 ALTER TABLE hub_api_keys ADD COLUMN label_custom INTEGER NOT NULL DEFAULT 0 CHECK (label_custom IN (0, 1));
 UPDATE hub_api_keys SET device_kind = 'computer'
   WHERE kind = 'device' AND device_kind IS NULL
@@ -841,6 +842,7 @@ UPDATE hub_api_keys SET device_kind = 'computer'
 ALTER TABLE hub_mesh_peers ADD COLUMN browsers_json TEXT;
 ALTER TABLE hub_mesh_peers ADD COLUMN harnesses_json TEXT;
 ALTER TABLE hub_mesh_peers ADD COLUMN always_on INTEGER;
+ALTER TABLE hub_mesh_peers ADD COLUMN proof_hash TEXT;
 `,
   },
   {
@@ -1513,6 +1515,8 @@ export interface HubApiKey {
   clientId: string | null;
   /** Double-hashed phone proof digest (`hashPhoneProof`) proving two keys belong to the same phone install. */
   clientProofHash: string | null;
+  /** Key id of the device that created this key (directly or via a device invite), or null if admin/bootstrap. */
+  createdByKeyId: string | null;
   /** True once the user explicitly renamed this key, so automatic device-name updates leave it alone. */
   labelCustom: boolean;
   label: string;
@@ -1526,14 +1530,15 @@ export interface HubApiKey {
 /** A user's newest one-time invite; making another replaces it. */
 export interface HubInvite {
   userId: string;
+  keyId: string | null;
   createdAt: string;
   expiresAt: string;
   usedAt: string | null;
 }
 
-interface InviteRow { user_id: string; created_at: string; expires_at: string; used_at: string | null }
+interface InviteRow { user_id: string; key_id: string | null; created_at: string; expires_at: string; used_at: string | null }
 
-const toInvite = (r: InviteRow): HubInvite => ({ userId: r.user_id, createdAt: r.created_at, expiresAt: r.expires_at, usedAt: r.used_at });
+const toInvite = (r: InviteRow): HubInvite => ({ userId: r.user_id, keyId: r.key_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at, usedAt: r.used_at });
 
 interface AuditRow { seq: number; at: string; actor_id: string | null; actor: string; action: string; user_id: string | null; user_label: string | null; detail: string }
 
@@ -1700,6 +1705,7 @@ interface KeyRow {
   device_kind: "phone" | "computer" | null;
   client_id: string | null;
   client_proof_hash: string | null;
+  created_by_key_id: string | null;
   label_custom: number;
   key_prefix: string;
   key_hash: string;
@@ -1953,6 +1959,7 @@ const toKey = (r: KeyRow): HubApiKey => ({
   deviceKind: r.device_kind ?? null,
   clientId: r.client_id ?? null,
   clientProofHash: r.client_proof_hash ?? null,
+  createdByKeyId: r.created_by_key_id ?? null,
   labelCustom: r.label_custom === 1,
   label: r.label,
   prefix: r.key_prefix,
@@ -2678,12 +2685,13 @@ export class HubStore {
     deviceKind?: "phone" | "computer" | null;
     clientId?: string | null;
     clientProofHash?: string | null;
+    createdByKeyId?: string | null;
   }): HubApiKey {
     const id = newHubId("key");
     this.raw
       .query(
-        `INSERT INTO hub_api_keys (id, user_id, label, kind, device_kind, client_id, client_proof_hash, key_prefix, key_hash, created_at)
-         VALUES ($id, $user, $label, $kind, $deviceKind, $clientId, $clientProofHash, $prefix, $hash, $now)`,
+        `INSERT INTO hub_api_keys (id, user_id, label, kind, device_kind, client_id, client_proof_hash, created_by_key_id, key_prefix, key_hash, created_at)
+         VALUES ($id, $user, $label, $kind, $deviceKind, $clientId, $clientProofHash, $createdByKeyId, $prefix, $hash, $now)`,
       )
       .run({
         id,
@@ -2693,6 +2701,7 @@ export class HubStore {
         deviceKind: input.deviceKind ?? null,
         clientId: input.clientId ?? null,
         clientProofHash: input.clientProofHash ?? null,
+        createdByKeyId: input.createdByKeyId ?? null,
         prefix: input.prefix,
         hash: input.hash,
         now: nowIso(),

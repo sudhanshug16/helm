@@ -130,6 +130,8 @@ export const HubDeviceSchema = z.object({
   clientId: z.string().nullable().optional(),
   /** Double-hashed phone proof digest (`hashPhoneProof`) proving two keys belong to the same phone install. */
   clientProofHash: z.string().nullable().optional(),
+  /** Name of the device that made this key (or its invite link), when made by another device. */
+  createdByLabel: z.string().nullable().optional(),
   /** The first characters of the key. */
   prefix: z.string(),
   createdAt: z.string(),
@@ -1645,6 +1647,8 @@ export const HubMeshAnnounceRequestSchema = z.object({
   podId: z.string().trim().min(1).max(120),
   podName: z.string().transform((v) => cleanDeviceName(v)).default(""),
   advertiseUrl: z.string().trim().max(500).default(""),
+  /** Digest of a secret only this computer has (`computerProof`): shows it is the same computer after it signs in again with a new key. */
+  computerProof: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   tailscaleIp: z.string().trim().max(64).nullable().optional(),
   os: z.string().trim().max(32).nullable().optional(),
   arch: z.string().trim().max(32).nullable().optional(),

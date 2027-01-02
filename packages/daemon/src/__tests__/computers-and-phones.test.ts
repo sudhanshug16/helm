@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ACP_DEFAULT_ALLOWED_TOOLS,
   DaemonSystemMethods,
   formatComputerFacts,
   mergePhoneDevices,
@@ -17,7 +18,9 @@ import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { issueApiKey } from "../../../hub/src/auth";
 import { PairingStore, REPLICATED_DEVICE_PREFIX } from "../mesh/pairing";
 import { storeOwnerToken } from "../config";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+
+const MOCK_ACP_AGENT = join(import.meta.dir, "fixtures", "mock-acp-agent.ts");
 
 const started: TestDaemon[] = [];
 const hubs: HubServer[] = [];
@@ -200,6 +203,33 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     expect(await air.rpc("hub.devices.signOut", { id: phoneKeyId })).toEqual({ ok: true });
     const afterSignOut = DaemonSystemMethods["hub.devices.list"].output.parse(await air.rpc("hub.devices.list"));
     expect(afterSignOut.devices.find((d) => d.id === phoneKeyId)).toBeUndefined();
+  });
+
+  test("a computer that signs in to the Hub again with a key of its own is not refused while the old key still works", async () => {
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-again-"), adminKey: "hka_test", log: () => {} });
+    hubs.push(hub);
+    const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
+    const user = hub.store.createUser({ email: "again@example.com", name: "Again", role: "member", allowedProviders: [], monthlyTokenLimit: null });
+    // Two computers signed in with one shared key; then one of them gets its own.
+    const shared = issueApiKey(hub.store, user.id, "shared", "device");
+    const own = issueApiKey(hub.store, user.id, "MacBook Air", "device");
+    const air = await startPod("MacBook Air", { allowLoopbackHubMesh: true });
+    const studio = await startPod("Mac Studio", { allowLoopbackHubMesh: true });
+    for (const pod of [air, studio]) {
+      await pod.rpc("hub.configure", { config: { url: hubUrl, enabled: true }, apiKey: shared.key });
+      expect(await pod.daemon.hubSync.announceMesh()).not.toBeNull();
+    }
+    await air.rpc("hub.configure", { config: { url: hubUrl, enabled: true }, apiKey: own.key });
+    const directory = await air.daemon.hubSync.announceMesh();
+    expect(directory?.peers.map((p) => p.podId).sort()).toEqual([air.daemon.core.podId, studio.daemon.core.podId].sort());
+    expect(hub.store.syncCloud.getMeshPeer(user.id, air.daemon.core.podId)?.keyId).toBe(own.record.id);
+    // The other computer cannot take the Air's place with what it knows.
+    const taken = await fetch(`${hubUrl}/api/mesh/announce`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${shared.key}`, "content-type": "application/json" },
+      body: JSON.stringify({ podId: air.daemon.core.podId, podName: "Air", advertiseUrl: "", currentMeshToken: studio.daemon.config.meshToken }),
+    });
+    expect(taken.status).toBe(403);
   });
 
   test("direct pairings replicate without tokens or hashes, and sign-out from another computer works both online and offline", async () => {
@@ -390,11 +420,14 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     expect(listedAfter.find((d) => d.id === p1.deviceId)?.name).toBe("Bob OnePlus");
   });
 
-  test("signing out an old full-access pairing rotates ownerToken, closes open old-phone /ws immediately, and keeps browser pages, code phones, mesh peers, Blood app, CLI, and running agent MCP sessions working", async () => {
+  test("signing out an old full-access pairing rotates ownerToken, closes open old-phone /ws immediately, and keeps browser pages, code phones, mesh peers, Blood app, CLI, and running local CLI agent MCP sessions working (own thread/task only, 2h cap)", async () => {
     const dataDir = tempDir("helm-legacy-signout-");
+    const workDir = tempDir("helm-legacy-acp-work-");
+    let fakeNow = Date.now();
     const pod = await startPod("MacBook Air", {
       config: { dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: undefined, chromeToken: undefined },
       pairingRateLimit: { baseDelayMs: 0, maxDelayMs: 0, maxFailuresPerIp: 20 },
+      now: () => fakeNow,
     });
     const oldToken = pod.daemon.config.ownerToken;
     const meshToken = pod.daemon.config.meshToken;
@@ -445,16 +478,52 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     await desktopReady;
     const desktopClosed = waitClose(desktopWs);
 
-    // 6. Start a real active agent run on `runningThread` before rotation (plus a separate idle `otherThread`).
-    const role = pod.daemon.core.listRoles()[0]!;
-    const runningThread = pod.daemon.core.createThread({ kind: "side_chat", roleId: role.id, title: "Active turn" });
-    const otherThread = pod.daemon.core.createThread({ kind: "side_chat", roleId: role.id, title: "Other thread" });
-    const activeRun = pod.daemon.core.startRun({
-      agentId: role.id,
-      threadId: runningThread.id,
-      targetPodId: pod.daemon.core.podId,
-      status: "running",
-    });
+    // 6. Start a REAL local CLI ACP process running a turn on `runningThread` (linked to `ownTask`) before rotation,
+    // plus a separate private `otherThread` + `otherTask` and a DB-only (no live CLI process) run.
+    const acpRole = pod.daemon.core.upsertRole({
+      role: {
+        slug: "local-cli-coder",
+        name: "Local CLI Coder",
+        description: "Local ACP CLI harness",
+        kind: "permanent",
+        defaultDomain: "engineering",
+        systemInstructions: "You are a local CLI agent.",
+        modelConfig: {
+          provider: "acp",
+          model: "mock-large",
+          acpCommand: process.execPath,
+          acpArgs: [MOCK_ACP_AGENT],
+          acpCwd: workDir,
+          acpPreset: "custom",
+        },
+        allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
+        allowedMcpServers: [],
+        autoArchiveSideChats: false,
+        isDefaultPack: false,
+      },
+    }).role;
+    const ownTask = pod.daemon.core.createTask({ title: "Own task for running turn", description: "Allowed during grace" });
+    const otherTask = pod.daemon.core.createTask({ title: "Other secret task", description: "TOP_SECRET_OTHER_TASK_42" });
+    const runningThread = pod.daemon.core.createThread({ kind: "side_chat", roleId: acpRole.id, taskId: ownTask.id, title: "Active CLI turn" });
+    const runningThread2 = pod.daemon.core.createThread({ kind: "side_chat", roleId: acpRole.id, title: "Short CLI turn" });
+    const otherThread = pod.daemon.core.createThread({ kind: "side_chat", roleId: acpRole.id, title: "Private other thread" });
+    pod.daemon.core.replyToThread(otherThread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "PRIVATE_OTHER_CHAT_99" });
+    const dbOnlyThread = pod.daemon.core.createThread({ kind: "side_chat", roleId: acpRole.id, title: "DB-only no-process run" });
+    pod.daemon.core.startRun({ agentId: acpRole.id, threadId: dbOnlyThread.id, targetPodId: pod.daemon.core.podId, status: "running" });
+
+    const gateFile = join(workDir, "finish-cli.gate");
+    const gateFile2 = join(workDir, "finish-cli-2.gate");
+    const sent = (await rpcWithLiveOwner(pod, "threads.send", { threadId: runningThread.id, content: `WORK:${gateFile}` })) as { runId: string };
+    const sent2 = (await rpcWithLiveOwner(pod, "threads.send", { threadId: runningThread2.id, content: `WORK:${gateFile2}` })) as { runId: string };
+    const activeRunId = sent.runId;
+    const activeRunId2 = sent2.runId;
+    await until(() =>
+      pod.daemon.runtime.harnessProcesses().some((p) => p.pid > 0 && p.runIds.includes(activeRunId)) &&
+      pod.daemon.runtime.harnessProcesses().some((p) => p.pid > 0 && p.runIds.includes(activeRunId2)) &&
+      pod.daemon.core.runs.get(activeRunId)?.status === "running" &&
+      pod.daemon.core.runs.get(activeRunId2)?.status === "running",
+      8_000,
+    );
 
     const mcpInit = await fetch(`${pod.url}/mcp`, {
       method: "POST",
@@ -568,53 +637,102 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     const cliRpc = await pod.rpcRaw("system.health", {}, { authorization: `Bearer ${stored.ownerToken}` });
     expect(cliRpc.status).toBe(200);
 
-    // Running agent's pre-rotation turn keeps working on /mcp strictly scoped to `runningThread` (never as owner, never for another thread)!
-    const mcpTools = await fetch(`${pod.url}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${oldToken}`,
-        "mcp-session-id": mcpSessionId,
-        "x-helm-thread": runningThread.id,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
-    });
+    // Running local CLI turn keeps working on /mcp strictly for its own thread + own task (never other chats, secrets, devices, or settings)!
+    const mcpCall = (threadHeader: string | undefined, body: unknown) =>
+      fetch(`${pod.url}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${oldToken}`,
+          "mcp-session-id": mcpSessionId,
+          ...(threadHeader ? { "x-helm-thread": threadHeader } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    const mcpTools = await mcpCall(runningThread.id, { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} });
     expect(mcpTools.status).toBe(200);
-    const mcpToolsJson = (await mcpTools.json()) as { result?: { tools?: unknown[] } };
-    expect(Array.isArray(mcpToolsJson.result?.tools)).toBe(true);
+    const mcpToolsJson = (await mcpTools.json()) as { result?: { tools?: { name: string }[] } };
+    const allowedToolNames = (mcpToolsJson.result?.tools ?? []).map((t) => t.name);
+    expect(allowedToolNames).toContain("helm_thread_read");
+    expect(allowedToolNames).toContain("helm_task_get");
+    expect(allowedToolNames).not.toContain("helm_thread_list");
+    expect(allowedToolNames).not.toContain("helm_request_secret");
+    expect(allowedToolNames).not.toContain("helm_habit_list");
+    expect(allowedToolNames).not.toContain("android_command");
 
+    // Own thread & own task succeed (200).
+    const readOwnThread = await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 31, method: "tools/call",
+      params: { name: "helm_thread_read", arguments: { threadId: runningThread.id } },
+    });
+    expect(readOwnThread.status).toBe(200);
+    const getOwnTask = await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 32, method: "tools/call",
+      params: { name: "helm_task_get", arguments: { task: ownTask.id } },
+    });
+    expect(getOwnTask.status).toBe(200);
+    expect(await getOwnTask.text()).toContain("Own task for running turn");
+
+    // Other chats, other tasks, secrets, settings, devices, DB-only runs, and owner calls ALL get 401!
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 33, method: "tools/call",
+      params: { name: "helm_thread_read", arguments: { threadId: otherThread.id } },
+    })).status).toBe(401);
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 34, method: "tools/call",
+      params: { name: "helm_task_get", arguments: { task: otherTask.id } },
+    })).status).toBe(401);
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 35, method: "tools/call",
+      params: { name: "helm_thread_list", arguments: {} },
+    })).status).toBe(401);
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 36, method: "tools/call",
+      params: { name: "helm_request_secret", arguments: { secretName: "x", reason: "y" } },
+    })).status).toBe(401);
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 37, method: "tools/call",
+      params: { name: "helm_habit_list", arguments: {} },
+    })).status).toBe(401);
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 38, method: "tools/call",
+      params: { name: "android_command", arguments: {} },
+    })).status).toBe(401);
+    // DB-only running turn without a live local CLI process gets 401.
+    expect((await mcpCall(dbOnlyThread.id, { jsonrpc: "2.0", id: 39, method: "tools/list", params: {} })).status).toBe(401);
     // Without X-Helm-Thread (owner) or on another thread, oldToken is rejected (401)!
-    const mcpNoThread = await fetch(`${pod.url}/mcp`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}`, "mcp-session-id": mcpSessionId },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
-    });
-    expect(mcpNoThread.status).toBe(401);
-    const mcpOtherThread = await fetch(`${pod.url}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${oldToken}`,
-        "mcp-session-id": mcpSessionId,
-        "x-helm-thread": otherThread.id,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list", params: {} }),
-    });
-    expect(mcpOtherThread.status).toBe(401);
+    expect((await mcpCall(undefined, { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} })).status).toBe(401);
+    expect((await mcpCall(otherThread.id, { jsonrpc: "2.0", id: 5, method: "tools/list", params: {} })).status).toBe(401);
 
-    // The moment the pre-rotation run ends, oldToken is rejected on `runningThread` too!
-    pod.daemon.core.updateRunStatus(activeRun.id, "completed");
-    const mcpAfterRun = await fetch(`${pod.url}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${oldToken}`,
-        "mcp-session-id": mcpSessionId,
-        "x-helm-thread": runningThread.id,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/list", params: {} }),
-    });
-    expect(mcpAfterRun.status).toBe(401);
+    // Ending `runningThread2`'s local CLI turn ends its grace immediately (even well under 2 hours), while `runningThread` still works!
+    expect((await mcpCall(runningThread2.id, {
+      jsonrpc: "2.0", id: 391, method: "tools/call",
+      params: { name: "helm_thread_read", arguments: { threadId: runningThread2.id } },
+    })).status).toBe(200);
+    writeFileSync(gateFile2, "done\n");
+    await until(() => pod.daemon.core.runs.get(activeRunId2)?.status === "completed", 8_000);
+    expect((await mcpCall(runningThread2.id, {
+      jsonrpc: "2.0", id: 392, method: "tools/call",
+      params: { name: "helm_thread_read", arguments: { threadId: runningThread2.id } },
+    })).status).toBe(401);
+
+    // Still works on `runningThread` at 1h 59m, then expires at the 2-hour hard cap -> 401!
+    fakeNow += 2 * 60 * 60 * 1000 - 1_000;
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 40, method: "tools/call",
+      params: { name: "helm_thread_read", arguments: { threadId: runningThread.id } },
+    })).status).toBe(200);
+    fakeNow += 2_000;
+    expect((await mcpCall(runningThread.id, {
+      jsonrpc: "2.0", id: 41, method: "tools/call",
+      params: { name: "helm_thread_read", arguments: { threadId: runningThread.id } },
+    })).status).toBe(401);
+
+    // Let the first local CLI process finish cleanly.
+    writeFileSync(gateFile, "done\n");
+    await until(() => pod.daemon.core.runs.get(activeRunId)?.status === "completed", 8_000);
+    expect((await mcpCall(runningThread.id, { jsonrpc: "2.0", id: 6, method: "tools/list", params: {} })).status).toBe(401);
 
     // And live `acp` options now expose the rotated ownerToken for future turns!
     expect((pod.daemon.runtime.acp as unknown as { opts: { ownerToken: string } }).opts.ownerToken).toBe(newToken);

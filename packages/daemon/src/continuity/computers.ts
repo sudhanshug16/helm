@@ -15,12 +15,12 @@ import {
   type PodHarness,
 } from "@helm/protocol";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { Harness } from "../acp/access";
 import { findExecutable, type Env } from "../acp/presets";
 import type { LlmRouter } from "../llm/router";
+import { resolveHomeDir } from "../util/home-dir";
 
 /** Replicated setting prefix: what each pod can run, also for pods that only the Hub connects. */
 const COMPUTER_PREFIX = "run_pod.";
@@ -235,76 +235,181 @@ export function standInConfig(
   } as ModelConfig;
 }
 
-/** Top-level system/user parent directories that may never be treated as a synced Cloud folder root. */
-const FORBIDDEN_TOP_LEVEL_DIRS = new Set([
-  "users", "home", "root", "tmp", "var", "etc", "opt", "usr", "bin", "sbin", "lib",
-  "private", "system", "library", "applications", "volumes", "mnt", "proc", "sys", "dev",
+/** Known private/sensitive subdirectories directly inside a user's home folder that may never be a Cloud folder root. */
+const PRIVATE_HOME_DIRS = new Set([
+  ".ssh", ".gnupg", ".gpg", ".aws", ".kube", ".docker", ".config", ".cache", ".local",
+  ".helm", ".claude", ".codex", ".gemini", ".antigravity", ".npm", ".bun", ".cargo",
+  ".rustup", ".git", ".pki", ".mozilla", ".thunderbird", ".azure", ".gcloud",
+  "library", "appdata", "application data", "local settings", "keychains", "cookies",
 ]);
 
-/**
- * Validate a Cloud folder root path:
- * - Must be absolute, normalized, no NUL bytes, no `..` traversal segments.
- * - Never `/`, any top-level system/user parent (`/Users`, `/home`, `/tmp`, `/var`, `/etc`, …),
- *   any user home directory (`/Users/<user>`, `/home/<user>`, `C:/Users/<user>`, or `homeDir`),
- *   or any ancestor of `homeDir`.
- */
-export function isValidCloudRoot(rawPath: string | undefined, homeDir = homedir()): string | undefined {
+/** System root directories that may never be used as a Cloud folder root (even if configured in settings). */
+const SYSTEM_ROOT_PREFIXES = new Set([
+  "etc", "var", "usr", "bin", "sbin", "lib", "lib64", "system", "library",
+  "proc", "sys", "dev", "boot", "root", "windows", "program files", "program files (x86)", "programdata",
+]);
+
+/** Options for validating a Cloud folder root path via the positive allowlist. */
+export interface CloudRootOptions {
+  /** Folder(s) explicitly chosen by the owner in Helm's settings on this computer (e.g. `cloudFolderPath` or `HELM_CLOUD_WORKSPACE_DIR`). */
+  allowedRoots?: readonly (string | undefined)[];
+  /** True when the declaring computer is a Cloud Pod / container whose own workspace is `/workspace`. */
+  containerWorkspace?: boolean;
+  /** True when validating a remote peer's own declared `cloudFolder` (which may live under that peer's OS home directory). */
+  remotePeer?: boolean;
+  /** Override case-insensitive comparison (defaults to macOS / Windows or drive-letter paths). */
+  caseInsensitive?: boolean;
+}
+
+const isCaseInsensitiveDisk = (normalized: string): boolean =>
+  /^[A-Z]:\//.test(normalized) || process.platform === "darwin" || process.platform === "win32";
+
+function canonicalPosixPath(rawPath: string): string | undefined {
   if (!rawPath || rawPath.includes("\0")) return undefined;
   const slash = rawPath.replaceAll("\\", "/");
   const isPosixAbs = slash.startsWith("/");
   const isWinAbs = /^[a-zA-Z]:\//.test(slash);
   if (!isPosixAbs && !isWinAbs) return undefined;
   if (slash.split("/").includes("..")) return undefined;
-
-  const normalized = isPosixAbs
+  return isPosixAbs
     ? posix.resolve(slash).replace(/\/+$/, "") || "/"
     : `${slash.slice(0, 2).toUpperCase()}${posix.resolve(slash.slice(2)).replace(/\/+$/, "")}`;
-  const body = isWinAbs ? normalized.slice(2) : normalized;
-  const parts = body.split("/").filter(Boolean);
-  if (parts.length < 2) return undefined;
-  const first = parts[0]!.toLowerCase();
-  const second = parts[1]!.toLowerCase();
-  if ((first === "users" || first === "home") && parts.length === 2) return undefined;
-  if (first === "private" && parts.length === 2 && FORBIDDEN_TOP_LEVEL_DIRS.has(second)) return undefined;
+}
 
-  const homeRoots = new Set<string>();
-  const addHome = (p: string) => {
-    const hSlash = p.replaceAll("\\", "/");
-    const hNorm = hSlash.startsWith("/")
-      ? posix.resolve(hSlash).replace(/\/+$/, "") || "/"
-      : /^[a-zA-Z]:\//.test(hSlash)
-        ? `${hSlash.slice(0, 2).toUpperCase()}${posix.resolve(hSlash.slice(2)).replace(/\/+$/, "")}`
-        : undefined;
-    if (hNorm) homeRoots.add(hNorm);
-  };
-  addHome(homeDir);
+function tryRealPosixPath(normalized: string): string | undefined {
+  if (!normalized.startsWith("/")) return undefined;
   try {
-    if (existsSync(homeDir)) addHome(realpathSync(homeDir));
+    if (!existsSync(normalized)) return undefined;
+    return realpathSync(normalized).replaceAll("\\", "/").replace(/\/+$/, "") || "/";
   } catch {
-    // ignore unreadable homeDir
+    return undefined;
   }
-  const candSet = new Set<string>([normalized]);
-  try {
-    if (isPosixAbs && existsSync(normalized)) {
-      candSet.add(realpathSync(normalized).replaceAll("\\", "/").replace(/\/+$/, "") || "/");
-    }
-  } catch {
-    // ignore unreadable candidate
+}
+
+function isSystemPath(normalized: string): boolean {
+  const body = /^[A-Z]:\//.test(normalized) ? normalized.slice(2) : normalized;
+  const parts = body.split("/").filter(Boolean);
+  if (parts.length === 0) return true;
+  const first = parts[0]!.toLowerCase();
+  const second = parts[1]?.toLowerCase();
+  if (SYSTEM_ROOT_PREFIXES.has(first)) return true;
+  if (first === "private" && second && (SYSTEM_ROOT_PREFIXES.has(second) || (second === "tmp" && parts.length <= 2))) return true;
+  if (first === "tmp" && parts.length <= 1) return true;
+  return false;
+}
+
+function isPrivateHomeChild(firstRelSegment: string): boolean {
+  const lower = firstRelSegment.toLowerCase();
+  return lower.startsWith(".") || PRIVATE_HOME_DIRS.has(lower);
+}
+
+/** True when `candidate` is strictly inside `base` (depth >= 1) and returns its relative segments. */
+function relSegmentsInside(candidate: string, base: string, caseInsensitive: boolean): string[] | undefined {
+  const c = caseInsensitive ? candidate.toLowerCase() : candidate;
+  const b = caseInsensitive ? base.toLowerCase() : base;
+  if (c === b || !c.startsWith(`${b}/`)) return undefined;
+  const rel = candidate.slice(base.length + 1);
+  const parts = rel.split("/").filter(Boolean);
+  return parts.length >= 1 ? parts : undefined;
+}
+
+/**
+ * Positive allowlist for Cloud folder root paths:
+ * A Cloud folder is valid ONLY when its real (normalized) path is one of:
+ * 1. Inside the person's home folder at depth >= 1 and NOT inside a known private subfolder (`.ssh`, `.config`, `.helm`, `Library`, dotfiles, …);
+ *    (for a remote peer's own record, also accepts standard OS home folders `/Users/<user>/<sub…>`, `/home/<user>/<sub…>`, `<Drive>:/Users/<user>/<sub…>`);
+ * 2. Inside a folder explicitly chosen by the person in Helm's settings on this computer (`opts.allowedRoots`);
+ * 3. The container's own `/workspace` (when `opts.containerWorkspace` is true).
+ * Everything else (including `/`, `$HOME` itself, ancestors of `$HOME`, `/etc/ssh`, `/var/db`, `/tmp/shared`, `/System/Library`, `/private/etc/ssh`, and case variants on case-insensitive disks) is rejected.
+ */
+export function isValidCloudRoot(
+  rawPath: string | undefined,
+  homeDir = resolveHomeDir(),
+  opts: CloudRootOptions = {},
+): string | undefined {
+  if (!rawPath) return undefined;
+  const normalized = canonicalPosixPath(rawPath);
+  if (!normalized) return undefined;
+  const effective = tryRealPosixPath(normalized) ?? normalized;
+  if (isSystemPath(normalized) || isSystemPath(effective)) return undefined;
+
+  const ci = opts.caseInsensitive ?? isCaseInsensitiveDisk(effective);
+  const cmp = (p: string) => (ci ? p.toLowerCase() : p);
+
+  // Collect local home paths (lexical + realpath) so `$HOME` itself and its ancestors are NEVER allowed.
+  const homeRoots: string[] = [];
+  const homeNorm = canonicalPosixPath(homeDir);
+  if (homeNorm) {
+    homeRoots.push(homeNorm);
+    const homeReal = tryRealPosixPath(homeNorm);
+    if (homeReal && homeReal !== homeNorm) homeRoots.push(homeReal);
   }
   for (const h of homeRoots) {
-    for (const c of candSet) {
-      if (c === h || h.startsWith(`${c}/`)) return undefined;
+    const hCmp = cmp(h);
+    for (const c of [normalized, effective]) {
+      const cCmp = cmp(c);
+      if (cCmp === hCmp || hCmp.startsWith(`${cCmp}/`)) return undefined;
     }
   }
-  return normalized;
+
+  // 1. Inside the person's home folder at depth >= 1, and not in a private home folder.
+  for (const h of homeRoots) {
+    const rel = relSegmentsInside(effective, h, ci) ?? relSegmentsInside(normalized, h, ci);
+    if (rel && !isPrivateHomeChild(rel[0]!)) return normalized;
+  }
+
+  // 1b. For a remote peer on another OS/username, accept standard OS user home folders at depth >= 1 outside private subfolders.
+  if (opts.remotePeer) {
+    const body = /^[A-Z]:\//.test(effective) ? effective.slice(2) : effective;
+    const parts = body.split("/").filter(Boolean);
+    if (parts.length >= 3) {
+      const root0 = parts[0]!.toLowerCase();
+      if ((root0 === "users" || root0 === "home") && !isPrivateHomeChild(parts[2]!)) return normalized;
+    }
+  }
+
+  // 2. Inside a folder explicitly chosen by the owner in Helm's settings on this computer.
+  for (const rawAllowed of opts.allowedRoots ?? []) {
+    if (!rawAllowed) continue;
+    const allowNorm = canonicalPosixPath(rawAllowed);
+    if (!allowNorm) continue;
+    const allowEff = tryRealPosixPath(allowNorm) ?? allowNorm;
+    if (isSystemPath(allowNorm) || isSystemPath(allowEff)) continue;
+    // Refuse if the chosen setting itself points at `$HOME`, an ancestor of `$HOME`, or a private home dir.
+    let safeAllowed = true;
+    for (const h of homeRoots) {
+      const hCmp = cmp(h);
+      const aCmp = cmp(allowEff);
+      if (aCmp === hCmp || hCmp.startsWith(`${aCmp}/`)) { safeAllowed = false; break; }
+      const rel = relSegmentsInside(allowEff, h, ci);
+      if (rel && isPrivateHomeChild(rel[0]!)) { safeAllowed = false; break; }
+    }
+    if (!safeAllowed) continue;
+    const eCmp = cmp(effective);
+    const aCmp = cmp(allowEff);
+    if (eCmp === aCmp || eCmp.startsWith(`${aCmp}/`)) return normalized;
+  }
+
+  // 3. Container's own `/workspace` (when declared by an always-on container).
+  if (opts.containerWorkspace) {
+    const eCmp = cmp(effective);
+    if (eCmp === "/workspace" || eCmp.startsWith("/workspace/")) return normalized;
+  }
+
+  return undefined;
 }
 
 /**
  * Resolve a relative path strictly inside `localCloudRoot`, refusing `..` traversal and any
  * symlink (intermediate, leaf, or dangling) that escapes `localCloudRoot`.
  */
-export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, homeDir = homedir()): string | undefined {
-  const validRoot = isValidCloudRoot(localCloudRoot, homeDir);
+export function resolveInsideCloudRoot(
+  localCloudRoot: string,
+  rel: string,
+  homeDir = resolveHomeDir(),
+  opts: CloudRootOptions = {},
+): string | undefined {
+  const validRoot = isValidCloudRoot(localCloudRoot, homeDir, opts);
   if (!validRoot || !existsSync(validRoot)) return undefined;
   if (rel.includes("\0")) return undefined;
   const parts = rel ? rel.replaceAll("\\", "/").split("/") : [];
@@ -316,8 +421,14 @@ export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, home
   } catch {
     return undefined;
   }
+  const ci = opts.caseInsensitive ?? isCaseInsensitiveDisk(validRoot);
+  const inside = (candidate: string, root: string): boolean => {
+    const c = ci ? candidate.toLowerCase() : candidate;
+    const r = ci ? root.toLowerCase() : root;
+    return c === r || c.startsWith(`${r}${sep}`);
+  };
   const target = parts.length ? resolve(validRoot, ...parts) : validRoot;
-  if (target !== validRoot && !target.startsWith(`${validRoot}${sep}`)) return undefined;
+  if (!inside(target, validRoot)) return undefined;
 
   let cur = validRoot;
   for (const part of parts) {
@@ -326,7 +437,7 @@ export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, home
       const st = lstatSync(cur);
       if (st.isSymbolicLink()) {
         const realCur = realpathSync(cur);
-        if (realCur !== realRoot && !realCur.startsWith(`${realRoot}${sep}`)) return undefined;
+        if (!inside(realCur, realRoot)) return undefined;
       }
     } catch (e) {
       if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -343,7 +454,7 @@ export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, home
   if (existsSync(target)) {
     try {
       const realTarget = realpathSync(target);
-      if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${sep}`)) return undefined;
+      if (!inside(realTarget, realRoot)) return undefined;
     } catch {
       return undefined;
     }
@@ -353,15 +464,7 @@ export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, home
 
 /** Normalize an absolute folder path for cloud-root comparison; returns `undefined` if relative, NUL, or contains `..`. */
 function normalizeAbsoluteFolder(folder: string): string | undefined {
-  if (!folder || folder.includes("\0")) return undefined;
-  const slash = folder.replaceAll("\\", "/");
-  const isPosixAbs = slash.startsWith("/");
-  const isWinAbs = /^[a-zA-Z]:\//.test(slash);
-  if (!isPosixAbs && !isWinAbs) return undefined;
-  if (slash.split("/").includes("..")) return undefined;
-  return isPosixAbs
-    ? posix.resolve(slash).replace(/\/+$/, "") || "/"
-    : `${slash.slice(0, 2).toUpperCase()}${posix.resolve(slash.slice(2)).replace(/\/+$/, "")}`;
+  return canonicalPosixPath(folder);
 }
 
 /** A stand-in selected for one turn on this computer (never written back to the role). */
@@ -387,6 +490,8 @@ export class Computers {
     knownModels?: (preset: Harness) => readonly string[] | undefined;
     /** This pod's Cloud folder, while it is synced. */
     cloudFolder: () => string | undefined;
+    /** Explicit Cloud folder path chosen in Helm's settings / env on this computer (for the Cloud-root allowlist). */
+    configuredCloudFolder?: () => string | undefined;
     /** Whether `podId` is a known computer (Hub peer list / continuity / mesh). Unknown pods' `run_pod.*` rows count for nothing. */
     knownPod?: (podId: string) => boolean;
     /** This pod is a container in the cloud. */
@@ -413,14 +518,14 @@ export class Computers {
     const config = configOn(podId, role);
     const triedSet = toTriedSet(tried);
     if (triedSet?.has(triedPair(podId, harnessKey(config)))) return false;
-    return this.hasFolder(podId, config) && this.podHasExact(podId, config);
+    return this.hasFolder(podId, role, config) && this.podHasExact(podId, config);
   }
 
   /** The best untried stand-in harness key `podId` can run for `role`, or `undefined` when off, missing its folder, disallowed, or no signed-in AI. */
   standInKeyFor(podId: string, role: AgentRole, tried?: Iterable<string>): string | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
-    const folderAvailable = this.hasFolder(podId, config);
+    const folderAvailable = this.hasFolder(podId, role, config);
     if (!allowsStandIn(config) || !folderAvailable) return undefined;
     const triedSet = toTriedSet(tried);
     const effective = { ...role, modelConfig: config };
@@ -436,7 +541,7 @@ export class Computers {
   tierOf(podId: string, role: AgentRole, tried?: Iterable<string>): number | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
-    const folderAvailable = this.hasFolder(podId, config);
+    const folderAvailable = this.hasFolder(podId, role, config);
     if (!folderAvailable) return undefined;
     const triedSet = toTriedSet(tried);
     if (!triedSet?.has(triedPair(podId, harnessKey(config))) && this.podHasExact(podId, config)) return 0;
@@ -479,7 +584,7 @@ export class Computers {
     for (const podId of podIds) {
       if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) continue;
       const config = configOn(podId, role);
-      const folderAvailable = this.hasFolder(podId, config);
+      const folderAvailable = this.hasFolder(podId, role, config);
       if (!allowsStandIn(config) || !folderAvailable) continue;
       const effective = { ...role, modelConfig: config };
       const idx = standInOrder(config, { folderAvailable }).findIndex(
@@ -507,8 +612,8 @@ export class Computers {
     const key = this.standInKeyFor(podId, role, triedSet);
     if (!key) return undefined;
     const base = configOn(podId, role);
-    const cwd = base.acpCwd && podId === this.deps.core.podId ? this.folderHere(base.acpCwd) : base.acpCwd;
-    const folderAvailable = !base.acpCwd || (podId === this.deps.core.podId ? Boolean(cwd) : this.hasFolder(podId, base));
+    const cwd = base.acpCwd && podId === this.deps.core.podId ? this.folderHere(base.acpCwd, role) : base.acpCwd;
+    const folderAvailable = !base.acpCwd || (podId === this.deps.core.podId ? Boolean(cwd) : this.hasFolder(podId, role, base));
     const effective = { ...role, modelConfig: { ...base, ...(cwd ? { acpCwd: cwd } : {}) } };
     if (!canStandInFor(effective, key, { folderAvailable })) return undefined;
     const config = standInConfig(effective.modelConfig, key, this.deps.knownModels);
@@ -525,7 +630,7 @@ export class Computers {
   roleHere(role: AgentRole): AgentRole {
     const { podId } = this.deps.core;
     const { acpCwd } = configOn(podId, role);
-    const here = acpCwd && this.folderHere(acpCwd);
+    const here = acpCwd && this.folderHere(acpCwd, role);
     if (!here || here === acpCwd) return role;
     return { ...role, podOverrides: { ...role.podOverrides, [podId]: { ...role.podOverrides?.[podId], acpCwd: here } } } as AgentRole;
   }
@@ -542,13 +647,37 @@ export class Computers {
     return { ...role, modelConfig: standIn.config, ...(podOverrides ? { podOverrides } : { podOverrides: undefined }) };
   }
 
-  private hasFolder(podId: string, config: ModelConfig): boolean {
+  private localCloudOptions(): CloudRootOptions {
+    const configured = this.deps.configuredCloudFolder?.();
+    return {
+      ...(configured ? { allowedRoots: [configured] } : {}),
+      containerWorkspace: this.deps.alwaysOn,
+    };
+  }
+
+  private peerCloudOptions(computer: Computer): CloudRootOptions {
+    return {
+      remotePeer: true,
+      containerWorkspace: computer.alwaysOn === true,
+    };
+  }
+
+  private folderSenderOf(role: AgentRole, targetPodId: string): string | undefined {
+    // A pod-specific override belongs to that pod; otherwise the pod that authored `role.modelConfig` owns its `acpCwd`.
+    if (role.podOverrides?.[targetPodId]?.acpCwd) return targetPodId;
+    return this.deps.core.roles.authorOf(role.id);
+  }
+
+  private hasFolder(podId: string, role: AgentRole, config: ModelConfig): boolean {
     if (!config.acpCwd) return true;
-    if (podId === this.deps.core.podId) return !!this.folderHere(config.acpCwd);
+    if (podId === this.deps.core.podId) return !!this.folderHere(config.acpCwd, role);
     const computer = this.computer(podId);
     if (!computer) return false;
     if (computer.folders.includes(config.acpCwd)) return true;
-    return Boolean(isValidCloudRoot(computer.cloudFolder) && this.inCloud(config.acpCwd) !== undefined);
+    const peerCloud = isValidCloudRoot(computer.cloudFolder, resolveHomeDir(), this.peerCloudOptions(computer));
+    if (!peerCloud) return false;
+    const senderPodId = this.folderSenderOf(role, podId);
+    return this.inCloudOfSender(config.acpCwd, senderPodId) !== undefined;
   }
 
   private podHasExact(podId: string, config: ModelConfig): boolean {
@@ -564,32 +693,46 @@ export class Computers {
     return !!this.computer(podId)?.harnesses.includes(key);
   }
 
-  private folderHere(folder: string): string | undefined {
+  private folderHere(folder: string, role: AgentRole): string | undefined {
     const normalized = normalizeAbsoluteFolder(folder);
     if (!normalized) return undefined;
     if (existsSync(folder)) return folder;
-    const cloud = isValidCloudRoot(this.deps.cloudFolder());
+    const localOpts = this.localCloudOptions();
+    const cloud = isValidCloudRoot(this.deps.cloudFolder(), resolveHomeDir(), localOpts);
     if (!cloud) return undefined;
-    const inside = this.inCloud(normalized);
-    return inside !== undefined ? resolveInsideCloudRoot(cloud, inside) : undefined;
+    const senderPodId = this.folderSenderOf(role, this.deps.core.podId);
+    const inside = this.inCloudOfSender(normalized, senderPodId);
+    return inside !== undefined ? resolveInsideCloudRoot(cloud, inside, resolveHomeDir(), localOpts) : undefined;
   }
 
   /**
-   * Relative path of `folder` inside a known, self-authored peer's valid Cloud folder.
-   * Only matches when BOTH computers declare valid Cloud roots by their own word.
+   * Relative path of `folder` inside the SENDING computer's own Cloud folder.
+   * Only succeeds when the sending computer's own self-authored record declares a valid `cloudFolder`
+   * AND lists `folder` among its own folders inside that `cloudFolder` — never by another peer's `cloudFolder`.
    */
-  private inCloud(folder: string): string | undefined {
+  private inCloudOfSender(folder: string, senderPodId: string | undefined): string | undefined {
+    if (!senderPodId) return undefined;
     const path = normalizeAbsoluteFolder(folder);
     if (!path) return undefined;
-    for (const key of Object.keys(this.deps.core.settings.list(COMPUTER_PREFIX))) {
-      const podId = key.slice(COMPUTER_PREFIX.length);
-      const root = isValidCloudRoot(this.computer(podId)?.cloudFolder);
-      if (!root) continue;
-      if (path === root) return "";
-      if (path.startsWith(`${root}/`)) {
-        const rel = path.slice(root.length + 1);
-        if (!rel.split("/").some((p) => !p || p === "." || p === "..")) return rel;
-      }
+    const sender = senderPodId === this.deps.core.podId ? this.own() : this.computer(senderPodId);
+    if (!sender) return undefined;
+    const rootOpts = senderPodId === this.deps.core.podId ? this.localCloudOptions() : this.peerCloudOptions(sender);
+    const root = isValidCloudRoot(sender.cloudFolder, resolveHomeDir(), rootOpts);
+    if (!root) return undefined;
+    const ci = isCaseInsensitiveDisk(root);
+    const same = (a: string, b: string) => (ci ? a.toLowerCase() === b.toLowerCase() : a === b);
+    // Sending computer must itself confirm this folder exists on it (its own folder inside its own Cloud folder).
+    const senderHasFolder = sender.folders.some((f) => {
+      const nf = normalizeAbsoluteFolder(f);
+      return nf !== undefined && same(nf, path);
+    });
+    if (!senderHasFolder) return undefined;
+    if (same(path, root)) return "";
+    const pCmp = ci ? path.toLowerCase() : path;
+    const rCmp = ci ? root.toLowerCase() : root;
+    if (pCmp.startsWith(`${rCmp}/`)) {
+      const rel = path.slice(root.length + 1);
+      if (!rel.split("/").some((p) => !p || p === "." || p === "..")) return rel;
     }
     return undefined;
   }
@@ -610,7 +753,7 @@ export class Computers {
   private own(): Computer {
     const { core, canRun, canPublish = canRun, cloudFolder, alwaysOn } = this.deps;
     const configs = core.listRoles().map((role) => configOn(core.podId, role));
-    const cloud = isValidCloudRoot(cloudFolder());
+    const cloud = isValidCloudRoot(cloudFolder(), resolveHomeDir(), this.localCloudOptions());
     return {
       harnesses: [...new Set([...COMMON_HARNESSES, ...configs].filter(canPublish).map(harnessKey))].sort(),
       ...(cloud && { cloudFolder: cloud }),

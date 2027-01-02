@@ -1,4 +1,4 @@
-import type { HelmCore } from "@helm/core";
+import { settingKeyOfOp, type HelmCore } from "@helm/core";
 import {
   CLAIM_EPOCHS,
   holdKey,
@@ -1384,7 +1384,7 @@ export class RunContinuity {
     // The agent changed: say with the next tick whether this pod can run it.
     if (table === "agent_roles") this.lastHousekeeping = 0;
     // Another computer may take turns now, or none.
-    if (table === "settings" && fields?.key === RUN_PLACEMENT_SETTING_KEY) this.nudge();
+    if (settingKeyOfOp(entry) === RUN_PLACEMENT_SETTING_KEY) this.nudge();
     if (origin !== "local" || !this.timer || !this.link.connected) return;
     this.pushTimer ??= this.clock.after(Math.min(500, this.deps.timing.beatMs), () => {
       this.pushTimer = undefined;
