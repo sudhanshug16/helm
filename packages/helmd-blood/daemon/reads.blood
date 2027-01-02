@@ -1,0 +1,2117 @@
+namespace helmd_blood
+
+// ============================================================================
+// Wave 1 / Group 4B-1: Pure-Blood Core Read RPCs
+//   projects.list, tasks.list, tasks.get,
+//   threads.list, threads.get, threads.messages, threads.message,
+//   threads.changes, threads.search, threads.find
+// Strictly read-only (One-Writer Rule): uses the worker's single persistent
+// read-only SQLite handle + prepared-statement cache via helmd_sqlite.
+// ============================================================================
+
+pub fn is_valid_id_prefix(s: str, prefix: str) -> bool {
+    s.len() > prefix.len() && s.starts_with(prefix)
+}
+
+pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+pub fn json_push_kv_str(mut out: std.bytes.Bytes, key: str, val: str, first: bool) {
+    if !first { out.push_byte(44u8) } // ','
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(std.json.encode(val))
+}
+
+pub fn json_push_kv_raw(mut out: std.bytes.Bytes, key: str, raw: str, first: bool) {
+    if !first { out.push_byte(44u8) }
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(raw)
+}
+
+pub fn json_push_kv_i64(mut out: std.bytes.Bytes, key: str, v: i64, first: bool) {
+    if !first { out.push_byte(44u8) }
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(std.text.show(v))
+}
+
+pub fn json_push_kv_bool(mut out: std.bytes.Bytes, key: str, v: bool, first: bool) {
+    if !first { out.push_byte(44u8) }
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if v { "true" } else { "false" })
+}
+
+/// Builds a JSON array of SQLite bind parameters (`["a",123,null]`) safely.
+pub struct SqlParams {
+    pub buf: std.bytes.Bytes
+    pub count: u64
+}
+
+pub fn SqlParams.new() -> SqlParams {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(91u8) // '['
+    SqlParams { buf: b, count: 0u64 }
+}
+
+pub fn SqlParams.push_str(mut p: SqlParams, s: str) {
+    if p.count > 0u64 { p.buf.push_byte(44u8) }
+    p.buf.push_str(std.json.encode(s))
+    p.count += 1u64
+}
+
+pub fn SqlParams.push_i64(mut p: SqlParams, v: i64) {
+    if p.count > 0u64 { p.buf.push_byte(44u8) }
+    p.buf.push_str(std.text.show(v))
+    p.count += 1u64
+}
+
+pub fn SqlParams.finish(mut p: SqlParams) -> str {
+    p.buf.push_byte(93u8) // ']'
+    let opt: Option<str> = try p.buf.to_str()
+    opt ?? "[]"
+}
+
+// ============================================================================
+// Base64URL offset cursor codec (byte-for-byte compatible with TS `rows.ts`)
+// ============================================================================
+
+priv fn b64url_char(v: u8) -> u8 {
+    if v < 26u8 { return 65u8 + v }
+    if v < 52u8 { return 97u8 + (v - 26u8) }
+    if v < 62u8 { return 48u8 + (v - 52u8) }
+    if v == 62u8 { return 45u8 } // '-'
+    95u8 // '_'
+}
+
+priv fn b64url_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8 + 26u8).to_i32() }
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8 + 52u8).to_i32() }
+    if c == 45u8 || c == 43u8 { return 62i32 }
+    if c == 95u8 || c == 47u8 { return 63i32 }
+    -1i32
+}
+
+pub fn encode_cursor(offset: i64) -> str {
+    let raw = "o:${offset}"
+    let b_v = std.bytes.of_str(raw)
+
+    let b = b_v.view_of()
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity((n * 4u64) / 3u64 + 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = b[i]
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { b[i + 1u64] } else { 0u8 }
+        let b2 = if has2 { b[i + 2u64] } else { 0u8 }
+        out.push_byte(b64url_char(b0 >> 2u8))
+        out.push_byte(b64url_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
+        if has1 {
+            out.push_byte(b64url_char(((b1 & 15u8) << 2u8) | (b2 >> 6u8)))
+        }
+        if has2 {
+            out.push_byte(b64url_char(b2 & 63u8))
+        }
+        i += 3u64
+    }
+    let opt: Option<str> = try out.to_str()
+    opt ?? ""
+}
+
+pub fn decode_cursor(cursor_opt: Option<str>) -> i64 {
+    let .Some(cur) = cursor_opt else { return 0i64 }
+    if cur.len() == 0u64 { return 0i64 }
+    let b_v = std.bytes.of_str(cur)
+
+    let b = b_v.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 61u8 { break } // '='
+        let v = b64url_val(c)
+        if v < 0i32 { return 0i64 }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push_byte(((acc >> bits) & 255u32).to_u8())
+        }
+    }
+    let dec_opt: Option<str> = try out.to_str()
+    let .Some(dec) = dec_opt else { return 0i64 }
+    let num_s = if dec.starts_with("o:") {
+        std.text.from_utf8_slice(std.bytes.of_str(dec).view_of()[2u64..dec.len()]) ?? ""
+    } else {
+        dec
+    }
+    let parsed = std.num.parse_i64(num_s) ?? 0i64
+    if parsed > 0i64 { parsed } else { 0i64 }
+}
+
+pub fn like_escape(s: str) -> str {
+    let b_v = std.bytes.of_str(s)
+
+    let b = b_v.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 92u8 || c == 37u8 || c == 95u8 { // '\', '%', '_'
+            out.push_byte(92u8)
+        }
+        out.push_byte(c)
+    }
+    let opt: Option<str> = try out.to_str()
+    opt ?? s
+}
+
+// ============================================================================
+// Cursor row-extraction helpers (zero-copy over `[[col0, col1, ...], ...]`)
+// ============================================================================
+
+pub fn col_str(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    match (try c.as_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub fn col_opt_str(raw: str) -> Option<str> {
+    if raw == "null" { return .None }
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    match (try c.kind()) {
+        .Ok(.Null) => .None,
+        .Ok(.Str) => match (try c.as_str()) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn col_i64(raw: str) -> i64 {
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    match (try c.as_i64()) {
+        .Ok(v) => v,
+        .Err(_) => 0i64,
+    }
+}
+
+pub fn col_f64(raw: str) -> f64 {
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    match (try c.as_f64()) {
+        .Ok(v) => v,
+        .Err(_) => 0.0f64,
+    }
+}
+
+pub fn col_is_valid_json(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let c_b = std.bytes.of_str(s)
+    let c = std.json.Cursor.new(c_b.view_of())
+    (try c.raw()) is .Ok(_)
+}
+
+pub fn json_or_fallback(raw_opt: Option<str>, fallback: str) -> str {
+    let .Some(s) = raw_opt else { return fallback.clone() }
+    if col_is_valid_json(s) { s.clone() } else { fallback.clone() }
+}
+
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    let o: Option<str> = try b.to_str()
+    o ?? ""
+}
+
+pub fn row_cols(row: std.json.Cursor) -> Vec<str> {
+    let r = row
+    let cols: Vec<str> = []
+    while true {
+        match (try r.next_elem()) {
+            .Ok(.Some(el)) => {
+                let raw_s = match (try el.raw()) {
+                    .Ok(rb) => std.text.from_utf8_slice(rb) ?? "null",
+                    .Err(_) => "null",
+                }
+                cols.push(raw_s)
+            },
+            _ => break,
+        }
+    }
+    cols
+}
+
+pub fn placeholders_sql(n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n * 3u64)
+    for i in 0u64..n {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_byte(63u8) // '?'
+    }
+    let opt: Option<str> = try out.to_str()
+    opt ?? ""
+}
+
+// ============================================================================
+// Entity JSON formatters (exact Zod schema field order for byte-for-byte parity)
+// ============================================================================
+
+priv fn format_project_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:slug 2:name 3:description 4:color 5:archived_at 6:created_at 7:updated_at
+    out.push_byte(123u8) // '{'
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "slug", col_str(cols[1u64]), false)
+    json_push_kv_str(mut out, "name", col_str(cols[2u64]), false)
+    json_push_kv_str(mut out, "description", col_str(cols[3u64]), false)
+    json_push_kv_str(mut out, "color", col_str(cols[4u64]), false)
+    if col_opt_str(cols[5u64]) is .Some(arch) {
+        json_push_kv_str(mut out, "archivedAt", arch, false)
+    }
+    json_push_kv_str(mut out, "createdAt", col_str(cols[6u64]), false)
+    json_push_kv_str(mut out, "updatedAt", col_str(cols[7u64]), false)
+    out.push_byte(125u8) // '}'
+}
+
+priv fn format_task_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:key_num 2:title 3:description 4:status 5:domain 6:priority 7:project_id
+    // 8:origin_json 9:from_outside 10:created_by 11:assigned_role_id 12:assignee_role_ids_json
+    // 13:thread_id 14:parent_task_id 15:labels_json 16:pr_json 17:due_at
+    // 18:created_at 19:updated_at 20:shipped_at 21:archived_at
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    if col_opt_str(cols[8u64]) is .Some(oj) {
+        if col_is_valid_json(oj) {
+            json_push_kv_raw(mut out, "origin", oj, false)
+        }
+    }
+    if col_i64(cols[9u64]) == 1i64 {
+        json_push_kv_bool(mut out, "fromOutside", true, false)
+    }
+    let key_num = col_i64(cols[1u64])
+    json_push_kv_str(mut out, "key", "T-${key_num}", false)
+    json_push_kv_str(mut out, "title", col_str(cols[2u64]), false)
+    json_push_kv_str(mut out, "description", col_str(cols[3u64]), false)
+    json_push_kv_str(mut out, "status", col_str(cols[4u64]), false)
+    json_push_kv_str(mut out, "domain", col_str(cols[5u64]), false)
+    json_push_kv_str(mut out, "priority", col_str(cols[6u64]), false)
+    if col_opt_str(cols[7u64]) is .Some(pid) {
+        json_push_kv_str(mut out, "projectId", pid, false)
+    }
+    if col_opt_str(cols[11u64]) is .Some(orid) {
+        json_push_kv_str(mut out, "ownerRoleId", orid, false)
+    }
+    json_push_kv_raw(mut out, "assigneeRoleIds", json_or_fallback(col_opt_str(cols[12u64]), "[]"), false)
+    if col_opt_str(cols[13u64]) is .Some(tid) {
+        json_push_kv_str(mut out, "threadId", tid, false)
+    }
+    if col_opt_str(cols[14u64]) is .Some(ptid) {
+        json_push_kv_str(mut out, "parentTaskId", ptid, false)
+    }
+    json_push_kv_raw(mut out, "labels", json_or_fallback(col_opt_str(cols[15u64]), "[]"), false)
+    if col_opt_str(cols[16u64]) is .Some(prj) {
+        if col_is_valid_json(prj) {
+            json_push_kv_raw(mut out, "pr", prj, false)
+        }
+    }
+    if col_opt_str(cols[17u64]) is .Some(da) {
+        json_push_kv_str(mut out, "dueAt", da, false)
+    }
+    json_push_kv_str(mut out, "createdBy", col_str(cols[10u64]), false)
+    json_push_kv_str(mut out, "createdAt", col_str(cols[18u64]), false)
+    json_push_kv_str(mut out, "updatedAt", col_str(cols[19u64]), false)
+    if col_opt_str(cols[20u64]) is .Some(sa) {
+        json_push_kv_str(mut out, "shippedAt", sa, false)
+    }
+    if col_opt_str(cols[21u64]) is .Some(aa) {
+        json_push_kv_str(mut out, "archivedAt", aa, false)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn format_breadcrumb_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:task_id 2:kind 3:label 4:actor_id 5:payload_json 6:created_at
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "taskId", col_str(cols[1u64]), false)
+    json_push_kv_str(mut out, "kind", col_str(cols[2u64]), false)
+    json_push_kv_str(mut out, "label", col_str(cols[3u64]), false)
+    json_push_kv_str(mut out, "actorId", col_str(cols[4u64]), false)
+    json_push_kv_raw(mut out, "payload", json_or_fallback(col_opt_str(cols[5u64]), "{}"), false)
+    json_push_kv_str(mut out, "createdAt", col_str(cols[6u64]), false)
+    out.push_byte(125u8)
+}
+
+pub const THREAD_SELECT_COLS: str = "id, role_id, task_id, project_id, title, kind, parent_thread_id, handoff_json, branch_from_message_id, pinned_pod_id, first_pod_id, status, auto_archive_on_task_land, unread_count, last_read_at, created_at, updated_at"
+
+pub fn format_thread_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:role_id 2:task_id 3:project_id 4:title 5:kind 6:parent_thread_id 7:handoff_json
+    // 8:branch_from_message_id 9:pinned_pod_id 10:first_pod_id 11:status
+    // 12:auto_archive_on_task_land 13:unread_count 14:last_read_at 15:created_at 16:updated_at
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "roleId", col_str(cols[1u64]), false)
+    if col_opt_str(cols[2u64]) is .Some(tid) {
+        json_push_kv_str(mut out, "taskId", tid, false)
+    }
+    if col_opt_str(cols[3u64]) is .Some(pid) {
+        json_push_kv_str(mut out, "projectId", pid, false)
+    }
+    json_push_kv_str(mut out, "title", col_str(cols[4u64]), false)
+    json_push_kv_str(mut out, "kind", col_str(cols[5u64]), false)
+    if col_opt_str(cols[6u64]) is .Some(ptid) {
+        json_push_kv_str(mut out, "parentThreadId", ptid, false)
+    }
+    if col_opt_str(cols[7u64]) is .Some(hj) {
+        if col_is_valid_json(hj) {
+            json_push_kv_raw(mut out, "handoff", hj, false)
+        }
+    }
+    if col_opt_str(cols[8u64]) is .Some(bm) {
+        json_push_kv_str(mut out, "branchFromMessageId", bm, false)
+    }
+    let pinned = col_opt_str(cols[9u64])
+    if pinned is .Some(pp) {
+        json_push_kv_str(mut out, "pinnedPodId", pp, false)
+    } else if col_opt_str(cols[10u64]) is .Some(fp) {
+        json_push_kv_str(mut out, "firstPodId", fp, false)
+    }
+    json_push_kv_str(mut out, "status", col_str(cols[11u64]), false)
+    json_push_kv_bool(mut out, "autoArchiveOnTaskLand", col_i64(cols[12u64]) == 1i64, false)
+    json_push_kv_i64(mut out, "unreadCount", col_i64(cols[13u64]), false)
+    if col_opt_str(cols[14u64]) is .Some(lr) {
+        json_push_kv_str(mut out, "lastReadAt", lr, false)
+    }
+    json_push_kv_str(mut out, "createdAt", col_str(cols[15u64]), false)
+    json_push_kv_str(mut out, "updatedAt", col_str(cols[16u64]), false)
+    out.push_byte(125u8)
+}
+
+pub const MSG_SELECT_COLS: str = "id, thread_id, author_type, author_id, author_name, content, attachments_json, tool_calls_json, order_json, run_id, from_outside, pod_id, edited_at, previous_versions_json, created_at"
+
+pub fn format_message_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:thread_id 2:author_type 3:author_id 4:author_name 5:content
+    // 6:attachments_json 7:tool_calls_json 8:order_json 9:run_id 10:from_outside
+    // 11:pod_id 12:edited_at 13:previous_versions_json 14:created_at
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "threadId", col_str(cols[1u64]), false)
+    json_push_kv_str(mut out, "authorType", col_str(cols[2u64]), false)
+    json_push_kv_str(mut out, "authorId", col_str(cols[3u64]), false)
+    json_push_kv_str(mut out, "authorName", col_str(cols[4u64]), false)
+    json_push_kv_str(mut out, "content", col_str(cols[5u64]), false)
+    json_push_kv_raw(mut out, "attachments", json_or_fallback(col_opt_str(cols[6u64]), "[]"), false)
+    json_push_kv_raw(mut out, "toolCalls", json_or_fallback(col_opt_str(cols[7u64]), "[]"), false)
+    if col_opt_str(cols[8u64]) is .Some(oj) {
+        if col_is_valid_json(oj) {
+            json_push_kv_raw(mut out, "order", oj, false)
+        }
+    }
+    if col_opt_str(cols[9u64]) is .Some(rid) {
+        json_push_kv_str(mut out, "runId", rid, false)
+    }
+    if col_i64(cols[10u64]) == 1i64 {
+        json_push_kv_bool(mut out, "fromOutside", true, false)
+    }
+    if col_opt_str(cols[11u64]) is .Some(pid) {
+        json_push_kv_str(mut out, "podId", pid, false)
+    }
+    if col_opt_str(cols[12u64]) is .Some(ea) {
+        json_push_kv_str(mut out, "editedAt", ea, false)
+    }
+    if col_opt_str(cols[13u64]) is .Some(pv) {
+        if col_is_valid_json(pv) {
+            json_push_kv_raw(mut out, "previousVersions", pv, false)
+        }
+    }
+    json_push_kv_str(mut out, "createdAt", col_str(cols[14u64]), false)
+    out.push_byte(125u8)
+}
+
+pub const RUN_SELECT_COLS: str = "id, agent_id, thread_id, task_id, pod_id, epoch, stays, stalls, status, model, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, trigger_id, due_at, topic, started_at, finished_at, summary, error, waiting_json"
+
+pub fn format_run_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:agent_id 2:thread_id 3:task_id 4:pod_id 5:epoch 6:stays 7:stalls
+    // 8:status 9:model 10:input_tokens 11:output_tokens 12:cached_tokens 13:estimated_cost_usd
+    // 14:trigger_id 15:due_at 16:topic 17:started_at 18:finished_at 19:summary 20:error 21:waiting_json
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "agentId", col_str(cols[1u64]), false)
+    json_push_kv_str(mut out, "threadId", col_str(cols[2u64]), false)
+    if col_opt_str(cols[3u64]) is .Some(tk) {
+        json_push_kv_str(mut out, "taskId", tk, false)
+    }
+    json_push_kv_str(mut out, "podId", col_str(cols[4u64]), false)
+    json_push_kv_i64(mut out, "epoch", col_i64(cols[5u64]), false)
+    if col_i64(cols[6u64]) != 0i64 {
+        json_push_kv_bool(mut out, "stays", true, false)
+    }
+    let stalls = col_i64(cols[7u64])
+    if stalls != 0i64 {
+        json_push_kv_i64(mut out, "stalls", stalls, false)
+    }
+    json_push_kv_str(mut out, "status", col_str(cols[8u64]), false)
+    json_push_kv_str(mut out, "model", col_str(cols[9u64]), false)
+    json_push_kv_i64(mut out, "inputTokens", col_i64(cols[10u64]), false)
+    json_push_kv_i64(mut out, "outputTokens", col_i64(cols[11u64]), false)
+    json_push_kv_i64(mut out, "cachedTokens", col_i64(cols[12u64]), false)
+    let cost_raw = if cols[13u64] == "null" { "0" } else { cols[13u64].clone() }
+    json_push_kv_raw(mut out, "estimatedCostUsd", cost_raw, false)
+    if col_opt_str(cols[14u64]) is .Some(trg) {
+        json_push_kv_str(mut out, "triggerId", trg, false)
+    }
+    if col_opt_str(cols[15u64]) is .Some(da) {
+        json_push_kv_str(mut out, "dueAt", da, false)
+    }
+    if col_opt_str(cols[16u64]) is .Some(tp) {
+        json_push_kv_str(mut out, "topic", tp, false)
+    }
+    if col_opt_str(cols[17u64]) is .Some(sa) {
+        json_push_kv_str(mut out, "startedAt", sa, false)
+    }
+    if col_opt_str(cols[18u64]) is .Some(fa) {
+        json_push_kv_str(mut out, "finishedAt", fa, false)
+    }
+    if col_opt_str(cols[19u64]) is .Some(sm) {
+        json_push_kv_str(mut out, "summary", sm, false)
+    }
+    if col_opt_str(cols[20u64]) is .Some(er) {
+        json_push_kv_str(mut out, "error", er, false)
+    }
+    if col_opt_str(cols[21u64]) is .Some(wj) {
+        if col_is_valid_json(wj) {
+            json_push_kv_raw(mut out, "waiting", wj, false)
+        }
+    }
+    out.push_byte(125u8)
+}
+
+// ============================================================================
+// 1. projects.list
+// ============================================================================
+
+pub fn rpc_projects_list(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let include_archived = match (try pc.opt_bool("includeArchived")) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => false,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid includeArchived")),
+    }
+    let sql = if include_archived {
+        "SELECT id, slug, name, description, color, archived_at, created_at, updated_at FROM projects WHERE deleted_at IS NULL ORDER BY archived_at IS NOT NULL, lower(name), created_at, id"
+    } else {
+        "SELECT id, slug, name, description, color, archived_at, created_at, updated_at FROM projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY archived_at IS NOT NULL, lower(name), created_at, id"
+    }
+    let .Some(rows_json) = db.query_rows_json(sql, "[]") else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite query failed"))
+    }
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 64u64)
+    out.push_str("{\"projects\":[")
+    let rc_b = std.bytes.of_str(rows_json)
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let idx: u64 = 0u64
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 8u64 { continue }
+                if idx > 0u64 { out.push_byte(44u8) }
+                format_project_row(mut out, cols)
+                idx += 1u64
+            },
+            _ => break,
+        }
+    }
+    out.push_str("]}")
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{\"projects\":[]}"))
+}
+
+// ============================================================================
+// 2. tasks.list & 3. tasks.get
+// ============================================================================
+
+priv fn is_valid_task_status(s: str) -> bool {
+    s == "backlog" || s == "working" || s == "needs_decision" || s == "parked"
+        || s == "ready" || s == "shipped" || s == "archived" || s == "blocked" || s == "in_review"
+}
+
+priv fn is_valid_task_domain(s: str) -> bool {
+    s == "engineering" || s == "ops" || s == "hybrid"
+}
+
+priv fn parse_task_key_num(key: str) -> Option<i64> {
+    if key.len() < 3u64 || !key.starts_with("T-") { return .None }
+    let b_v = std.bytes.of_str(key)
+
+    let b = b_v.view_of()
+    if b[2u64] < 49u8 || b[2u64] > 57u8 { return .None } // first digit 1-9
+    for i in 3u64..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+    }
+    let num_s = std.text.from_utf8_slice(b[2u64..b.len()]) ?? return .None
+    let opt: Option<i64> = try std.num.parse_i64(num_s)
+    opt
+}
+
+pub fn rpc_tasks_list(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 500i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..500"))
+            }
+            v
+        },
+        .Ok(.None) => 50i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+    let cursor_opt = match (try pc.opt_str("cursor")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor")),
+    }
+    let offset = decode_cursor(cursor_opt)
+
+    let statuses: Vec<str> = []
+    match (try pc.opt_field("status")) {
+        .Ok(.Some(sc)) => {
+            let sc_cur = sc
+            while true {
+                match (try sc_cur.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        let s = match (try el.as_str()) {
+                            .Ok(v) => v,
+                            .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid status")),
+                        }
+                        if !is_valid_task_status(s) {
+                            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "unknown task status"))
+                        }
+                        statuses.push(s)
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "status must be array")),
+                }
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid status")),
+    }
+    if statuses.len() == 0u64 {
+        statuses.push("backlog")
+        statuses.push("working")
+        statuses.push("needs_decision")
+        statuses.push("parked")
+        statuses.push("ready")
+        statuses.push("blocked")
+        statuses.push("in_review")
+    }
+
+    let domain_opt = match (try pc.opt_str("domain")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid domain")),
+    }
+    if domain_opt is .Some(d) {
+        if !is_valid_task_domain(d) {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid domain"))
+        }
+    }
+
+    // projectId can be omitted, null (Global only), or a ProjectId string
+    let proj_is_null = false
+    let proj_id: Option<str> = .None
+    match (try pc.get_field("projectId")) {
+        .Ok(.Some(pf)) => {
+            match (try pf.kind()) {
+                .Ok(.Null) => { proj_is_null = true },
+                .Ok(.Str) => {
+                    let s = match (try pf.as_str()) { .Ok(v) => v, .Err(_) => "" }
+                    if !is_valid_id_prefix(s, "prj_") {
+                        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid projectId"))
+                    }
+                    proj_id = .Some(s)
+                },
+                _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid projectId")),
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid projectId")),
+    }
+
+    let role_opt = match (try pc.opt_str("roleId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid roleId")),
+    }
+    let query_opt = match (try pc.opt_str("query")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid query")),
+    }
+
+    let sql_b = std.bytes.Bytes.with_capacity(512u64)
+    sql_b.push_str("SELECT id, key_num, title, description, status, domain, priority, project_id, origin_json, from_outside, created_by, assigned_role_id, assignee_role_ids_json, thread_id, parent_task_id, labels_json, pr_json, due_at, created_at, updated_at, shipped_at, archived_at FROM tasks WHERE status IN (")
+    sql_b.push_str(placeholders_sql(statuses.len()))
+    sql_b.push_str(")")
+    let sp = SqlParams.new()
+    for i in 0u64..statuses.len() {
+        sp.push_str(statuses[i].clone())
+    }
+    if domain_opt is .Some(d) {
+        sql_b.push_str(" AND domain = ?")
+        sp.push_str(d)
+    }
+    if proj_is_null {
+        sql_b.push_str(" AND project_id IS NULL")
+    } else if proj_id is .Some(pid) {
+        sql_b.push_str(" AND project_id = ?")
+        sp.push_str(pid)
+    }
+    if role_opt is .Some(rid) {
+        sql_b.push_str(" AND (assigned_role_id = ? OR EXISTS (SELECT 1 FROM json_each(assignee_role_ids_json) WHERE value = ?))")
+        sp.push_str(rid.clone())
+        sp.push_str(rid)
+    }
+    if query_opt is .Some(qraw) {
+        let qt = qraw.trim()
+        if qt.len() > 0u64 {
+            let like = "%${like_escape(qt.clone())}%"
+            let upper = std.text.ascii_upper_str(qt.clone())
+            sql_b.push_str(" AND (title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR labels_json LIKE ? ESCAPE '\\' OR pr_json LIKE ? ESCAPE '\\' OR ('T-' || key_num) = ?)")
+            sp.push_str(like.clone())
+            sp.push_str(like.clone())
+            sp.push_str(like.clone())
+            sp.push_str(like)
+            sp.push_str(upper)
+        }
+    }
+    sql_b.push_str(" ORDER BY updated_at DESC, key_num DESC LIMIT ? OFFSET ?")
+    sp.push_i64(limit + 1i64)
+    sp.push_i64(offset)
+
+    let sql_opt: Option<str> = try sql_b.to_str()
+    let sql = sql_opt ?? ""
+    let .Some(rows_json) = db.query_rows_json(sql, sp.finish()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite query failed"))
+    }
+    let .Some(counts_json) = db.query_rows_json("SELECT status, COUNT(*) FROM tasks GROUP BY status", "[]") else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite counts query failed"))
+    }
+
+    let c_backlog: i64 = 0i64
+    let c_working: i64 = 0i64
+    let c_needs_decision: i64 = 0i64
+    let c_parked: i64 = 0i64
+    let c_ready: i64 = 0i64
+    let c_shipped: i64 = 0i64
+    let c_archived: i64 = 0i64
+    let c_blocked: i64 = 0i64
+    let c_in_review: i64 = 0i64
+    let cc_b = std.bytes.of_str(counts_json)
+
+    let cc = std.json.Cursor.new(cc_b.view_of())
+    while true {
+        match (try cc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 2u64 { continue }
+                let st = col_str(cols[0u64])
+                let n = col_i64(cols[1u64])
+                if st == "backlog" { c_backlog = n }
+                else if st == "working" { c_working = n }
+                else if st == "needs_decision" { c_needs_decision = n }
+                else if st == "parked" { c_parked = n }
+                else if st == "ready" { c_ready = n }
+                else if st == "shipped" { c_shipped = n }
+                else if st == "archived" { c_archived = n }
+                else if st == "blocked" { c_blocked = n }
+                else if st == "in_review" { c_in_review = n }
+            },
+            _ => break,
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 256u64)
+    out.push_str("{\"items\":[")
+    let rc_b = std.bytes.of_str(rows_json)
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let count: i64 = 0i64
+    let has_more = false
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                if count >= limit {
+                    has_more = true
+                    break
+                }
+                let cols = row_cols(row)
+                if cols.len() < 22u64 { continue }
+                if count > 0i64 { out.push_byte(44u8) }
+                format_task_row(mut out, cols)
+                count += 1i64
+            },
+            _ => break,
+        }
+    }
+    out.push_str("]")
+    if has_more {
+        json_push_kv_str(mut out, "nextCursor", encode_cursor(offset + limit), false)
+    }
+    out.push_str(",\"counts\":{")
+    json_push_kv_i64(mut out, "backlog", c_backlog, true)
+    json_push_kv_i64(mut out, "working", c_working, false)
+    json_push_kv_i64(mut out, "needs_decision", c_needs_decision, false)
+    json_push_kv_i64(mut out, "parked", c_parked, false)
+    json_push_kv_i64(mut out, "ready", c_ready, false)
+    json_push_kv_i64(mut out, "shipped", c_shipped, false)
+    json_push_kv_i64(mut out, "archived", c_archived, false)
+    json_push_kv_i64(mut out, "blocked", c_blocked, false)
+    json_push_kv_i64(mut out, "in_review", c_in_review, false)
+    out.push_str("}}")
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{\"items\":[]}"))
+}
+
+pub fn rpc_tasks_get(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let id_opt = match (try pc.opt_str("id")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid id")),
+    }
+    let key_opt = match (try pc.opt_str("key")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid key")),
+    }
+    let rows_json: str = if id_opt is .Some(tid) {
+        if !is_valid_id_prefix(tid, "tsk_") {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid task id"))
+        }
+        let sp = SqlParams.new()
+        sp.push_str(tid)
+        db.query_rows_json(
+            "SELECT id, key_num, title, description, status, domain, priority, project_id, origin_json, from_outside, created_by, assigned_role_id, assignee_role_ids_json, thread_id, parent_task_id, labels_json, pr_json, due_at, created_at, updated_at, shipped_at, archived_at FROM tasks WHERE id = ? LIMIT 1",
+            sp.finish(),
+        ) ?? "[]"
+    } else if key_opt is .Some(tk) {
+        let .Some(kn) = parse_task_key_num(tk) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid task key"))
+        }
+        let sp = SqlParams.new()
+        sp.push_i64(kn)
+        db.query_rows_json(
+            "SELECT id, key_num, title, description, status, domain, priority, project_id, origin_json, from_outside, created_by, assigned_role_id, assignee_role_ids_json, thread_id, parent_task_id, labels_json, pr_json, due_at, created_at, updated_at, shipped_at, archived_at FROM tasks WHERE key_num = ? ORDER BY created_at, id LIMIT 1",
+            sp.finish(),
+        ) ?? "[]"
+    } else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "tasks.get requires id or key"))
+    }
+
+    let rc_b = std.bytes.of_str(rows_json)
+
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let .Ok(.Some(row)) = (try rc.next_elem()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "task not found"))
+    }
+    let cols = row_cols(row)
+    if cols.len() < 22u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "task not found"))
+    }
+    let task_id = col_str(cols[0u64])
+
+    let bsp = SqlParams.new()
+    bsp.push_str(task_id)
+    let bc_json = db.query_rows_json(
+        "SELECT id, task_id, kind, label, actor_id, payload_json, created_at FROM task_breadcrumbs WHERE task_id = ? ORDER BY created_at, id",
+        bsp.finish(),
+    ) ?? "[]"
+
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + bc_json.len() + 64u64)
+    out.push_str("{\"task\":")
+    format_task_row(mut out, cols)
+    out.push_str(",\"breadcrumbs\":[")
+    let bc_b = std.bytes.of_str(bc_json)
+
+    let bc = std.json.Cursor.new(bc_b.view_of())
+    let bi: u64 = 0u64
+    while true {
+        match (try bc.next_elem()) {
+            .Ok(.Some(brow)) => {
+                let bcols = row_cols(brow)
+                if bcols.len() < 7u64 { continue }
+                if bi > 0u64 { out.push_byte(44u8) }
+                format_breadcrumb_row(mut out, bcols)
+                bi += 1u64
+            },
+            _ => break,
+        }
+    }
+    out.push_str("]}")
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
+}
+
+// ============================================================================
+// 4. threads.list, 5. threads.get, 6. threads.messages, 7. threads.message
+// ============================================================================
+
+priv fn thread_kind_if_visible(db: helmd_sqlite.Db, thread_id: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    let sp = SqlParams.new()
+    sp.push_str(thread_id)
+    let .Some(rj) = db.query_rows_json("SELECT kind FROM threads WHERE id = ? LIMIT 1", sp.finish()) else {
+        return .None
+    }
+    let rc_b = std.bytes.of_str(rj)
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let .Ok(.Some(row)) = (try rc.next_elem()) else { return .None }
+    let cols = row_cols(row)
+    if cols.len() < 1u64 { return .None }
+    let kind = col_str(cols[0u64])
+    if kind == "system_internal" { return .None }
+    .Some(kind)
+}
+
+pub fn rpc_threads_list(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 500i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..500"))
+            }
+            v
+        },
+        .Ok(.None) => 50i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+    let cursor_opt = match (try pc.opt_str("cursor")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor")),
+    }
+    let offset = decode_cursor(cursor_opt)
+    let task_id = match (try pc.opt_str("taskId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid taskId")),
+    }
+    let proj_id = match (try pc.opt_str("projectId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid projectId")),
+    }
+    let status = match (try pc.opt_str("status")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid status")),
+    }
+    if status is .Some(st) {
+        if st != "active" && st != "archived" {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid status"))
+        }
+    }
+
+    let sql_b = std.bytes.Bytes.with_capacity(384u64)
+    sql_b.push_str("SELECT ")
+    sql_b.push_str(THREAD_SELECT_COLS)
+    sql_b.push_str(" FROM threads WHERE kind <> 'system_internal'")
+    let sp = SqlParams.new()
+    if task_id is .Some(tk) {
+        sql_b.push_str(" AND task_id = ?")
+        sp.push_str(tk)
+    }
+    if proj_id is .Some(pk) {
+        sql_b.push_str(" AND project_id = ?")
+        sp.push_str(pk)
+    }
+    if status is .Some(st) {
+        sql_b.push_str(" AND status = ?")
+        sp.push_str(st)
+    }
+    sql_b.push_str(" ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?")
+    sp.push_i64(limit + 1i64)
+    sp.push_i64(offset)
+
+    let sql_opt: Option<str> = try sql_b.to_str()
+    let .Some(rows_json) = db.query_rows_json(sql_opt ?? "", sp.finish()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite query failed"))
+    }
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 64u64)
+    out.push_str("{\"items\":[")
+    let rc_b = std.bytes.of_str(rows_json)
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let count: i64 = 0i64
+    let has_more = false
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                if count >= limit {
+                    has_more = true
+                    break
+                }
+                let cols = row_cols(row)
+                if cols.len() < 17u64 { continue }
+                if count > 0i64 { out.push_byte(44u8) }
+                format_thread_row(mut out, cols)
+                count += 1i64
+            },
+            _ => break,
+        }
+    }
+    out.push_str("]")
+    if has_more {
+        json_push_kv_str(mut out, "nextCursor", encode_cursor(offset + limit), false)
+    }
+    out.push_byte(125u8)
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{\"items\":[]}"))
+}
+
+pub fn rpc_threads_get(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let tid_opt = match (try pc.opt_str("threadId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid threadId")),
+    }
+    let .Some(tid) = tid_opt else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "threadId required"))
+    }
+    if !is_valid_id_prefix(tid, "thr_") {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid threadId"))
+    }
+    let sp = SqlParams.new()
+    sp.push_str(tid)
+    let sql = "SELECT ${THREAD_SELECT_COLS} FROM threads WHERE id = ? LIMIT 1"
+    let .Some(rows_json) = db.query_rows_json(sql, sp.finish()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite query failed"))
+    }
+    let rc_b = std.bytes.of_str(rows_json)
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let .Ok(.Some(row)) = (try rc.next_elem()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
+    }
+    let cols = row_cols(row)
+    if cols.len() < 17u64 || col_str(cols[5u64]) == "system_internal" {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
+    }
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 32u64)
+    out.push_str("{\"thread\":")
+    format_thread_row(mut out, cols)
+    out.push_byte(125u8)
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
+}
+
+pub fn rpc_threads_messages(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let tid_opt = match (try pc.opt_str("threadId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid threadId")),
+    }
+    let .Some(tid) = tid_opt else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "threadId required"))
+    }
+    if !is_valid_id_prefix(tid, "thr_") {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid threadId"))
+    }
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 500i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..500"))
+            }
+            v
+        },
+        .Ok(.None) => 50i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+    let cursor_opt = match (try pc.opt_str("cursor")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor")),
+    }
+    let offset = decode_cursor(cursor_opt)
+
+    let .Some(kind) = thread_kind_if_visible(db, tid.clone()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
+    }
+    let tbl = if kind == "task_thread" { "task_messages" } else { "thread_messages" }
+    let sql = "SELECT ${MSG_SELECT_COLS} FROM ${tbl} WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    let sp = SqlParams.new()
+    sp.push_str(tid)
+    sp.push_i64(limit + 1i64)
+    sp.push_i64(offset)
+    let .Some(rows_json) = db.query_rows_json(sql, sp.finish()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite query failed"))
+    }
+
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 64u64)
+    out.push_str("{\"items\":[")
+    let rc_b = std.bytes.of_str(rows_json)
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let count: i64 = 0i64
+    let has_more = false
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                if count >= limit {
+                    has_more = true
+                    break
+                }
+                let cols = row_cols(row)
+                if cols.len() < 15u64 { continue }
+                if count > 0i64 { out.push_byte(44u8) }
+                format_message_row(mut out, cols)
+                count += 1i64
+            },
+            _ => break,
+        }
+    }
+    out.push_str("]")
+    if has_more {
+        json_push_kv_str(mut out, "nextCursor", encode_cursor(offset + limit), false)
+    }
+    out.push_byte(125u8)
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{\"items\":[]}"))
+}
+
+pub fn rpc_threads_message(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let mid_opt = match (try pc.opt_str("messageId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid messageId")),
+    }
+    let .Some(mid) = mid_opt else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "messageId required"))
+    }
+    let tid_opt = match (try pc.opt_str("threadId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid threadId")),
+    }
+    let task_opt = match (try pc.opt_str("taskId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid taskId")),
+    }
+    if !(tid_opt is .Some(_)) && !(task_opt is .Some(_)) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "threadId or taskId required"))
+    }
+    if tid_opt is .Some(ref_tid) {
+        if !(thread_kind_if_visible(db, ref_tid) is .Some(_)) {
+            return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
+        }
+    }
+
+    // Check thread_messages first, then task_messages
+    let sp1 = SqlParams.new()
+    sp1.push_str(mid.clone())
+    let rj1 = db.query_rows_json("SELECT ${MSG_SELECT_COLS} FROM thread_messages WHERE id = ? LIMIT 1", sp1.finish()) ?? "[]"
+    let c1_b = std.bytes.of_str(rj1)
+
+    let c1 = std.json.Cursor.new(c1_b.view_of())
+    if (try c1.next_elem()) is .Ok(.Some(row)) {
+        let cols = row_cols(row)
+        if cols.len() >= 15u64 {
+            let msg_tid = col_str(cols[1u64])
+            if tid_opt is .Some(want_tid) {
+                if msg_tid != want_tid {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "message not found"))
+                }
+            }
+            if task_opt is .Some(want_task) {
+                let tsp = SqlParams.new()
+                tsp.push_str(msg_tid.clone())
+                let trj = db.query_rows_json("SELECT task_id, kind FROM threads WHERE id = ? LIMIT 1", tsp.finish()) ?? "[]"
+                let tc_b = std.bytes.of_str(trj)
+
+                let tc = std.json.Cursor.new(tc_b.view_of())
+                let .Ok(.Some(trow)) = (try tc.next_elem()) else {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "message not found"))
+                }
+                let tcols = row_cols(trow)
+                if tcols.len() < 2u64 || col_str(tcols[1u64]) == "system_internal" {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "message not found"))
+                }
+                if (col_opt_str(tcols[0u64]) ?? "") != want_task {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "message not found"))
+                }
+            } else if !(thread_kind_if_visible(db, msg_tid) is .Some(_)) {
+                return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
+            }
+            let out = std.bytes.Bytes.with_capacity(rj1.len() + 32u64)
+            out.push_str("{\"message\":")
+            format_message_row(mut out, cols)
+            out.push_byte(125u8)
+            let res_opt: Option<str> = try out.to_str()
+            return (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
+        }
+    }
+
+    let sp2 = SqlParams.new()
+    sp2.push_str(mid)
+    let rj2 = db.query_rows_json("SELECT ${MSG_SELECT_COLS}, task_id FROM task_messages WHERE id = ? LIMIT 1", sp2.finish()) ?? "[]"
+    let c2_b = std.bytes.of_str(rj2)
+
+    let c2 = std.json.Cursor.new(c2_b.view_of())
+    if (try c2.next_elem()) is .Ok(.Some(row)) {
+        let cols = row_cols(row)
+        if cols.len() >= 16u64 {
+            let msg_tid = col_str(cols[1u64])
+            let msg_task = col_str(cols[15u64])
+            if tid_opt is .Some(want_tid) {
+                if msg_tid != want_tid {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "message not found"))
+                }
+            }
+            if task_opt is .Some(want_task) {
+                if msg_task != want_task {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "message not found"))
+                }
+            }
+            if !(thread_kind_if_visible(db, msg_tid) is .Some(_)) {
+                return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
+            }
+            let out = std.bytes.Bytes.with_capacity(rj2.len() + 32u64)
+            out.push_str("{\"message\":")
+            format_message_row(mut out, cols)
+            out.push_byte(125u8)
+            let res_opt: Option<str> = try out.to_str()
+            return (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
+        }
+    }
+    (200u16, helmd_protocol.rpc_error_json(id, "not_found", "message not found"))
+}
+
+// ============================================================================
+// 8. threads.changes (cursor / op_log seq incremental sync)
+// ============================================================================
+
+priv fn format_cursor_map(mut out: std.bytes.Bytes, m: Map<str, i64>) {
+    out.push_byte(123u8)
+    let first = true
+    m.for_each { k, v =>
+        json_push_kv_i64(mut out, k.clone(), v, first)
+        first = false
+    }
+    out.push_byte(125u8)
+}
+
+pub fn rpc_threads_changes(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 5000i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..5000"))
+            }
+            v
+        },
+        .Ok(.None) => 2000i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+
+    let req_cursor: Map<str, i64> = Map.new()
+    match (try pc.opt_field("cursor")) {
+        .Ok(.Some(cc)) => {
+            let cc_cur = cc
+            while true {
+                match (try cc_cur.next_field()) {
+                    .Ok(.Some(f)) => {
+                        let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+                        let v = match (try f.value.as_i64()) {
+                            .Ok(n) => n,
+                            .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor value")),
+                        }
+                        if v < 0i64 {
+                            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor value"))
+                        }
+                        req_cursor.insert(k, v)
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor")),
+                }
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor")),
+    }
+
+    // Read own sync cursor from op_log
+    let own: Map<str, i64> = Map.new()
+    let own_rj = db.query_rows_json("SELECT pod_id, MAX(pod_seq) FROM op_log GROUP BY pod_id", "[]") ?? "[]"
+    let oc_b = std.bytes.of_str(own_rj)
+
+    let oc = std.json.Cursor.new(oc_b.view_of())
+    while true {
+        match (try oc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() >= 2u64 {
+                    own.insert(col_str(cols[0u64]), col_i64(cols[1u64]))
+                }
+            },
+            _ => break,
+        }
+    }
+
+    let has_overlap = false
+    req_cursor.for_each { pid, seq =>
+        if seq > 0i64 {
+            if (try own.get(pid)) is .Ok(oseq) {
+                if oseq > 0i64 { has_overlap = true }
+            }
+        }
+    }
+
+    if !has_overlap {
+        // Full snapshot of newest 200 active + 200 archived threads and their runs
+        let active_rj = db.query_rows_json("SELECT ${THREAD_SELECT_COLS} FROM threads WHERE kind <> 'system_internal' AND status = 'active' ORDER BY updated_at DESC, id DESC LIMIT 200", "[]") ?? "[]"
+        let arch_rj = db.query_rows_json("SELECT ${THREAD_SELECT_COLS} FROM threads WHERE kind <> 'system_internal' AND status = 'archived' ORDER BY updated_at DESC, id DESC LIMIT 200", "[]") ?? "[]"
+        let listed_tids: Map<str, bool> = Map.new()
+        let out = std.bytes.Bytes.with_capacity(active_rj.len() + arch_rj.len() + 256u64)
+        out.push_str("{\"full\":true,\"threads\":[")
+        let tcount: u64 = 0u64
+        let c_act_b = std.bytes.of_str(active_rj)
+
+        let c_act = std.json.Cursor.new(c_act_b.view_of())
+        while true {
+            match (try c_act.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 17u64 { continue }
+                    listed_tids.insert(col_str(cols[0u64]), true)
+                    if tcount > 0u64 { out.push_byte(44u8) }
+                    format_thread_row(mut out, cols)
+                    tcount += 1u64
+                },
+                _ => break,
+            }
+        }
+        let c_arch_b = std.bytes.of_str(arch_rj)
+
+        let c_arch = std.json.Cursor.new(c_arch_b.view_of())
+        while true {
+            match (try c_arch.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 17u64 { continue }
+                    listed_tids.insert(col_str(cols[0u64]), true)
+                    if tcount > 0u64 { out.push_byte(44u8) }
+                    format_thread_row(mut out, cols)
+                    tcount += 1u64
+                },
+                _ => break,
+            }
+        }
+        out.push_str("],\"messages\":[],\"runs\":[")
+        let active_runs_rj = db.query_rows_json("SELECT ${RUN_SELECT_COLS} FROM agent_runs WHERE status IN ('queued','running','waiting_input') ORDER BY created_at DESC, id DESC", "[]") ?? "[]"
+        let recent_runs_rj = db.query_rows_json("SELECT ${RUN_SELECT_COLS} FROM agent_runs ORDER BY created_at DESC, id DESC LIMIT 200", "[]") ?? "[]"
+        let seen_runs: Map<str, bool> = Map.new()
+        let rcount: u64 = 0u64
+        let cr1_b = std.bytes.of_str(active_runs_rj)
+
+        let cr1 = std.json.Cursor.new(cr1_b.view_of())
+        while true {
+            match (try cr1.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 22u64 { continue }
+                    let rid = col_str(cols[0u64])
+                    let rtid = col_str(cols[2u64])
+                    if !((try listed_tids.get(rtid)) is .Ok(_)) { continue }
+                    if (try seen_runs.get(rid)) is .Ok(_) { continue }
+                    seen_runs.insert(rid, true)
+                    if rcount > 0u64 { out.push_byte(44u8) }
+                    format_run_row(mut out, cols)
+                    rcount += 1u64
+                },
+                _ => break,
+            }
+        }
+        let cr2_b = std.bytes.of_str(recent_runs_rj)
+
+        let cr2 = std.json.Cursor.new(cr2_b.view_of())
+        while true {
+            match (try cr2.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 22u64 { continue }
+                    let rid = col_str(cols[0u64])
+                    let rtid = col_str(cols[2u64])
+                    if !((try listed_tids.get(rtid)) is .Ok(_)) { continue }
+                    if (try seen_runs.get(rid)) is .Ok(_) { continue }
+                    seen_runs.insert(rid, true)
+                    if rcount > 0u64 { out.push_byte(44u8) }
+                    format_run_row(mut out, cols)
+                    rcount += 1u64
+                },
+                _ => break,
+            }
+        }
+        out.push_str("],\"cursor\":")
+        format_cursor_map(mut out, own)
+        out.push_str(",\"more\":false,\"behind\":{}}")
+        let res_opt: Option<str> = try out.to_str()
+        return (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
+    }
+
+    // Incremental walk over op_log since cursor
+    let next_cursor: Map<str, i64> = Map.new()
+    req_cursor.for_each { k, v => next_cursor.insert(k.clone(), v) }
+    let behind: Map<str, i64> = Map.new()
+    req_cursor.for_each { k, v =>
+        let ov = (match (try own.get(k)) { .Ok(v) => v, .Err(_) => 0i64 })
+        if v > ov { behind.insert(k.clone(), ov) }
+    }
+
+    // Build WHERE clause for pods in `own` that have entries past `req_cursor`
+    let cond_b = std.bytes.Bytes.with_capacity(256u64)
+    let wsp = SqlParams.new()
+    let cond_cnt: u64 = 0u64
+    own.for_each { pid, oseq =>
+        let cseq = (match (try req_cursor.get(pid)) { .Ok(v) => v, .Err(_) => 0i64 })
+        if oseq > cseq {
+            if cond_cnt > 0u64 { cond_b.push_str(" OR ") }
+            cond_b.push_str("(pod_id = ? AND pod_seq > ?)")
+            wsp.push_str(pid.clone())
+            wsp.push_i64(cseq)
+            cond_cnt += 1u64
+        }
+    }
+
+    let thr_jsons: Vec<str> = []
+    let msg_jsons: Vec<str> = []
+    let run_jsons: Vec<str> = []
+    let more = false
+
+    if cond_cnt > 0u64 {
+        let cond_s = bytes_to_str(cond_b)
+        let wsql = "SELECT pod_id, pod_seq, entity_id FROM op_log WHERE ${cond_s} ORDER BY seq ASC LIMIT ?"
+        wsp.push_i64(limit + 1i64)
+        let ops_rj = db.query_rows_json(wsql, wsp.finish()) ?? "[]"
+        let seen_t: Map<str, bool> = Map.new()
+        let seen_m: Map<str, bool> = Map.new()
+        let seen_r: Map<str, bool> = Map.new()
+        let hidden_cache: Map<str, bool> = Map.new()
+        let chars: u64 = 0u64
+        let page_chars: u64 = 512u64 * 1024u64
+        let walked: i64 = 0i64
+
+        let opc_b = std.bytes.of_str(ops_rj)
+
+
+        let opc = std.json.Cursor.new(opc_b.view_of())
+        while true {
+            match (try opc.next_elem()) {
+                .Ok(.Some(row)) => {
+                    if walked >= limit {
+                        more = true
+                        break
+                    }
+                    let cols = row_cols(row)
+                    if cols.len() < 3u64 { continue }
+                    let op_pod = col_str(cols[0u64])
+                    let op_seq = col_i64(cols[1u64])
+                    let eid = col_str(cols[2u64])
+
+                    if eid.starts_with("thr_") && !((try seen_t.get(eid)) is .Ok(_)) {
+                        seen_t.insert(eid.clone(), true)
+                        let tsp = SqlParams.new()
+                        tsp.push_str(eid.clone())
+                        let trj = db.query_rows_json("SELECT ${THREAD_SELECT_COLS} FROM threads WHERE id = ? LIMIT 1", tsp.finish()) ?? "[]"
+                        let tc_b = std.bytes.of_str(trj)
+
+                        let tc = std.json.Cursor.new(tc_b.view_of())
+                        if (try tc.next_elem()) is .Ok(.Some(trow)) {
+                            let tcols = row_cols(trow)
+                            if tcols.len() >= 17u64 {
+                                let hid = col_str(tcols[5u64]) == "system_internal"
+                                hidden_cache.insert(eid.clone(), hid)
+                                if !hid {
+                                    let tb = std.bytes.Bytes.with_capacity(256u64)
+                                    format_thread_row(mut tb, tcols)
+                                    if (try tb.to_str()) is .Ok(ts) { thr_jsons.push(ts) }
+                                }
+                            }
+                        }
+                    } else if eid.starts_with("msg_") && !((try seen_m.get(eid)) is .Ok(_)) {
+                        let msp = SqlParams.new()
+                        msp.push_str(eid.clone())
+                        let mrj = db.query_rows_json("SELECT ${MSG_SELECT_COLS} FROM thread_messages WHERE id = ? LIMIT 1", msp.finish()) ?? "[]"
+                        let mc_b = std.bytes.of_str(mrj)
+
+                        let mc = std.json.Cursor.new(mc_b.view_of())
+                        let found_m: Option<Vec<str>> = match (try mc.next_elem()) {
+                            .Ok(.Some(mrow)) => .Some(row_cols(mrow)),
+                            _ => .None,
+                        }
+                        let mrj2_holder = ""
+                        let mcols_opt: Option<Vec<str>> = if found_m is .Some(fc) {
+                            .Some(fc)
+                        } else {
+                            let msp2 = SqlParams.new()
+                            msp2.push_str(eid.clone())
+                            mrj2_holder = db.query_rows_json("SELECT ${MSG_SELECT_COLS} FROM task_messages WHERE id = ? LIMIT 1", msp2.finish()) ?? "[]"
+                            let mc2_b = std.bytes.of_str(mrj2_holder)
+
+                            let mc2 = std.json.Cursor.new(mc2_b.view_of())
+                            match (try mc2.next_elem()) {
+                                .Ok(.Some(mrow2)) => .Some(row_cols(mrow2)),
+                                _ => .None,
+                            }
+                        }
+                        if mcols_opt is .Some(mcols) {
+                            if mcols.len() >= 15u64 {
+                                let mtid = col_str(mcols[1u64])
+                                let is_hid = match (try hidden_cache.get(mtid)) {
+                                    .Ok(v) => v,
+                                    .Err(_) => {
+                                        let h = !(thread_kind_if_visible(db, mtid.clone()) is .Some(_))
+                                        hidden_cache.insert(mtid.clone(), h)
+                                        h
+                                    },
+                                }
+                                if !is_hid {
+                                    let sz = col_str(mcols[5u64]).len() + json_or_fallback(col_opt_str(mcols[7u64]), "[]").len()
+                                    if msg_jsons.len() > 0u64 && chars + sz > page_chars {
+                                        more = true
+                                        break
+                                    }
+                                    chars += sz
+                                    seen_m.insert(eid.clone(), true)
+                                    let mb = std.bytes.Bytes.with_capacity(sz + 256u64)
+                                    format_message_row(mut mb, mcols)
+                                    if (try mb.to_str()) is .Ok(ms) { msg_jsons.push(ms) }
+                                }
+                            }
+                        }
+                    } else if eid.starts_with("run_") && !((try seen_r.get(eid)) is .Ok(_)) {
+                        seen_r.insert(eid.clone(), true)
+                        let rsp = SqlParams.new()
+                        rsp.push_str(eid.clone())
+                        let rrj = db.query_rows_json("SELECT ${RUN_SELECT_COLS} FROM agent_runs WHERE id = ? LIMIT 1", rsp.finish()) ?? "[]"
+                        let rc2_b = std.bytes.of_str(rrj)
+
+                        let rc2 = std.json.Cursor.new(rc2_b.view_of())
+                        if (try rc2.next_elem()) is .Ok(.Some(rrow)) {
+                            let rcols = row_cols(rrow)
+                            if rcols.len() >= 22u64 {
+                                let rtid = col_str(rcols[2u64])
+                                let is_hid = match (try hidden_cache.get(rtid)) {
+                                    .Ok(v) => v,
+                                    .Err(_) => {
+                                        let h = !(thread_kind_if_visible(db, rtid.clone()) is .Some(_))
+                                        hidden_cache.insert(rtid.clone(), h)
+                                        h
+                                    },
+                                }
+                                if !is_hid {
+                                    let rb = std.bytes.Bytes.with_capacity(256u64)
+                                    format_run_row(mut rb, rcols)
+                                    if (try rb.to_str()) is .Ok(rs) { run_jsons.push(rs) }
+                                }
+                            }
+                        }
+                    }
+                    let prev_seq = (match (try next_cursor.get(op_pod)) { .Ok(v) => v, .Err(_) => 0i64 })
+                    if op_seq > prev_seq { next_cursor.insert(op_pod, op_seq) }
+                    walked += 1i64
+                },
+                _ => break,
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"full\":false,\"threads\":[")
+    for i in 0u64..thr_jsons.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(thr_jsons[i].clone())
+    }
+    out.push_str("],\"messages\":[")
+    // Reverse messages to newest-first (matches `rpc.ts:83` `page.messages.reverse()`)
+    let mn = msg_jsons.len()
+    for i in 0u64..mn {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(msg_jsons[mn - 1u64 - i].clone())
+    }
+    out.push_str("],\"runs\":[")
+    for i in 0u64..run_jsons.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(run_jsons[i].clone())
+    }
+    out.push_str("],\"cursor\":")
+    format_cursor_map(mut out, next_cursor)
+    out.push_str(",\"more\":")
+    out.push_str(if more { "true" } else { "false" })
+    out.push_str(",\"behind\":")
+    format_cursor_map(mut out, behind)
+    out.push_byte(125u8)
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
+}
+
+// ============================================================================
+// 9. threads.search & 10. threads.find (FTS5 + LIKE + searchSnippet)
+// ============================================================================
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c >= 128u8
+}
+
+priv fn thread_search_tokens(query: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(query)
+    let b_v = std.bytes.of_str(low)
+
+    let b = b_v.view_of()
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n && out.len() < 8u64 {
+        while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(b[i]) { i += 1u64 }
+        if i > start {
+            let end = if i - start > 64u64 { start + 64u64 } else { i }
+            // Keep UTF-8 boundary when truncating
+            while end > start && (b[end] & 192u8) == 128u8 { end -= 1u64 }
+            if (try std.text.from_utf8_slice(b[start..end])) is .Ok(tok) {
+                if !((try seen.get(tok)) is .Ok(_)) {
+                    seen.insert(tok.clone(), true)
+                    out.push(tok)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_word_parts(tokens: Vec<str>) -> (bool, Vec<str>) {
+    let all_pure = true
+    let parts: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for ti in 0u64..tokens.len() {
+        let b_v = std.bytes.of_str(tokens[ti])
+
+        let b = b_v.view_of()
+        let pure = b.len() >= 2u64
+        for j in 0u64..b.len() {
+            if !is_word_byte(b[j]) { pure = false }
+        }
+        if !pure { all_pure = false }
+        let i: u64 = 0u64
+        while i < b.len() {
+            while i < b.len() && !is_word_byte(b[i]) { i += 1u64 }
+            let st = i
+            while i < b.len() && is_word_byte(b[i]) { i += 1u64 }
+            if i - st >= 2u64 {
+                if (try std.text.from_utf8_slice(b[st..i])) is .Ok(w) {
+                    if !((try seen.get(w)) is .Ok(_)) {
+                        seen.insert(w.clone(), true)
+                        parts.push(w)
+                    }
+                }
+            }
+        }
+    }
+    (all_pure, parts)
+}
+
+priv fn fts_prefix_and_query(words: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..words.len() {
+        if i > 0u64 { out.push_byte(32u8) }
+        out.push_byte(34u8)
+        let wb_v = std.bytes.of_str(words[i])
+
+        let wb = wb_v.view_of()
+        for j in 0u64..wb.len() {
+            if wb[j] == 34u8 { out.push_byte(34u8) }
+            out.push_byte(wb[j])
+        }
+        out.push_str("\"*")
+    }
+    let opt: Option<str> = try out.to_str()
+    opt ?? ""
+}
+
+priv fn collapse_ws_trim(s: str) -> str {
+    let b_v = std.bytes.of_str(s)
+
+    let b = b_v.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let in_ws = true
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if is_ascii_ws(c) {
+            if !in_ws {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(c)
+            in_ws = false
+        }
+    }
+    let s2 = bytes_to_str(out)
+    s2.trim().clone()
+}
+
+priv fn find_substr_ascii_ci(hay_low: [u8], needle_low: [u8]) -> Option<u64> {
+    let hl = hay_low.len()
+    let nl = needle_low.len()
+    if nl == 0u64 || nl > hl { return .None }
+    for i in 0u64..(hl - nl + 1u64) {
+        let ok = true
+        for j in 0u64..nl {
+            if hay_low[i + j] != needle_low[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn utf8_floor(b: [u8], pos: u64) -> u64 {
+    let p = if pos > b.len() { b.len() } else { pos }
+    while p > 0u64 && p < b.len() && (b[p] & 192u8) == 128u8 {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn search_snippet_plain(plain: str, tokens: Vec<str>, width: u64) -> str {
+    let text = collapse_ws_trim(plain)
+    let tb_v = std.bytes.of_str(text)
+
+    let tb = tb_v.view_of()
+    if tb.len() <= width { return text }
+    let low = std.text.ascii_lower_str(text.clone())
+    let lb_v = std.bytes.of_str(low)
+
+    let lb = lb_v.view_of()
+    let has_hit = false
+    let best_at: u64 = 0u64
+    let best_len: u64 = 0u64
+    for i in 0u64..tokens.len() {
+        let tok_low = std.text.ascii_lower_str(tokens[i].clone())
+        if find_substr_ascii_ci(lb, std.bytes.of_str(tok_low).view_of()) is .Some(at) {
+            if !has_hit || at < best_at {
+                has_hit = true
+                best_at = at
+                best_len = tok_low.len()
+            }
+        }
+    }
+    if !has_hit {
+        let end = utf8_floor(tb, width - 1u64)
+        let pre = (std.text.from_utf8_slice(tb[0u64..end]) ?? "").trim_end().clone()
+        return "${pre}…"
+    }
+    let center = best_at + best_len / 2u64
+    let half = width / 2u64
+    let start_raw = if center > half { center - half } else { 0u64 }
+    let max_start = if tb.len() > width { tb.len() - width } else { 0u64 }
+    let start = utf8_floor(tb, if start_raw > max_start { max_start } else { start_raw })
+    let end = utf8_floor(tb, if start + width < tb.len() { start + width } else { tb.len() })
+    let slice = (std.text.from_utf8_slice(tb[start..end]) ?? "").trim().clone()
+    let prefix = if start > 0u64 { "…" } else { "" }
+    let suffix = if end < tb.len() { "…" } else { "" }
+    "${prefix}${slice}${suffix}"
+}
+
+priv struct SearchMsgMatch {
+    pub id: str
+    pub thread_id: str
+    pub plain_text: str
+    pub created_at: str
+}
+
+priv struct SearchThreadRow {
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub role_id: str
+    pub task_id: Option<str>
+    pub project_id: Option<str>
+    pub updated_at: str
+}
+
+priv struct SearchRanked {
+    pub row: SearchThreadRow
+    pub has_msg: bool
+    pub msg_id: str
+    pub msg_plain: str
+    pub title_match: bool
+    pub matched_at: str
+}
+
+pub fn rpc_threads_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let q_opt = match (try pc.opt_str("query")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid query")),
+    }
+    let .Some(qraw) = q_opt else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "query required"))
+    }
+    let qtrim = qraw.trim().clone()
+    if qtrim.len() == 0u64 || qtrim.len() > 200u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "query must be 1..200 chars"))
+    }
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 30i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..30"))
+            }
+            v
+        },
+        .Ok(.None) => 12i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+
+    let tokens = thread_search_tokens(qtrim)
+    if tokens.len() == 0u64 {
+        return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"items\":[]}"))
+    }
+
+    // 1. Title matches
+    let tsql_b = std.bytes.Bytes.with_capacity(256u64)
+    tsql_b.push_str("SELECT id, title, kind, role_id, task_id, project_id, updated_at FROM threads WHERE kind <> 'system_internal'")
+    let tsp = SqlParams.new()
+    for i in 0u64..tokens.len() {
+        tsql_b.push_str(" AND title LIKE ? ESCAPE '\\'")
+        tsp.push_str("%${like_escape(tokens[i].clone())}%")
+    }
+    tsql_b.push_str(" ORDER BY updated_at DESC, id DESC LIMIT ?")
+    tsp.push_i64(limit)
+    let titled_rj = db.query_rows_json(bytes_to_str(tsql_b), tsp.finish()) ?? "[]"
+
+    // 2. Message FTS5 / LIKE matches
+    let scan_limit = if limit * 20i64 < 600i64 { limit * 20i64 } else { 600i64 }
+    let (all_pure, word_parts) = extract_word_parts(tokens.clone())
+    let msql_b = std.bytes.Bytes.with_capacity(384u64)
+    let msp = SqlParams.new()
+    if word_parts.len() > 0u64 {
+        let fts_q = fts_prefix_and_query(if all_pure { tokens.clone() } else { word_parts })
+        msql_b.push_str("SELECT ms.message_id, ms.thread_id, ms.plain_text, ms.created_at FROM message_search_fts f JOIN message_search ms ON ms.rowid = f.rowid WHERE message_search_fts MATCH ?")
+        msp.push_str(fts_q)
+        for i in 0u64..tokens.len() {
+            msql_b.push_str(" AND ms.plain_text LIKE ? ESCAPE '\\'")
+            msp.push_str("%${like_escape(tokens[i].clone())}%")
+        }
+        msql_b.push_str(" ORDER BY ms.created_at DESC, ms.message_id DESC LIMIT ?")
+        msp.push_i64(scan_limit)
+    } else {
+        msql_b.push_str("SELECT message_id, thread_id, plain_text, created_at FROM message_search WHERE 1=1")
+        for i in 0u64..tokens.len() {
+            msql_b.push_str(" AND plain_text LIKE ? ESCAPE '\\'")
+            msp.push_str("%${like_escape(tokens[i].clone())}%")
+        }
+        msql_b.push_str(" ORDER BY created_at DESC, message_id DESC LIMIT ?")
+        msp.push_i64(scan_limit)
+    }
+    let msg_rj = db.query_rows_json(bytes_to_str(msql_b), msp.finish()) ?? "[]"
+
+    // Best (newest) message per thread
+    let best_msg: Map<str, SearchMsgMatch> = Map.new()
+    let best_tids: Vec<str> = []
+    let mc_b = std.bytes.of_str(msg_rj)
+
+    let mc = std.json.Cursor.new(mc_b.view_of())
+    while true {
+        match (try mc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 4u64 { continue }
+                let tid = col_str(cols[1u64])
+                if !((try best_msg.get(tid)) is .Ok(_)) {
+                    best_msg.insert(tid.clone(), SearchMsgMatch {
+                        id: col_str(cols[0u64]),
+                        thread_id: tid.clone(),
+                        plain_text: col_str(cols[2u64]),
+                        created_at: col_str(cols[3u64]),
+                    })
+                    best_tids.push(tid)
+                }
+            },
+            _ => break,
+        }
+    }
+
+    let threads_map: Map<str, SearchThreadRow> = Map.new()
+    let title_ids: Map<str, bool> = Map.new()
+    let all_tids: Vec<str> = []
+    let tc_b = std.bytes.of_str(titled_rj)
+
+    let tc = std.json.Cursor.new(tc_b.view_of())
+    while true {
+        match (try tc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 7u64 { continue }
+                let tid = col_str(cols[0u64])
+                title_ids.insert(tid.clone(), true)
+                threads_map.insert(tid.clone(), SearchThreadRow {
+                    id: tid.clone(),
+                    title: col_str(cols[1u64]),
+                    kind: col_str(cols[2u64]),
+                    role_id: col_str(cols[3u64]),
+                    task_id: col_opt_str(cols[4u64]),
+                    project_id: col_opt_str(cols[5u64]),
+                    updated_at: col_str(cols[6u64]),
+                })
+                all_tids.push(tid)
+            },
+            _ => break,
+        }
+    }
+
+    let missing: Vec<str> = []
+    for i in 0u64..best_tids.len() {
+        let tid = best_tids[i].clone()
+        if !((try threads_map.get(tid)) is .Ok(_)) { missing.push(tid) }
+    }
+    if missing.len() > 0u64 {
+        let ph = placeholders_sql(missing.len())
+        let msql = "SELECT id, title, kind, role_id, task_id, project_id, updated_at FROM threads WHERE kind <> 'system_internal' AND id IN (${ph})"
+        let fsp = SqlParams.new()
+        for i in 0u64..missing.len() { fsp.push_str(missing[i].clone()) }
+        let mrj = db.query_rows_json(msql, fsp.finish()) ?? "[]"
+        let fc_b = std.bytes.of_str(mrj)
+
+        let fc = std.json.Cursor.new(fc_b.view_of())
+        while true {
+            match (try fc.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 7u64 { continue }
+                    let tid = col_str(cols[0u64])
+                    threads_map.insert(tid.clone(), SearchThreadRow {
+                        id: tid.clone(),
+                        title: col_str(cols[1u64]),
+                        kind: col_str(cols[2u64]),
+                        role_id: col_str(cols[3u64]),
+                        task_id: col_opt_str(cols[4u64]),
+                        project_id: col_opt_str(cols[5u64]),
+                        updated_at: col_str(cols[6u64]),
+                    })
+                    all_tids.push(tid)
+                },
+                _ => break,
+            }
+        }
+    }
+
+    let ranked: Vec<SearchRanked> = []
+    for i in 0u64..all_tids.len() {
+        let tid = all_tids[i].clone()
+        let .Ok(trow) = (try threads_map.get(tid)) else { continue }
+        let tm = (try title_ids.get(tid)) is .Ok(_)
+        match (try best_msg.get(tid)) {
+                                    .Ok(m) => {
+                ranked.push(SearchRanked {
+                    row: trow,
+                    has_msg: true,
+                    msg_id: m.id.clone(),
+                    msg_plain: m.plain_text.clone(),
+                    title_match: tm,
+                    matched_at: m.created_at.clone(),
+                })
+            },
+            .Err(_) => {
+                let ua = trow.updated_at.clone()
+                ranked.push(SearchRanked {
+                    row: trow,
+                    has_msg: false,
+                    msg_id: "",
+                    msg_plain: "",
+                    title_match: tm,
+                    matched_at: ua,
+                })
+            },
+        }
+    }
+
+    // Insertion sort (at most ~30-600 items): title_match DESC, matched_at DESC, id DESC
+    let rn = ranked.len()
+    for i in 1u64..rn {
+        let j = i
+        while j > 0u64 {
+            let a = ranked[j - 1u64].clone()
+            let b = ranked[j].clone()
+            let swap = if a.title_match != b.title_match {
+                b.title_match
+            } else if a.matched_at != b.matched_at {
+                b.matched_at > a.matched_at
+            } else {
+                b.row.id > a.row.id
+            }
+            if swap {
+                ranked[j - 1u64] = b
+                ranked[j] = a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let take = if rn < limit.to_u64() { rn } else { limit.to_u64() }
+    let out = std.bytes.Bytes.with_capacity(take * 256u64 + 32u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..take {
+        if i > 0u64 { out.push_byte(44u8) }
+        let r = ranked[i].clone()
+        out.push_byte(123u8)
+        json_push_kv_str(mut out, "threadId", r.row.id, true)
+        json_push_kv_str(mut out, "title", r.row.title, false)
+        json_push_kv_str(mut out, "kind", r.row.kind, false)
+        json_push_kv_str(mut out, "roleId", r.row.role_id, false)
+        if r.row.task_id is .Some(tk) { json_push_kv_str(mut out, "taskId", tk, false) }
+        if r.row.project_id is .Some(pk) { json_push_kv_str(mut out, "projectId", pk, false) }
+        if r.has_msg {
+            json_push_kv_str(mut out, "messageId", r.msg_id, false)
+            json_push_kv_str(mut out, "snippet", search_snippet_plain(r.msg_plain, tokens.clone(), 120u64), false)
+        }
+        json_push_kv_str(mut out, "updatedAt", r.row.updated_at, false)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{\"items\":[]}"))
+}
+
+pub fn rpc_threads_find(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pc_b = std.bytes.of_str(params_raw)
+
+    let pc = std.json.Cursor.new(pc_b.view_of())
+    let tid_opt = match (try pc.opt_str("threadId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid threadId")),
+    }
+    let .Some(tid) = tid_opt else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "threadId required"))
+    }
+    if !is_valid_id_prefix(tid, "thr_") {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid threadId"))
+    }
+    let q_opt = match (try pc.opt_str("query")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid query")),
+    }
+    let .Some(qraw) = q_opt else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "query required"))
+    }
+    let qtrim = qraw.trim().clone()
+    if qtrim.len() == 0u64 || qtrim.len() > 200u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "query must be 1..200 chars"))
+    }
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 200i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..200"))
+            }
+            v
+        },
+        .Ok(.None) => 100i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+
+    if !(thread_kind_if_visible(db, tid.clone()) is .Some(_)) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
+    }
+
+    let tokens = thread_search_tokens(qtrim)
+    if tokens.len() == 0u64 {
+        return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"items\":[],\"total\":0}"))
+    }
+
+    let (all_pure, word_parts) = extract_word_parts(tokens.clone())
+    let sql_b = std.bytes.Bytes.with_capacity(384u64)
+    let sp = SqlParams.new()
+    if word_parts.len() > 0u64 {
+        let fts_q = fts_prefix_and_query(if all_pure { tokens.clone() } else { word_parts })
+        sql_b.push_str("SELECT ms.message_id, ms.plain_text, ms.created_at FROM message_search_fts f JOIN message_search ms ON ms.rowid = f.rowid WHERE ms.thread_id = ? AND message_search_fts MATCH ?")
+        sp.push_str(tid)
+        sp.push_str(fts_q)
+        for i in 0u64..tokens.len() {
+            sql_b.push_str(" AND ms.plain_text LIKE ? ESCAPE '\\'")
+            sp.push_str("%${like_escape(tokens[i].clone())}%")
+        }
+        sql_b.push_str(" ORDER BY ms.created_at ASC, ms.message_id ASC")
+    } else {
+        sql_b.push_str("SELECT message_id, plain_text, created_at FROM message_search WHERE thread_id = ?")
+        sp.push_str(tid)
+        for i in 0u64..tokens.len() {
+            sql_b.push_str(" AND plain_text LIKE ? ESCAPE '\\'")
+            sp.push_str("%${like_escape(tokens[i].clone())}%")
+        }
+        sql_b.push_str(" ORDER BY created_at ASC, message_id ASC")
+    }
+    let rows_json = db.query_rows_json(bytes_to_str(sql_b), sp.finish()) ?? "[]"
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"items\":[")
+    let rc_b = std.bytes.of_str(rows_json)
+
+    let rc = std.json.Cursor.new(rc_b.view_of())
+    let total: i64 = 0i64
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                if total < limit {
+                    let cols = row_cols(row)
+                    if cols.len() >= 3u64 {
+                        if total > 0i64 { out.push_byte(44u8) }
+                        out.push_byte(123u8)
+                        json_push_kv_str(mut out, "messageId", col_str(cols[0u64]), true)
+                        json_push_kv_str(mut out, "createdAt", col_str(cols[2u64]), false)
+                        json_push_kv_str(mut out, "snippet", search_snippet_plain(col_str(cols[1u64]), tokens.clone(), 120u64), false)
+                        out.push_byte(125u8)
+                    }
+                }
+                total += 1i64
+            },
+            _ => break,
+        }
+    }
+    out.push_str("],\"total\":")
+    out.push_str(std.text.show(total))
+    out.push_byte(125u8)
+    let res_opt: Option<str> = try out.to_str()
+    (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{\"items\":[],\"total\":0}"))
+}

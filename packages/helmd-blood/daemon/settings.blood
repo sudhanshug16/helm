@@ -37,7 +37,7 @@ pub fn handle_blood_rpc(
     raw_body: [u8],
 ) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Env, std.sys.Clock } {
     let _ = caller
-    let (id, method, params_is_obj, _params_raw): (str, str, bool, str) = match helmd_protocol.parse_rpc_envelope_strict(raw_body) {
+    let (id, method, params_is_obj, params_raw): (str, str, bool, str) = match helmd_protocol.parse_rpc_envelope_strict(raw_body) {
         .DuplicateKey(k) => {
             return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "duplicate key: ${k}"))
         },
@@ -92,6 +92,18 @@ pub fn handle_blood_rpc(
         }
         return (200u16, helmd_protocol.rpc_ok_raw(id, res))
     }
+
+    // Wave 1 / Group 4B-1 read RPCs (all ALL_DEVICES scope, strictly read-only)
+    if method == "projects.list" { return rpc_projects_list(helm_db, id, params_raw) }
+    if method == "tasks.list" { return rpc_tasks_list(helm_db, id, params_raw) }
+    if method == "tasks.get" { return rpc_tasks_get(helm_db, id, params_raw) }
+    if method == "threads.list" { return rpc_threads_list(helm_db, id, params_raw) }
+    if method == "threads.get" { return rpc_threads_get(helm_db, id, params_raw) }
+    if method == "threads.messages" { return rpc_threads_messages(helm_db, id, params_raw) }
+    if method == "threads.message" { return rpc_threads_message(helm_db, id, params_raw) }
+    if method == "threads.changes" { return rpc_threads_changes(helm_db, id, params_raw) }
+    if method == "threads.search" { return rpc_threads_search(helm_db, id, params_raw) }
+    if method == "threads.find" { return rpc_threads_find(helm_db, id, params_raw) }
 
     (200u16, helmd_protocol.rpc_error_json(id, "not_found", "unknown blood rpc method"))
 }

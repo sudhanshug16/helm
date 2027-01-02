@@ -214,11 +214,51 @@ pub fn WorkerSupervisor.shutdown(move sup: WorkerSupervisor) needs { std.sys.Pro
 }
 
 /// Read-only RPCs handled by the isolated Blood worker (One-Writer Rule: all writes route to TS upstream).
-priv fn is_blood_rpc_method(m: str, allow_fault_inject: bool) -> bool {
-    m == "system.health"
+/// Rare presentation-budget options (`includeQuestions`, `includeNotices`, `toolPreviewChars`, `toolBudgetChars`,
+/// `toolRowBudgetChars`, `toolCallId`) fall through cleanly to TS so markdown/tool formatting matches byte-for-byte.
+priv fn is_blood_rpc_method(m: str, params_is_obj: bool, params_raw: str, allow_fault_inject: bool) -> bool {
+    if m == "system.health"
         || m == "quietTime.get"
         || m == "runPlacement.get"
+        || m == "projects.list"
+        || m == "tasks.list"
+        || m == "tasks.get"
+        || m == "threads.get"
+        || m == "threads.search"
+        || m == "threads.find"
         || (allow_fault_inject && m == "_test.trap")
+    {
+        return true
+    }
+    if m == "threads.list" {
+        if !params_is_obj { return true }
+        let pc_b = std.bytes.of_str(params_raw)
+
+        let pc = std.json.Cursor.new(pc_b.view_of())
+        let iq = (try pc.opt_bool("includeQuestions")) is .Ok(.Some(true))
+        let inot = (try pc.opt_bool("includeNotices")) is .Ok(.Some(true))
+        return !iq && !inot
+    }
+    if m == "threads.messages" || m == "threads.changes" {
+        if !params_is_obj { return true }
+        let pc_b = std.bytes.of_str(params_raw)
+
+        let pc = std.json.Cursor.new(pc_b.view_of())
+        let has_tp = (try pc.opt_field("toolPreviewChars")) is .Ok(.Some(_))
+        let has_tb = (try pc.opt_field("toolBudgetChars")) is .Ok(.Some(_))
+        let has_trb = (try pc.opt_field("toolRowBudgetChars")) is .Ok(.Some(_))
+        return !has_tp && !has_tb && !has_trb
+    }
+    if m == "threads.message" {
+        if !params_is_obj { return true }
+        let pc_b = std.bytes.of_str(params_raw)
+
+        let pc = std.json.Cursor.new(pc_b.view_of())
+        let has_tp = (try pc.opt_field("toolPreviewChars")) is .Ok(.Some(_))
+        let has_tc = (try pc.opt_field("toolCallId")) is .Ok(.Some(_))
+        return !has_tp && !has_tc
+    }
+    false
 }
 
 priv fn is_hop_by_hop_header(lower: str) -> bool {
@@ -637,8 +677,8 @@ pub layer FrontDoorExchange(
                 .DuplicateKey(k) => {
                     return http.Outcome.Reply(json_resp(400u16, helmd_protocol.rpc_error_json("", "bad_request", "duplicate key: ${k}")))
                 },
-                .Ok { method, .. } => {
-                    if is_blood_rpc_method(method, shared.allow_fault_inject) {
+                .Ok { method, params_is_obj, params_raw, .. } => {
+                    if is_blood_rpc_method(method, params_is_obj, params_raw, shared.allow_fault_inject) {
                         if std.sync.Shared.with(worker_sup.alive, |a| a.load(.Acquire)) == 0u64 {
                             let _ = worker_sup.ensure_started()
                         }
