@@ -335,8 +335,8 @@ const SCRIPT = `
   var setup = { loading: false, error: "", offline: false, release: 0, at: null, author: null, words: "", saved: [], draft: [], peopleCounts: { everybody: 0, byRole: {} }, canEdit: false, canLock: false, releases: [], releasesLoading: false, candidates: [], candidatesLoading: false, candidatesError: "", pickerOpen: false, pickerTab: "mine", pickerSearch: "", pickerKind: "all", newItemKind: "site", reviewOpen: false, confirmRemovals: false, releaseWords: "", releaseError: "", releasing: false, previewOpen: false, previewRole: "person", search: "", groupFilter: "all", whoFilter: "all", editOpen: {}, expandedGroups: {}, rollbackConfirm: null, step2Visited: false, notice: "", loaded: false };
   // Company apps & approvals tab state.
   var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], shotData: {}, isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
-  // People tab state (filter, offboarding panel, cached users/people/apps).
-  var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], error: "", offline: false };
+  // People tab state (filter, offboarding panel, cached users/people/apps/providers).
+  var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], providers: [], error: "", offline: false };
   var root = document.getElementById("app");
 
   function isEditorSession() { return !!(state.session && (state.session.isAdmin || state.session.role === "editor")); }
@@ -798,7 +798,7 @@ const SCRIPT = `
       kpi("Est. spend · month", usd(myUsage.totals.estimatedCostUsd), num(myUsage.totals.requests) + " requests") +
       budgetKpis +
       kpi("Recent runs", num(runs.runs.length), "") +
-      kpi("Providers", me.allowedProviders.length ? esc(me.allowedProviders.join(", ")) : "all", "allowed") +
+      kpi("AI providers", me.allowedProviders.length ? esc(HelmPeople.providerNames(me.allowedProviders, [])) : "All", "allowed") +
       "</div>" + card("Recent runs", runs.runs.length, runsTable(runs.runs));
   }
 
@@ -1371,8 +1371,8 @@ const SCRIPT = `
       "</div>" +
       '<details class="pp-invite-limits"><summary>Limits</summary>' +
         '<div class="usr-create-grid">' +
+          HelmPeople.providerCheckboxes(peopleSt.providers, [], "data-invite-prov", "1", ui) +
           '<div class="form-row">' +
-            '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
             '<select class="field" name="accountAccess" aria-label="Accounts this person may use" style="flex:0 1 240px">' + accessOptions() + "</select>" +
           "</div>" +
           '<div class="form-row">' +
@@ -1412,8 +1412,9 @@ const SCRIPT = `
       var gone = !u.disabled ? "" : '<div class="muted">' + (u.deleteAt ? "Everything is deleted on " + esc(until(u.deleteAt)) : "The data stays until you delete the account") + "</div>";
       var offboardHtml = !u.disabled && peopleSt.offboardOpen[u.id] ? HelmPeople.offboardPanel(u, owned, editorsAndAdmins, ui) : "";
       var roleVal = HelmPeople.normalizeRole(u.role);
+      var allowedLabel = u.allowedProviders && u.allowedProviders.length ? HelmPeople.providerNames(u.allowedProviders, peopleSt.providers) : "";
       return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">Left the company</span>' : "") + '</div><div class="muted">' + esc(u.email) + "</div>" + gone + (person ? HelmPeople.activity(person, ui) : "") +
-        (u.allowedProviders && u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
+        (allowedLabel ? '<div class="muted">AI: ' + esc(allowedLabel) + "</div>" : "") + "</td>" +
         '<td><div class="pp-role-box">' +
           (!u.disabled
             ? '<select class="field" aria-label="Role for ' + esc(u.name) + '" data-role-for="' + esc(u.id) + '">' + HelmPeople.roleOptions(roleVal) + "</select>"
@@ -1429,7 +1430,7 @@ const SCRIPT = `
             '<label class="usr-lim-field"><span>Mo USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-monthly-for="' + esc(u.id) + '" value="' + esc(u.limitMonthlyUsd == null ? "" : u.limitMonthlyUsd) + '" placeholder="\u221e"></label>' +
             '<label class="usr-lim-field"><span>Mo Tokens</span><input class="field" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="\u221e"></label>' +
           "</div>" +
-          '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
+          HelmPeople.providerCheckboxes(peopleSt.providers, u.allowedProviders || [], "data-prov-check-for", u.id, ui) +
           '<label class="usr-lim-field" style="margin-top:5px"><span>Accounts</span><select class="field" data-access-for="' + esc(u.id) + '">' + accessOptions(u.accountAccess) + "</select></label>" +
           '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></details></td>' +
         '<td class="num"><div>' + usd(u.usage ? u.usage.estimatedCostUsd : 0) + '</div><div class="muted" style="font-size:11.5px">' + num(tokens) + " tok</div></td>" +
@@ -1462,10 +1463,12 @@ const SCRIPT = `
         api("GET", "/api/admin/users"),
         api("GET", "/api/admin/people"),
         api("GET", "/api/apps").catch(function () { return { items: [] }; }),
+        api("GET", "/api/admin/providers").catch(function () { return { items: [] }; }),
       ]);
       peopleSt.users = res[0].users || [];
       peopleSt.people = res[1].people || [];
       peopleSt.apps = res[2].items || [];
+      peopleSt.providers = res[3].items || [];
       peopleSt.offline = false;
     } catch (e) {
       if (e && e.offline) peopleSt.offline = true;
@@ -2085,7 +2088,10 @@ const SCRIPT = `
       connect(form.key.value.trim());
     } else if (form.id === "create-user") {
       ev.preventDefault();
-      var providers = parseCsvList(form.providers.value);
+      var provBoxes = typeof form.querySelectorAll === "function" ? form.querySelectorAll('[data-invite-prov="1"]') : [];
+      var provChoice = HelmPeople.readProviderCheckboxes(provBoxes);
+      if (!provChoice.ok) { toast(provChoice.error); return; }
+      var providers = provBoxes.length ? provChoice.value : (form.providers ? parseCsvList(form.providers.value) : []);
       var body = {
         email: form.email.value.trim(),
         role: form.role.value,
@@ -2829,7 +2835,7 @@ const SCRIPT = `
         userNames = {};
         setup.saved = []; setup.draft = []; setup.releases = []; setup.candidates = []; setup.loaded = false; setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; setup.notice = "";
         appsSt.apps = []; appsSt.approvals = []; appsSt.shotData = {}; appsSt.openDrawer = {}; appsSt.releasesByApp = {}; appsSt.decisionDraft = {}; appsSt.lightbox = null;
-        peopleSt.users = []; peopleSt.people = []; peopleSt.apps = []; peopleSt.offboardOpen = {};
+        peopleSt.users = []; peopleSt.people = []; peopleSt.apps = []; peopleSt.providers = []; peopleSt.offboardOpen = {};
         return renderLogin();
       }
       if (act === "refresh") { prov.statsById = {}; return render(); }
@@ -3108,12 +3114,16 @@ const SCRIPT = `
         var input5h = document.querySelector('[data-limit-5h-for="' + uid + '"]');
         var input7d = document.querySelector('[data-limit-weekly-for="' + uid + '"]');
         var inputMo = document.querySelector('[data-limit-monthly-for="' + uid + '"]');
-        var inputProv = document.querySelector('[data-providers-for="' + uid + '"]');
+        var provChecks = document.querySelectorAll('[data-prov-check-for="' + uid + '"]');
         var patch = { monthlyTokenLimit: parseOptNum(inputTok && inputTok.value) };
         if (input5h) patch.limit5hUsd = parseOptNum(input5h.value);
         if (input7d) patch.limitWeeklyUsd = parseOptNum(input7d.value);
         if (inputMo) patch.limitMonthlyUsd = parseOptNum(inputMo.value);
-        if (inputProv) patch.allowedProviders = parseCsvList(inputProv.value);
+        if (provChecks && provChecks.length) {
+          var pc = HelmPeople.readProviderCheckboxes(provChecks);
+          if (!pc.ok) { toast(pc.error); return; }
+          patch.allowedProviders = pc.value;
+        }
         var inputAccess = document.querySelector('[data-access-for="' + uid + '"]');
         if (inputAccess) patch.accountAccess = inputAccess.value;
         await api("PATCH", "/api/admin/users/" + encodeURIComponent(uid), patch);

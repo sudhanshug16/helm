@@ -34,8 +34,15 @@ export const PEOPLE_DASHBOARD_STYLE = `
 .pp-person-meta { display: grid; gap: 2px; margin-top: 4px; font-size: 12px; color: var(--text-3); }
 .pp-limits-details { margin-top: 4px; }
 .pp-limits-details summary { font-size: 12px; color: var(--accent); cursor: pointer; }
+.pp-prov-set { border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; margin: 6px 0 0; display: grid; gap: 6px; background: var(--bg-raised); }
+.pp-prov-set legend { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.04em; padding: 0 4px; }
+.pp-prov-checks { display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; }
+.pp-prov-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); cursor: pointer; user-select: none; min-height: 28px; }
+.pp-prov-check input { margin: 0; accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
 @media (max-width: 640px) {
   .pp-offboard { padding: 10px; }
+  .pp-prov-check { min-height: 44px; font-size: 13.5px; }
+  .pp-prov-check input { width: 18px; height: 18px; }
 }
 `;
 
@@ -203,8 +210,96 @@ var HelmPeople = (function () {
     });
   }
 
+  var POOLED_PROVIDERS = [
+    { slug: "claude", name: "Claude" },
+    { slug: "codex", name: "Codex" },
+    { slug: "antigravity", name: "Antigravity" }
+  ];
+
+  function canonicalProviderName(slug, providers) {
+    var s = String(slug || "").trim();
+    var lower = s.toLowerCase().replace(/^(?:llm[:/]|p[:/])/, "");
+    for (var i = 0; i < POOLED_PROVIDERS.length; i++) {
+      if (POOLED_PROVIDERS[i].slug === lower) return POOLED_PROVIDERS[i].name;
+    }
+    var list = Array.isArray(providers) ? providers : [];
+    for (var j = 0; j < list.length; j++) {
+      if (list[j] && (list[j].slug === s || list[j].slug === lower)) return list[j].name || list[j].slug;
+    }
+    return s;
+  }
+
+  function providerChoices(providers, extraAllowed) {
+    var out = POOLED_PROVIDERS.map(function (p) { return { slug: p.slug, name: p.name }; });
+    var seen = { claude: true, codex: true, antigravity: true };
+    (Array.isArray(providers) ? providers : []).forEach(function (p) {
+      if (!p || !p.slug || seen[p.slug]) return;
+      if (p.type === "claude" || p.type === "codex" || p.type === "antigravity") return;
+      seen[p.slug] = true;
+      out.push({ slug: p.slug, name: p.name || p.slug });
+    });
+    (Array.isArray(extraAllowed) ? extraAllowed : []).forEach(function (raw) {
+      var val = String(raw || "").trim();
+      var norm = val.toLowerCase().replace(/^(?:llm[:/]|p[:/])/, "");
+      if (!val || val === "*" || seen[val] || seen[norm]) return;
+      seen[val] = true;
+      out.push({ slug: val, name: canonicalProviderName(val, providers) });
+    });
+    return out;
+  }
+
+  function isProviderSelected(choiceSlug, allowed) {
+    if (!Array.isArray(allowed) || allowed.length === 0) return true;
+    for (var i = 0; i < allowed.length; i++) {
+      var v = String(allowed[i] || "").trim();
+      if (!v) continue;
+      if (v === "*" || v === choiceSlug) return true;
+      var norm = v.toLowerCase().replace(/^(?:llm[:/]|p[:/])/, "");
+      if (norm === choiceSlug) return true;
+    }
+    return false;
+  }
+
+  function providerNames(allowed, providers) {
+    if (!Array.isArray(allowed) || !allowed.length) return "";
+    var names = [];
+    var seen = {};
+    allowed.forEach(function (raw) {
+      var n = canonicalProviderName(raw, providers);
+      if (n && !seen[n]) {
+        seen[n] = true;
+        names.push(n);
+      }
+    });
+    return names.join(", ");
+  }
+
+  function providerCheckboxes(providers, selected, attrName, attrVal, h) {
+    var choices = providerChoices(providers, selected);
+    var attr = attrName ? (" " + attrName + '="' + h.esc(attrVal) + '"') : "";
+    return '<fieldset class="pp-prov-set">' +
+      '<legend>AI providers</legend>' +
+      '<div class="pp-prov-checks">' +
+        choices.map(function (c) {
+          var checked = isProviderSelected(c.slug, selected);
+          return '<label class="pp-prov-check"><input type="checkbox"' + attr + ' value="' + h.esc(c.slug) + '"' + (checked ? " checked" : "") + '><span>' + h.esc(c.name) + "</span></label>";
+        }).join("") +
+      "</div>" +
+    "</fieldset>";
+  }
+
+  function readProviderCheckboxes(boxes) {
+    var list = Array.prototype.slice.call(boxes || []);
+    if (!list.length) return { ok: true, value: [] };
+    var checked = list.filter(function (b) { return !!b.checked; }).map(function (b) { return String(b.value || "").trim(); }).filter(Boolean);
+    if (checked.length === 0) return { ok: false, error: "Pick at least one AI provider." };
+    if (checked.length === list.length) return { ok: true, value: [] };
+    return { ok: true, value: checked };
+  }
+
   return {
     ROLES: ROLES,
+    POOLED_PROVIDERS: POOLED_PROVIDERS,
     normalizeRole: normalizeRole,
     roleLabel: roleLabel,
     roleBadgeTone: roleBadgeTone,
@@ -215,7 +310,11 @@ var HelmPeople = (function () {
     activity: activity,
     appsCell: appsCell,
     offboardPanel: offboardPanel,
-    filterUsers: filterUsers
+    filterUsers: filterUsers,
+    providerChoices: providerChoices,
+    providerNames: providerNames,
+    providerCheckboxes: providerCheckboxes,
+    readProviderCheckboxes: readProviderCheckboxes
   };
 })();
 `;
@@ -248,6 +347,17 @@ export interface PeopleDashboardApi {
     companyApps: Array<Record<string, unknown>>,
     filter: { search?: string; role?: string; status?: string },
   ) => Array<Record<string, unknown>>;
+  POOLED_PROVIDERS: Array<{ slug: string; name: string }>;
+  providerChoices: (providers?: Array<Record<string, unknown>>, extraAllowed?: string[]) => Array<{ slug: string; name: string }>;
+  providerNames: (allowed: string[] | undefined, providers?: Array<Record<string, unknown>>) => string;
+  providerCheckboxes: (
+    providers: Array<Record<string, unknown>> | undefined,
+    selected: string[] | undefined,
+    attrName: string,
+    attrVal: string,
+    helpers: Record<string, unknown>,
+  ) => string;
+  readProviderCheckboxes: (boxes: Array<{ value: string; checked: boolean }>) => { ok: boolean; value?: string[]; error?: string };
 }
 
 /** Evaluate `PEOPLE_DASHBOARD_SCRIPT` inside a clean VM context for unit tests. */
