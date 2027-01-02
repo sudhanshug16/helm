@@ -1,4 +1,5 @@
 import {
+  cleanName,
   defaultProjectColor,
   newId,
   ProjectCreateInput,
@@ -7,7 +8,7 @@ import {
   type Project,
   type ProjectId,
 } from "@helm/protocol";
-import { conflict, notFound } from "../util/errors";
+import { badRequest, conflict, notFound } from "../util/errors";
 import { compact, opt } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
 
@@ -78,8 +79,10 @@ export class ProjectRepository {
 
   create(input: ProjectCreateInput): Project {
     const p = ProjectCreateInput.parse(input);
+    const name = cleanName(p.name, 120);
+    if (!name) throw badRequest("Project name cannot be empty");
     return this.ctx.db.tx(() => {
-      let slug = p.slug ?? slugifyProjectName(p.name);
+      let slug = p.slug ?? slugifyProjectName(name);
       if (p.slug) {
         if (this.getBySlug(slug)) throw conflict(`project slug already in use: ${slug}`);
       } else {
@@ -91,9 +94,9 @@ export class ProjectRepository {
       this.ctx.oplog.commit("projects", id, "upsert", {
         id,
         slug,
-        name: p.name,
+        name,
         description: p.description ?? "",
-        color: p.color ?? defaultProjectColor(p.name),
+        color: p.color ?? defaultProjectColor(name),
         archived_at: null,
         created_at: now,
         updated_at: now,
@@ -105,12 +108,14 @@ export class ProjectRepository {
 
   update(input: ProjectUpdateInput): Project {
     const p = ProjectUpdateInput.parse(input);
+    const name = p.name !== undefined ? cleanName(p.name, 120) : undefined;
+    if (p.name !== undefined && !name) throw badRequest("Project name cannot be empty");
     return this.ctx.db.tx(() => {
       const before = this.require(p.id);
       if (p.slug && p.slug !== before.slug) {
         if (this.getBySlug(p.slug)) throw conflict(`project slug already in use: ${p.slug}`);
       }
-      const fields = compact({ name: p.name, description: p.description, color: p.color, slug: p.slug });
+      const fields = compact({ name, description: p.description, color: p.color, slug: p.slug });
       this.ctx.oplog.commit("projects", before.id, "patch", { ...fields, updated_at: nowOf(this.ctx) });
       return this.get(before.id) as Project;
     });

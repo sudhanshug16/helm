@@ -320,11 +320,13 @@ export async function clearCompanyAppDrafts(opts: {
   company?: string;
   companyAppIds?: Iterable<string>;
   includeAllAppDrafts?: boolean;
+  includeAllDrafts?: boolean;
 } = {}): Promise<void> {
   restoreWeb();
   const targetCompany = normalizeCompanyId(opts.company);
   const extra = new Set(opts.companyAppIds ?? []);
   const shouldClear = (key: string, ownerOverride?: DraftOwner): boolean => {
+    if (opts.includeAllDrafts) return true;
     const owner = ownerOverride ?? draftOwners.get(key);
     const m = APP_DRAFT_RE.exec(key);
     const appId = owner?.appId ?? m?.[1];
@@ -340,8 +342,17 @@ export async function clearCompanyAppDrafts(opts: {
     if (appId && (appId.startsWith("app_h") || extra.has(appId))) return true;
     return false;
   };
-  for (const key of [...drafts.keys()]) {
-    if (shouldClear(key)) remove(key);
+  if (opts.includeAllDrafts) {
+    for (const key of [...drafts.keys()]) remove(key);
+    for (const key of [...draftOwners.keys()]) {
+      draftOwners.delete(key);
+      mirrorOwner(key, undefined);
+    }
+    touchedInSession.clear();
+  } else {
+    for (const key of [...drafts.keys()]) {
+      if (shouldClear(key)) remove(key);
+    }
   }
   const store = webStorage();
   if (store) {

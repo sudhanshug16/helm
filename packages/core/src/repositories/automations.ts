@@ -1,4 +1,5 @@
 import {
+  cleanName,
   emptyAutomationRunTelemetry,
   type AutomationLogEntry,
   type AutomationRunRecord,
@@ -79,7 +80,7 @@ export class AutomationRunsRepository {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       run.runId,
       run.automationId,
-      run.automationName,
+      cleanName(run.automationName, 120),
       run.triggerKind,
       run.triggerEventId ?? null,
       run.status,

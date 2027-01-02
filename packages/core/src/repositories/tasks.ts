@@ -1,5 +1,6 @@
 import {
   canTransitionTask,
+  cleanName,
   TASK_STATUS_TRANSITIONS,
   formatTaskKey,
   newId,
@@ -352,13 +353,15 @@ export class TaskRepository {
   /** `tasks.create`. */
   create(input: TaskCreateInput, opts: CreateTaskOptions = {}): Task {
     const p = TaskCreateInput.parse(input);
+    const title = cleanName(p.title, 200);
+    if (!title) throw badRequest("Task title cannot be empty");
     const actor = opts.actor ?? "owner";
     return this.ctx.db.tx(() => {
       if (p.projectId) this.requireProject(p.projectId);
       const now = nowOf(this.ctx);
       const task = this.insertRaw({
         id: opts.id,
-        title: p.title,
+        title,
         description: p.description,
         status: p.status,
         domain: p.domain,
@@ -393,7 +396,7 @@ export class TaskRepository {
       this.ctx.oplog.commit("tasks", id, "upsert", {
         id,
         key_num: this.allocateKeyNum(),
-        title: raw.title,
+        title: cleanName(raw.title, 200),
         description: raw.description ?? "",
         status: raw.status,
         domain: raw.domain,
@@ -436,9 +439,11 @@ export class TaskRepository {
       if (p.projectId) this.requireProject(p.projectId);
       if (p.status && p.status !== before.status) this.moveStatus(before.id, p.status, actor, undefined, routing);
       const now = nowOf(this.ctx);
+      const cleanTitle = p.title !== undefined ? cleanName(p.title, 200) : undefined;
+      if (p.title !== undefined && !cleanTitle) throw badRequest("Task title cannot be empty");
       const fields = compact({
         origin_json: p.origin ? toJson(p.origin) : undefined,
-        title: p.title,
+        title: cleanTitle,
         description: p.description,
         domain: p.domain,
         priority: p.priority,

@@ -1,6 +1,7 @@
 import {
   ChatUi as ChatUiSchema,
   ChatUiId,
+  cleanName,
   newId,
   type ChatUi,
   type ChatUiKind,
@@ -69,7 +70,7 @@ export class ChatUiRepository {
       threadId: input.threadId,
       ...(input.runId && { runId: input.runId }),
       ...(input.toolCallId && { toolCallId: input.toolCallId }),
-      title: input.title,
+      title: cleanName(input.title, 200),
       fallback: input.fallback,
       kind: input.kind,
       payload: input.payload,

@@ -1,4 +1,4 @@
-import { globMatch, NOBODY, When, type PodId, type ThreadId, type Trigger, type TriggerId } from "@helm/protocol";
+import { cleanName, globMatch, NOBODY, When, type PodId, type ThreadId, type Trigger, type TriggerId } from "@helm/protocol";
 import type { Fields } from "../oplog/sync";
 import { canonicalJson } from "../util/canonical";
 import { compact, opt } from "../util/rows";
@@ -104,6 +104,6 @@ export class TriggerRepository {
   private columns(t: TriggerFields): Fields {
     // No chat is at home nowhere.
     const home = t.homePodId === NOBODY ? this.ctx.podId : t.homePodId;
-    return { name: t.name, enabled: t.enabled ? 1 : 0, when_json: canonicalJson(t.when), say: t.say, thread_id: t.threadId, home_pod_id: home, since: t.since, ...(t.fromOutside ? { from_outside: 1 } : { from_outside: 0 }) };
+    return { name: cleanName(t.name, 120), enabled: t.enabled ? 1 : 0, when_json: canonicalJson(t.when), say: t.say, thread_id: t.threadId, home_pod_id: home, since: t.since, ...(t.fromOutside ? { from_outside: 1 } : { from_outside: 0 }) };
   }
 }

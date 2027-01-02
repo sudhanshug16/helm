@@ -324,6 +324,12 @@ export class ChatStore {
   removeOutbox(id: string): void {
     this.write((sql) => sql.run("DELETE FROM outbox WHERE id = ?", [id]), "unsent");
   }
+
+  /** Deletes every unsent outbox row on disk (and any rescued in-memory entries) on sign-out / disconnect. */
+  clearOutbox(): void {
+    this.rescued = [];
+    this.write((sql) => sql.run("DELETE FROM outbox", []), "unsent");
+  }
 }
 
 function putUnsent(sql: Sql, entry: OutboxEntry) {

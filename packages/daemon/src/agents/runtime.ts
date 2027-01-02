@@ -12,6 +12,7 @@ import {
   NOBODY,
   orderFromLive,
   plainText,
+  redactText,
   sanitizeDisplayName,
   TERMINAL_RUN_STATUSES,
   mergeInternalModelConfig,
@@ -1036,7 +1037,7 @@ export class AgentRuntime {
     const answer = this.storePart(run, part);
     const now = this.deps.core.runs.get(run.id);
     if (!answer?.content || now?.status !== "running") return;
-    this.deps.core.updateRunStatus(run.id, "running", { summary: answer.content.split("\n")[0]!.slice(0, 280) });
+    this.deps.core.updateRunStatus(run.id, "running", { summary: redactText(answer.content).split("\n")[0]!.slice(0, 280) });
     this.defer(async () => this.returnHandoff(now));
   }
 
@@ -2077,7 +2078,7 @@ export class AgentRuntime {
     if (this.deps.continuity().handBack(state.run)) return;
     const lastEntry = order?.at(-1);
     const trailing = lastEntry && "text" in lastEntry ? text.slice(Math.max(0, text.length - lastEntry.text)).trim() : "";
-    const summarySource = reason === "turn_limit" ? text : trailing || text;
+    const summarySource = redactText(reason === "turn_limit" ? text : trailing || text);
     const summary = (reason === "turn_limit" ? summarySource : summarySource.split("\n")[0] ?? "").slice(0, 280);
     core.updateRunStatus(state.run.id, "completed", summary ? { summary } : {});
     this.autoArchive(state, text, order);

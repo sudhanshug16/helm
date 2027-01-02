@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { cleanName } from "./device-name";
 import { HARNESS_LABEL, type AcpPreset } from "./acp";
 import { AgentRunStatus, type ModelConfig, type ModelProvider } from "./agents";
 import { ToolCall } from "./common";
@@ -309,13 +310,7 @@ export const MAX_DISPLAY_NAME_CHARS = 60;
  * collapses runs of whitespace, and clamps to `maxChars` (default 60).
  */
 export function sanitizeDisplayName(raw: string | undefined, maxChars = MAX_DISPLAY_NAME_CHARS): string {
-  if (!raw) return "";
-  const cleaned = raw
-    .replace(/[\r\n\t\u0085\u2028\u2029]+/g, " ")
-    .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned.length > maxChars ? cleaned.slice(0, maxChars).trimEnd() : cleaned;
+  return cleanName(raw, maxChars);
 }
 
 /**

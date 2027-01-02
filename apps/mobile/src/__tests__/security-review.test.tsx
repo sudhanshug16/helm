@@ -355,6 +355,40 @@ describe("Phone company data cleanup", () => {
     // in MOBILE_COMPANY_DATA_STORES, this check fails immediately.
     expect(unregistered).toEqual([]);
   });
+
+  test("every disk store and in-memory data cache in the phone app is registered in MOBILE_COMPANY_DATA_STORES", () => {
+    // Pure UI/event plumbing maps that never hold user, chat, or company data.
+    const NON_DATA_CACHE_FILES = new Set([
+      "src/lib/tab-scroll.ts",
+      "src/components/chat/NativeMarkdownText.native.tsx",
+    ]);
+    const registeredFiles = new Set(
+      MOBILE_COMPANY_DATA_STORES
+        .map((entry) => entry.sourceFile)
+        .filter((file): file is string => Boolean(file)),
+    );
+    expect(registeredFiles.size).toBeGreaterThanOrEqual(10);
+
+    const files = [
+      ...walkSourceFiles(join(MOBILE_ROOT, "src")),
+      ...walkSourceFiles(join(MOBILE_ROOT, "app")),
+    ];
+    const MODULE_MAP_RE = /^(?:export\s+)?const\s+\w+\s*=\s*new\s+Map</m;
+    const CLASS_CACHE_RE = /\bprivate\s+(?:cache|entries|byThread|streamByMessageId)\s*=\s*new\s+Map</;
+    const SQL_TABLE_RE = /\bCREATE\s+TABLE\b/i;
+
+    const unregistered: string[] = [];
+    for (const file of files) {
+      const rel = file.slice(MOBILE_ROOT.length + 1).replaceAll("\\", "/");
+      if (NON_DATA_CACHE_FILES.has(rel)) continue;
+      const source = readFileSync(file, "utf8");
+      const holdsStore = MODULE_MAP_RE.test(source) || CLASS_CACHE_RE.test(source) || SQL_TABLE_RE.test(source);
+      if (!holdsStore) continue;
+      if (!registeredFiles.has(rel)) unregistered.push(rel);
+    }
+
+    expect(unregistered).toEqual([]);
+  });
 });
 
 describe("Phone sandbox CSP and navigation boundaries", () => {

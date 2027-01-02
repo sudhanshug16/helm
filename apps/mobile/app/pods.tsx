@@ -33,8 +33,10 @@ import {
   type MenuItem,
   type StatusTone,
 } from "../src/components/kit";
-import { changePod, usePods, usePolled } from "../src/lib/helm";
+import { unsentDeleteWarning } from "../src/lib/company-data";
+import { changePod, outbox, usePods, usePolled } from "../src/lib/helm";
 import type { SavedPod } from "../src/lib/pod-client";
+import { usePreventScreenCapture } from "../src/lib/screen-security";
 import { space, useThemeColors } from "../src/lib/theme";
 
 type MeshStatus = DaemonSystemOutput<"mesh.status">;
@@ -309,10 +311,12 @@ export default function PodsScreen() {
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [adding, setAdding] = useState(false);
+  usePreventScreenCapture(adding);
   const [form, setForm] = useState({ url: "", token: "", name: "" });
   const [formError, setFormError] = useState<unknown>();
 
   const [selectedComputerKey, setSelectedComputerKey] = useState<string>();
+  const [pendingRemove, setPendingRemove] = useState<{ saved: SavedPod; isActive: boolean; unsentCount: number }>();
   const [selectedPhone, setSelectedPhone] = useState<UnifiedPhone>();
   const [renamingPhone, setRenamingPhone] = useState<{ phone: UnifiedPhone; name: string }>();
   const [selectedOther, setSelectedOther] = useState<OtherSignIn>();
@@ -833,7 +837,12 @@ export default function PodsScreen() {
                   onPress={() => {
                     const saved = selectedComputer.saved!;
                     const isActive = selectedComputer.active;
+                    const unsentCount = outbox.getEntries().length;
                     setSelectedComputerKey(undefined);
+                    if (unsentCount > 0) {
+                      setPendingRemove({ saved, isActive, unsentCount });
+                      return;
+                    }
                     void act(
                       `remove-${saved.url}`,
                       () => (isActive ? changePod(() => pod.removePod(saved.url)) : pod.removePod(saved.url)),
@@ -996,6 +1005,36 @@ export default function PodsScreen() {
           maxLength={80}
         />
         {formError ? <ErrorLine error={formError} onDismiss={() => setFormError(undefined)} /> : null}
+      </Sheet>
+
+      <Sheet
+        open={Boolean(pendingRemove)}
+        onClose={() => setPendingRemove(undefined)}
+        title="Remove computer?"
+        footer={
+          <View style={styles.sheetActions}>
+            <Button label="Cancel" tone="ghost" disabled={Boolean(busy)} onPress={() => setPendingRemove(undefined)} />
+            <Button
+              label="Remove"
+              tone="danger"
+              loading={Boolean(pendingRemove && busy === `remove-${pendingRemove.saved.url}`)}
+              onPress={() => {
+                if (!pendingRemove) return;
+                const { saved, isActive } = pendingRemove;
+                setPendingRemove(undefined);
+                void act(
+                  `remove-${saved.url}`,
+                  () => (isActive ? changePod(() => pod.removePod(saved.url)) : pod.removePod(saved.url)),
+                  "Computer removed",
+                );
+              }}
+            />
+          </View>
+        }
+      >
+        <Text variant="body" tone="muted">
+          {pendingRemove ? unsentDeleteWarning(pendingRemove.unsentCount) : ""}
+        </Text>
       </Sheet>
     </SafeAreaView>
   );

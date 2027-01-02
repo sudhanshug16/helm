@@ -13,6 +13,7 @@ import { layout, space, useThemeColors } from "../src/lib/theme";
 const consumedJoinInputs = new Set<string>();
 
 type PendingTarget =
+  | { kind: "company_unverified"; join: HubJoin; raw: string }
   | { kind: "company"; join: HubJoin; invite: HubInvite }
   | { kind: "computer"; payload: PairCodePayload };
 
@@ -59,6 +60,23 @@ export default function JoinScreen() {
     [run],
   );
 
+  const inspectIncoming = useCallback((raw: string) => {
+    setError(undefined);
+    setAsked(undefined);
+    const direct = parsePhonePairInput(raw);
+    if (direct) {
+      setAsked({ kind: "computer", payload: direct });
+      return;
+    }
+    try {
+      // Parse the invite URL locally only: send zero network requests until the person taps.
+      const join = new HubJoin(raw);
+      setAsked({ kind: "company_unverified", join, raw });
+    } catch (reason) {
+      setError(reason);
+    }
+  }, []);
+
   useEffect(() => {
     const incoming = code ?? link;
     if (!incoming) return;
@@ -68,8 +86,8 @@ export default function JoinScreen() {
       return;
     }
     setText(incoming);
-    void read(incoming);
-  }, [code, link, read, router]);
+    inspectIncoming(incoming);
+  }, [code, inspectIncoming, link, router]);
 
   const confirm = () =>
     run(async () => {
@@ -99,6 +117,7 @@ export default function JoinScreen() {
         router.replace("/chat");
         return;
       }
+      if (asked.kind === "company_unverified") return;
       const { url, token, name } = await asked.join.join(deviceName, { clientId, clientProof });
       await changePod(() => pod.addPod(url, token, name, true));
       const incoming = code ?? link;
@@ -123,7 +142,25 @@ export default function JoinScreen() {
           contentContainerStyle={[styles.scrollContent, { paddingBottom: space.xxl + insets.bottom }]}
         >
           <View style={styles.inner}>
-            {asked?.kind === "company" ? (
+            {asked?.kind === "company_unverified" ? (
+              <View style={styles.block}>
+                <Icon name="company" size={28} color={c.accent} />
+                <Text variant="title" weight="semibold">
+                  Check invite from {asked.join.host}?
+                </Text>
+                <Text variant="body" tone="muted">
+                  Nothing has been sent to {asked.join.host} yet. Continue only if you know this address.
+                </Text>
+                <Button
+                  tone="primary"
+                  fullWidth
+                  label={error ? "Try again" : "Continue"}
+                  loading={busy}
+                  onPress={() => void read(asked.raw)}
+                />
+                <Button tone="ghost" fullWidth label="Use a different link" onPress={() => { setAsked(undefined); setError(undefined); }} />
+              </View>
+            ) : asked?.kind === "company" ? (
               <View style={styles.block}>
                 <Icon name="company" size={28} color={c.accent} />
                 <Text variant="title" weight="semibold">

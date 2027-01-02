@@ -34,6 +34,7 @@ export const android = {
   cancelNativeRecording: record("cancelNativeRecording", { ok: true }),
   consumeOpenReason: record("consumeOpenReason", null),
   copyToClipboard: record("copyToClipboard", { ok: true }),
+  setScreenSecure: record("setScreenSecure", { ok: true }),
   addListener(name: string, callback: Listener) {
     const set = androidListeners.get(name) ?? new Set<Listener>();
     set.add(callback);

@@ -768,7 +768,7 @@ export class GithubPrWatcher {
         signal: controller.signal,
       });
       if (!res.ok) {
-        const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 200));
+        const detail = redactSecrets(await res.text().catch(() => "")).slice(0, 200);
         throw new Error(`GitHub API GET ${path} failed (${res.status})${detail ? `: ${detail}` : ""}`);
       }
       return (await res.json()) as T;

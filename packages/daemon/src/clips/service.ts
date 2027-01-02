@@ -16,6 +16,7 @@ import {
   ClipId,
   ClipRecord,
   MAX_CLIP_UPLOAD_BYTES,
+  redactText,
   ulid,
   type ClipHubShare,
   type HubClip,
@@ -745,7 +746,7 @@ export function registerClipsTools(registry: ToolRegistry, clips: ClipsService):
         watchPath: c.watchPath,
         transcriptStatus: c.transcriptStatus,
         hasSummary: Boolean(c.summary),
-        transcriptPreview: c.transcript?.slice(0, 240),
+        transcriptPreview: c.transcript ? redactText(c.transcript).slice(0, 240) : undefined,
       }));
       return { clips: items };
     },

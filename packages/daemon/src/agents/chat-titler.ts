@@ -3,6 +3,7 @@ import {
   cleanChatTitle,
   isPlaceholderChatTitle,
   messageParts,
+  redactText,
   stripChatContext,
   type MessageId,
   type Thread,
@@ -156,7 +157,7 @@ export class ChatTitler {
   private async summarize(thread: Thread, content: string): Promise<void> {
     const { core, logger } = this.opts;
     const placeholder = thread.title;
-    const message = stripChatContext(content).slice(0, PROMPT_MAX_CHARS);
+    const message = redactText(stripChatContext(content)).slice(0, PROMPT_MAX_CHARS);
     const source = titleSource(placeholder);
     const subject = pointedAt(content);
     const user = [
@@ -183,7 +184,7 @@ export class ChatTitler {
     if (this.stopped) return;
     const title = cleanGeneratedTitle(raw);
     if (!title) {
-      logger.debug("chat title rejected", { area: "chat_title", threadId: thread.id, raw: raw.slice(0, 120) });
+      logger.debug("chat title rejected", { area: "chat_title", threadId: thread.id, raw: redactText(raw).slice(0, 120) });
       return;
     }
     const latest = core.getThread(thread.id);

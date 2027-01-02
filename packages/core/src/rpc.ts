@@ -1,4 +1,5 @@
 import {
+  cleanName,
   parseRpcParams,
   previewToolCall,
   RpcMethods,
@@ -12,7 +13,7 @@ import {
   type ToolCall,
 } from "@helm/protocol";
 import type { HelmCore } from "./core";
-import { HelmError, notFound } from "./util/errors";
+import { badRequest, HelmError, notFound } from "./util/errors";
 
 /** Context passed by transports: who is calling. */
 export interface RpcContext {
@@ -132,7 +133,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     },
     "threads.rename": async (p) => {
       core.threads.requireVisible(p.threadId);
-      const thread = core.retitleThread(p.threadId, p.title) ?? core.threads.requireVisible(p.threadId);
+      const title = cleanName(p.title, 200);
+      if (!title) throw badRequest("Thread title cannot be empty");
+      const thread = core.retitleThread(p.threadId, title) ?? core.threads.requireVisible(p.threadId);
       return { thread };
     },
     "threads.archive": async (p) => {

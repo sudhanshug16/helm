@@ -23,21 +23,48 @@ const isAlreadyRedacted = (v: string) => /^\[redacted( \d+ chars)?\]$/.test(v);
 const EXTRA_TEXT_RULES: [RegExp, string | ((m: string, ...g: string[]) => string)][] = [
   // `Cookie: a=b; c=d` / `Set-Cookie: …` headers.
   [/\b(set-cookie|cookie)[ \t]{0,16}:[ \t]{0,16}[^\r\n]+/gi, (_m, name: string) => `${name}: [redacted]`],
-  // `"password": "…"` / `api_key: '…'` inside JSON-ish or YAML-ish text.
+  // `"password": "…"` / `api_key: '…'` inside JSON-ish or YAML-ish text (also redacts when truncated before closing quote).
   // Lookbehind + bounded key affix keeps matching strictly O(N) on long runs of word/dash chars.
-  [/(?<![A-Za-z0-9_-])(["']?)([A-Za-z0-9_-]{0,64}(?:password|passwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)[A-Za-z0-9_-]{0,64})\1([ \t]{0,16}[:=][ \t]{0,16})(["'])(?!\[redacted)[^"'\r\n]{1,4096}\4/gi,
-    (_m, q: string, key: string, sep: string, vq: string) => `${q}${key}${q}${sep}${vq}[redacted]${vq}`],
-  // AWS access key ids.
+  [/(?<![A-Za-z0-9_-])(["']?)([A-Za-z0-9_-]{0,64}(?:password|passwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)[A-Za-z0-9_-]{0,64})\1([ \t]{0,16}[:=][ \t]{0,16})(["'])(?!\[redacted)[^"'\r\n]{1,4096}(\4|$)/gi,
+    (_m, q: string, key: string, sep: string, vq: string, close: string) => `${q}${key}${q}${sep}${vq}[redacted]${close}`],
+  // AWS access key ids (including unfinished keys truncated at the end of a cut string).
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]"],
+];
+
+/**
+ * Unfinished secrets cut right at the end of a truncated string (or snippet) still count as secrets:
+ * redact them even when the suffix/closing delimiter was cut off.
+ */
+const TRUNCATED_TAIL_RULES: readonly [RegExp, string][] = [
+  // Truncated Authorization headers (e.g. `Bearer tok` cut after 1+ chars)
+  [/\b(Bearer|Basic)[ \t]{1,16}(?!\[redacted)[A-Za-z0-9._~+/=-]+$/i, "$1 [redacted]"],
+  // Truncated JWT (cut mid-header, mid-payload, or before signature)
+  [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_.-]*$/, "[redacted]"],
+  [/\beyJ[A-Za-z0-9_-]{12,}$/, "[redacted]"],
+  // Truncated provider / platform / AWS keys at end of string
+  [/\bsk-(?:ant-|proj-|live-|test-|svcacct-|or-v1-)?[A-Za-z0-9_-]{3,}$/, "sk-[redacted]"],
+  [/\b(hk[a-z]?_)[A-Za-z0-9_-]{3,}$/, "$1[redacted]"],
+  [/\b(?:hhk|pk|ghp|gho|ghu|ghs|ghr|gsk|xoxb|xoxp|xoxd|xoxa|xoxr|xapp|pat|npm|pypi)_[A-Za-z0-9_-]{3,}$/, "[redacted]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{3,}$/, "[redacted]"],
+  [/\b(?:xox[a-z]|xapp)-[A-Za-z0-9%+/=_-]{3,}$/, "[redacted]"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{4,}$/, "[redacted]"],
+  [/\bAIza[0-9A-Za-z_-]{4,}$/, "[redacted]"],
+  // Truncated inline secret assignment at end of string (short value or unclosed quote)
+  [/(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,48}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token|authorization)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)(?!\[redacted)[^\s"',}&;)\r\n]+$/i, "$1[redacted]"],
 ];
 
 const PEM_BEGIN = "-----BEGIN ";
 const PEM_END = "-----END ";
 const PEM_SUFFIX = "PRIVATE KEY-----";
+const TRUNCATED_PEM_HEADER_RE = /-----BEGIN [A-Z ]{0,40}PRIVATE(?: KEY)?-*$/;
 
-/** Linear-time PEM private key redactor (avoids O(N^2) backtracking on repeated unclosed headers). */
+/**
+ * Linear-time PEM private key redactor (avoids O(N^2) backtracking on repeated unclosed headers).
+ * An unfinished PEM private key (header without closing `-----END ... PRIVATE KEY-----`, e.g. after
+ * truncation) counts as a secret and is redacted through the end of the text.
+ */
 function redactPemPrivateKeys(text: string): string {
-  if (!text.includes(PEM_SUFFIX)) return text;
+  if (!text.includes(PEM_BEGIN)) return text;
   let out = "";
   let pos = 0;
   while (pos < text.length) {
@@ -45,24 +72,37 @@ function redactPemPrivateKeys(text: string): string {
     if (start === -1) break;
     const labelStart = start + PEM_BEGIN.length;
     const suffixAt = text.indexOf(PEM_SUFFIX, labelStart);
-    if (suffixAt === -1) break;
-    if (suffixAt - labelStart <= 40 && /^[A-Z ]*$/.test(text.slice(labelStart, suffixAt))) {
+    if (suffixAt !== -1 && suffixAt - labelStart <= 40 && /^[A-Z ]*$/.test(text.slice(labelStart, suffixAt))) {
       const bodyStart = suffixAt + PEM_SUFFIX.length;
       const endStart = text.indexOf(PEM_END, bodyStart);
-      if (endStart === -1) break;
-      const endLabelStart = endStart + PEM_END.length;
-      const endSuffixAt = text.indexOf(PEM_SUFFIX, endLabelStart);
-      if (endSuffixAt === -1) break;
-      if (endSuffixAt - endLabelStart <= 40 && /^[A-Z ]*$/.test(text.slice(endLabelStart, endSuffixAt))) {
-        out += text.slice(pos, start) + "[redacted private key]";
-        pos = endSuffixAt + PEM_SUFFIX.length;
-        continue;
+      if (endStart !== -1) {
+        const endLabelStart = endStart + PEM_END.length;
+        const endSuffixAt = text.indexOf(PEM_SUFFIX, endLabelStart);
+        if (endSuffixAt !== -1 && endSuffixAt - endLabelStart <= 40 && /^[A-Z ]*$/.test(text.slice(endLabelStart, endSuffixAt))) {
+          out += text.slice(pos, start) + "[redacted private key]";
+          pos = endSuffixAt + PEM_SUFFIX.length;
+          continue;
+        }
       }
+      // Unclosed PEM private key (e.g. cut before the END footer): redact to the end.
+      return out + text.slice(pos, start) + "[redacted private key]";
+    }
+    // Truncated `-----BEGIN ... PRIVATE...` header right at the cut.
+    if (TRUNCATED_PEM_HEADER_RE.test(text.slice(start))) {
+      return out + text.slice(pos, start) + "[redacted private key]";
     }
     out += text.slice(pos, start + PEM_BEGIN.length);
     pos = start + PEM_BEGIN.length;
   }
   return pos === 0 ? text : out + text.slice(pos);
+}
+
+function redactTruncatedTail(text: string): string {
+  let out = text;
+  for (const [re, replacement] of TRUNCATED_TAIL_RULES) {
+    out = out.replace(re, replacement);
+  }
+  return out;
 }
 
 /**
@@ -90,7 +130,7 @@ const SECRET_TEXT_PATTERNS: readonly [RegExp, string, string?][] = [
 
   // Key-like inline assignments in logs/JSON/prose (bounded key affix keeps matching strictly O(N))
   [
-    /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,48}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token|authorization)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)(?!\[redacted)[^\s"',}&;)]{6,}/gi,
+    /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,48}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token|authorization)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?(?:(?:Bearer|Basic)[ \t]{1,16})?)(?!\[redacted|(?:Bearer|Basic)\b)[^\s"',}&;)]{6,}/gi,
     "$1[redacted]",
   ],
 
@@ -116,7 +156,7 @@ export function redactText(text: string): string {
     if (hint && !out.includes(hint)) continue;
     out = out.replace(re, replacement);
   }
-  return out;
+  return redactTruncatedTail(out);
 }
 
 /** Alias kept for clarity at call sites that specifically talk about secret redaction. */
@@ -155,7 +195,7 @@ export function redactChatDebugText(text: string): string {
   for (const [pattern, replacement] of EXTRA_TEXT_RULES) {
     out = typeof replacement === "string" ? out.replace(pattern, replacement) : out.replace(pattern, replacement as (s: string, ...a: unknown[]) => string);
   }
-  return redactDiagText(out);
+  return redactTruncatedTail(redactDiagText(out));
 }
 
 /**

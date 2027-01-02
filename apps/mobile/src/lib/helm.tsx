@@ -38,15 +38,18 @@ const outbox = new ChatOutbox(pod, chats, outboxFiles(pod));
 const dictation = new DictationController(pod, bridge);
 let initialized: Promise<void> | undefined;
 
-/** Purge every company cache on this phone (disk + memory) via the single canonical list. */
+/** Purge every cache and store on this phone (disk + memory) via the single canonical list. */
 export function purgeCompanyDataOnPhone(reason: MobileCompanyPurgeReason, podUrl?: string): Promise<void> {
-  threadCache.clear();
   return purgeMobileCompanyData({
     reason,
     podUrl: podUrl ?? (pod.getSnapshot().url || undefined),
     pod,
     chats,
+    outbox,
+    threadCache,
     streamStore,
+    bridge,
+    dictation,
   });
 }
 

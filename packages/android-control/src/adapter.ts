@@ -24,7 +24,8 @@ export interface NativeAndroidControl {
   stopNativeRecording(): Promise<NativeRecordingResult | NativeResult>;
   cancelNativeRecording(): Promise<NativeResult>;
   consumeOpenReason?(): Promise<string | null>;
-  copyToClipboard?(text: string): Promise<NativeResult>;
+  copyToClipboard?(text: string, sensitive?: boolean): Promise<NativeResult>;
+  setScreenSecure?(secure: boolean): Promise<NativeResult>;
   addListener(name: keyof EventMap, callback: (payload: unknown) => void): Subscription;
 }
 
@@ -126,7 +127,8 @@ export function createAndroidControl(platform: string, load: () => NativeAndroid
     },
     async cancelNativeRecording() { return native?.cancelNativeRecording() ?? unavailable(); },
     async consumeOpenReason() { return (await native?.consumeOpenReason?.()) ?? null; },
-    async copyToClipboard(text) { return (await native?.copyToClipboard?.(text)) ?? unavailable(); },
+    async copyToClipboard(text, sensitive = false) { return (await native?.copyToClipboard?.(text, sensitive)) ?? unavailable(); },
+    async setScreenSecure(secure) { return (await native?.setScreenSecure?.(secure)) ?? unavailable(); },
     addListener(name, callback) {
       return native?.addListener(name, (payload) => {
         const event = normalizeEvent(name, payload);

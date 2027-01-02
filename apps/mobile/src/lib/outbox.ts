@@ -165,6 +165,21 @@ export class ChatOutbox {
     if (entry && entry.state !== "sending") this.remove(entry);
   }
 
+  /** Deletes every unsent message and its copied attachment files from the phone (sign-out / disconnect). */
+  clear() {
+    const doomed = [...this.entries, ...this.store.outbox()];
+    const seenFiles = new Set<string>();
+    for (const entry of doomed) {
+      for (const file of entry.files) {
+        if (seenFiles.has(file.uri)) continue;
+        seenFiles.add(file.uri);
+        try { this.files.discard(file); } catch { /* Best-effort per file. */ }
+      }
+    }
+    this.store.clearOutbox();
+    if (this.entries.length) this.set([]);
+  }
+
   private set(entries: readonly OutboxEntry[]) {
     this.entries = entries;
     const changedThreads = this.rebuildByThread();
