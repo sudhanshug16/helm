@@ -330,6 +330,7 @@ priv struct AlonePendingWs {
     caller_kind: i32
     token: str
     device_id: str
+    is_desktop: bool
 }
 
 priv struct AlonePendingWsTable {
@@ -432,7 +433,7 @@ priv fn handle_alone_http(
     if path.starts_with("/api/internal/antigravity-proxy/") {
         return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-helm-status", "not_in_blood_yet")
     }
-    if req.method() is .Get && (path == "/ws/chrome-ext" || path == "/ws/desktop") {
+    if req.method() is .Get && path == "/ws/chrome-ext" {
         if orig_h is .Some(orig) {
             let lo = std.text.ascii_lower_str(orig.trim())
             let ok_orig = lo.starts_with("http://127.0.0.1:") || lo.starts_with("http://localhost:")
@@ -506,6 +507,37 @@ priv layer AloneExchange(
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let path = std.text.from_utf8_slice(req.path()) ?? "/"
+        // Native RFC 6455 WebSocket upgrade on `/ws/desktop` (frame-auth `hello` with owner token!)
+        if req.method() is .Get && path == "/ws/desktop" {
+            let orig_h = req.header("origin")
+            if orig_h is .Some(orig) {
+                let lo = std.text.ascii_lower_str(orig.trim())
+                let ok_orig = lo.starts_with("http://127.0.0.1:") || lo.starts_with("http://localhost:")
+                    || lo == "tauri://localhost" || lo == "http://tauri.localhost" || lo == "https://tauri.localhost"
+                if !ok_orig {
+                    return http.Outcome.Reply(json_resp(403u16, r#"{"error":"forbidden origin"}"#))
+                }
+            }
+            if !req.head().upgrade {
+                return http.Outcome.Reply(http.Response.text(426u16, "Upgrade Required"))
+            }
+            let .Some(ws_key) = req.header("sec-websocket-key") else {
+                return http.Outcome.Reply(json_resp(400u16, r#"{"error":"missing sec-websocket-key"}"#))
+            }
+            let accept = http.websocket_accept_key(ws_key.trim().clone())
+            let rhead = http.ResponseHead.new(101u16)
+            let _ = try rhead.headers.append("upgrade", "websocket")
+            let _ = try rhead.headers.append("connection", "Upgrade")
+            let _ = try rhead.headers.append("sec-websocket-accept", accept)
+            let fid = std.sync.Mutex.with(pending_ws) { mut pt =>
+                pt.next_fid += 1u64
+                let f = pt.next_fid + 100u64
+                pt.map.insert(f, AlonePendingWs { caller_kind: 0i32, token: "", device_id: "", is_desktop: true })
+                f
+            }
+            return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
+        }
+
         // Native RFC 6455 WebSocket upgrade on `/ws` and `/ws/events`!
         if req.method() is .Get && (path == "/ws" || path == "/ws/events") {
             let auth_h = req.header("authorization")
@@ -538,7 +570,7 @@ priv layer AloneExchange(
             let fid = std.sync.Mutex.with(pending_ws) { mut pt =>
                 pt.next_fid += 1u64
                 let f = pt.next_fid + 100u64
-                pt.map.insert(f, AlonePendingWs { caller_kind: ck, token: tok, device_id: dev_id })
+                pt.map.insert(f, AlonePendingWs { caller_kind: ck, token: tok, device_id: dev_id, is_desktop: false })
                 f
             }
             return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
@@ -569,7 +601,7 @@ priv layer AloneExchange(
         let (cfd, cbuf) = http.DetachedConn.into_fd(move detached)
         let _ = try std.sys.Net.set_nonblocking(cfd, true)
         let raw_fd = std.os.into_raw(move cfd)
-        if !ws_hub.add_client(raw_fd, cbuf.view_of().to_vec(), p.caller_kind, p.token, p.device_id) {
+        if !ws_hub.add_client(raw_fd, cbuf.view_of().to_vec(), p.caller_kind, p.token, p.device_id, p.is_desktop) {
             let fd2 = std.os.from_raw(raw_fd)
             std.sys.Net.close_quiet(move fd2)
         }
@@ -679,7 +711,7 @@ pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, he
     }
 
     let cfg = AuthConfig {
-        owner_token: owner_tok,
+        owner_token: owner_tok.clone(),
         mesh_token: mesh_tok,
         owner_token_pinned: owner_pinned,
         mesh_token_pinned: mesh_pinned,
@@ -700,7 +732,7 @@ pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, he
         chrome_token: chrome_tok,
     })
     let stream_id = alone_new_id("str")
-    let .Some(ws_hub) = AloneWsHub.start(pod_id.clone(), stream_id, opts.port) else {
+    let .Some(ws_hub) = AloneWsHub.start(pod_id.clone(), stream_id, opts.port, owner_tok.clone()) else {
         AloneWriter.shutdown(move writer)
         std.sys.Stdio.eprintln("helmd-blood --alone: failed to start AloneWsHub")
         return

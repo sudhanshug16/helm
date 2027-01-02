@@ -127,6 +127,8 @@ export const RPC_ACCESS_TABLE: Record<string, RpcAccessExpectation> = {
   "threads.find": R_ALL,
   "threads.editMessage": R_ALL,
   "threads.markRead": R_ALL,
+  "threads.markUnread": R_ALL,
+  "threads.rename": R_ALL,
   "threads.archive": R_ALL,
   "threads.unarchive": R_ALL,
   "threads.setPod": R_ALL,

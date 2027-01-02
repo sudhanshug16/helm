@@ -1,22 +1,10 @@
 namespace helmd_blood
 
 // ============================================================================
-// Process-Tree Signals (SIGSTOP/SIGCONT/SIGKILL + Orphan Watcher) and
-// ACP / Fake Run Worker Thread for Continuity & `scripts/simulate-handover.ts`
+// Process-Tree Signals (SIGSTOP/SIGCONT/SIGKILL + POSIX Orphan Watcher),
+// Active PID Registry, Ended-Run Queue, and Live Checkpoint Appenders
+// shared between Continuity Desk and the canonical AgentRuntime (`agents_runtime.blood`).
 // ============================================================================
-
-pub struct ActiveRunEntry {
-    pub run_id: str
-    pub thread_id: str
-    pub agent_id: str
-    pub epoch: i64
-    pub pid: u64
-    pub frozen: bool
-    pub cancel_requested: bool
-    pub lost_decided: bool
-    pub held_since_ms: i64
-    pub cp: RunCheckpointData
-}
 
 pub struct EndedRunRecord {
     pub run_id: str
@@ -32,9 +20,8 @@ pub struct HubPodWord {
 }
 
 pub struct DeskMem {
-    pub active: Map<str, ActiveRunEntry>
-    pub ended: Vec<EndedRunRecord>
     pub claims: Vec<str>
+    pub startup_orphans: Vec<(str, i64)>
     pub theirs: Map<str, RunCheckpointData>
     pub sent_revs: Map<str, i64>
     pub pods: Vec<HubPodWord>
@@ -48,9 +35,8 @@ pub struct DeskMem {
 
 pub fn desk_mem_new() -> DeskMem {
     DeskMem {
-        active: Map.new(),
-        ended: [],
         claims: [],
+        startup_orphans: [],
         theirs: Map.new(),
         sent_revs: Map.new(),
         pods: [],
@@ -84,7 +70,6 @@ pub fn list_process_tree_pids(root_pid: u64) -> Vec<u64> needs { std.sys.Process
     let .Some(out) = out_opt else { return found }
     let txt = out.stdout
 
-    // Parse rows into parallel arrays `(pid, ppid, pgid)`
     let pids: Vec<u64> = []
     let ppids: Vec<u64> = []
     let pgids: Vec<u64> = []
@@ -109,7 +94,6 @@ pub fn list_process_tree_pids(root_pid: u64) -> Vec<u64> needs { std.sys.Process
         }
     }
 
-    // Fixed-point closure over descendants and root's process group
     let changed = true
     while changed {
         changed = false
@@ -191,30 +175,9 @@ pub fn kill_pid_tree(root_pid: u64) needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-/// Persist active PIDs to `<dataDir>/continuity/active_pids.json` so HTTP RPCs (`power.sleeping`, `runs.cancel`)
-/// and crash recovery can immediately freeze or kill agent trees.
-pub fn write_active_pids_file(data_dir: str, active: view Map<str, ActiveRunEntry>) needs { std.sys.Fs, std.sys.Random } {
-    cp_ensure_dirs(data_dir.clone())
-    let b = std.bytes.Bytes.with_capacity(256u64)
-    b.push_byte(91u8)
-    let first = true
-    let keys = active.keys()
-    for i in 0u64..keys.len() {
-        if (try active.get(keys[i].clone())) is .Ok(e) {
-            if e.pid > 1u64 {
-                if !first { b.push_byte(44u8) }
-                first = false
-                b.push_str("{\"runId\":${std.json.encode(e.run_id)},\"pid\":${std.text.show(e.pid)},\"epoch\":${std.text.show(e.epoch)}}")
-            }
-        }
-    }
-    b.push_byte(93u8)
-    let _ = write_private_atomic("${data_dir}/continuity/active_pids.json", helmd_oplog.bytes_to_str(b))
-}
-
-/// Read `(runId, pid)` pairs from `<dataDir>/continuity/active_pids.json`.
-pub fn read_active_pids_file(data_dir: str) -> Vec<(str, u64)> needs { std.sys.Fs } {
-    let out: Vec<(str, u64)> = []
+/// Read `(runId, pid, epoch)` triples from `<dataDir>/continuity/active_pids.json`.
+pub fn read_active_pids_full(data_dir: str) -> Vec<(str, u64, i64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64, i64)> = []
     let raw_opt: Option<str> = try std.sys.Fs.read_text("${data_dir}/continuity/active_pids.json")
     let .Some(raw) = raw_opt else { return out }
     let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
@@ -223,7 +186,8 @@ pub fn read_active_pids_file(data_dir: str) -> Vec<(str, u64)> needs { std.sys.F
             .Ok(.Some(el)) => {
                 let rid = match (try el.opt_str("runId")) { .Ok(.Some(v)) => v, _ => continue }
                 let pid = match (try el.opt_i64("pid")) { .Ok(.Some(v)) => if v > 1i64 { v.to_u64() } else { 0u64 }, _ => 0u64 }
-                if pid > 1u64 { out.push((rid, pid)) }
+                let ep = match (try el.opt_i64("epoch")) { .Ok(.Some(v)) => v, _ => 1i64 }
+                if pid > 1u64 { out.push((rid, pid, ep)) }
             },
             _ => break,
         }
@@ -231,9 +195,182 @@ pub fn read_active_pids_file(data_dir: str) -> Vec<(str, u64)> needs { std.sys.F
     out
 }
 
+pub fn read_active_pids_file(data_dir: str) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let full = read_active_pids_full(data_dir)
+    let out: Vec<(str, u64)> = []
+    for i in 0u64..full.len() {
+        let (r, p, _) = full[i].clone()
+        out.push((r, p))
+    }
+    out
+}
+
+priv fn write_active_pids_list(data_dir: str, entries: Vec<(str, u64, i64)>) needs { std.sys.Fs, std.sys.Random } {
+    cp_ensure_dirs(data_dir.clone())
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(91u8)
+    for i in 0u64..entries.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let (rid, pid, ep) = entries[i].clone()
+        b.push_str("{\"runId\":${std.json.encode(rid)},\"pid\":${std.text.show(pid)},\"epoch\":${std.text.show(ep)}}")
+    }
+    b.push_byte(93u8)
+    let _ = write_private_atomic("${data_dir}/continuity/active_pids.json", helmd_oplog.bytes_to_str(b))
+}
+
+pub fn continuity_register_active_pid(data_dir: str, run_id: str, pid: u64, epoch: i64) needs { std.sys.Fs, std.sys.Random } {
+    if pid <= 1u64 { return }
+    let cur = read_active_pids_full(data_dir.clone())
+    let next: Vec<(str, u64, i64)> = []
+    for i in 0u64..cur.len() {
+        let (r, p, e) = cur[i].clone()
+        if r != run_id { next.push((r, p, e)) }
+    }
+    next.push((run_id.clone(), pid, epoch))
+    write_active_pids_list(data_dir, next)
+}
+
+pub fn continuity_unregister_active_pid(data_dir: str, run_id: str) needs { std.sys.Fs, std.sys.Random } {
+    let cur = read_active_pids_full(data_dir.clone())
+    let next: Vec<(str, u64, i64)> = []
+    for i in 0u64..cur.len() {
+        let (r, p, e) = cur[i].clone()
+        if r != run_id { next.push((r, p, e)) }
+    }
+    write_active_pids_list(data_dir, next)
+}
+
+/// Record a terminal run into `<dataDir>/continuity/ended.json` so Desk beats report it to Hub.
+pub fn continuity_record_ended_run(data_dir: str, run_id: str, epoch: i64, status: str) needs { std.sys.Fs, std.sys.Random } {
+    cp_ensure_dirs(data_dir.clone())
+    let cur = continuity_take_ended_runs(data_dir.clone(), false)
+    cur.push(EndedRunRecord { run_id: run_id.clone(), epoch, status: status.clone() })
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(91u8)
+    for i in 0u64..cur.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let e = cur[i].clone()
+        b.push_str("{\"runId\":${std.json.encode(e.run_id)},\"epoch\":${std.text.show(e.epoch)},\"status\":${std.json.encode(e.status)}}")
+    }
+    b.push_byte(93u8)
+    let _ = write_private_atomic("${data_dir}/continuity/ended.json", helmd_oplog.bytes_to_str(b))
+}
+
+pub fn continuity_take_ended_runs(data_dir: str, clear_after: bool) -> Vec<EndedRunRecord> needs { std.sys.Fs } {
+    let out: Vec<EndedRunRecord> = []
+    let path = "${data_dir}/continuity/ended.json"
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+    if clear_after {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let .Some(raw) = raw_opt else { return out }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    while true {
+        match (try c.next_elem()) {
+            .Ok(.Some(el)) => {
+                let rid = match (try el.opt_str("runId")) { .Ok(.Some(v)) => v, _ => continue }
+                let ep = match (try el.opt_i64("epoch")) { .Ok(.Some(v)) => v, _ => 1i64 }
+                let st = match (try el.opt_str("status")) { .Ok(.Some(v)) => v, _ => "completed" }
+                out.push(EndedRunRecord { run_id: rid, epoch: ep, status: st })
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Append a live streamed text chunk to `<dataDir>/continuity/<runId>.jsonl`.
+pub fn continuity_append_live_delta(
+    data_dir: str,
+    run_id: str,
+    thread_id: str,
+    pod_id: str,
+    epoch: i64,
+    msg_id: str,
+    delta: str,
+) needs { std.sys.Fs, std.sys.Random } {
+    if delta.len() == 0u64 { return }
+    let cp = match cp_load_own(data_dir.clone(), run_id.clone()) {
+        .Some(existing) => if existing.epoch == epoch { existing } else {
+            RunCheckpointData { run_id: run_id.clone(), thread_id: thread_id.clone(), pod_id: pod_id.clone(), epoch, rev: 0i64, base: 0i64, after: 0i64, steps: [] }
+        },
+        .None => RunCheckpointData { run_id: run_id.clone(), thread_id: thread_id.clone(), pod_id: pod_id.clone(), epoch, rev: 0i64, base: 0i64, after: 0i64, steps: [] },
+    }
+    cp.rev += 1i64
+    let sid = "txt_${msg_id}"
+    let found = false
+    for i in 0u64..cp.steps.len() {
+        if cp.steps[i].id == sid {
+            let prev = cp.steps[i].clone()
+            cp.steps[i] = CpStep {
+                kind: "text", id: sid.clone(), message_id: msg_id.clone(),
+                rev: cp.rev, text: "${prev.text}${delta}", call: .None,
+            }
+            found = true
+            break
+        }
+    }
+    if !found {
+        cp.steps.push(CpStep { kind: "text", id: sid, message_id: msg_id.clone(), rev: cp.rev, text: delta.clone(), call: .None })
+    }
+    cp_save_own(data_dir, cp)
+}
+
+/// Append/update a live tool call record in `<dataDir>/continuity/<runId>.jsonl`.
+pub fn continuity_append_live_tool(
+    data_dir: str,
+    run_id: str,
+    thread_id: str,
+    pod_id: str,
+    epoch: i64,
+    msg_id: str,
+    tc: helmd_agents.ToolCallRecord,
+) needs { std.sys.Fs, std.sys.Random } {
+    let cp = match cp_load_own(data_dir.clone(), run_id.clone()) {
+        .Some(existing) => if existing.epoch == epoch { existing } else {
+            RunCheckpointData { run_id: run_id.clone(), thread_id: thread_id.clone(), pod_id: pod_id.clone(), epoch, rev: 0i64, base: 0i64, after: 0i64, steps: [] }
+        },
+        .None => RunCheckpointData { run_id: run_id.clone(), thread_id: thread_id.clone(), pod_id: pod_id.clone(), epoch, rev: 0i64, base: 0i64, after: 0i64, steps: [] },
+    }
+    cp.rev += 1i64
+    let norm_st = if tc.status == "completed" || tc.status == "succeeded" { "succeeded" }
+        else if tc.status == "failed" || tc.status == "error" { "failed" }
+        else if tc.status == "cancelled" || tc.status == "stopped" { "stopped" }
+        else if tc.status == "pending" { "pending" }
+        else { "running" }
+    let cp_tc = CpToolCall {
+        id: tc.id.clone(),
+        tool: tc.tool.clone(),
+        status: norm_st,
+        input_json: if tc.input_json.len() > 0u64 { tc.input_json.clone() } else { "{}" },
+        output_json: tc.output_json.clone(),
+        error: tc.error.clone(),
+        started_at: tc.started_at.clone(),
+        finished_at: tc.finished_at.clone(),
+    }
+    let step = CpStep {
+        kind: "tool",
+        id: tc.id.clone(),
+        message_id: msg_id.clone(),
+        rev: cp.rev,
+        text: "",
+        call: .Some(cp_tc),
+    }
+    let replaced = false
+    for i in 0u64..cp.steps.len() {
+        if cp.steps[i].id == tc.id {
+            cp.steps[i] = step.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced { cp.steps.push(step) }
+    cp_save_own(data_dir, cp)
+}
+
 /// Spawn a tiny POSIX pipe-EOF orphan watcher for `root_pid`: if `helmd-blood` dies by `SIGKILL`,
 /// the pipe closes immediately and the watcher kills `root_pid` and all its descendants (`killed`, `S10`, `S17`).
-priv fn spawn_orphan_watcher(root_pid: u64) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+pub fn spawn_orphan_watcher(root_pid: u64) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let script = "cat >/dev/null; r=${std.text.show(root_pid)}; kill -STOP \"$$r\" 2>/dev/null; pids=$$(/bin/ps -axo pid=,ppid= 2>/dev/null | awk -v r=\"$$r\" 'BEGIN{f[r]=1} {p[$$1]=$$2} END{for(m=1;m;){m=0;for(x in p)if(!(x in f)&&(p[x] in f)){f[x]=1;m=1}} for(x in f)print x}'); kill -9 $$pids 2>/dev/null"
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
@@ -250,583 +387,4 @@ priv fn spawn_orphan_watcher(root_pid: u64) -> Option<std.sys.IoChild> needs { s
         .Ok(c) => .Some(move c),
         .Err(_) => .None,
     }
-}
-
-// ============================================================================
-// ACP / Fake Run Worker Thread
-// ============================================================================
-
-pub linear struct RunWorkerArgs {
-    pub writer: AloneWriter
-    pub desk: std.sync.Shared<std.sync.Mutex<DeskMem>>
-    pub bg_env: BgEnvSnapshot
-    pub run_id: str
-    pub thread_id: str
-    pub agent_id: str
-    pub epoch: i64
-    pub due_at_opt: Option<str>
-    pub waiting_json_opt: Option<str>
-    pub cmd_opt: Option<(str, Vec<str>)>
-}
-
-pub fn continuity_spawn_run_worker(move args: RunWorkerArgs) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Threads, crypto.Crypto } {
-    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, |move a| {
-        run_worker_main(move a)
-    }) {
-        .Ok(t) => .Some(move t),
-        .Err(se) => {
-            let RunWorkerArgs { writer: ow, desk: od, bg_env: _, run_id: _, thread_id: _, agent_id: _, epoch: _, due_at_opt: _, waiting_json_opt: _, cmd_opt: _ } = move se.arg
-            AloneWriter.release(move ow)
-            std.sync.Shared.release_mutex(move od)
-            .None
-        },
-    }
-}
-
-/// Build the user/system prompt text for a run, downloading any missing attachments from Hub first.
-priv fn build_worker_prompt(
-    writer: view AloneWriter,
-    bg_env: BgEnvSnapshot,
-    run_id: str,
-    thread_id: str,
-    epoch: i64,
-    due_at_opt: Option<str>,
-    waiting_json_opt: Option<str>,
-) -> str needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
-    let prompt = std.bytes.Bytes.with_capacity(1024u64)
-
-    // 1. Prepend `<helm-go-on>` continuation note if `epoch > 1`
-    let go_on_opt: Option<str> = match writer.open_readonly_db() {
-        .Ok(ro) => {
-            let g = continuity_build_go_on_note(ro, writer.pod_id.clone(), run_id.clone(), thread_id.clone(), epoch)
-            helmd_sqlite.Db.close(ro)
-            g
-        },
-        .Err(_) => .None,
-    }
-    if go_on_opt is .Some(gn) {
-        prompt.push_str(gn)
-        prompt.push_str("\n\n")
-    }
-
-    // 2. Prepend late notice if scheduled turn is running late (`S2`: `saw-late`)
-    if due_at_opt is .Some(da) {
-        if parse_iso_ms_pub(da.clone()) is .Some(dms) {
-            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-            if now_ms - dms > 1_500i64 {
-                prompt.push_str("[system] This scheduled turn is running late (was due at ${da}).\n\n")
-            }
-        }
-    }
-
-    // 3. Collect waiting message IDs (if any) or fall back to latest non-agent message in thread
-    let target_msg_id = ""
-    if waiting_json_opt is .Some(wj) {
-        let wc = std.json.Cursor.new(std.bytes.of_str(wj).view_of())
-        if (try wc.next_elem()) is .Ok(.Some(el)) {
-            if (try el.as_str()) is .Ok(mid) { target_msg_id = mid }
-        }
-    }
-
-    let msg_content = ""
-    let att_json = "[]"
-    if writer.open_readonly_db() is .Ok(ro) {
-        let (sql, sp) = if target_msg_id.len() > 0u64 {
-            ("SELECT content, attachments_json FROM thread_messages WHERE id = ? LIMIT 1", "[${std.json.encode(target_msg_id)}]")
-        } else {
-            ("SELECT content, attachments_json FROM thread_messages WHERE thread_id = ? AND author_type != 'agent' ORDER BY created_at DESC, id DESC LIMIT 1", "[${std.json.encode(thread_id)}]")
-        }
-        if ro.query_rows_bin(sql, sp) is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                let (c, p1) = helmd_oplog.bin_str(rv, 8u64)
-                let (aj, _) = helmd_oplog.bin_str(rv, p1)
-                msg_content = c
-                att_json = aj
-            }
-        }
-        // Check if any attachment file is missing locally; if so, pull attachments from Hub right now!
-        let need_att_sync = false
-        let ac0 = std.json.Cursor.new(std.bytes.of_str(att_json.clone()).view_of())
-        while true {
-            match (try ac0.next_elem()) {
-                .Ok(.Some(el)) => {
-                    if (try el.opt_str("id")) is .Ok(.Some(aid)) {
-                        let fpath = "${writer.data_dir}/attachments/${aid}.bin"
-                        if !((try std.sys.Fs.stat(fpath)) is .Ok(_)) { need_att_sync = true }
-                    }
-                },
-                _ => break,
-            }
-        }
-        if need_att_sync {
-            if hub_load_bg_config(ro, writer.data_dir.clone(), bg_env.sync_interval_override_ms) is .Some((u, k, _, _, _)) {
-                let _ = hub_sync_namespace_dir(bg_env.proxy_port, u, k, writer.pod_id.clone(), "attachments", "${writer.data_dir}/attachments")
-            }
-        }
-        helmd_sqlite.Db.close(ro)
-    }
-
-    prompt.push_str(msg_content)
-    // Append attachment paths in the exact format `[Attachment <name> saved at: <path>]`
-    let ac = std.json.Cursor.new(std.bytes.of_str(att_json).view_of())
-    while true {
-        match (try ac.next_elem()) {
-            .Ok(.Some(el)) => {
-                if (try el.opt_str("id")) is .Ok(.Some(aid)) {
-                    let aname = match (try el.opt_str("name")) { .Ok(.Some(v)) => v, _ => "attachment" }
-                    let fpath = "${writer.data_dir}/attachments/${aid}.bin"
-                    prompt.push_str("\n[Attachment ${aname} saved at: ${fpath}]")
-                }
-            },
-            _ => break,
-        }
-    }
-    helmd_oplog.bytes_to_str(prompt)
-}
-
-/// Extract a JSON line from `pending` if present; otherwise reads stdout with `timeout_ns`.
-priv fn worker_poll_stdout_line(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, timeout_ns: u64) -> Result<Option<str>, str> {
-    // Check existing buffer first
-    let v0 = pending.view_of()
-    for i in 0u64..v0.len() {
-        if v0[i] == 10u8 {
-            let line = std.text.from_utf8_slice(v0[0u64..i]) ?? ""
-            let rest = std.bytes.Bytes.new()
-            if i + 1u64 < v0.len() { rest.push_bytes(v0[(i + 1u64)..v0.len()]) }
-            pending = rest
-            return .Ok(.Some(line))
-        }
-    }
-    match (try child.read_stdout_within(mut pending, timeout_ns)) {
-        .Ok(n) => {
-            if n == 0u64 { return .Err("eof") }
-            let v1 = pending.view_of()
-            for i in 0u64..v1.len() {
-                if v1[i] == 10u8 {
-                    let line = std.text.from_utf8_slice(v1[0u64..i]) ?? ""
-                    let rest = std.bytes.Bytes.new()
-                    if i + 1u64 < v1.len() { rest.push_bytes(v1[(i + 1u64)..v1.len()]) }
-                    pending = rest
-                    return .Ok(.Some(line))
-                }
-            }
-            .Ok(.None)
-        },
-        .Err(_) => .Ok(.None), // TimedOut -> caller loops to check cancel/lost
-    }
-}
-
-priv fn run_worker_main(move args: RunWorkerArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, crypto.Crypto } {
-    let RunWorkerArgs { writer, desk, bg_env, run_id, thread_id, agent_id, epoch, due_at_opt, waiting_json_opt, cmd_opt } = move args
-    let data_dir = writer.data_dir.clone()
-    let pod_id = writer.pod_id.clone()
-    let msg_id = alone_new_id("msg")
-
-    // 1. Transition DB row `queued -> running` (verify we still own this exact epoch!)
-    let started_ok = false
-    if writer.acquire() is .Some(st) {
-        if st.eng.db.query_rows_bin(
-            "SELECT pod_id, epoch, status FROM agent_runs WHERE id = ? LIMIT 1",
-            "[${std.json.encode(run_id.clone())}]",
-        ) is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                let (rp, p1) = helmd_oplog.bin_str(rv, 8u64)
-                let (rep, p2) = helmd_oplog.bin_i64(rv, p1)
-                let (rst, _) = helmd_oplog.bin_str(rv, p2)
-                if rp == st.pod_id && rep == epoch && (rst == "queued" || rst == "running") {
-                    let now = alone_now_iso()
-                    let patch = "{\"pod_id\":${std.json.encode(st.pod_id.clone())},\"epoch\":${std.text.show(epoch)},\"status\":\"running\",\"started_at\":${std.json.encode(now)}}"
-                    if st.eng.commit("agent_runs", run_id.clone(), "patch", patch, false, .None, .None) is .Ok(_) {
-                        started_ok = true
-                    }
-                }
-            }
-        }
-        writer.put(st)
-    }
-
-    if !started_ok {
-        worker_cleanup(desk, data_dir, run_id)
-        AloneWriter.release(move writer)
-        std.sync.Shared.release_mutex(move desk)
-        return 0u64
-    }
-
-    // Save initial checkpoint on disk right away (`epoch`, `rev = 0`) so crash recovery knows it started cleanly!
-    let init_cp = RunCheckpointData {
-        run_id: run_id.clone(), thread_id: thread_id.clone(), pod_id: pod_id.clone(),
-        epoch, rev: 0i64, base: 0i64, after: 0i64, steps: [],
-    }
-    cp_save_own(data_dir.clone(), init_cp.clone())
-    std.sync.Shared.with(desk, |m| {
-        std.sync.Mutex.with(m) { mut dm =>
-            if (try dm.active.get(run_id.clone())) is .Ok(e) {
-                let upd = e.clone()
-                upd.cp = init_cp.clone()
-                dm.active.insert(run_id.clone(), upd)
-            }
-        }
-    })
-
-    let prompt_text = build_worker_prompt(writer, bg_env.clone(), run_id.clone(), thread_id.clone(), epoch, due_at_opt, waiting_json_opt)
-
-    // 2. Run either real ACP stdio command OR fake test runner (`HELM_FAKE_RUNNER=1`)
-    let final_text = std.bytes.Bytes.with_capacity(512u64)
-    let tool_calls: Vec<CpToolCall> = []
-    let finished_clean = false
-    let failed_err: Option<str> = .None
-    let was_cancelled = false
-
-    match cmd_opt {
-        .Some((exe, exe_args)) => {
-            let cmd = std.sys.command(exe)
-            for i in 0u64..exe_args.len() {
-                std.sys.arg(mut cmd, exe_args[i].clone())
-            }
-            let opts = std.sys.SpawnOptions {
-                stdin: .Pipe,
-                stdout: .Capture,
-                stderr: .Null,
-                own_group: true,
-                reset_sigpipe: true,
-                detached: false,
-            }
-            match (try std.sys.spawn_io(cmd, opts)) {
-                .Ok(child_raw) => {
-                    let child = move child_raw
-                    defer std.sys.IoChild.abort(move child)
-                    let cpid = child.pid().to_u64()
-                    let watcher_opt = spawn_orphan_watcher(cpid)
-
-                    // Register PID in DeskMem + active_pids.json
-                    std.sync.Shared.with(desk, |m| {
-                        std.sync.Mutex.with(m) { mut dm =>
-                            if (try dm.active.get(run_id.clone())) is .Ok(e) {
-                                let upd = e.clone()
-                                upd.pid = cpid
-                                dm.active.insert(run_id.clone(), upd)
-                            }
-                            write_active_pids_file(data_dir.clone(), dm.active)
-                        }
-                    })
-
-                    let pending = std.bytes.Bytes.new()
-                    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
-                    let _ = try child.write_all(std.bytes.of_str(init_req).view_of())
-
-                    let session_id = ""
-                    let phase: i64 = 0i64 // 0=wait_init, 1=wait_session, 2=wait_prompt
-                    let cp_rev: i64 = 0i64
-                    let text_step_idx: i64 = 0i64
-
-                    while true {
-                        // Check cancel / lost_decided flags every poll tick
-                        let (canc, lost) = std.sync.Shared.with(desk, |m| {
-                            std.sync.Mutex.with(m) { mut dm =>
-                                match (try dm.active.get(run_id.clone())) {
-                                    .Ok(e) => (e.cancel_requested, e.lost_decided),
-                                    .Err(_) => (false, true),
-                                }
-                            }
-                        })
-                        if lost {
-                            kill_pid_tree(cpid)
-                            break
-                        }
-                        if canc {
-                            was_cancelled = true
-                            if session_id.len() > 0u64 {
-                                let creq = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session_id.clone())}}}\n"
-                                let _ = try child.write_all(std.bytes.of_str(creq).view_of())
-                            }
-                            kill_pid_tree(cpid)
-                            break
-                        }
-
-                        match worker_poll_stdout_line(mut child, mut pending, 80_000_000u64) {
-                            .Err(_) => {
-                                // EOF from agent stdout
-                                if !finished_clean { failed_err = .Some("agent exited unexpectedly") }
-                                break
-                            },
-                            .Ok(.None) => continue,
-                            .Ok(.Some(raw_line)) => {
-                                let line = raw_line.trim().clone()
-                                if line.len() < 2u64 { continue }
-                                let lc = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
-                                let rid_opt: Option<i64> = match (try lc.opt_i64("id")) { .Ok(v) => v, _ => .None }
-
-                                if phase == 0i64 && (rid_opt is .Some(1i64)) {
-                                    phase = 1i64
-                                    let sreq = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\".\",\"mcpServers\":[]}}\n"
-                                    let _ = try child.write_all(std.bytes.of_str(sreq).view_of())
-                                    continue
-                                }
-                                if phase == 1i64 && (rid_opt is .Some(2i64)) {
-                                    if (try lc.opt_field("result")) is .Ok(.Some(rc)) {
-                                        session_id = match (try rc.opt_str("sessionId")) { .Ok(.Some(s)) => s, _ => "sim-1" }
-                                    } else {
-                                        session_id = "sim-1"
-                                    }
-                                    phase = 2i64
-                                    let preq = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":${std.json.encode(session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt_text.clone())}}]}}\n"
-                                    let _ = try child.write_all(std.bytes.of_str(preq).view_of())
-                                    continue
-                                }
-                                if phase == 2i64 && (rid_opt is .Some(3i64)) {
-                                    let sr = if (try lc.opt_field("result")) is .Ok(.Some(rc)) {
-                                        match (try rc.opt_str("stopReason")) { .Ok(.Some(s)) => s, _ => "end_turn" }
-                                    } else { "end_turn" }
-                                    if sr == "cancelled" { was_cancelled = true } else { finished_clean = true }
-                                    break
-                                }
-
-                                // Handle `session/update` notifications
-                                let meth = match (try lc.opt_str("method")) { .Ok(.Some(m)) => m, _ => "" }
-                                if meth == "session/update" {
-                                    if (try lc.opt_field("params")) is .Ok(.Some(pc)) {
-                                        if (try pc.opt_field("update")) is .Ok(.Some(uc)) {
-                                            let su = match (try uc.opt_str("sessionUpdate")) { .Ok(.Some(v)) => v, _ => "" }
-                                            if su == "agent_message_chunk" {
-                                                let chunk_txt = if (try uc.opt_field("content")) is .Ok(.Some(cc)) {
-                                                    match (try cc.opt_str("text")) { .Ok(.Some(t)) => t, _ => "" }
-                                                } else { "" }
-                                                if chunk_txt.len() > 0u64 {
-                                                    final_text.push_str(chunk_txt.clone())
-                                                    cp_rev += 1i64
-                                                    text_step_idx += 1i64
-                                                    let step = CpStep {
-                                                        kind: "text",
-                                                        id: "txt_${std.text.show(text_step_idx)}",
-                                                        message_id: msg_id.clone(),
-                                                        rev: cp_rev,
-                                                        text: chunk_txt.clone(),
-                                                        call: .None,
-                                                    }
-                                                    worker_append_cp_step(desk, data_dir.clone(), run_id.clone(), step, cp_rev)
-                                                }
-                                            } else if su == "tool_call" {
-                                                let tcid = match (try uc.opt_str("toolCallId")) { .Ok(.Some(v)) => v, _ => alone_new_id("tc") }
-                                                let title = match (try uc.opt_str("title")) { .Ok(.Some(v)) => v, _ => "Bash" }
-                                                let raw_in = match (try uc.opt_field("rawInput")) {
-                                                    .Ok(.Some(ic)) => {
-                                                        let ib = std.bytes.Bytes.with_capacity(128u64)
-                                                        if helmd_oplog.write_canonical_cursor(ic, mut ib) { helmd_oplog.bytes_to_str(ib) } else { "{}" }
-                                                    },
-                                                    _ => "{}",
-                                                }
-                                                let now_tc = alone_now_iso()
-                                                let tc = CpToolCall {
-                                                    id: tcid.clone(), tool: title, status: "running",
-                                                    input_json: raw_in, output_json: .None, error: .None,
-                                                    started_at: now_tc, finished_at: .None,
-                                                }
-                                                tool_calls.push(tc.clone())
-                                                cp_rev += 1i64
-                                                let step = CpStep {
-                                                    kind: "tool", id: tcid.clone(), message_id: msg_id.clone(),
-                                                    rev: cp_rev, text: "", call: .Some(tc),
-                                                }
-                                                worker_append_cp_step(desk, data_dir.clone(), run_id.clone(), step, cp_rev)
-                                            } else if su == "tool_call_update" {
-                                                let tcid = match (try uc.opt_str("toolCallId")) { .Ok(.Some(v)) => v, _ => "" }
-                                                let raw_st = match (try uc.opt_str("status")) { .Ok(.Some(v)) => v, _ => "completed" }
-                                                let st_s = if raw_st == "completed" || raw_st == "succeeded" { "succeeded" }
-                                                    else if raw_st == "failed" || raw_st == "error" { "failed" }
-                                                    else if raw_st == "cancelled" || raw_st == "stopped" { "stopped" }
-                                                    else { "running" }
-                                                let raw_out_opt: Option<str> = match (try uc.opt_field("rawOutput")) {
-                                                    .Ok(.Some(oc)) => {
-                                                        let ob = std.bytes.Bytes.with_capacity(64u64)
-                                                        if helmd_oplog.write_canonical_cursor(oc, mut ob) { .Some(helmd_oplog.bytes_to_str(ob)) } else { .None }
-                                                    },
-                                                    _ => .None,
-                                                }
-                                                let now_fin = alone_now_iso()
-                                                for idx in 0u64..tool_calls.len() {
-                                                    if tool_calls[idx].id == tcid {
-                                                        let cur = tool_calls[idx].clone()
-                                                        let upd = CpToolCall {
-                                                            id: cur.id, tool: cur.tool, status: st_s.clone(),
-                                                            input_json: cur.input_json, output_json: raw_out_opt.clone(),
-                                                            error: cur.error, started_at: cur.started_at, finished_at: .Some(now_fin.clone()),
-                                                        }
-                                                        tool_calls[idx] = upd.clone()
-                                                        cp_rev += 1i64
-                                                        let step = CpStep {
-                                                            kind: "tool", id: tcid.clone(), message_id: msg_id.clone(),
-                                                            rev: cp_rev, text: "", call: .Some(upd),
-                                                        }
-                                                        worker_append_cp_step(desk, data_dir.clone(), run_id.clone(), step, cp_rev)
-                                                        break
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                        }
-                    }
-
-                    // Cleanly shut down orphan watcher (we already finished or killed child)
-                    if move watcher_opt is .Some(w) {
-                        std.sys.IoChild.abort(move w)
-                    }
-                },
-                .Err(_) => {
-                    failed_err = .Some("failed to spawn agent process")
-                },
-            }
-        },
-        .None => {
-            if bg_env.fake_runner {
-                // Fast deterministic fake runner for unit/gate tests
-                let reply = "Fake runner answered: ${prompt_text}"
-                final_text.push_str(reply.clone())
-                let step = CpStep { kind: "text", id: "txt_1", message_id: msg_id.clone(), rev: 1i64, text: reply, call: .None }
-                worker_append_cp_step(desk, data_dir.clone(), run_id.clone(), step, 1i64)
-                std.sys.Clock.sleep(std.time.millis(30))
-                finished_clean = true
-            } else {
-                failed_err = .Some("no agent runner configured")
-            }
-        },
-    }
-
-    // 3. RULE 2 GATE: Wait while held/asleep before committing any final answer!
-    while true {
-        let (wait_hold, lost, canc) = std.sync.Shared.with(desk, |m| {
-            std.sync.Mutex.with(m) { mut dm =>
-                let held = dm.asleep || dm.held_all
-                match (try dm.active.get(run_id.clone())) {
-                    .Ok(e) => (held || e.frozen, e.lost_decided, e.cancel_requested),
-                    .Err(_) => (false, true, false),
-                }
-            }
-        })
-        if lost {
-            worker_cleanup(desk, data_dir, run_id)
-            AloneWriter.release(move writer)
-            std.sync.Shared.release_mutex(move desk)
-            return 0u64
-        }
-        if canc { was_cancelled = true; break }
-        if !wait_hold { break }
-        std.sys.Clock.sleep(std.time.millis(40))
-    }
-
-    // 4. Commit final assistant message & terminal run status ONLY if we still hold `(pod_id, epoch)`!
-    let final_status = if was_cancelled { "cancelled" } else if finished_clean { "completed" } else { "failed" }
-    let txt_str = helmd_oplog.bytes_to_str(final_text).trim().clone()
-    let committed_end = false
-
-    if writer.acquire() is .Some(st) {
-        if st.eng.db.query_rows_bin(
-            "SELECT pod_id, epoch, status FROM agent_runs WHERE id = ? LIMIT 1",
-            "[${std.json.encode(run_id.clone())}]",
-        ) is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                let (rp, p1) = helmd_oplog.bin_str(rv, 8u64)
-                let (rep, p2) = helmd_oplog.bin_i64(rv, p1)
-                let (rst, _) = helmd_oplog.bin_str(rv, p2)
-                if rp == st.pod_id && rep == epoch && (rst == "running" || rst == "queued") {
-                    let now = alone_now_iso()
-                    if final_status == "completed" {
-                        let agent_name = "Helm"
-                        if st.eng.db.query_rows_bin("SELECT name FROM agent_roles WHERE id = ? LIMIT 1", "[${std.json.encode(agent_id.clone())}]") is .Some(arb) {
-                            let arv = arb.view_of()
-                            if arv.len() >= 8u64 && helmd_oplog.bin_u32(arv, 0u64) > 0u32 {
-                                let (nm, _) = helmd_oplog.bin_str(arv, 8u64)
-                                agent_name = nm
-                            }
-                        }
-                        commit_agent_part_msg(
-                            mut st, "thread_messages", .None, msg_id.clone(),
-                            thread_id.clone(), agent_id.clone(), agent_name,
-                            run_id.clone(), st.pod_id.clone(), txt_str.clone(), tool_calls.clone(), now.clone(),
-                        )
-                        let patch = "{\"pod_id\":${std.json.encode(st.pod_id.clone())},\"epoch\":${std.text.show(epoch)},\"status\":\"completed\",\"finished_at\":${std.json.encode(now)}}"
-                        let _ = st.eng.commit("agent_runs", run_id.clone(), "patch", patch, false, .None, .None)
-                        committed_end = true
-                    } else if final_status == "cancelled" {
-                        let patch = "{\"pod_id\":${std.json.encode(st.pod_id.clone())},\"epoch\":${std.text.show(epoch)},\"status\":\"cancelled\",\"finished_at\":${std.json.encode(now)}}"
-                        let _ = st.eng.commit("agent_runs", run_id.clone(), "patch", patch, false, .None, .None)
-                        committed_end = true
-                    } else {
-                        let em = failed_err.clone() ?? "run failed"
-                        let patch = "{\"pod_id\":${std.json.encode(st.pod_id.clone())},\"epoch\":${std.text.show(epoch)},\"status\":\"failed\",\"error\":${std.json.encode(em)},\"finished_at\":${std.json.encode(now)}}"
-                        let _ = st.eng.commit("agent_runs", run_id.clone(), "patch", patch, false, .None, .None)
-                        committed_end = true
-                    }
-                }
-            }
-        }
-        writer.put(st)
-    }
-
-    if committed_end {
-        cp_drop_own(data_dir.clone(), run_id.clone())
-        std.sync.Shared.with(desk, |m| {
-            std.sync.Mutex.with(m) { mut dm =>
-                dm.ended.push(EndedRunRecord { run_id: run_id.clone(), epoch, status: final_status.clone() })
-            }
-        })
-    }
-
-    worker_cleanup(desk, data_dir, run_id)
-    AloneWriter.release(move writer)
-    std.sync.Shared.release_mutex(move desk)
-    0u64
-}
-
-priv fn worker_append_cp_step(
-    desk: view std.sync.Shared<std.sync.Mutex<DeskMem>>,
-    data_dir: str,
-    run_id: str,
-    step: CpStep,
-    new_rev: i64,
-) needs { std.sys.Fs, std.sys.Random } {
-    let cp_opt: Option<RunCheckpointData> = std.sync.Shared.with(desk, |m| {
-        std.sync.Mutex.with(m) { mut dm =>
-            match (try dm.active.get(run_id.clone())) {
-                .Ok(e) => {
-                    let upd = e.clone()
-                    let replaced = false
-                    for i in 0u64..upd.cp.steps.len() {
-                        if upd.cp.steps[i].id == step.id {
-                            upd.cp.steps[i] = step.clone()
-                            replaced = true
-                            break
-                        }
-                    }
-                    if !replaced { upd.cp.steps.push(step.clone()) }
-                    upd.cp.rev = new_rev
-                    let snap = upd.cp.clone()
-                    dm.active.insert(run_id.clone(), upd)
-                    .Some(snap)
-                },
-                .Err(_) => .None,
-            }
-        }
-    })
-    if cp_opt is .Some(cp) {
-        cp_save_own(data_dir, cp)
-    }
-}
-
-priv fn worker_cleanup(
-    desk: view std.sync.Shared<std.sync.Mutex<DeskMem>>,
-    data_dir: str,
-    run_id: str,
-) needs { std.sys.Fs, std.sys.Random } {
-    std.sync.Shared.with(desk, |m| {
-        std.sync.Mutex.with(m) { mut dm =>
-            let _ = dm.active.remove(run_id)
-            write_active_pids_file(data_dir, dm.active)
-        }
-    })
 }

@@ -606,7 +606,8 @@ pub fn alone_mesh_devices_remove(
         let old_owner = st.cfg.owner_token.clone()
         let new_owner = alone_random_token("helm_")
         if write_credentials_atomic(st.data_dir.clone(), new_owner.clone(), st.chrome_token.clone(), st.cfg.mesh_token.clone()) {
-            st.cfg.owner_token = new_owner
+            st.cfg.owner_token = new_owner.clone()
+            ws_hub.set_owner_token(new_owner)
             ws_hub.disconnect_token(old_owner, 4001u16, "Main key rotated")
             let _ = st.pairing_db.exec_params(
                 "UPDATE paired_devices SET revoked_at = ? WHERE legacy_full_access = 1 AND revoked_at IS NULL",

@@ -1,0 +1,21 @@
+namespace helmd_blood
+
+// ============================================================================
+// Extension Area: Apps & Automations (`daemon/area_apps.blood`)
+//
+// Owns all 47 `apps_automations` RPCs (10 `automations.*`, 29 `apps.*`,
+// 8 `company.setup.*` / `company.approvals.*`) + `mcp.servers.{list,register,remove}`.
+// Registered via ONE line in `alone_registry.blood`.
+// ============================================================================
+
+pub fn area_apps_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let m = ctx.method.clone()
+    if m.starts_with("automations.") {
+        return automations_rpc_dispatch(mut st, ctx, ws_hub)
+    }
+    AloneRpcDispatch.Unhandled
+}

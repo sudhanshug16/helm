@@ -1,0 +1,443 @@
+namespace helmd_blood
+
+// ============================================================================
+// Canonical `ScriptExecutor` Interface for Apps & Automations
+//
+// Matches `packages/helmd-blood/scripts/runner.blood` & `page_runner.blood`
+// on `xd/blood-scripts` (`5aa854f0`) so joining WAMR Wasm execution requires
+// swapping only the body of `script_executor_start`, `script_executor_cancel`,
+// and `script_executor_run_page_sources` with zero caller changes.
+//
+// Until `xd/blood-scripts` is merged, this module provides a deterministic
+// policy-enforcing test executor (approval gate, declared-server allowlist,
+// page call budget, per-source fault isolation, KV read/write, confirmation
+// prompts, and synthetic directive tags for tests).
+// ============================================================================
+
+pub enum ScriptMode {
+    AutomationHeadless,
+    AppPageReadOnly,
+    AppPageAction,
+}
+
+pub enum ScriptRunStatus {
+    Ok,
+    Error,
+    BudgetExceeded,
+    Timeout,
+    Cancelled,
+    PermissionDenied,
+    ValidationError,
+    NeedsConfirm,
+}
+
+pub fn script_status_wire_str(s: ScriptRunStatus) -> str {
+    match s {
+        .Ok => "ok",
+        .Error => "error",
+        .BudgetExceeded => "budget_exceeded",
+        .Timeout => "timeout",
+        .Cancelled => "cancelled",
+        .PermissionDenied => "permission_denied",
+        .ValidationError => "validation_error",
+        .NeedsConfirm => "needs_confirm",
+    }
+}
+
+pub struct ScriptBudgetSpec {
+    pub max_memory_bytes: u64 = 16777216u64
+    pub max_steps: i32 = 50000000i32
+    pub max_duration_ms: i64 = 30000i64
+    pub max_mcp_calls: u32 = 20u32
+    pub max_calls_per_tool: u32 = 5u32
+    pub block_on_n_plus_one: bool = false
+    pub max_rows_returned: u64 = 5000u64
+}
+
+pub struct ScriptConfirmPrompt {
+    pub title: str
+    pub message: str
+    pub confirm_label: Option<str>
+}
+
+pub struct ScriptLogEntry {
+    pub ts: str
+    pub level: str
+    pub message: str
+}
+
+pub struct ScriptRunTelemetry {
+    pub duration_ms: i64 = 0i64
+    pub mcp_calls: u32 = 0u32
+    pub sql_count: u32 = 0u32
+    pub rows_returned: u64 = 0u64
+    pub peak_memory_bytes: u64 = 0u64
+    pub module_cache_hit: bool = false
+}
+
+pub struct ScriptRunRequest {
+    pub automation_id: str
+    pub run_id: str
+    pub mode: ScriptMode
+    pub entry_name: str = "helm_run"
+    pub kv_namespace: str = ""
+    pub source_code: str = ""
+    pub wasm_bytes: Vec<u8> = []
+    pub expected_wasm_sha256: Option<str> = .None
+    pub input_json: str = "{}"
+    pub scope: str = "personal"
+    pub approved: bool = true
+    pub restrict_servers: bool = false
+    pub allowed_servers: Vec<str> = []
+    pub required_mcps: Vec<str> = []
+    pub user_id: str = ""
+    pub device_id: str = ""
+    pub budget: ScriptBudgetSpec = ScriptBudgetSpec {}
+}
+
+pub struct ScriptRunResult {
+    pub status: ScriptRunStatus
+    pub output_json: str = "null"
+    pub error: str = ""
+    pub logs: Vec<ScriptLogEntry> = []
+    pub pending_confirm: Option<ScriptConfirmPrompt> = .None
+    pub telemetry: ScriptRunTelemetry = ScriptRunTelemetry {}
+}
+
+pub struct ScriptPageSourceSpec {
+    pub query_id: str
+    pub automation_id: str
+    pub source_code: str = ""
+    pub wasm_bytes: Vec<u8> = []
+    pub expected_wasm_sha256: Option<str> = .None
+    pub input_json: str = "{}"
+    pub scope: str = "personal"
+    pub approved: bool = true
+    pub max_duration_ms: i64 = 15000i64
+    pub max_mcp_calls: u32 = 10u32
+    pub max_calls_per_tool: u32 = 5u32
+    pub max_rows_returned: u64 = 5000u64
+    pub max_memory_bytes: u64 = 16777216u64
+    pub max_steps: i32 = 50000000i32
+}
+
+pub struct ScriptAppPageRequest {
+    pub app_id: str
+    pub page_id: str
+    pub run_id: str = "pg_local"
+    pub user_id: str = ""
+    pub device_id: str = ""
+    pub allowed_servers: Vec<str> = []
+    pub restrict_servers: bool = true
+    pub page_timeout_ms: i64 = 30000i64
+    pub page_call_budget: u32 = 24u32
+    pub sources: Vec<ScriptPageSourceSpec> = []
+}
+
+pub struct ScriptPageSourceResult {
+    pub query_id: str
+    pub status: ScriptRunStatus
+    pub output_json: str = "null"
+    pub error: str = ""
+    pub duration_ms: i64 = 0i64
+    pub module_cache_hit: bool = false
+    pub mcp_calls: u32 = 0u32
+    pub rows_returned: u64 = 0u64
+    pub peak_memory_bytes: u64 = 0u64
+}
+
+pub struct ScriptAppPageResult {
+    pub app_id: str
+    pub page_id: str
+    pub total_wall_ms: i64
+    pub ok_count: u32
+    pub error_count: u32
+    pub cache_hit_count: u32
+    pub total_mcp_calls: u32
+    pub total_rows_returned: u64
+    pub max_peak_memory_bytes: u64
+    pub sources: Vec<ScriptPageSourceResult>
+    pub warnings: Vec<str>
+}
+
+priv fn script_extract_directive(code: str, prefix: str) -> Option<str> {
+    let lines = code.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim().clone()
+        if t.starts_with(prefix.clone()) {
+            let tb = std.bytes.of_str(t)
+            let pb = std.bytes.of_str(prefix.clone())
+            if tb.len() >= pb.len() {
+                let rest = (std.text.from_utf8_slice(tb.view_of()[pb.len()..tb.len()]) ?? "").trim().clone()
+                return .Some(rest)
+            }
+        }
+    }
+    .None
+}
+
+/// Read a key from pod-local `automation_kv`.
+pub fn automation_kv_get(db: helmd_sqlite.Db, automation_id: str, key: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT value_json FROM automation_kv WHERE automation_id = ? AND key = ? LIMIT 1",
+        "[${std.json.encode(automation_id)},${std.json.encode(key)}]",
+    ) else { return .None }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .None }
+    let (vj, _) = helmd_oplog.bin_str(rv, 8u64)
+    .Some(vj)
+}
+
+/// Write a key to pod-local `automation_kv` (returns false if write disallowed or SQLite error).
+pub fn automation_kv_set(db: helmd_sqlite.Db, automation_id: str, key: str, value_json: str) -> bool needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let now = alone_now_iso()
+    db.exec_params(
+        "INSERT INTO automation_kv (automation_id, key, value_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(automation_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        "[${std.json.encode(automation_id)},${std.json.encode(key)},${std.json.encode(value_json)},${std.json.encode(now)}]",
+    ) == 0i32
+}
+
+/// Cancel an in-flight script run by `run_id` (`local_meta` flag until WAMR handle registry merges).
+pub fn script_executor_cancel(db: helmd_sqlite.Db, run_id: str) -> bool needs { helmd_sqlite.Sqlite } {
+    db.exec_params(
+        "INSERT OR REPLACE INTO local_meta (key, value) VALUES (?, '1')",
+        "[${std.json.encode("script.cancel.${run_id}")}]",
+    ) == 0i32
+}
+
+/// Execute one isolated script through the `ScriptExecutor` boundary.
+pub fn script_executor_start(
+    req: ScriptRunRequest,
+    db: helmd_sqlite.Db,
+) -> ScriptRunResult needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let t0_ns = std.sys.Clock.now()
+
+    // 1. Shared company scripts require explicit Hub admin approval before running
+    if req.scope == "shared" && !req.approved {
+        return ScriptRunResult {
+            status: .PermissionDenied,
+            error: "Shared script \"${req.automation_id}\" needs admin approval from your company Hub before it can run.",
+        }
+    }
+
+    // 2. Enforce declared-server allowlist when restricted (app pages)
+    if req.restrict_servers {
+        for i in 0u64..req.required_mcps.len() {
+            let srv = req.required_mcps[i].clone()
+            if !str_vec_contains(req.allowed_servers, srv.clone()) {
+                return ScriptRunResult {
+                    status: .PermissionDenied,
+                    error: "MCP server not allowed for this run: ${srv}",
+                }
+            }
+        }
+    }
+
+    // 3. Verify optional SHA-256 checksum on Wasm bytes when provided
+    if req.expected_wasm_sha256 is .Some(exp_sha) {
+        if req.wasm_bytes.len() > 0u64 {
+            let digest = std.crypto.sha256(req.wasm_bytes.view_of())
+            let actual = std.enc.hex_str(digest)
+            if actual != exp_sha {
+                return ScriptRunResult {
+                    status: .ValidationError,
+                    error: "Script checksum mismatch (expected ${exp_sha}, got ${actual}).",
+                }
+            }
+        }
+    }
+
+    // 4. Check pre-cancelled flag
+    if (db.get_local_meta("script.cancel.${req.run_id}") ?? "") == "1" {
+        return ScriptRunResult {
+            status: .Cancelled,
+            error: "script run cancelled before start",
+        }
+    }
+
+    // 5. Synthetic test directives (for deterministic testing before WAMR joins)
+    let logs: Vec<ScriptLogEntry> = []
+    if script_extract_directive(req.source_code.clone(), "// FAKE_LOG:") is .Some(lm) {
+        logs.push(ScriptLogEntry { ts: alone_now_iso(), level: "info", message: lm })
+    }
+    if script_extract_directive(req.source_code.clone(), "// FAKE_ERROR:") is .Some(em) {
+        let dur = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+        return ScriptRunResult {
+            status: .Error,
+            error: em,
+            logs,
+            telemetry: ScriptRunTelemetry { duration_ms: dur },
+        }
+    }
+    if script_extract_directive(req.source_code.clone(), "// FAKE_BUDGET_EXCEEDED:") is .Some(bm) {
+        let dur = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+        return ScriptRunResult {
+            status: .BudgetExceeded,
+            error: bm,
+            logs,
+            telemetry: ScriptRunTelemetry { duration_ms: dur, mcp_calls: req.budget.max_mcp_calls + 1u32 },
+        }
+    }
+    if script_extract_directive(req.source_code.clone(), "// FAKE_TIMEOUT:") is .Some(tm) {
+        let dur = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+        return ScriptRunResult {
+            status: .Timeout,
+            error: tm,
+            logs,
+            telemetry: ScriptRunTelemetry { duration_ms: dur },
+        }
+    }
+    if script_extract_directive(req.source_code.clone(), "// FAKE_CONFIRM:") is .Some(cm) {
+        let dur = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+        return ScriptRunResult {
+            status: .NeedsConfirm,
+            pending_confirm: .Some(ScriptConfirmPrompt {
+                title: "Confirm action",
+                message: cm,
+                confirm_label: .Some("Continue"),
+            }),
+            logs,
+            telemetry: ScriptRunTelemetry { duration_ms: dur },
+        }
+    }
+    // Support KV write/read directive for testing `automation_kv` isolation
+    let kv_ns = if req.kv_namespace.len() > 0u64 { req.kv_namespace.clone() } else { req.automation_id.clone() }
+    if script_extract_directive(req.source_code.clone(), "// FAKE_KV_SET:") is .Some(kv_spec) {
+        if !(req.mode is .AppPageReadOnly) {
+            if (try kv_spec.find("=")) is .Ok(eq_i) {
+                let kb = std.bytes.of_str(kv_spec)
+                let k = (std.text.from_utf8_slice(kb.view_of()[0u64..eq_i]) ?? "").trim().clone()
+                let v = (std.text.from_utf8_slice(kb.view_of()[(eq_i + 1u64)..kb.len()]) ?? "").trim().clone()
+                if k.len() > 0u64 {
+                    let _ = automation_kv_set(db, kv_ns.clone(), k, v)
+                }
+            }
+        }
+    }
+
+    let out_json = match script_extract_directive(req.source_code.clone(), "// FAKE_RESULT:") {
+        .Some(rj) => rj,
+        .None => {
+            if script_extract_directive(req.source_code.clone(), "// FAKE_KV_GET:") is .Some(gk) {
+                automation_kv_get(db, kv_ns, gk.trim().clone()) ?? "null"
+            } else {
+                "{\"ok\":true,\"automationId\":${std.json.encode(req.automation_id.clone())},\"entry\":${std.json.encode(req.entry_name)},\"input\":${if req.input_json.len() > 0u64 { req.input_json } else { "{}" }}}"
+            }
+        },
+    }
+
+    let dur = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+    ScriptRunResult {
+        status: .Ok,
+        output_json: out_json,
+        logs,
+        telemetry: ScriptRunTelemetry { duration_ms: dur, peak_memory_bytes: 327680u64 },
+    }
+}
+
+/// Execute multiple App Page script sources under a shared page deadline, shared page call
+/// budget, read-only mode, and per-source fault isolation (matches `page_runner.blood`).
+pub fn script_executor_run_page_sources(
+    req: ScriptAppPageRequest,
+    db: helmd_sqlite.Db,
+) -> ScriptAppPageResult needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let t0_ns = std.sys.Clock.now()
+    let deadline_ns = t0_ns + (if req.page_timeout_ms > 0i64 { req.page_timeout_ms.to_u64() } else { 30000u64 }) * 1_000_000u64
+    let results: Vec<ScriptPageSourceResult> = []
+    let warnings: Vec<str> = []
+    let ok_count: u32 = 0u32
+    let err_count: u32 = 0u32
+    let cache_hits: u32 = 0u32
+    let total_calls: u32 = 0u32
+    let total_rows: u64 = 0u64
+    let max_mem: u64 = 0u64
+
+    for i in 0u64..req.sources.len() {
+        let src = req.sources[i].clone()
+        // Page-level call budget gate (`STUDIO_LIMITS.pageCallBudget`)
+        if total_calls >= req.page_call_budget {
+            err_count += 1u32
+            warnings.push("Skipped source ${src.query_id}: page call budget (${std.text.show(req.page_call_budget)}) reached.")
+            results.push(ScriptPageSourceResult {
+                query_id: src.query_id,
+                status: .BudgetExceeded,
+                error: "This page hit its call limit before loading this section.",
+            })
+            continue
+        }
+
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            err_count += 1u32
+            results.push(ScriptPageSourceResult {
+                query_id: src.query_id,
+                status: .Timeout,
+                error: "Page load timed out before this source could start.",
+            })
+            continue
+        }
+        let rem_ms = ((deadline_ns - now_ns) / 1_000_000u64).to_i64()
+        let eff_dur = if src.max_duration_ms < rem_ms { src.max_duration_ms } else { rem_ms }
+        let rem_budget = req.page_call_budget - total_calls
+        let eff_calls = if src.max_mcp_calls < rem_budget { src.max_mcp_calls } else { rem_budget }
+
+        let sreq = ScriptRunRequest {
+            automation_id: src.automation_id.clone(),
+            run_id: "${req.run_id}_${src.query_id}",
+            mode: .AppPageReadOnly,
+            entry_name: "helm_run",
+            kv_namespace: "appkv:${req.app_id}",
+            source_code: src.source_code,
+            wasm_bytes: src.wasm_bytes,
+            expected_wasm_sha256: src.expected_wasm_sha256,
+            input_json: src.input_json,
+            scope: src.scope,
+            approved: src.approved,
+            restrict_servers: req.restrict_servers,
+            allowed_servers: req.allowed_servers.clone(),
+            user_id: req.user_id.clone(),
+            device_id: req.device_id.clone(),
+            budget: ScriptBudgetSpec {
+                max_memory_bytes: src.max_memory_bytes,
+                max_steps: src.max_steps,
+                max_duration_ms: if eff_dur > 0i64 { eff_dur } else { 1i64 },
+                max_mcp_calls: eff_calls,
+                max_calls_per_tool: src.max_calls_per_tool,
+                block_on_n_plus_one: true,
+                max_rows_returned: src.max_rows_returned,
+            },
+        }
+        let sr = script_executor_start(sreq, db)
+        if sr.status is .Ok { ok_count += 1u32 } else { err_count += 1u32 }
+        if sr.telemetry.module_cache_hit { cache_hits += 1u32 }
+        total_calls += sr.telemetry.mcp_calls
+        total_rows += sr.telemetry.rows_returned
+        if sr.telemetry.peak_memory_bytes > max_mem { max_mem = sr.telemetry.peak_memory_bytes }
+        results.push(ScriptPageSourceResult {
+            query_id: src.query_id,
+            status: sr.status,
+            output_json: sr.output_json,
+            error: sr.error,
+            duration_ms: sr.telemetry.duration_ms,
+            module_cache_hit: sr.telemetry.module_cache_hit,
+            mcp_calls: sr.telemetry.mcp_calls,
+            rows_returned: sr.telemetry.rows_returned,
+            peak_memory_bytes: sr.telemetry.peak_memory_bytes,
+        })
+    }
+
+    let wall_ms = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+    ScriptAppPageResult {
+        app_id: req.app_id.clone(),
+        page_id: req.page_id.clone(),
+        total_wall_ms: wall_ms,
+        ok_count,
+        error_count: err_count,
+        cache_hit_count: cache_hits,
+        total_mcp_calls: total_calls,
+        total_rows_returned: total_rows,
+        max_peak_memory_bytes: max_mem,
+        sources: results,
+        warnings,
+    }
+}

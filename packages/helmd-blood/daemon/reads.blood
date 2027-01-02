@@ -357,11 +357,36 @@ priv fn format_breadcrumb_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
 
 pub const THREAD_SELECT_COLS: str = "id, role_id, task_id, project_id, title, kind, parent_thread_id, handoff_json, branch_from_message_id, pinned_pod_id, first_pod_id, status, auto_archive_on_task_land, unread_count, last_read_at, created_at, updated_at"
 
-pub fn format_thread_row_extra(
+pub fn load_thread_last_message_json(db: helmd_sqlite.Db, tid: str, kind: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    let tbl = if kind == "task_thread" { "task_messages" } else { "thread_messages" }
+    let sql = "SELECT substr(content, 1, 600), author_type, author_name, CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END FROM ${tbl} WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT 1"
+    let .Some(rb) = db.query_rows_bin(sql, "[${std.json.encode(tid)}]") else { return .None }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .None }
+    let (content, p1) = helmd_oplog.bin_str(rv, 8u64)
+    let (at, p2) = helmd_oplog.bin_str(rv, p1)
+    let (anm, p3) = helmd_oplog.bin_str(rv, p2)
+    let (has_att, _) = helmd_oplog.bin_i64(rv, p3)
+    if at.len() == 0u64 { return .None }
+    let txt = if content.trim().len() > 0u64 { search_snippet_plain(content, [], 140u64) } else { "" }
+    if txt.len() == 0u64 && has_att != 0i64 { txt = "Attachment" }
+    if txt.len() == 0u64 { return .None }
+    let clean_nm = anm.trim().clone()
+    let b = std.bytes.Bytes.with_capacity(txt.len() + 96u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "text", txt, true)
+    json_push_kv_str(mut b, "authorType", at, false)
+    if clean_nm.len() > 0u64 { json_push_kv_str(mut b, "authorName", clean_nm, false) }
+    b.push_byte(125u8)
+    .Some(helmd_oplog.bytes_to_str(b))
+}
+
+pub fn format_thread_row_full(
     mut out: std.bytes.Bytes,
     cols: Vec<str>,
     first_question: Option<str>,
     notices_json: Option<str>,
+    last_msg_json: Option<str>,
 ) {
     // 0:id 1:role_id 2:task_id 3:project_id 4:title 5:kind 6:parent_thread_id 7:handoff_json
     // 8:branch_from_message_id 9:pinned_pod_id 10:first_pod_id 11:status
@@ -377,6 +402,9 @@ pub fn format_thread_row_extra(
     }
     json_push_kv_str(mut out, "title", col_str(cols[4u64]), false)
     json_push_kv_str(mut out, "kind", col_str(cols[5u64]), false)
+    if last_msg_json is .Some(lm) {
+        json_push_kv_raw(mut out, "lastMessage", lm, false)
+    }
     if first_question is .Some(fq) {
         if fq.len() > 0u64 { json_push_kv_str(mut out, "firstQuestion", fq, false) }
     }
@@ -409,6 +437,15 @@ pub fn format_thread_row_extra(
     json_push_kv_str(mut out, "createdAt", col_str(cols[15u64]), false)
     json_push_kv_str(mut out, "updatedAt", col_str(cols[16u64]), false)
     out.push_byte(125u8)
+}
+
+pub fn format_thread_row_extra(
+    mut out: std.bytes.Bytes,
+    cols: Vec<str>,
+    first_question: Option<str>,
+    notices_json: Option<str>,
+) {
+    format_thread_row_full(mut out, cols, first_question, notices_json, .None)
 }
 
 pub fn format_thread_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
@@ -1093,7 +1130,8 @@ pub fn rpc_threads_list(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, 
         } else {
             .None
         }
-        format_thread_row_extra(mut out, cols, fq_opt, notices_opt)
+        let last_msg_opt = load_thread_last_message_json(db, col_str(cols[0u64]), col_str(cols[5u64]))
+        format_thread_row_full(mut out, cols, fq_opt, notices_opt, last_msg_opt)
     }
     out.push_str("]")
     if has_more {
@@ -1134,9 +1172,10 @@ pub fn rpc_threads_get(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, s
     if cols.len() < 17u64 || col_str(cols[5u64]) == "system_internal" {
         return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
     }
-    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 32u64)
+    let last_msg_opt = load_thread_last_message_json(db, col_str(cols[0u64]), col_str(cols[5u64]))
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 128u64)
     out.push_str("{\"thread\":")
-    format_thread_row(mut out, cols)
+    format_thread_row_full(mut out, cols, .None, .None, last_msg_opt)
     out.push_byte(125u8)
     let res_opt: Option<str> = try out.to_str()
     (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))

@@ -292,6 +292,8 @@ priv fn area_core_rpc(mut st: AloneState, ctx: AloneRpcCtx, _ws_hub: view AloneW
     if m == "threads.send" { return rpc_reply_opt_ev(alone_threads_send(mut st, id, p)) }
     if m == "threads.editMessage" { return rpc_reply_opt_ev(alone_threads_edit_message(mut st, id, p)) }
     if m == "threads.markRead" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "markRead")) }
+    if m == "threads.markUnread" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "markUnread")) }
+    if m == "threads.rename" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "rename")) }
     if m == "threads.archive" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "archive")) }
     if m == "threads.unarchive" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "unarchive")) }
     if m == "threads.setPod" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "setPod")) }
@@ -530,6 +532,7 @@ pub fn alone_dispatch_registered_rpc(
     // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
     if area_continuity_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_agents_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_apps_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_scripts_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     // --- Core built-in areas ---
     if area_core_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
