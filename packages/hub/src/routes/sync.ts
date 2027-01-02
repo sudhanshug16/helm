@@ -12,6 +12,7 @@ import {
   RUN_BEAT_MAX_BYTES,
   RunBeatRequest,
   RunClaimRequest,
+  sanitizeDeviceName,
   type HubActiveTransfer,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
@@ -156,12 +157,19 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
         return c.json({ error: "invalid advertiseUrl" }, 400);
       }
     }
-    const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
     const keyId = requireKeyId(c);
+    const callingKey = ctx.store.getApiKey(keyId);
+    if (!callingKey || callingKey.revokedAt !== null) return c.json({ error: "key not found" }, 401);
+    if (callingKey.deviceKind === "phone") {
+      return c.json({ error: "A phone key cannot announce as a computer." }, 403);
+    }
+    const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
     ctx.store.markKeyAsComputerIfUnset(keyId);
+    // Only the user's cloud container key (`kind === "cloud"`) may report `alwaysOn: true`.
+    const trustedAlwaysOn = callingKey.kind === "cloud" ? (body.data.alwaysOn ?? true) : false;
     ctx.store.syncCloud.upsertMeshPeer(user.id, keyId, {
       podId: body.data.podId,
-      podName: body.data.podName,
+      podName: sanitizeDeviceName(body.data.podName, "Computer"),
       advertiseUrl,
       tailscaleIp: body.data.tailscaleIp ?? null,
       os: body.data.os ?? null,
@@ -169,7 +177,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       version: body.data.version ?? null,
       ...(body.data.browsers !== undefined ? { browsers: body.data.browsers } : {}),
       ...(body.data.harnesses !== undefined ? { harnesses: body.data.harnesses } : {}),
-      ...(body.data.alwaysOn !== undefined ? { alwaysOn: body.data.alwaysOn } : {}),
+      alwaysOn: trustedAlwaysOn,
     });
     const peers = ctx.store.syncCloud.listMeshPeers(user.id);
     return c.json({ meshToken, peers });

@@ -173,18 +173,59 @@ export function writePrivateJson(file: string, value: unknown): void {
   }
 }
 
-/** Replace the persisted mesh token in `<dataDir>/credentials.json` (0600), keeping the other tokens. */
-export function storeMeshToken(dataDir: string, meshToken: string): void {
-  const creds = loadOrCreateCredentials(dataDir);
-  if (creds.meshToken === meshToken) return;
-  writePrivateJson(join(dataDir, "credentials.json"), { ...creds, meshToken });
+function readExistingCredentials(dataDir: string): Partial<StoredCredentials> {
+  const file = join(dataDir, "credentials.json");
+  if (!existsSync(file)) return {};
+  try {
+    const parsed: Partial<StoredCredentials> = JSON.parse(readFileSync(file, "utf8")) ?? {};
+    return {
+      ...(typeof parsed.ownerToken === "string" && parsed.ownerToken ? { ownerToken: parsed.ownerToken } : {}),
+      ...(typeof parsed.chromeToken === "string" && parsed.chromeToken ? { chromeToken: parsed.chromeToken } : {}),
+      ...(typeof parsed.meshToken === "string" && parsed.meshToken ? { meshToken: parsed.meshToken } : {}),
+    };
+  } catch {
+    return {};
+  }
 }
 
-/** Replace the persisted owner token in `<dataDir>/credentials.json` (0600), keeping the other tokens. */
-export function storeOwnerToken(dataDir: string, ownerToken: string): void {
-  const creds = loadOrCreateCredentials(dataDir);
-  if (creds.ownerToken === ownerToken) return;
-  writePrivateJson(join(dataDir, "credentials.json"), { ...creds, ownerToken });
+/**
+ * Replace the persisted mesh token in `<dataDir>/credentials.json` (0600), keeping the other tokens.
+ * When `credentials.json` is absent or unreadable, preserves `fallback` (the running daemon's live keys)
+ * rather than generating divergent random tokens.
+ */
+export function storeMeshToken(
+  dataDir: string,
+  meshToken: string,
+  fallback?: { ownerToken?: string; chromeToken?: string },
+): void {
+  const existing = readExistingCredentials(dataDir);
+  if (existing.meshToken === meshToken && existing.ownerToken && existing.chromeToken) return;
+  const next: StoredCredentials = {
+    ownerToken: existing.ownerToken || fallback?.ownerToken || randomToken(),
+    chromeToken: existing.chromeToken || fallback?.chromeToken || randomToken(),
+    meshToken,
+  };
+  writePrivateJson(join(dataDir, "credentials.json"), next);
+}
+
+/**
+ * Replace the persisted owner token in `<dataDir>/credentials.json` (0600), keeping the other tokens.
+ * When `credentials.json` is absent or unreadable, preserves `fallback` (the running daemon's live keys)
+ * rather than generating divergent random tokens.
+ */
+export function storeOwnerToken(
+  dataDir: string,
+  ownerToken: string,
+  fallback?: { chromeToken?: string; meshToken?: string },
+): void {
+  const existing = readExistingCredentials(dataDir);
+  if (existing.ownerToken === ownerToken && existing.chromeToken && existing.meshToken) return;
+  const next: StoredCredentials = {
+    ownerToken,
+    chromeToken: existing.chromeToken || fallback?.chromeToken || randomToken(),
+    meshToken: existing.meshToken || fallback?.meshToken || randomToken(),
+  };
+  writePrivateJson(join(dataDir, "credentials.json"), next);
 }
 
 const bool = (v: string | undefined, fallback: boolean): boolean =>

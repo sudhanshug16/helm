@@ -4,7 +4,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { PairExchangeResult, parsePhonePairInput, type HubInvite, type PairCodePayload } from "@helm/protocol";
 import { BackHeader, Button, Feedback, Field, Panel, useUi } from "../src/components/ui";
-import { getPhoneClientId, getPhoneDeviceName } from "../src/lib/device-name";
+import { getPhoneDeviceName, getPhoneIdentity } from "../src/lib/device-name";
 import { changePod, errorText, usePods } from "../src/lib/helm";
 import { HubJoin } from "../src/lib/hub-join";
 
@@ -56,7 +56,7 @@ export default function JoinScreen() {
   const confirm = () => run(async () => {
     if (!asked) return;
     const deviceName = getPhoneDeviceName();
-    const clientId = await getPhoneClientId();
+    const { clientId, clientProof } = await getPhoneIdentity();
     if (asked.kind === "computer") {
       const { url, ticket, podName } = asked.payload;
       let res: Response;
@@ -64,7 +64,7 @@ export default function JoinScreen() {
         res = await fetch(`${url}/api/pair/exchange`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ticket, deviceName, kind: "phone", clientId }),
+          body: JSON.stringify({ ticket, deviceName, kind: "phone", clientId, clientProof }),
         });
       } catch {
         throw new Error("Could not reach your computer. Make sure both are on the same network or VPN.");
@@ -78,7 +78,7 @@ export default function JoinScreen() {
       router.replace("/chat");
       return;
     }
-    const { url, token, name } = await asked.join.join(deviceName, { clientId });
+    const { url, token, name } = await asked.join.join(deviceName, { clientId, clientProof });
     await changePod(() => pod.addPod(url, token, name, true));
     router.replace("/chat");
   });

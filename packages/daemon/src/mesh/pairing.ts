@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { PairedDevice, PairTicketKind, PairTicketStatus, PodId } from "@helm/protocol";
+import { cleanDeviceName, hashPhoneProof, sanitizeDeviceName, type PairedDevice, type PairTicketKind, type PairTicketStatus, type PodId } from "@helm/protocol";
 
 export const PAIR_TICKET_TTL_MS = 10 * 60_000;
 export const DEVICE_TOKEN_PREFIX = "hp_";
@@ -37,6 +37,7 @@ export interface ReplicatedDeviceRecord {
   tokenHash?: string;
   podId?: string;
   clientId?: string;
+  clientProofHash?: string;
   createdAt: string;
   lastUsedAt?: string;
   legacyFullAccess?: true;
@@ -84,8 +85,8 @@ export type PairingExchangeOutcome =
     }
   | {
       ok: false;
-      code: "invalid" | "used" | "cancelled" | "expired" | "wrong_kind";
-      status: 401 | 403 | 410;
+      code: "invalid" | "used" | "cancelled" | "expired" | "wrong_kind" | "conflict";
+      status: 401 | 403 | 409 | 410;
       error: string;
     };
 
@@ -132,6 +133,7 @@ interface PairedDeviceRow {
   token_hash: string;
   pod_id: string | null;
   client_id: string | null;
+  client_proof_hash: string | null;
   name_custom: number;
   legacy_full_access: number;
   owner_token_hash: string | null;
@@ -204,6 +206,7 @@ export class PairingStore {
         revoked_at TEXT,
         pod_id TEXT,
         client_id TEXT,
+        client_proof_hash TEXT,
         name_custom INTEGER NOT NULL DEFAULT 0,
         legacy_full_access INTEGER NOT NULL DEFAULT 0,
         owner_token_hash TEXT
@@ -219,6 +222,7 @@ export class PairingStore {
     );
     if (!cols.has("pod_id")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN pod_id TEXT;");
     if (!cols.has("client_id")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN client_id TEXT;");
+    if (!cols.has("client_proof_hash")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN client_proof_hash TEXT;");
     if (!cols.has("name_custom")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;");
     if (!cols.has("legacy_full_access")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN legacy_full_access INTEGER NOT NULL DEFAULT 0;");
     if (!cols.has("owner_token_hash")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN owner_token_hash TEXT;");
@@ -234,7 +238,7 @@ export class PairingStore {
     const ownerHash = this.currentOwnerTokenHash?.();
     const rows = this.db
       .query(
-        `SELECT id, name, kind, token_hash, pod_id, client_id, name_custom, legacy_full_access, owner_token_hash, created_at, last_used_at, revoked_at
+        `SELECT id, name, kind, token_hash, pod_id, client_id, client_proof_hash, name_custom, legacy_full_access, owner_token_hash, created_at, last_used_at, revoked_at
          FROM paired_devices`,
       )
       .all() as PairedDeviceRow[];
@@ -271,7 +275,8 @@ export class PairingStore {
         !existing ||
         (podId && existing.podId !== podId) ||
         existing.name !== row.name ||
-        (row.client_id && existing.clientId !== row.client_id);
+        (row.client_id && existing.clientId !== row.client_id) ||
+        (row.client_proof_hash && existing.clientProofHash !== row.client_proof_hash);
       if (needsPublish) {
         this.syncReplicatedDevice({
           id: row.id,
@@ -280,6 +285,7 @@ export class PairingStore {
           ...(row.legacy_full_access === 0 ? { tokenHash: row.token_hash } : {}),
           ...(podId ? { podId } : {}),
           ...(row.client_id ? { clientId: row.client_id } : {}),
+          ...(row.client_proof_hash ? { clientProofHash: row.client_proof_hash } : {}),
           createdAt: row.created_at,
           ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
           ...(row.legacy_full_access === 1 ? { legacyFullAccess: true as const } : {}),
@@ -383,13 +389,15 @@ export class PairingStore {
     requestedKind?: PairTicketKind,
     nowMs = this.now(),
     clientId?: string,
+    clientProof?: string,
   ): PairingExchangeOutcome {
     const trimmedTicket = rawTicket.trim();
     if (!trimmedTicket) {
       return { ok: false, code: "invalid", status: 401, error: "This pairing code is not valid. Make a new one on your computer." };
     }
-    const cleanName = deviceName.trim().slice(0, 80) || "Device";
+    const cleanName = sanitizeDeviceName(deviceName, requestedKind === "computer" ? "Computer" : "Phone");
     const cleanClientId = clientId?.trim().slice(0, 120) || null;
+    const cleanProofHash = clientProof?.trim() ? hashPhoneProof(clientProof) : null;
     const hash = sha256Hex(trimmedTicket);
     const nowIso = new Date(nowMs).toISOString();
 
@@ -424,6 +432,9 @@ export class PairingStore {
       if (requestedKind === "computer" && row.kind === "phone") {
         return { ok: false, code: "wrong_kind", status: 403, error: "This pairing code is for a phone, not a computer." };
       }
+      if (cleanClientId && this.hasOtherLocalActiveClientId(cleanClientId)) {
+        return { ok: false, code: "conflict", status: 409, error: "Another paired device on this computer already uses this device id." };
+      }
 
       const deviceId = `dev_${randomBytes(12).toString("hex")}`;
       const token = randomSecret(DEVICE_TOKEN_PREFIX, 32);
@@ -442,10 +453,10 @@ export class PairingStore {
 
       this.db
         .query(
-          `INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at, pod_id, client_id, name_custom, legacy_full_access)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+          `INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at, pod_id, client_id, client_proof_hash, name_custom, legacy_full_access)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
         )
-        .run(deviceId, cleanName, row.kind, tokenHash, nowIso, nowIso, this.podId ?? null, cleanClientId);
+        .run(deviceId, cleanName, row.kind, tokenHash, nowIso, nowIso, this.podId ?? null, cleanClientId, cleanProofHash);
 
       return {
         ok: true,
@@ -467,11 +478,24 @@ export class PairingStore {
         tokenHash: sha256Hex(outcome.token),
         ...(this.podId ? { podId: this.podId } : {}),
         ...(cleanClientId ? { clientId: cleanClientId } : {}),
+        ...(cleanProofHash ? { clientProofHash: cleanProofHash } : {}),
         createdAt: outcome.usedAt,
         lastUsedAt: outcome.usedAt,
       });
     }
     return outcome;
+  }
+
+  /** True when another active (unrevoked) local device on this computer already holds `clientId`. */
+  private hasOtherLocalActiveClientId(clientId: string, excludeId?: string): boolean {
+    const row = excludeId
+      ? this.db
+          .query(`SELECT 1 FROM paired_devices WHERE client_id = ? AND revoked_at IS NULL AND id != ? LIMIT 1`)
+          .get(clientId, excludeId)
+      : this.db
+          .query(`SELECT 1 FROM paired_devices WHERE client_id = ? AND revoked_at IS NULL LIMIT 1`)
+          .get(clientId);
+    return row !== null;
   }
 
   verifyDeviceToken(token: string, nowMs = this.now()): { id: string; name: string; kind: PairTicketKind } | null {
@@ -480,7 +504,7 @@ export class PairingStore {
 
     const row = this.db
       .query(
-        `SELECT id, name, kind, token_hash, pod_id, client_id, created_at, last_used_at, revoked_at, legacy_full_access
+        `SELECT id, name, kind, token_hash, pod_id, client_id, client_proof_hash, created_at, last_used_at, revoked_at, legacy_full_access
          FROM paired_devices WHERE token_hash = ? AND legacy_full_access = 0`,
       )
       .get(hash) as
@@ -491,6 +515,7 @@ export class PairingStore {
           token_hash: string;
           pod_id: string | null;
           client_id: string | null;
+          client_proof_hash: string | null;
           created_at: string;
           last_used_at: string | null;
           revoked_at: string | null;
@@ -515,6 +540,7 @@ export class PairingStore {
             tokenHash: row.token_hash,
             ...(podId ? { podId } : {}),
             ...(row.client_id ? { clientId: row.client_id } : {}),
+            ...(row.client_proof_hash ? { clientProofHash: row.client_proof_hash } : {}),
             createdAt: row.created_at,
             lastUsedAt: nowIso,
           });
@@ -540,7 +566,7 @@ export class PairingStore {
     if (this.ownerTokenPinned) return;
     const nowMs = opts.nowMs ?? this.now();
     const cleanClientId = opts.clientId?.trim().slice(0, 120) || null;
-    const cleanName = opts.name?.trim().slice(0, 80) || "";
+    const cleanName = cleanDeviceName(opts.name);
     const id = cleanClientId
       ? `legacy_phone_${sha256Hex(`${this.podId ?? "local"}:${cleanClientId}`).slice(0, 16)}`
       : `legacy_phone_${this.podId ?? "local"}`;
@@ -609,30 +635,49 @@ export class PairingStore {
     }
   }
 
-  /** Rename a paired device (and optionally set its stable clientId). When `auto` is true, keeps manual renames intact. */
+  /**
+   * Rename a paired device (and optionally set its stable `clientId`/`clientProof` ONCE when called by
+   * the device holding that key). Rejects mutating an existing `clientId`/`clientProof` or claiming a
+   * `clientId` already held by another active device on this computer.
+   */
   renameDevice(
     id: string,
     name: string,
-    opts: { auto?: boolean; clientId?: string } = {},
-  ): boolean {
-    const cleanName = name.trim().slice(0, 80);
-    if (!cleanName) return false;
-    const cleanClientId = opts.clientId?.trim().slice(0, 120) || undefined;
+    opts: { auto?: boolean; clientId?: string; clientProof?: string; isSelf?: boolean } = {},
+  ): { updated: boolean; conflict?: string } {
+    const cleanName = cleanDeviceName(name);
+    if (!cleanName) return { updated: false };
+    // Only the device holding this key may report its own `clientId` / `clientProof`.
+    const cleanClientId = opts.isSelf ? (opts.clientId?.trim().slice(0, 120) || undefined) : undefined;
+    const cleanProofHash = opts.isSelf && opts.clientProof?.trim() ? hashPhoneProof(opts.clientProof) : undefined;
 
     const row = this.db
       .query(
-        `SELECT id, name, kind, token_hash, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
+        `SELECT id, name, kind, token_hash, pod_id, client_id, client_proof_hash, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
          FROM paired_devices WHERE id = ? AND revoked_at IS NULL`,
       )
       .get(id) as PairedDeviceRow | null;
 
     if (row) {
+      if (cleanClientId !== undefined) {
+        if (row.client_id !== null && row.client_id !== cleanClientId) {
+          return { updated: false, conflict: "Device id is already set and cannot be changed." };
+        }
+        if (this.hasOtherLocalActiveClientId(cleanClientId, row.id)) {
+          return { updated: false, conflict: "Another paired device on this computer already uses this device id." };
+        }
+      }
+      if (cleanProofHash !== undefined && row.client_proof_hash !== null && row.client_proof_hash !== cleanProofHash) {
+        return { updated: false, conflict: "Device proof is already set and cannot be changed." };
+      }
+
       const nextName = opts.auto && row.name_custom === 1 ? row.name : cleanName;
       const nextCustom = opts.auto ? row.name_custom : 1;
-      const nextClientId = cleanClientId ?? row.client_id;
+      const nextClientId = row.client_id ?? cleanClientId ?? null;
+      const nextProofHash = row.client_proof_hash ?? cleanProofHash ?? null;
       this.db
-        .query(`UPDATE paired_devices SET name = ?, name_custom = ?, client_id = ? WHERE id = ?`)
-        .run(nextName, nextCustom, nextClientId, id);
+        .query(`UPDATE paired_devices SET name = ?, name_custom = ?, client_id = ?, client_proof_hash = ? WHERE id = ?`)
+        .run(nextName, nextCustom, nextClientId, nextProofHash, id);
       const podId = row.pod_id ?? this.podId;
       this.syncReplicatedDevice({
         id: row.id,
@@ -641,14 +686,15 @@ export class PairingStore {
         ...(row.legacy_full_access === 0 ? { tokenHash: row.token_hash } : {}),
         ...(podId ? { podId } : {}),
         ...(nextClientId ? { clientId: nextClientId } : {}),
+        ...(nextProofHash ? { clientProofHash: nextProofHash } : {}),
         createdAt: row.created_at,
         ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
         ...(row.legacy_full_access === 1 ? { legacyFullAccess: true as const } : {}),
       });
-      return true;
+      return { updated: true };
     }
 
-    // Rename a replicated device record owned by another computer.
+    // Rename a replicated device record owned by another computer (name only; never mutate clientId/proof).
     if (this.replicated && !opts.auto) {
       const rec = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null);
       if (rec && !rec.revokedAt && !this.isRevokedReplicated(id)) {
@@ -658,22 +704,23 @@ export class PairingStore {
           kind: rec.kind,
           ...(rec.tokenHash ? { tokenHash: rec.tokenHash } : {}),
           ...(rec.podId ? { podId: rec.podId } : {}),
-          ...(cleanClientId ?? rec.clientId ? { clientId: (cleanClientId ?? rec.clientId)! } : {}),
+          ...(rec.clientId ? { clientId: rec.clientId } : {}),
+          ...(rec.clientProofHash ? { clientProofHash: rec.clientProofHash } : {}),
           createdAt: rec.createdAt,
           ...(rec.lastUsedAt ? { lastUsedAt: rec.lastUsedAt } : {}),
           ...(rec.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
         });
-        return true;
+        return { updated: true };
       }
     }
-    return false;
+    return { updated: false };
   }
 
   listDevices(): PairedDevice[] {
     const byId = new Map<string, PairedDevice>();
     const rows = this.db
       .query(
-        `SELECT id, name, kind, pod_id, client_id, name_custom, legacy_full_access, owner_token_hash, created_at, last_used_at, revoked_at
+        `SELECT id, name, kind, pod_id, client_id, client_proof_hash, name_custom, legacy_full_access, owner_token_hash, created_at, last_used_at, revoked_at
          FROM paired_devices ORDER BY created_at DESC`,
       )
       .all() as PairedDeviceRow[];
@@ -694,6 +741,7 @@ export class PairingStore {
         kind: row.kind,
         ...(podId ? { podId } : {}),
         ...(row.client_id ? { clientId: row.client_id } : {}),
+        ...(row.client_proof_hash ? { clientProofHash: row.client_proof_hash } : {}),
         createdAt: row.created_at,
         ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
         ...(row.legacy_full_access === 1 ? { legacyFullAccess: true as const } : {}),
@@ -701,6 +749,8 @@ export class PairingStore {
     }
     for (const rec of this.readReplicatedDevices()) {
       if (rec.revokedAt || revokedLocally.has(rec.id) || byId.has(rec.id)) continue;
+      // Replicated rows from other computers can NEVER fabricate a legacy full-access pairing for THIS computer.
+      if (rec.legacyFullAccess && (!rec.podId || rec.podId === this.podId)) continue;
       const isRevoked = this.isRevokedReplicated(rec.id);
       if (isRevoked) {
         // Show a pending sign-out row only while waiting for another offline computer to confirm revocation.
@@ -712,6 +762,7 @@ export class PairingStore {
           kind: rec.kind,
           podId: rec.podId as PodId,
           ...(rec.clientId ? { clientId: rec.clientId } : {}),
+          ...(rec.clientProofHash ? { clientProofHash: rec.clientProofHash } : {}),
           createdAt: rec.createdAt,
           ...(rec.lastUsedAt ? { lastUsedAt: rec.lastUsedAt } : {}),
           ...(rec.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
@@ -725,6 +776,7 @@ export class PairingStore {
         kind: rec.kind,
         ...(rec.podId ? { podId: rec.podId as PodId } : {}),
         ...(rec.clientId ? { clientId: rec.clientId } : {}),
+        ...(rec.clientProofHash ? { clientProofHash: rec.clientProofHash } : {}),
         createdAt: rec.createdAt,
         ...(rec.lastUsedAt ? { lastUsedAt: rec.lastUsedAt } : {}),
         ...(rec.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
@@ -759,6 +811,14 @@ export class PairingStore {
       }
     }
     return { found: false, local: false, legacyFullAccess: false };
+  }
+
+  /** True when at least one active (unrevoked) legacy full-access pairing exists in this computer's own SQLite DB. */
+  hasLocalUnrevokedLegacyDevice(): boolean {
+    const row = this.db
+      .query(`SELECT 1 FROM paired_devices WHERE legacy_full_access = 1 AND revoked_at IS NULL LIMIT 1`)
+      .get();
+    return row !== null;
   }
 
   /** True when `id` is an active local old full-access pairing on this computer (needs main-key rotation to sign out). */
@@ -845,6 +905,10 @@ export class PairingStore {
       const rep = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null);
       if (rep) {
         const podId = rep.podId as PodId | undefined;
+        // A replicated legacy record claiming THIS computer (with no local SQLite row) is ignored and never treated as a removal.
+        if (rep.legacyFullAccess && (!podId || podId === this.podId)) {
+          return { removed: false, local: false, ...(podId ? { podId } : {}), legacyFullAccess: true };
+        }
         const alreadyRevoked = this.isRevokedReplicated(id);
         if (!alreadyRevoked) {
           this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
@@ -953,6 +1017,7 @@ export class PairingStore {
         ...(record.tokenHash ? { tokenHash: record.tokenHash } : {}),
         ...(record.podId ? { podId: record.podId } : {}),
         ...(record.clientId ? { clientId: record.clientId } : {}),
+        ...(record.clientProofHash ? { clientProofHash: record.clientProofHash } : {}),
         createdAt: record.createdAt,
         ...(record.lastUsedAt ? { lastUsedAt: record.lastUsedAt } : {}),
         ...(record.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
