@@ -9,9 +9,44 @@ pub enum CallerKind {
 pub struct AuthConfig {
     pub owner_token: str
     pub mesh_token: str
+    pub owner_token_pinned: bool
+    pub mesh_token_pinned: bool
     pub data_dir: str
     pub db_path: str
     pub public_port: u16
+}
+
+/// Resolves the live `(owner_token, mesh_token)` pair: when not pinned by env (`HELM_TOKEN` /
+/// `HELM_MESH_TOKEN`), re-reads `<dataDir>/credentials.json` so main-key or mesh-key rotation
+/// performed atomically by TypeScript immediately invalidates retired keys on Blood endpoints too.
+priv fn current_tokens(cfg: AuthConfig) -> (str, str) needs { std.sys.Fs } {
+    if cfg.owner_token_pinned && cfg.mesh_token_pinned {
+        return (cfg.owner_token.clone(), cfg.mesh_token.clone())
+    }
+    let path = "${cfg.data_dir}/credentials.json"
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return (cfg.owner_token.clone(), cfg.mesh_token.clone())
+    }
+    let rb = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(rb.view_of())
+    let live_owner = if cfg.owner_token_pinned {
+        cfg.owner_token.clone()
+    } else {
+        match (try c.opt_str("ownerToken")) {
+            .Ok(.Some(t)) => if t.len() > 0u64 { t } else { cfg.owner_token.clone() },
+            _ => cfg.owner_token.clone(),
+        }
+    }
+    let live_mesh = if cfg.mesh_token_pinned {
+        cfg.mesh_token.clone()
+    } else {
+        match (try c.opt_str("meshToken")) {
+            .Ok(.Some(t)) => if t.len() > 0u64 { t } else { cfg.mesh_token.clone() },
+            _ => cfg.mesh_token.clone(),
+        }
+    }
+    (live_owner, live_mesh)
 }
 
 priv fn safe_eq_str(a: str, b: str) -> bool {
@@ -58,11 +93,12 @@ priv fn lookup_paired_device(cfg: AuthConfig, helm_db: helmd_sqlite.Db, token: s
     }
 }
 
-pub fn authenticate(cfg: AuthConfig, helm_db: helmd_sqlite.Db, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
+pub fn authenticate(cfg: AuthConfig, helm_db: helmd_sqlite.Db, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
     if auth_header is .Some(ah) {
         if extract_bearer(ah) is .Some(tok) {
-            if safe_eq_str(tok, cfg.owner_token) { return .Some(.Owner) }
-            if cfg.mesh_token.len() > 0u64 && safe_eq_str(tok, cfg.mesh_token) { return .Some(.Computer) }
+            let (live_owner, live_mesh) = current_tokens(cfg)
+            if safe_eq_str(tok, live_owner) { return .Some(.Owner) }
+            if live_mesh.len() > 0u64 && safe_eq_str(tok, live_mesh) { return .Some(.Computer) }
             return lookup_paired_device(cfg, helm_db, tok)
         }
         return .None
@@ -91,11 +127,12 @@ pub fn authenticate_allow_query_token(
     host_header: Option<str>,
     origin_header: Option<str>,
     sec_fetch_site: Option<str>,
-) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
+) -> Option<CallerKind> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
     if auth_header is .None {
         if query_param(raw_query, "token") is .Some(qt) {
-            if safe_eq_str(qt, cfg.owner_token) { return .Some(.Owner) }
-            if cfg.mesh_token.len() > 0u64 && safe_eq_str(qt, cfg.mesh_token) { return .Some(.Computer) }
+            let (live_owner, live_mesh) = current_tokens(cfg)
+            if safe_eq_str(qt, live_owner) { return .Some(.Owner) }
+            if live_mesh.len() > 0u64 && safe_eq_str(qt, live_mesh) { return .Some(.Computer) }
             return lookup_paired_device(cfg, helm_db, qt)
         }
     }

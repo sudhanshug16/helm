@@ -112,6 +112,24 @@ describe("Wave 0 / Group 1: Health, Pairing, and Complete Access Matrix", () => 
     expect(listPhone.body.ok).toBe(false);
     expect(listPhone.body.error?.code).toBe("forbidden");
 
+    // Phone self-rename allowed; renaming another device forbidden (release-28 rule)
+    const renameSelf = await helmd.rpc<{ ok: boolean; updated: boolean; devices: Array<{ id: string; name: string }> }>(
+      "mesh.devices.rename",
+      { id: "self", name: "Renamed Temp Phone" },
+      { token: paired.token },
+    );
+    expect(renameSelf.ok).toBe(true);
+    expect(renameSelf.updated).toBe(true);
+    expect(renameSelf.devices.some((d) => d.id === paired.deviceId && d.name === "Renamed Temp Phone")).toBe(true);
+
+    const renameOther = await helmd.rpcRaw(
+      "mesh.devices.rename",
+      { id: helmd.computerDeviceId, name: "Hijacked" },
+      { token: paired.token },
+    );
+    expect(renameOther.body.ok).toBe(false);
+    expect(renameOther.body.error?.code).toBe("forbidden");
+
     // Phone cannot remove a DIFFERENT device, but CAN remove itself
     const rmOther = await helmd.rpcRaw("mesh.devices.remove", { id: helmd.computerDeviceId }, { token: paired.token });
     expect(rmOther.body.ok).toBe(false);
@@ -125,7 +143,7 @@ describe("Wave 0 / Group 1: Health, Pairing, and Complete Access Matrix", () => 
     expect(afterRevoke.status).toBe(401);
   });
 
-  test("live wire access check across ALL 38 HTTP and WebSocket routes for owner, computer, phone, agent, no_key", async () => {
+  test("live wire access check across ALL 39 HTTP and WebSocket routes for owner, computer, phone, agent, no_key", async () => {
     const callers: Array<{ key: keyof typeof ROUTE_ACCESS_TABLE[string]; wire: WireCaller }> = [
       { key: "owner", wire: "owner" },
       { key: "computer", wire: "computer" },
@@ -204,12 +222,14 @@ describe("Wave 0 / Group 1: Health, Pairing, and Complete Access Matrix", () => 
         } else if (expected === "oauth_state") {
           expect(res.status, `${routeKey} as ${c.key}`).not.toBe(401);
           expect(res.status, `${routeKey} as ${c.key}`).not.toBe(403);
+        } else if (expected === "loopback_proxy") {
+          expect([401, 403], `${routeKey} as ${c.key}`).toContain(res.status);
         }
       }
     }
   });
 
-  test("live wire access check across ALL 211 RPC methods for owner, computer, phone, agent, no_key", async () => {
+  test("live wire access check across ALL 214 RPC methods for owner, computer, phone, agent, no_key", async () => {
     // 1. Check no_key and agent once on POST /api/rpc + sample across methods (all blocked at HTTP gate -> 401)
     const unauth = await helmd.rpcRaw("system.health", {}, { caller: "none" });
     expect(unauth.status).toBe(401);

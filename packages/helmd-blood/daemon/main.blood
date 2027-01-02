@@ -161,12 +161,18 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
     }
     if opts.worker_mode {
         provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live } {
-            let owner_tok = std.sys.Env.var("HELM_TOKEN") ?? load_token_from_credentials(opts.data_dir, "ownerToken")
-            let mesh_tok = std.sys.Env.var("HELM_MESH_TOKEN") ?? load_token_from_credentials(opts.data_dir, "meshToken")
+            let env_owner = std.sys.Env.var("HELM_TOKEN")
+            let env_mesh = std.sys.Env.var("HELM_MESH_TOKEN")
+            let owner_pinned = env_owner is .Some(_)
+            let mesh_pinned = env_mesh is .Some(_)
+            let owner_tok = env_owner ?? load_token_from_credentials(opts.data_dir, "ownerToken")
+            let mesh_tok = env_mesh ?? load_token_from_credentials(opts.data_dir, "meshToken")
             let allow_fault = (std.sys.Env.var("HELM_BLOOD_ALLOW_FAULT_INJECT") ?? "") == "1"
             let cfg = AuthConfig {
                 owner_token: owner_tok,
                 mesh_token: mesh_tok,
+                owner_token_pinned: owner_pinned,
+                mesh_token_pinned: mesh_pinned,
                 data_dir: opts.data_dir.clone(),
                 db_path: opts.db_path.clone(),
                 public_port: opts.public_port,

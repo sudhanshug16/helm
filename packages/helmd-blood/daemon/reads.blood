@@ -441,7 +441,7 @@ pub fn format_message_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
     out.push_byte(125u8)
 }
 
-pub const RUN_SELECT_COLS: str = "id, agent_id, thread_id, task_id, pod_id, epoch, stays, stalls, status, model, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, trigger_id, due_at, topic, started_at, finished_at, summary, error, waiting_json"
+pub const RUN_SELECT_COLS: str = "id, agent_id, thread_id, task_id, pod_id, epoch, stays, stalls, status, model, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, trigger_id, due_at, topic, started_at, finished_at, summary, error, waiting_json, tried_json"
 
 pub fn format_run_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
     // 0:id 1:agent_id 2:thread_id 3:task_id 4:pod_id 5:epoch 6:stays 7:stalls
@@ -494,6 +494,13 @@ pub fn format_run_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
     if col_opt_str(cols[21u64]) is .Some(wj) {
         if col_is_valid_json(wj) {
             json_push_kv_raw(mut out, "waiting", wj, false)
+        }
+    }
+    if cols.len() >= 23u64 {
+        if col_opt_str(cols[22u64]) is .Some(tj) {
+            if col_is_valid_json(tj) {
+                json_push_kv_raw(mut out, "tried", tj, false)
+            }
         }
     }
     out.push_byte(125u8)

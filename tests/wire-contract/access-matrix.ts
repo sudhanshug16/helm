@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
  * - "frame_auth": WebSocket upgrade allowed on valid origin/loopback; auth enforced in first WS `hello` frame
  * - "mesh": authenticated with `x-helm-mesh-token` or Bearer mesh/owner token (401 without token or with phone/agent token)
  */
-export type ExpectedAccess = "allow" | "401" | "403" | "ticket" | "oauth_state" | "frame_auth" | "mesh";
+export type ExpectedAccess = "allow" | "401" | "403" | "ticket" | "oauth_state" | "frame_auth" | "mesh" | "loopback_proxy";
 
 export interface RouteAccessExpectation {
   readonly owner: ExpectedAccess;
@@ -57,7 +57,7 @@ export const ROUTE_ACCESS_TABLE: Record<string, RouteAccessExpectation> = {
   "GET /clips/:id": { ...COMPUTERS_ROUTE, probePath: "/clips/clp_nonexistent_probe" },
   "GET /clips/:id/video": { ...COMPUTERS_ROUTE, probePath: "/clips/clp_nonexistent_probe/video" },
   "GET /clips/:id/thumb": { ...COMPUTERS_ROUTE, probePath: "/clips/clp_nonexistent_probe/thumb" },
-  "GET /oauth/mcp/callback": { owner: "oauth_state", computer: "oauth_state", phone: "oauth_state", agent: "oauth_state", no_key: "oauth_state", probePath: "/api/mcp/oauth/callback" },
+  "GET /api/mcp/oauth/callback": { owner: "oauth_state", computer: "oauth_state", phone: "oauth_state", agent: "oauth_state", no_key: "oauth_state", probePath: "/api/mcp/oauth/callback" },
   "GET /app": { ...PUB_ROUTE, probePath: "/app" },
   "GET /app/*": { ...PUB_ROUTE, probePath: "/app/index.html" },
   "GET /api/desktop/status": { ...OWNER_ONLY_ROUTE, probePath: "/api/desktop/status" },
@@ -75,7 +75,8 @@ export const ROUTE_ACCESS_TABLE: Record<string, RouteAccessExpectation> = {
   "POST /api/mesh/heartbeat": { ...MESH_ROUTE, probePath: "/api/mesh/heartbeat" },
   "POST /api/mesh/secrets": { ...MESH_ROUTE, probePath: "/api/mesh/secrets" },
   "POST /api/mesh/browser/action": { ...MESH_ROUTE, probePath: "/api/mesh/browser/action" },
-  "POST /api/mesh/mcp-proxy": { ...MESH_ROUTE, probePath: "/api/mesh/mcp/proxy" },
+  "POST /api/mesh/mcp/proxy": { ...MESH_ROUTE, probePath: "/api/mesh/mcp/proxy" },
+  "ALL /api/internal/antigravity-proxy/*": { owner: "loopback_proxy", computer: "loopback_proxy", phone: "loopback_proxy", agent: "loopback_proxy", no_key: "loopback_proxy", probePath: "/api/internal/antigravity-proxy/v1/models" },
   "WS /ws": { ...ALL_DEVICES_ROUTE, probePath: "/ws" },
   "WS /ws/events": { ...ALL_DEVICES_ROUTE, probePath: "/ws/events" },
   "WS /ws/chrome-ext": { owner: "frame_auth", computer: "frame_auth", phone: "frame_auth", agent: "frame_auth", no_key: "frame_auth", probePath: "/ws/chrome-ext" },
@@ -216,6 +217,7 @@ export const RPC_ACCESS_TABLE: Record<string, RpcAccessExpectation> = {
   "mesh.ticket.cancel": R_COMP,
   "mesh.devices.list": R_COMP,
   "mesh.devices.remove": R_ALL,
+  "mesh.devices.rename": R_ALL,
   "mesh.add_peer": R_COMP,
   "mesh.remove_peer": R_COMP,
 
@@ -265,7 +267,9 @@ export const RPC_ACCESS_TABLE: Record<string, RpcAccessExpectation> = {
   "hub.status": R_ALL,
   "hub.configure": R_COMP,
   "hub.account": R_COMP,
+  "hub.devices.list": R_COMP,
   "hub.devices.signOut": R_COMP,
+  "hub.devices.rename": R_COMP,
   "hub.devices.invite": R_COMP,
   "hub.test": R_ALL,
   "hub.syncNow": R_ALL,
