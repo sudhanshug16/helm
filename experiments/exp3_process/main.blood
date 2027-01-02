@@ -1,0 +1,113 @@
+namespace exp3_process
+
+@derive(std.Json, Eq, Show)
+struct RpcReq {
+    id: u64
+    method: str
+    text: str
+}
+
+@derive(std.Json, Eq, Show)
+struct RpcResp {
+    id: u64
+    ok: bool
+    echo: str
+    pid: u64
+    grandchild_pid: u64
+}
+
+priv fn read_line_within(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, timeout_ns: u64) -> str fails { std.sys.IoError, std.Malformed } {
+    let deadline = std.perf.now_ns() + timeout_ns
+    loop () {
+        let view = pending.view_of()
+        let nl: Option<u64> = {
+            let found: Option<u64> = .None
+            for i in 0..view.len() {
+                if view[i] == 10u8 { found = .Some(i); break }
+            }
+            found
+        }
+        if nl is .Some(pos) {
+            let line = std.text.from_utf8_slice(view[0..pos])?
+            let rest = std.bytes.Bytes.new()
+            if pos + 1 < view.len() {
+                rest.push_bytes(view[pos + 1..view.len()])
+            }
+            pending = rest
+            return line
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            fail std.sys.io(.TimedOut, "line-read")
+        }
+        let n = child.read_stdout_within(mut pending, deadline - now)?
+        if n == 0 {
+            fail std.sys.io(.UnexpectedEof, "child-stdout")
+        }
+        continue()
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { std.sys.Host } {
+        // Spawn a shell child in its own process group that starts a long-lived grandchild (`sleep 30`),
+        // writes a stderr banner, and echoes JSONL requests line-by-line (modeling claude/codex/ACP stdio).
+        let script = r#"sleep 30 & gpid=$!; echo ready-stderr >&2; while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"ok":true,"echo":"got-%s","pid":%d,"grandchild_pid":%d}\n' "$id" "$id" "$$" "$gpid"; done"#
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, script)
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let cpid: u32 = 0u32
+        let gpid: u64 = 0u64
+        let stderr_line: str = ""
+        let alive_before: bool = false
+        {
+            let child = std.sys.spawn_io(cmd, opts)?
+            defer std.sys.IoChild.abort(move child)
+            cpid = child.pid()
+            let pending = std.bytes.Bytes.new()
+            let err_buf = std.bytes.Bytes.new()
+            let _ = child.read_stderr_within(mut err_buf, 1_000_000_000u64)?
+            stderr_line = err_buf.to_str()?
+
+            for i in 1u64..4u64 {
+                let req = RpcReq { id: i, method: "turn/send", text: "hello-${i}" }
+                let wire = "${std.json.encode(req)}\n"
+                child.write_all(std.bytes.of_str(wire).view_of())?
+                let raw_line = read_line_within(mut child, mut pending, 2_000_000_000u64)?
+                let resp = std.json.decode<RpcResp>(raw_line)?
+                gpid = resp.grandchild_pid
+                std.sys.Stdio.write_out("jsonl[${i}]: ok=${resp.ok} echo=${resp.echo} cpid=${resp.pid} gpid=${resp.grandchild_pid}\n")?
+            }
+
+            // Verify grandchild is alive before abort; defer aborts (-pgid) on block exit!
+            alive_before = try {
+                std.sys.Process.kill(gpid, 0i32)?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        // Small pause so OS finishes reaping the grandchild
+        std.sys.Clock.sleep(std.time.millis(50))
+        let alive_after = try {
+            std.sys.Process.kill(gpid, 0i32)?
+            true
+        } catch {
+            _ => false
+        }
+
+        // Also test std.sys.Signals open + close
+        let sigs = std.sys.Signals.open([.Int, .Term])?
+        sigs.close()?
+
+        std.sys.Stdio.write_out("stderr=${stderr_line.trim()} child_pid=${cpid} gpid=${gpid} alive_before=${alive_before} alive_after=${alive_after} signals_ok=true\n")?
+    }
+}

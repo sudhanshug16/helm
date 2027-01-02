@@ -1,0 +1,6 @@
+Package {
+    name: "script50"
+    entry: "script50.main"
+    toolchain: "0.0.28"
+    caps: [.Stdio]
+}

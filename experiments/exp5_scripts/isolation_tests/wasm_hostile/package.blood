@@ -1,0 +1,9 @@
+Package {
+    name: "wasm_hostile"
+    toolchain: "0.0.28"
+    caps: []
+    ffi: Ffi {
+        symbols: ["run_loop_budget", "run_loop_raw", "run_mem_bomb", "run_json50"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

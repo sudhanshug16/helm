@@ -1,0 +1,48 @@
+namespace hostile_native
+
+extern service LibSystem {
+    fn system(cmd: std.ffi.CStr) -> i32 = "system"
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, LibSystem } {
+        let a = std.os.args()
+        if a.len() < 1 { return }
+        let mode = a[0].clone()
+        if mode == "fs" {
+            let p = if a.len() > 1 { a[1].clone() } else { "/etc/hosts" }
+            let txt = try { std.sys.Fs.read_text(p)? } catch { _ => "DENIED" }
+            std.sys.Stdio.write_out("fs=${txt.trim()}\n")?
+        } else if mode == "net" {
+            let ok = try {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), 1u16), Option.None)?
+                std.sys.Net.close_quiet(move fd)
+                "CONNECTED"
+            } catch {
+                e => "ERR:${std.text.show(e.kind)}"
+            }
+            std.sys.Stdio.write_out("net=${ok}\n")?
+        } else if mode == "proc" {
+            let ok = try {
+                let out = std.sys.Process.run(std.sys.command("/bin/echo"))?
+                "SPAWNED:${out.stdout.trim()}"
+            } catch {
+                _ => "DENIED"
+            }
+            std.sys.Stdio.write_out("proc=${ok}\n")?
+        } else if mode == "c_ffi" {
+            let rc = LibSystem.system(c"/bin/echo c-escaped >/dev/null")
+            std.sys.Stdio.write_out("c_ffi_rc=${rc}\n")?
+        } else if mode == "loop" {
+            let x: u64 = 0u64
+            while true { x += 1u64 }
+            std.sys.Stdio.write_out("loop=${x}\n")?
+        } else if mode == "mem" {
+            let chunks: Vec<Vec<u8>> = []
+            for _i in 0u64..512u64 {
+                chunks.push(Vec.filled<u8>(1_048_576u64, 42u8))
+            }
+            std.sys.Stdio.write_out("mem_mb=${chunks.len()}\n")?
+        }
+    }
+}

@@ -1,0 +1,88 @@
+namespace exp6_bsqlite
+
+@derive(std.Json)
+struct ThreadRow {
+    id: str
+    title: str
+    kind: str
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rs.cell(row, col) else { return "" }
+    match v.clone() {
+        .Text(b) => std.text.from_utf8(b) ?? ""
+        .Int(n) => std.text.show(n)
+        _ => ""
+    }
+}
+
+priv layer MiniExchange(db_path: str): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1u32)?
+        b.add(.Get, "/threads", 2u32)?
+        b.add(.Get, "/ws", 3u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            return http.Outcome.Reply(http.Response.json(200u16, r#"{"ok":true,"engine":"blood-bsqlite"}"#))
+        }
+        if meta.route_id == 2u32 {
+            let body: str = try {
+                let db = bsqlite.Database.open(db_path)?
+                defer bsqlite.Database.close(move db)
+                let rs = db.query("SELECT id, title, kind FROM threads ORDER BY created_at")?
+                let rows: Vec<ThreadRow> = []
+                for i in 0..rs.len() {
+                    rows.push(ThreadRow {
+                        id: cell_str(rs, i, 0),
+                        title: cell_str(rs, i, 1),
+                        kind: cell_str(rs, i, 2),
+                    })
+                }
+                std.json.encode(rows)
+            } catch {
+                _ => "[]"
+            }
+            return http.Outcome.Reply(http.Response.json(200u16, body))
+        }
+        if meta.route_id == 3u32 {
+            let key = req.header("Sec-WebSocket-Key") ?? ""
+            let accept = http.websocket_accept_key(key)
+            if accept.len() == 0 {
+                return http.Outcome.Reply(http.Response.text(400u16, "bad ws"))
+            }
+            let hdrs = http.ClientHeaders.new()
+            hdrs.set("Upgrade", "websocket") ?? ()
+            hdrs.set("Connection", "Upgrade") ?? ()
+            hdrs.set("Sec-WebSocket-Accept", accept) ?? ()
+            return http.Outcome.Upgrade { head: http.ResponseHead { status: 101u16, headers: hdrs }, flight: http.FlightId.new(1u64) }
+        }
+        http.Outcome.Reply(http.Response.text(404u16, "not found"))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Unaudited } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: exp6_bsqlite <port> <db_path>")
+            return
+        }
+        let port = std.num.parse_u64(args[0])?.to_u16()
+        let db_path = args[1].clone()
+        // Warm open DB once on startup (just like helmd opening SQLite before listening)
+        {
+            let db = bsqlite.Database.open_rw(db_path) catch { _ => fail std.sys.io(.Other { code: 1 }, db_path) }
+            defer bsqlite.Database.close(move db)
+            let _ = db.query("PRAGMA user_version") catch { _ => fail std.sys.io(.Other { code: 2 }, db_path) }
+        }
+        let sigs = std.sys.Signals.open([.Int, .Term])?
+        defer sigs.close() ?? ()
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+        defer http.ServerHandle.release(move handle)
+        provide { MiniExchange(db_path), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            srv.run_on_signals(sigs)?
+        }
+    }
+}

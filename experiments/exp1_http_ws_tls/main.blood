@@ -1,0 +1,278 @@
+namespace exp1_http_ws_tls
+
+@derive(std.Json, Eq, Show)
+struct Health {
+    ok: bool
+    engine: str
+}
+
+priv fn serve_ws_echo(move detached: http.DetachedConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let dup = http.Duplex.from_detached(move detached)
+    let rx = std.bytes.Bytes.new()
+    let done = false
+    let deadline = std.perf.now_ns() + 5_000_000_000u64
+    while !done && std.perf.now_ns() < deadline {
+        let (d2, flow) = http.Duplex.read(move dup, mut rx, 4096u64)
+        dup = d2
+        match flow {
+            .Moved { .. } => {
+                match http.ws_decode_frame(rx.view_of(), 65536u64) {
+                    .Frame { frame, consumed } => {
+                        let rest = std.bytes.Bytes.new()
+                        let v = rx.view_of()
+                        if consumed < v.len() { rest.push_bytes(v[consumed..v.len()]) }
+                        rx = rest
+                        if frame.opcode == http.WS_OPCODE_TEXT {
+                            let txt = std.text.from_utf8(frame.payload) ?? ""
+                            let reply_msg = "echo:${txt}"
+                            let enc = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(reply_msg).view_of(), .None)
+                            let (d3, _) = http.Duplex.write(move dup, enc.view_of())
+                            let (d4, _) = http.Duplex.flush(move d3)
+                            dup = d4
+                        } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                            let close_enc = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
+                            let (d3, _) = http.Duplex.write(move dup, close_enc.view_of())
+                            let (d4, _) = http.Duplex.flush(move d3)
+                            dup = d4
+                            done = true
+                        }
+                    }
+                    .Incomplete => {}
+                    _ => { done = true }
+                }
+            }
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            .Ended | .Failed { .. } => { done = true }
+        }
+    }
+    http.Duplex.close(move dup)
+}
+
+priv layer DemoExchange(pull_step: std.sync.Shared<std.sync.Atomic<u64>>): http.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1u32)?
+        b.add(.Get, "/stream", 2u32)?
+        b.add(.Get, "/ws", 3u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            let body = std.json.encode(Health { ok: true, engine: "blood-http" })
+            return http.Outcome.Reply(http.Response.json(200u16, body))
+        }
+        if meta.route_id == 2u32 {
+            let hdrs = http.ClientHeaders.new()
+            hdrs.set("Content-Type", "text/event-stream") ?? ()
+            hdrs.set("Cache-Control", "no-cache") ?? ()
+            return http.Outcome.Pull { head: http.ResponseHead { status: 200u16, headers: hdrs }, flight: http.FlightId.new(1u64) }
+        }
+        if meta.route_id == 3u32 {
+            let key = req.header("Sec-WebSocket-Key") ?? ""
+            let accept = http.websocket_accept_key(key)
+            if accept.len() == 0 {
+                return http.Outcome.Reply(http.Response.text(400u16, "bad ws key"))
+            }
+            let hdrs = http.ClientHeaders.new()
+            hdrs.set("Upgrade", "websocket") ?? ()
+            hdrs.set("Connection", "Upgrade") ?? ()
+            hdrs.set("Sec-WebSocket-Accept", accept) ?? ()
+            return http.Outcome.Upgrade { head: http.ResponseHead { status: 101u16, headers: hdrs }, flight: http.FlightId.new(2u64) }
+        }
+        http.Outcome.Reply(http.Response.text(404u16, "not found"))
+    }
+
+    fn pull(_meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let n = pull_step.with({ a => a.fetch_add(1u64, .SeqCst) })
+        if n < 3u64 {
+            http.sse_event(mut out, "delta", std.text.show(n + 1u64), "chunk-${n + 1u64}")
+            if n == 2u64 { http.PullStep.Done } else { http.PullStep.More }
+        } else {
+            http.PullStep.Done
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        serve_ws_echo(move detached)
+        Option.None
+    }
+}
+
+priv fn run_plain_server_and_clients() -> str needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } fails { std.sys.IoError, http.RouteConflict, http.ClientError, http.WsConnError, std.Malformed } {
+    let step = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move step)
+
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 0u16 })?
+    let port = srv.port()
+    let h_client = handle.share()
+    let step_srv = step.share()
+
+    let summary: str = ""
+    scope {
+        let t_cli = fork {
+            let h_c = h_client.share()
+            defer http.ServerHandle.release(move h_c)
+            while !h_c.is_ready() {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let res: str = try {
+                // 1. HTTP GET /health + GET /stream (SSE chunked) via ClientFetch
+                let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                let health_body: str = provide { http.ClientFetch(fetch_cfg) } {
+                    let r1 = http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${port}/health"))?
+                    let r2 = http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${port}/stream"))?
+                    let s1 = std.text.from_utf8(r1.body)?
+                    let s2 = std.text.from_utf8(r2.body)?
+                    "health_status=${r1.status} health=${s1} stream_status=${r2.status} stream_has_3=${s2.contains("chunk-1") && s2.contains("chunk-2") && s2.contains("chunk-3")}"
+                }
+
+                // 2. WebSocket client -> Blood WebSocket server echo
+                let ws_cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 3000u64 }
+                let ws_echo: str = ""
+                {
+                    let ws = http.WsConn.connect("ws://127.0.0.1:${port}/ws", [], Option.None, ws_cfg)?
+                    defer { let _ = http.WsConn.close(move ws, http.WsClose.normal(), 1000u64) }
+                    let dl = std.perf.now_ns() + 3_000_000_000u64
+                    ws.send_text("ping-from-blood-ws", dl)?
+                    while ws_echo.len() == 0 && std.perf.now_ns() < dl {
+                        if ws.next_event(dl)? is .Some(ev) {
+                            match ev {
+                                .Message(.Text(t)) => { ws_echo = t }
+                                .Closed(_) => break
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "${health_body} ws_echo=${ws_echo}"
+            } catch {
+                _ => "client-failed"
+            }
+            h_c.shutdown()
+            res
+        }
+        provide { DemoExchange(step_srv), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let _: Option<()> = try srv.run()
+        }
+        summary = std.tasks.Task.join_ok(move t_cli)
+    }
+    std.sync.Shared.release_atomic(move step_srv)
+    http.ServerHandle.release(move h_client)
+    http.ServerHandle.release(move handle)
+    summary
+}
+
+priv fn run_tls_wss_loopback(cert_pem_path: str, key_pem_path: str, ca_pem_path: str) -> str needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } fails { std.sys.IoError, http.RouteConflict, tls.ServerConfigError, tls.Error, http.WsConnError } {
+    let cert_pem = std.sys.Fs.read(cert_pem_path)?
+    let key_pem = std.sys.Fs.read(key_pem_path)?
+    let ca_pem = std.sys.Fs.read(ca_pem_path)?
+
+    let step = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move step)
+
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 0u16 })?
+    let port = srv.port()
+
+    let id = tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), ["localhost"]) catch {
+        e => {
+            http.BoundServer.close(move srv)
+            http.ServerHandle.release(move handle)
+            fail e
+        }
+    }
+    let tls_srv = tls.Tls.open_server(tls.ServerConfig { identities: [id], alpn: ["http/1.1"] }) catch {
+        e => {
+            http.BoundServer.close(move srv)
+            http.ServerHandle.release(move handle)
+            fail e
+        }
+    }
+
+    let h_client = handle.share()
+    let step_srv = step.share()
+
+    let out: str = ""
+    scope {
+        let t_cli = fork {
+            let h_c = h_client.share()
+            defer http.ServerHandle.release(move h_c)
+            while !h_c.is_ready() {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let https_res: str = provide { std.sys.TlsRoots.Test } {
+                std.sys.TlsRoots.TestControl.set_pem(ca_pem.view_of())
+                let fetch_cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: true }
+                provide { http.ClientFetch(fetch_cfg) } {
+                    try {
+                        let r = http.Client.execute(http.ClientRequest.get("https://localhost:${port}/health"))?
+                        let b = std.text.from_utf8(r.body) ?? ""
+                        "https_status=${r.status} body=${b}"
+                    } catch {
+                        _ => "https-err"
+                    }
+                }
+            }
+            let roots_opt = try tls.TrustStore.from_pem(ca_pem.view_of())
+            let wss_res: str = match roots_opt {
+                .Err(_) => "bad-ca-pem",
+                .Ok(roots) => try {
+                    let ws_cfg = http.WsDialConfig { allow_insecure: false, allow_private_ips: true, connect_timeout_ms: 5000u64 }
+                    let ws_echo: str = ""
+                    let is_tls: bool = false
+                    {
+                        let ws = http.WsConn.connect_with_roots("wss://localhost:${port}/ws", [], Option.None, ws_cfg, roots)?
+                        defer { let _ = http.WsConn.close(move ws, http.WsClose.normal(), 1000u64) }
+                        is_tls = ws.is_tls()
+                        let dl = std.perf.now_ns() + 3_000_000_000u64
+                        ws.send_text("secret-over-tls13", dl)?
+                        while ws_echo.len() == 0 && std.perf.now_ns() < dl {
+                            if ws.next_event(dl)? is .Some(ev) {
+                                match ev {
+                                    .Message(.Text(t)) => { ws_echo = t }
+                                    .Closed(_) => break
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    "is_tls=${is_tls} wss_echo=${ws_echo}"
+                } catch {
+                    http.WsConnError.Protocol(pe) => "ws-proto:${std.text.show(pe)}",
+                    http.WsConnError.Transport(_) => "ws-transport-err",
+                }
+            }
+            let res: str = "${https_res} | ${wss_res}"
+            h_c.shutdown()
+            res
+        }
+        provide { DemoExchange(step_srv), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let _: Option<()> = try srv.run_tls(move tls_srv)
+        }
+        out = std.tasks.Task.join_ok(move t_cli)
+    }
+    std.sync.Shared.release_atomic(move step_srv)
+    http.ServerHandle.release(move h_client)
+    http.ServerHandle.release(move handle)
+    out
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, http.ClientError, http.WsConnError, tls.ServerConfigError, tls.Error, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let plain = run_plain_server_and_clients()?
+        std.sys.Stdio.write_out("PLAIN+SSE+WS: ${plain}\n")?
+
+        let args = std.os.args()
+        if args.len() >= 3 {
+            let tls_awslc = run_tls_wss_loopback(args[0].clone(), args[1].clone(), args[2].clone())?
+            std.sys.Stdio.write_out("TLS_AWSLC_WSS: ${tls_awslc}\n")?
+        }
+    }
+    let args2 = provide { std.sys.Host } { std.os.args() }
+    if args2.len() >= 3 {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+            let tls_pure = run_tls_wss_loopback(args2[0].clone(), args2[1].clone(), args2[2].clone())?
+            std.sys.Stdio.write_out("TLS_PURE_UNAUDITED_WSS: ${tls_pure}\n")?
+        }
+    }
+}

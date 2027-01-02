@@ -1,0 +1,92 @@
+namespace agent5.s5
+
+@derive(std.Json)
+struct MetricInput {
+    team: str
+    open_prs: u64
+    deploys: u64
+    incidents: u64
+}
+
+@derive(std.Json)
+struct TableColumn {
+    key: str
+    label: str
+}
+
+@derive(std.Json)
+struct TableRow {
+    team: str
+    open_prs: u64
+    deploys: u64
+    incidents: u64
+    health: str
+}
+
+@derive(std.Json)
+struct TableBlock {
+    kind: str
+    title: str
+    columns: Vec<TableColumn>
+    rows: Vec<TableRow>
+}
+
+@derive(std.Json)
+pub struct UiSpec {
+    pub version: u64
+    pub blocks: Vec<TableBlock>
+}
+
+pub fn run() -> str needs { agent5.CtxMcp } fails { agent5.McpError, std.json.Bad } {
+    let raw = agent5.CtxMcp.call("metrics", "team_weekly", "{}")?
+    let inputs = std.json.decode<Vec<MetricInput>>(raw)?
+    let rows: Vec<TableRow> = []
+    for m in inputs {
+        let health = if m.incidents > 0u64 {
+            "attention"
+        } else if m.open_prs > 15u64 {
+            "busy"
+        } else {
+            "healthy"
+        }
+        rows.push(TableRow {
+            team: m.team.clone(),
+            open_prs: m.open_prs,
+            deploys: m.deploys,
+            incidents: m.incidents,
+            health,
+        })
+    }
+    rows.sort_by(|a, b| std.Ord.cmp(b.deploys, a.deploys))
+    let block = TableBlock {
+        kind: "table",
+        title: "Weekly Engineering Pulse",
+        columns: [
+            TableColumn { key: "team", label: "Team" },
+            TableColumn { key: "open_prs", label: "Open PRs" },
+            TableColumn { key: "deploys", label: "Deploys" },
+            TableColumn { key: "incidents", label: "Incidents" },
+            TableColumn { key: "health", label: "Health" },
+        ],
+        rows,
+    }
+    let spec = UiSpec { version: 1u64, blocks: [block] }
+    std.json.encode(spec)
+}
+
+priv layer MockMetrics: agent5.CtxMcp {
+    fn call(_server: str, _tool: str, _args: str) -> str fails { agent5.McpError } {
+        r#"[{"team":"Core","open_prs":6,"deploys":14,"incidents":0},{"team":"Platform","open_prs":22,"deploys":19,"incidents":1}]"#
+    }
+}
+
+test "s5 builds valid structured table UI spec JSON" {
+    provide { MockMetrics } {
+        let json = run()?
+        assert json.contains(r#""version":1"#)
+        assert json.contains(r#""kind":"table""#)
+        assert json.contains(r#""team":"Platform""#)
+        assert json.contains(r#""health":"attention""#)
+        assert json.contains(r#""health":"healthy""#)
+    }
+}

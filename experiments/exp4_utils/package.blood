@@ -1,0 +1,16 @@
+Package {
+    name: "exp4_utils"
+    entry: "exp4_utils.main"
+    toolchain: "0.0.28"
+    deps: [
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

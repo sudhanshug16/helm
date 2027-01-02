@@ -1,0 +1,37 @@
+namespace wasm_hostile
+
+@derive(std.Json, Eq)
+struct Item { id: str, category: str, amount_cents: i64, active: bool }
+
+@budget(max_steps: 50_000)
+priv fn spin_budgeted() -> i32 {
+    let x: u64 = 0u64
+    while true { x += 1u64 }
+    x.to_i32()
+}
+
+@export("run_loop_budget")
+pub fn run_loop_budget() -> i32 { spin_budgeted() }
+
+@export("run_loop_raw")
+pub fn run_loop_raw() -> i32 {
+    let x: u64 = 0u64
+    while true { x += 1u64 }
+    x.to_i32()
+}
+
+@export("run_mem_bomb")
+pub fn run_mem_bomb() -> i32 {
+    // 256 MiB single allocation
+    let big = Vec.filled<u8>(268_435_456u64, 1u8)
+    big.len().to_i32()
+}
+
+@export("run_json50")
+pub fn run_json50() -> i32 {
+    let raw = r#"[{"id":"1","category":"cloud","amount_cents":12500,"active":true},{"id":"2","category":"saas","amount_cents":4900,"active":true}]"#
+    let items = std.json.decode<Vec<Item>>(raw) ?? []
+    let total: i64 = 0
+    for it in items { if it.active { total += it.amount_cents } }
+    total.to_i32()
+}

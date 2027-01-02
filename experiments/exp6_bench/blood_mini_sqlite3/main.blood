@@ -1,0 +1,74 @@
+namespace exp6_sqlite3
+
+extern service HSql {
+    fn open(path: std.ffi.CStr) -> u64 = "hsql_open"
+    fn close(db: u64) -> i32 = "hsql_close"
+    fn query_scalar_text(db: u64, sql: std.ffi.CStr, mut buf: [u8]) -> i64 = "hsql_query_scalar_text"
+}
+
+priv fn qtext(db: u64, sql: str) -> str needs { HSql } {
+    provide { std.mem.Arena } {
+        let .Ok(csql) = try std.ffi.CStr.from_str(sql) else { return "" }
+        let out: [u8; 4096] = [0u8; 4096]
+        let n = HSql.query_scalar_text(db, csql, mut out)
+        if n <= 0 { return "" }
+        std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    }
+}
+
+priv layer MiniExchange(db: u64): http.Exchange needs { HSql, std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1u32)?
+        b.add(.Get, "/threads", 2u32)?
+        b.add(.Get, "/ws", 3u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            return http.Outcome.Reply(http.Response.json(200u16, r#"{"ok":true,"engine":"blood-libsqlite3"}"#))
+        }
+        if meta.route_id == 2u32 {
+            let cnt = qtext(db, "SELECT count(*) FROM threads")
+            return http.Outcome.Reply(http.Response.json(200u16, "{\"threads\":${cnt}}"))
+        }
+        if meta.route_id == 3u32 {
+            let key = req.header("Sec-WebSocket-Key") ?? ""
+            let accept = http.websocket_accept_key(key)
+            if accept.len() == 0 {
+                return http.Outcome.Reply(http.Response.text(400u16, "bad ws"))
+            }
+            let hdrs = http.ClientHeaders.new()
+            hdrs.set("Upgrade", "websocket") ?? ()
+            hdrs.set("Connection", "Upgrade") ?? ()
+            hdrs.set("Sec-WebSocket-Accept", accept) ?? ()
+            return http.Outcome.Upgrade { head: http.ResponseHead { status: 101u16, headers: hdrs }, flight: http.FlightId.new(1u64) }
+        }
+        http.Outcome.Reply(http.Response.text(404u16, "not found"))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, HSql, tls.Unaudited } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: exp6_sqlite3 <port> <db_path>")
+            return
+        }
+        let port = std.num.parse_u64(args[0])?.to_u16()
+        let db_path = args[1].clone()
+        let db: u64 = provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(db_path)?
+            HSql.open(cpath)
+        }
+        if db == 0 { fail std.sys.io(.NotFound, db_path) }
+        defer { let _ = HSql.close(db) }
+        let _ = qtext(db, "PRAGMA user_version")
+        let sigs = std.sys.Signals.open([.Int, .Term])?
+        defer sigs.close() ?? ()
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+        defer http.ServerHandle.release(move handle)
+        provide { MiniExchange(db), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            srv.run_on_signals(sigs)?
+        }
+    }
+}

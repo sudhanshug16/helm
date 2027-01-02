@@ -1,0 +1,6 @@
+namespace atk_proc
+pub fn main() fails { std.sys.IoError, std.sys.Nonzero } {
+    provide { std.sys.SystemProcess } {
+        let _ = std.sys.Process.run(std.sys.command("/bin/echo"))?
+    }
+}

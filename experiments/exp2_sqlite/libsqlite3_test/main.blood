@@ -1,0 +1,56 @@
+namespace exp2_libsqlite3
+
+extern service HSql {
+    fn open(path: std.ffi.CStr) -> u64 = "hsql_open"
+    fn close(db: u64) -> i32 = "hsql_close"
+    fn exec(db: u64, sql: std.ffi.CStr) -> i32 = "hsql_exec"
+    fn query_scalar_text(db: u64, sql: std.ffi.CStr, mut buf: [u8]) -> i64 = "hsql_query_scalar_text"
+}
+
+priv fn qtext(db: u64, sql: str) -> str needs { HSql } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let csql = std.ffi.CStr.from_str(sql)?
+        let out: [u8; 512] = [0u8; 512]
+        let n = HSql.query_scalar_text(db, csql, mut out)
+        if n < 0 { return "<err:${n}>" }
+        let k = n.to_u64()
+        std.text.from_utf8_slice(out[0..k]) ?? "<utf8-err>"
+    }
+}
+
+priv fn exec_sql(db: u64, sql: str) -> i32 needs { HSql } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let csql = std.ffi.CStr.from_str(sql)?
+        HSql.exec(db, csql)
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, HSql } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: exp2_libsqlite3 <db_path>")
+            return
+        }
+        let path = args[0].clone()
+        let db: u64 = provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path)?
+            HSql.open(cpath)
+        }
+        if db == 0 {
+            std.sys.Stdio.eprintln("failed to open db")
+            return
+        }
+        defer { let _ = HSql.close(db) }
+
+        let uv = qtext(db, "PRAGMA user_version")?
+        let jm = qtext(db, "PRAGMA journal_mode")?
+        let tcnt = qtext(db, "SELECT count(*) FROM threads")?
+        let fts_msg = qtext(db, "SELECT count(*) FROM message_search_fts WHERE message_search_fts MATCH 'zebra_flamingo'")?
+        let fts_mat = qtext(db, "SELECT count(*) FROM matters_fts WHERE matters_fts MATCH 'bsqlite'")?
+        let rc_tx = exec_sql(db, "BEGIN IMMEDIATE; INSERT INTO threads (id, kind, role_id, title, created_at, updated_at) VALUES ('thr_01LIBSQLITE3TEST0000001', 'side_chat', 'agt_00000000000000000000000001', 'Thread From Blood libsqlite3', '2027-01-02T05:00:00.000Z', '2027-01-02T05:00:00.000Z'); INSERT INTO thread_messages (id, thread_id, author_type, author_id, content, created_at, pod_id) VALUES ('msg_01LIBSQLITE3TEST0000001', 'thr_01LIBSQLITE3TEST0000001', 'owner', 'owner', 'Message From Blood libsqlite3', '2027-01-02T05:00:00.000Z', 'pod_01EXP2TEST0000000000000001'); INSERT INTO matters (id, title, summary, first_occurred_at, last_occurred_at, created_at, updated_at) VALUES ('mtr_01LIBSQLITE3TEST0000001', 'Blood libsqlite3 Matter', 'Inserted via C libsqlite3 trigger zebra_blood_fts_probe', '2027-01-02T05:00:00.000Z', '2027-01-02T05:00:00.000Z', '2027-01-02T05:00:00.000Z', '2027-01-02T05:00:00.000Z'); COMMIT;")?
+        let fts_after = qtext(db, "SELECT count(*) FROM matters_fts WHERE matters_fts MATCH 'zebra_blood_fts_probe'")?
+        let rec_cte = qtext(db, "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 5) SELECT max(x) FROM cnt")?
+        std.sys.Stdio.write_out("libsqlite3: user_version=${uv} journal_mode=${jm} threads=${tcnt} fts_msg=${fts_msg} fts_mat=${fts_mat} tx_rc=${rc_tx} fts_after=${fts_after} rec_cte=${rec_cte}\n")?
+    }
+}

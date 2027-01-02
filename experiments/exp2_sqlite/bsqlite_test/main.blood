@@ -1,0 +1,111 @@
+namespace exp2_bsqlite
+
+priv fn val_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Text(b) => std.text.from_utf8(b.clone()) ?? "<bad-utf8>"
+        .Blob(b) => "<blob:${b.len()}>"
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rs.cell(row, col) else { return "<oob>" }
+    val_str(v.clone())
+}
+
+pub fn main() fails { std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: exp2_bsqlite <db_path>")
+            return
+        }
+        let path = args[0].clone()
+        std.sys.Stdio.write_out("=== bsqlite opening: ${path} ===\n")?
+
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+        db.seed_random()?
+
+        // 1. Check schema version & journal mode
+        let uv = db.query("PRAGMA user_version")?
+        let jm = db.query("PRAGMA journal_mode")?
+        std.sys.Stdio.write_out("user_version=${cell_str(uv, 0, 0)} journal_mode=${cell_str(jm, 0, 0)}\n")?
+
+        // 2. Read existing Helm rows written by TypeScript HelmCore
+        let threads = db.query("SELECT id, title, kind FROM threads ORDER BY created_at")?
+        std.sys.Stdio.write_out("threads_count=${threads.len()}\n")?
+        for i in 0..threads.len() {
+            std.sys.Stdio.write_out("  thread[${i}]: id=${cell_str(threads, i, 0)} title=${cell_str(threads, i, 1)} kind=${cell_str(threads, i, 2)}\n")?
+        }
+
+        // 3. Test FTS5 search + bm25 on existing rows
+        let fts_msg = db.query("SELECT m.message_id, f.plain_text FROM message_search_fts f JOIN message_search m ON m.rowid = f.rowid WHERE message_search_fts MATCH 'zebra_flamingo'")?
+        std.sys.Stdio.write_out("fts_message_search_hits=${fts_msg.len()}\n")?
+
+        let fts_mat = db.query("SELECT m.id, m.title, bm25(matters_fts, 2.0, 1.0) AS rank FROM matters_fts JOIN matters m ON m.rowid = matters_fts.rowid WHERE matters_fts MATCH 'bsqlite' ORDER BY rank LIMIT 10")?
+        std.sys.Stdio.write_out("fts_matters_bm25_hits=${fts_mat.len()} first=${if fts_mat.len() > 0 { cell_str(fts_mat, 0, 1) } else { "none" }}\n")?
+
+        // 4. Write new rows in an explicit transaction (threads + thread_messages + matters with FTS5 trigger!)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let now = "2027-01-02T05:00:00.000Z"
+        let tid = "thr_01BLOODEXP2THREAD00000001"
+        let mid = "msg_01BLOODEXP2MSG00000000001"
+        let mat_id = "mtr_01BLOODEXP2MATTER00000001"
+        let role_id = "agt_00000000000000000000000001"
+
+        let p_t: Vec<bsqlite.OwnedVal> = [
+            .Text(std.bytes.of_str(tid)),
+            .Text(std.bytes.of_str("side_chat")),
+            .Text(std.bytes.of_str(role_id)),
+            .Text(std.bytes.of_str("Thread From Blood bsqlite")),
+            .Text(std.bytes.of_str(now)),
+            .Text(std.bytes.of_str(now)),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO threads (id, kind, role_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            p_t.view_of(),
+        )?
+
+        let p_m: Vec<bsqlite.OwnedVal> = [
+            .Text(std.bytes.of_str(mid)),
+            .Text(std.bytes.of_str(tid)),
+            .Text(std.bytes.of_str("owner")),
+            .Text(std.bytes.of_str("owner")),
+            .Text(std.bytes.of_str("Message From Blood bsqlite")),
+            .Text(std.bytes.of_str(now)),
+            .Text(std.bytes.of_str("pod_01EXP2TEST0000000000000001")),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO thread_messages (id, thread_id, author_type, author_id, content, created_at, pod_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            p_m.view_of(),
+        )?
+
+        let p_mat: Vec<bsqlite.OwnedVal> = [
+            .Text(std.bytes.of_str(mat_id)),
+            .Text(std.bytes.of_str("Blood bsqlite Matter")),
+            .Text(std.bytes.of_str("Inserted via bsqlite trigger zebra_blood_fts_probe")),
+            .Text(std.bytes.of_str(now)),
+            .Text(std.bytes.of_str(now)),
+            .Text(std.bytes.of_str(now)),
+            .Text(std.bytes.of_str(now)),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO matters (id, title, summary, first_occurred_at, last_occurred_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            p_mat.view_of(),
+        )?
+        let _ = db.exec("COMMIT")?
+
+        let fts_check = db.query("SELECT m.id FROM matters_fts JOIN matters m ON m.rowid = matters_fts.rowid WHERE matters_fts MATCH 'zebra_blood_fts_probe'")?
+        let rec_ok = try {
+            let _ = db.query("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 5) SELECT max(x) FROM cnt")?
+            "supported"
+        } catch {
+            _ => "unsupported"
+        }
+        std.sys.Stdio.write_out("after_write_fts_hits=${fts_check.len()} with_recursive=${rec_ok}\n")?
+    }
+}

@@ -1,0 +1,56 @@
+namespace agent5.s1
+
+@derive(std.Json)
+struct Issue {
+    id: str
+    title: str
+    priority: str
+    status: str
+}
+
+@derive(std.Json)
+struct IssueList {
+    items: Vec<Issue>
+}
+
+@derive(std.Json, Eq)
+pub struct UrgentSummary {
+    pub total_open: u64
+    pub urgent_count: u64
+    pub urgent_titles: Vec<str>
+}
+
+pub fn run() -> UrgentSummary needs { agent5.CtxMcp } fails { agent5.McpError, std.json.Bad } {
+    let raw = agent5.CtxMcp.call("tracker", "list_issues", r#"{"state":"open"}"#)?
+    let parsed = std.json.decode<IssueList>(raw)?
+    let urgent_titles: Vec<str> = []
+    let open_count: u64 = 0u64
+    for item in parsed.items {
+        if item.status != "open" { continue }
+        open_count += 1u64
+        if item.priority == "urgent" || item.priority == "p0" {
+            urgent_titles.push(item.title.clone())
+        }
+    }
+    UrgentSummary {
+        total_open: open_count,
+        urgent_count: urgent_titles.len(),
+        urgent_titles,
+    }
+}
+
+priv layer MockTracker: agent5.CtxMcp {
+    fn call(_server: str, _tool: str, _args: str) -> str fails { agent5.McpError } {
+        r#"{"items":[{"id":"1","title":"Checkout 500","priority":"p0","status":"open"},{"id":"2","title":"Typo in docs","priority":"low","status":"open"},{"id":"3","title":"Old outage","priority":"urgent","status":"closed"},{"id":"4","title":"DB lag","priority":"urgent","status":"open"}]}"#
+    }
+}
+
+test "s1 fetches and filters urgent open issues" {
+    provide { MockTracker } {
+        let res = run()?
+        assert res.total_open == 3u64
+        assert res.urgent_count == 2u64
+        assert res.urgent_titles[0] == "Checkout 500"
+        assert res.urgent_titles[1] == "DB lag"
+    }
+}

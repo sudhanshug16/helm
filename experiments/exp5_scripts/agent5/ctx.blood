@@ -1,0 +1,10 @@
+namespace agent5
+
+pub struct McpError {
+    pub message: str
+}
+
+/// Minimal host capability exposed to Helm Blood scripts: ONLY MCP calls (no Fs, Net, Process, Env, FFI).
+pub service CtxMcp {
+    fn call(server: str, tool: str, args_json: str) -> str fails { McpError }
+}

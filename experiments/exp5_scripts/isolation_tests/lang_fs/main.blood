@@ -1,0 +1,6 @@
+namespace atk_fs
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.SystemFs } {
+        let _ = std.sys.Fs.read_text("/etc/hosts")?
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "script_vm"
+    entry: "script_vm.main"
+    toolchain: "0.0.28"
+    caps: []
+}

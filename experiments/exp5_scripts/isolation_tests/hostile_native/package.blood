@@ -1,0 +1,8 @@
+Package {
+    name: "hostile_native"
+    entry: "hostile_native.main"
+    toolchain: "0.0.28"
+    ffi: Ffi {
+        symbols: ["system"]
+    }
+}

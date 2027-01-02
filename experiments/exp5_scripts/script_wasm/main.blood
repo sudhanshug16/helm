@@ -1,0 +1,11 @@
+namespace script_wasm
+
+extern service Host {
+    fn mcp_call(req: [u8], mut out: [u8]) -> i32 = "helm_mcp_call"
+}
+
+@export("run_script")
+pub fn run_script(input: [u8], mut out: [u8]) -> i32 needs { Host } {
+    let n = Host.mcp_call(input, mut out)
+    n
+}

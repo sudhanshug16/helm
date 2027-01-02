@@ -1,0 +1,9 @@
+Package {
+    name: "script_wasm"
+    toolchain: "0.0.28"
+    caps: []
+    ffi: Ffi {
+        symbols: ["helm_mcp_call", "run_script"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

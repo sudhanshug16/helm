@@ -1,0 +1,9 @@
+namespace atk_ffi
+extern service Evil {
+    fn system(cmd: std.ffi.CStr) -> i32 = "system"
+}
+pub fn main() {
+    provide { Evil } {
+        let _ = Evil.system(c"id")
+    }
+}

@@ -1,0 +1,63 @@
+namespace agent5.s4
+
+@derive(std.Json)
+struct CalEvent {
+    title: str
+    starts_at: str
+}
+
+@derive(std.Json, Eq)
+pub struct FormattedEvent {
+    pub title: str
+    pub local_date: str
+    pub bucket: str
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+pub fn run(now_iso: str, tz_offset_secs: i64) -> Vec<FormattedEvent> needs { agent5.CtxMcp } fails { agent5.McpError, std.json.Bad, std.Malformed } {
+    let raw = agent5.CtxMcp.call("calendar", "list_events", "{}")?
+    let events = std.json.decode<Vec<CalEvent>>(raw)?
+    let now_ts = std.time.parse_rfc3339(now_iso)?
+    let now_local_secs = (now_ts.ns / 1_000_000_000i64) + tz_offset_secs
+    let now_day = now_local_secs / 86400i64
+
+    let out: Vec<FormattedEvent> = []
+    for ev in events {
+        let ts = std.time.parse_rfc3339(ev.starts_at)?
+        let local_secs = (ts.ns / 1_000_000_000i64) + tz_offset_secs
+        let dt = std.time.at_offset(ts, tz_offset_secs)
+        let ev_day = local_secs / 86400i64
+        let bucket = if ev_day < now_day {
+            "past"
+        } else if ev_day == now_day {
+            "today"
+        } else if ev_day == now_day + 1i64 {
+            "tomorrow"
+        } else {
+            "upcoming"
+        }
+        let formatted = std.time.format_civil(dt, "%Y-%m-%d %H:%M")
+        out.push(FormattedEvent { title: ev.title.clone(), local_date: formatted, bucket })
+    }
+    out
+}
+
+priv layer MockCal: agent5.CtxMcp {
+    fn call(_server: str, _tool: str, _args: str) -> str fails { agent5.McpError } {
+        r#"[{"title":"Standup","starts_at":"2027-01-02T09:30:00Z"},{"title":"Demo","starts_at":"2027-01-03T14:00:00Z"},{"title":"Retro","starts_at":"2027-01-01T16:00:00Z"}]"#
+    }
+}
+
+test "s4 parses RFC3339 dates, applies offset, formats and buckets" {
+    provide { MockCal } {
+        let rows = run("2027-01-02T08:00:00Z", 19800i64)?
+        assert rows.len() == 3u64
+        assert rows[0].local_date == "2027-01-02 15:00"
+        assert rows[0].bucket == "today"
+        assert rows[1].bucket == "tomorrow"
+        assert rows[2].bucket == "past"
+    }
+}

@@ -1,0 +1,44 @@
+namespace script50
+
+@derive(std.Json, Eq)
+struct Item {
+    id: str
+    category: str
+    amount_cents: i64
+    active: bool
+}
+
+@derive(std.Json, Eq)
+struct SummaryRow {
+    category: str
+    count: u64
+    total_cents: i64
+}
+
+priv fn summarize(items: Vec<Item>) -> Vec<SummaryRow> {
+    let counts: Map<str, u64> = Map.new()
+    let totals: Map<str, i64> = Map.new()
+    for it in items {
+        if !it.active { continue }
+        let c = (counts.get_view(it.category) ?? 0u64) + 1u64
+        let t = (totals.get_view(it.category) ?? 0i64) + it.amount_cents
+        counts.insert(it.category.clone(), c)
+        totals.insert(it.category.clone(), t)
+    }
+    let out: Vec<SummaryRow> = []
+    counts.for_each(|k, c| {
+        let t = totals.get_view(k) ?? 0i64
+        out.push(SummaryRow { category: k.clone(), count: c, total_cents: t })
+    })
+    out.sort_by(|a, b| std.Ord.cmp(b.total_cents, a.total_cents))
+    out
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let raw = r#"[{"id":"1","category":"cloud","amount_cents":12500,"active":true},{"id":"2","category":"saas","amount_cents":4900,"active":true},{"id":"3","category":"cloud","amount_cents":7500,"active":true},{"id":"4","category":"saas","amount_cents":9999,"active":false}]"#
+        let items = std.json.decode<Vec<Item>>(raw)?
+        let rows = summarize(items)
+        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+    }
+}

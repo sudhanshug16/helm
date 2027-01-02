@@ -1,0 +1,6 @@
+Package {
+    name: "atk_budget"
+    entry: "atk_budget.main"
+    toolchain: "0.0.28"
+    caps: [.Stdio, .Env]
+}

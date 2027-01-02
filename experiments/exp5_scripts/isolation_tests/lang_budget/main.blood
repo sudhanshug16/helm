@@ -1,0 +1,44 @@
+namespace atk_budget
+
+@budget(max_steps: 100_000)
+priv fn endless_loop() -> u64 {
+    let x: u64 = 0u64
+    while true {
+        x += 1u64
+    }
+    x
+}
+
+@budget(max_heap_allocs: 16)
+priv fn eat_memory_many_allocs() -> u64 {
+    let v: Vec<Vec<u8>> = []
+    for _i in 0u64..1000u64 {
+        let chunk = Vec.filled<u8>(1_048_576u64, 1u8)
+        v.push(move chunk)
+    }
+    v.len()
+}
+
+@budget(max_heap_allocs: 16)
+priv fn eat_memory_one_huge_alloc() -> u64 {
+    // Try allocating 256 MiB in a SINGLE allocation (only 1 heap alloc!)
+    let big = Vec.filled<u8>(268_435_456u64, 1u8)
+    big.len()
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let mode = if a.len() > 0 { a[0].clone() } else { "loop" }
+        if mode == "loop" {
+            let r = endless_loop()
+            std.sys.Stdio.write_out("loop=${r}\n")?
+        } else if mode == "many_allocs" {
+            let r = eat_memory_many_allocs()
+            std.sys.Stdio.write_out("many_allocs=${r}\n")?
+        } else if mode == "huge_alloc" {
+            let r = eat_memory_one_huge_alloc()
+            std.sys.Stdio.write_out("huge_alloc=${r}\n")?
+        }
+    }
+}

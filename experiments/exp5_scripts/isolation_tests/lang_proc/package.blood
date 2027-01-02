@@ -1,0 +1,6 @@
+Package {
+    name: "atk_proc"
+    entry: "atk_proc.main"
+    toolchain: "0.0.28"
+    caps: []
+}

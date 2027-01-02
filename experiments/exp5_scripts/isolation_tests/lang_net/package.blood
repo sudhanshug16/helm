@@ -1,0 +1,6 @@
+Package {
+    name: "atk_net"
+    entry: "atk_net.main"
+    toolchain: "0.0.28"
+    caps: []
+}

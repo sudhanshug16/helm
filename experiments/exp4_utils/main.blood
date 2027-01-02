@@ -1,0 +1,142 @@
+namespace exp4_utils
+
+@derive(std.Json, Eq)
+struct ToolCall {
+    id: str
+    name: str
+    status: str
+    duration_ms: u64
+    args_json: str
+}
+
+@derive(std.Json, Eq)
+struct ThreadMessagePayload {
+    id: str
+    thread_id: str
+    author_type: str
+    content: str
+    created_at: str
+    tool_calls: Vec<ToolCall>
+}
+
+@derive(std.Json, Eq)
+struct LargeSyncBatch {
+    schema_version: u64
+    pod_id: str
+    messages: Vec<ThreadMessagePayload>
+}
+
+priv fn validate_batch(b: LargeSyncBatch) -> Option<str> {
+    if b.schema_version != 26u64 { return .Some("bad schema_version") }
+    if !b.pod_id.starts_with("pod_") { return .Some("bad pod_id") }
+    for m in b.messages {
+        if m.id.len() == 0 { return .Some("empty message id") }
+        if m.author_type != "owner" && m.author_type != "agent" && m.author_type != "system" {
+            return .Some("invalid author_type: ${m.author_type}")
+        }
+        for tc in m.tool_calls {
+            if tc.status != "ok" && tc.status != "running" && tc.status != "failed" {
+                return .Some("invalid tool status")
+            }
+        }
+    }
+    .None
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad, std.Malformed, schedule.CronError, time.TzError, crypto.Error, std.compress.gzip.Error, std.sys.Nonzero } {
+    provide { std.sys.Host, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live } {
+        // 1. Large JSON (~500 KB) parse + Zod-style validation benchmark
+        let msgs: Vec<ThreadMessagePayload> = []
+        for i in 0u64..600u64 {
+            let calls: Vec<ToolCall> = [
+                ToolCall {
+                    id: "tc_${i}_1",
+                    name: "read_file",
+                    status: "ok",
+                    duration_ms: 12u64 + (i % 50u64),
+                    args_json: r#"{"path":"/workspace/src/module.ts","limit":200,"offset":0}"#,
+                },
+                ToolCall {
+                    id: "tc_${i}_2",
+                    name: "run_command",
+                    status: "ok",
+                    duration_ms: 85u64,
+                    args_json: r#"{"cmd":"bun run check:changed","timeoutMs":10000}"#,
+                },
+            ]
+            msgs.push(ThreadMessagePayload {
+                id: "msg_01TEST${i}",
+                thread_id: "thr_01TEST000000000000000001",
+                author_type: if i % 2u64 == 0u64 { "owner" } else { "agent" },
+                content: "This is a realistic Helm thread message body #${i} with markdown, code snippets, and metadata to test Blood std.json throughput and typed validation instead of Zod.",
+                created_at: "2027-01-02T05:00:00.000Z",
+                tool_calls: calls,
+            })
+        }
+        let batch = LargeSyncBatch { schema_version: 26u64, pod_id: "pod_01EXP4TEST", messages: msgs }
+        let wire = std.json.encode(batch)
+        let t0 = std.perf.now_ns()
+        let decoded = std.json.decode<LargeSyncBatch>(wire)?
+        let val_err = validate_batch(decoded)
+        let t1 = std.perf.now_ns()
+        let parse_us = (t1 - t0) / 1000u64
+        std.sys.Stdio.write_out("JSON: bytes=${wire.len()} msgs=${decoded.messages.len()} valid=${val_err.is_none()} parse_validate_us=${parse_us}\n")?
+
+        // 2. Dates, Time zones (TZif), and 5-field Cron
+        let tz_ny = time.load_system("America/New_York")?
+        let tz_ist = time.load_system("Asia/Kolkata")?
+        let ts_s: i64 = 1798866000i64 // 2027-01-02T05:00:00Z
+        let off_ny = tz_ny.offset_at(ts_s)
+        let off_ist = tz_ist.offset_at(ts_s)
+        let cron = schedule.CronSchedule.parse("*/15 9-17 * * 1-5")?
+        let next_ns = cron.next_after_at_offset(ts_s * 1_000_000_000i64, off_ny.offset_secs.to_i64()) ?? 0i64
+        std.sys.Stdio.write_out("TIME+CRON: ny_offset=${off_ny.offset_secs} (${off_ny.abbrev}) ist_offset=${off_ist.offset_secs} (${off_ist.abbrev}) cron_next_s=${next_ns / 1_000_000_000i64}\n")?
+
+        // 3. Crypto: SHA-256, PKCE S256, HMAC-SHA256 (std.crypto AND crypto.awslc)
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let sha = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+        let pkce = std.enc.base64_str(sha, .UrlNoPad)
+        let key_b = std.bytes.of_str("helm-webhook-secret")
+        let msg_b = std.bytes.of_str("payload-body")
+        let hmac_std = std.crypto.hmac_sha256(key_b.view_of(), msg_b.view_of())
+        let hmac_aws = crypto.Crypto.hmac_sha256(key_b.view_of(), msg_b.view_of())?
+        let hmac_match = std.crypto.ct_eq(hmac_std, hmac_aws)
+        std.sys.Stdio.write_out("CRYPTO: pkce_s256=${pkce} hmac_std_eq_awslc=${hmac_match}\n")?
+
+        // 4. Gzip compress + decompress round-trip
+        let gz = std.compress.gzip.compress(std.bytes.of_str(wire).view_of())
+        let dec = std.compress.gzip.Decoder.new()
+        let gunz: Vec<u8> = []
+        let _ = dec.push_bounded(gz.view_of(), 2_000_000u64, mut gunz)?
+        let _ = dec.finish(mut gunz)?
+        let gz_ok = gunz.len() == wire.len()
+        std.sys.Stdio.write_out("GZIP: raw=${wire.len()} compressed=${gz.len()} roundtrip_ok=${gz_ok}\n")?
+
+        // 5. File watching (pkg/watch: FSEvents on macOS, inotify on Linux)
+        let watch_dir = "/private/tmp/helm-exp4-watch-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(watch_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(watch_dir) }
+        let w = watch.Watch.open(watch.Config.opencode())?
+        defer watch.Watch.close(move w)
+        let _root = w.attach(watch_dir)
+        // Give FSEvents a tiny beat, then write a file
+        std.sys.Clock.sleep(std.time.millis(80))
+        std.sys.write_text("${watch_dir}/hello.txt", "changed")?
+        let evs: Vec<watch.Event> = []
+        let got: u64 = 0u64
+        for _attempt in 0u64..10u64 {
+            let n = w.next_batch(mut evs, 200u64)?
+            if n > 0u64 { got = n; break }
+        }
+        std.sys.Stdio.write_out("WATCH: dir=${watch_dir} events=${got}\n")?
+
+        // 6. Git by command
+        let gcmd = std.sys.command("git")
+        std.sys.arg(mut gcmd, "rev-parse")
+        std.sys.arg(mut gcmd, "--short")
+        std.sys.arg(mut gcmd, "HEAD")
+        let gout = std.sys.Process.run(gcmd)?
+        let sha_head = gout.stdout.trim()
+        std.sys.Stdio.write_out("GIT: head=${sha_head}\n")?
+    }
+}

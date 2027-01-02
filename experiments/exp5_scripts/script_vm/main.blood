@@ -1,0 +1,12 @@
+namespace script_vm
+
+@derive(std.Json, Eq)
+struct Item { id: str, amount: i64 }
+
+test "run in vm without clang" {
+    let raw = r#"[{"id":"a","amount":10},{"id":"b","amount":25}]"#
+    let items = std.json.decode<Vec<Item>>(raw)?
+    let total: i64 = 0
+    for it in items { total += it.amount }
+    assert total == 35
+}
