@@ -1,0 +1,26 @@
+{
+  "clip": {
+    "actionItems": [],
+    "chapters": [],
+    "createdAt": "<ISO_TS>",
+    "durationMs": "<NUM>",
+    "hasAudio": false,
+    "hasCamera": false,
+    "hasThumbnail": true,
+    "height": 720,
+    "id": "<ID:clp>",
+    "mimeType": "video/webm",
+    "sharePath": "/clips/<ID:clp>?share=<SHARE_TOKEN>",
+    "shareSecret": "<SECRET>",
+    "sizeBytes": "<NUM>",
+    "sourceName": "Screen 1",
+    "thumbPath": "/clips/<ID:clp>/thumb",
+    "title": "Contract Clip Demo",
+    "transcriptStatus": "none",
+    "trimStartMs": 0,
+    "updatedAt": "<ISO_TS>",
+    "videoPath": "/clips/<ID:clp>/video",
+    "watchPath": "/clips/<ID:clp>",
+    "width": 1280
+  }
+}

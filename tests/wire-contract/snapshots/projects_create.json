@@ -1,0 +1,11 @@
+{
+  "project": {
+    "color": "#eb5757",
+    "createdAt": "<ISO_TS>",
+    "description": "Contract test project",
+    "id": "<ID:prj>",
+    "name": "Wire Contract Alpha",
+    "slug": "wire-contract-alpha",
+    "updatedAt": "<ISO_TS>"
+  }
+}

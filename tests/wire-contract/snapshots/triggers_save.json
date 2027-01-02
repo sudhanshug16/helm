@@ -1,0 +1,19 @@
+{
+  "item": {
+    "createdAt": "<ISO_TS>",
+    "enabled": false,
+    "homePodId": "<ID:pod>",
+    "id": "<ID:trg>",
+    "inWords": "Weekdays at 9:00 (UTC)",
+    "name": "Weekday Morning Digest",
+    "say": "Summarize overnight tasks",
+    "since": "<ISO_TS>",
+    "threadId": "<ID:thr>",
+    "updatedAt": "<ISO_TS>",
+    "when": {
+      "cron": "0 9 * * 1-5",
+      "kind": "repeat",
+      "timezone": "UTC"
+    }
+  }
+}

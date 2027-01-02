@@ -1,0 +1,10 @@
+{
+  "config": {
+    "allowUrgentBypass": true,
+    "enabled": true,
+    "endHour": 7,
+    "mutedEventKinds": [],
+    "startHour": 22,
+    "timezone": "America/New_York"
+  }
+}

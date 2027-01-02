@@ -1,0 +1,9 @@
+{
+  "advertiseUrl": "http://127.0.0.1:<PORT>",
+  "deviceId": "<ID:dev>",
+  "deviceName": "Temp Phone",
+  "kind": "phone",
+  "podId": "<ID:pod>",
+  "podName": "<POD_NAME>",
+  "token": "<SECRET>"
+}

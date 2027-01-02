@@ -1,0 +1,57 @@
+{
+  "activeJobs": 0,
+  "activeRuns": 0,
+  "advertiseUrl": "http://127.0.0.1:<PORT>",
+  "browser": {
+    "ardia": {
+      "connected": false,
+      "delegatedTabs": 0,
+      "sessions": []
+    },
+    "capabilities": [
+      "managed_playwright"
+    ],
+    "managedPlaywright": {
+      "available": true,
+      "running": false
+    }
+  },
+  "connectors": {
+    "github": {
+      "configured": false
+    },
+    "slack": {
+      "canPost": false,
+      "socket": "disconnected",
+      "socketMode": false
+    }
+  },
+  "coreVersion": "0.1.0",
+  "listen": [
+    "http://127.0.0.1:<PORT>"
+  ],
+  "mode": "standalone",
+  "name": "<POD_NAME>",
+  "ok": true,
+  "peers": [],
+  "podId": "<ID:pod>",
+  "pods": [
+    {
+      "browsers": [
+        "managed_playwright"
+      ],
+      "id": "<ID:pod>",
+      "name": "<HOST>",
+      "status": "online"
+    }
+  ],
+  "protocolVersion": 1,
+  "runs": [],
+  "service": "helmd",
+  "stream": {
+    "lastSeq": "<NUM>"
+  },
+  "uptimeSec": "<NUM>",
+  "url": "http://127.0.0.1:<PORT>",
+  "version": "0.1.0"
+}

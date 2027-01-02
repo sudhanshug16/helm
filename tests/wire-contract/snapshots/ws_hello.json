@@ -1,0 +1,8 @@
+{
+  "kind": "hello",
+  "podId": "<ID:pod>",
+  "protocolVersion": 1,
+  "seq": "<NUM>",
+  "serverVersion": "0.1.0",
+  "streamId": "<STREAM_ID>"
+}

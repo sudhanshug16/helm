@@ -1,0 +1,14 @@
+{
+  "message": {
+    "attachments": [],
+    "authorId": "owner",
+    "authorName": "Owner",
+    "authorType": "owner",
+    "content": "First wire message with keyword quasar_nebula_77",
+    "createdAt": "<ISO_TS>",
+    "id": "<ID:msg>",
+    "podId": "<ID:pod>",
+    "threadId": "<ID:thr>",
+    "toolCalls": []
+  }
+}

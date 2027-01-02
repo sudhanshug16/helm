@@ -1,0 +1,10 @@
+{
+  "attachment": {
+    "id": "<ID:att>",
+    "kind": "file",
+    "mimeType": "text/plain",
+    "name": "sample.txt",
+    "sizeBytes": "<NUM>",
+    "url": "/api/attachments/<ID:att>"
+  }
+}

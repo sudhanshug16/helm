@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "podId": "<ID:pod>",
+  "protocolVersion": 1,
+  "uptimeSec": "<NUM>",
+  "version": "0.1.0"
+}

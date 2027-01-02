@@ -1,0 +1,9 @@
+{
+  "coreVersion": "0.1.0",
+  "ok": true,
+  "podId": "<ID:pod>",
+  "protocolVersion": 1,
+  "service": "helmd",
+  "uptimeSec": "<NUM>",
+  "version": "0.1.0"
+}

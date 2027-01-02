@@ -1,0 +1,16 @@
+{
+  "task": {
+    "assigneeRoleIds": [],
+    "createdAt": "<ISO_TS>",
+    "createdBy": "owner",
+    "description": "Verify tasks over RPC",
+    "domain": "engineering",
+    "id": "<ID:task>",
+    "key": "T-1",
+    "labels": [],
+    "priority": "high",
+    "status": "backlog",
+    "title": "Ship Wave 0 contract",
+    "updatedAt": "<ISO_TS>"
+  }
+}

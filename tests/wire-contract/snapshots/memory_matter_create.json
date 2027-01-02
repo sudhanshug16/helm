@@ -1,0 +1,32 @@
+{
+  "matter": {
+    "associations": [],
+    "createdAt": "<ISO_TS>",
+    "eventCount": 1,
+    "events": [
+      {
+        "action": "create",
+        "body": "Decision to migrate helmd incrementally using cobalt_orchid_99",
+        "createdAt": "<ISO_TS>",
+        "decision": "remember",
+        "id": "<ID:mev>",
+        "metadata": {
+          "by": "owner"
+        },
+        "occurredAt": "<ISO_TS>",
+        "role": "primary",
+        "sourceKey": "owner",
+        "sourceKind": "user_ui"
+      }
+    ],
+    "firstOccurredAt": "<ISO_TS>",
+    "id": "<ID:mtr>",
+    "lastOccurredAt": "<ISO_TS>",
+    "links": [],
+    "lockVersion": 0,
+    "searchRevision": 0,
+    "summary": "Uses C libsqlite3 and AWS-LC TLS with cobalt_orchid_99 marker",
+    "title": "Helmd Blood Migration Architecture",
+    "updatedAt": "<ISO_TS>"
+  }
+}
