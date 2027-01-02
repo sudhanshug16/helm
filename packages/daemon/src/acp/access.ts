@@ -15,7 +15,6 @@ import { resolveHomeDir } from "../util/home-dir";
 import { dirname, join } from "node:path";
 import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
-import { safeEqual } from "../util/crypto";
 import { errorMessage, type Logger } from "../util/log";
 import { stripHelmSecretsEnv } from "./bare-session";
 import type { AntigravityHubProxy } from "./antigravity-proxy";
@@ -389,7 +388,7 @@ export class HarnessAccess {
   }
 
   private viaHub(harness: Harness, type: HubAgentType, { url, apiKey }: Extract<HubAgentProvider, { ready: true }>): HarnessLaunch {
-    const env = stripHelmSecretsEnv(this.opts.env);
+    const env = scrubHubKeyFromEnv(stripHelmSecretsEnv(this.opts.env), apiKey);
     const launch = { via: "hub" as const, login: `hub:${url}`, key: apiKey, env, args: [] as string[] };
     switch (type) {
       case "claude":
@@ -412,10 +411,6 @@ export class HarnessAccess {
         if (harness === "antigravity-acp") {
           if (!this.opts.antigravityProxy) {
             throw new Error("Antigravity Hub proxy is not configured");
-          }
-          // Strip any env var holding the Hub key (e.g. from `helm hub setup` shell exports or `env:...` apiKeyRef).
-          for (const [k, v] of Object.entries(env)) {
-            if (v && safeEqual(v.trim(), apiKey)) delete env[k];
           }
           const grant = this.opts.antigravityProxy.issue(url, apiKey);
           env.GOOGLE_GEMINI_BASE_URL = grant.baseUrl;
@@ -493,6 +488,82 @@ export class HarnessAccess {
 
 function geminiSystemSettings(env: Env): string {
   return env.GEMINI_CLI_SYSTEM_SETTINGS_PATH || (process.platform === "darwin" ? "/Library/Application Support/GeminiCli/settings.json" : "/etc/gemini-cli/settings.json");
+}
+
+/** Decode valid `%XX` sequences without failing on stray `%` characters. */
+function safeUrlDecode(value: string): string {
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+    try {
+      return decodeURIComponent(seq);
+    } catch {
+      return seq;
+    }
+  });
+}
+
+function decodeBase64Candidate(token: string): string | undefined {
+  const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
+  if (normalized.length < 8 || normalized.length % 4 === 1) return undefined;
+  const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+  try {
+    return Buffer.from(padded, "base64").toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function containsEncodedSecret(value: string, needle: string, b64Needle: string, b64UrlNeedle: string, pctNeedleLower: string): boolean {
+  if (value.includes(needle)) return true;
+  if (pctNeedleLower && value.toLowerCase().includes(pctNeedleLower)) return true;
+  if (b64Needle.length >= 8 && value.includes(b64Needle)) return true;
+  if (b64UrlNeedle.length >= 8 && value.includes(b64UrlNeedle)) return true;
+
+  // Check URL-decoded forms (up to 2 passes for double-encoding).
+  const decoded1 = safeUrlDecode(value);
+  const decoded2 = decoded1 === value ? decoded1 : safeUrlDecode(decoded1);
+  for (const variant of [decoded1, decoded2, decoded1.replace(/\+/g, " ")]) {
+    if (variant !== value && variant.includes(needle)) return true;
+  }
+
+  // Decode embedded base64/base64url tokens (catches HTTP Basic auth like `Basic base64("user:" + key)` at any mod-3 alignment, `data:...;base64,...`, etc.).
+  const sources = decoded2 === value ? [value] : [value, decoded1, decoded2];
+  const tokenRe = /[A-Za-z0-9+/_-]{8,}={0,2}/g;
+  for (const src of sources) {
+    tokenRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(src))) {
+      const tok = m[0];
+      const decoded = decodeBase64Candidate(tok);
+      if (decoded && decoded.includes(needle)) return true;
+      // Also check `/`-separated segments in URLs like `https://host/path/<base64>`.
+      if (tok.includes("/")) {
+        for (const seg of tok.split("/")) {
+          const segDecoded = decodeBase64Candidate(seg);
+          if (segDecoded && segDecoded.includes(needle)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Drop every environment variable (except `keepName`, if any) whose value contains `apiKey`
+ * anywhere — raw, URL-encoded, or base64/base64url-encoded (including embedded Basic auth).
+ */
+export function scrubHubKeyFromEnv(env: Env, apiKey: string, keepName?: string): Env {
+  const needle = apiKey.trim();
+  if (!needle) return env;
+  const b64Needle = Buffer.from(needle, "utf8").toString("base64").replace(/=+$/, "");
+  const b64UrlNeedle = Buffer.from(needle, "utf8").toString("base64url");
+  const pctNeedleLower = encodeURIComponent(needle).toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k === keepName || typeof v !== "string" || !v) continue;
+    if (containsEncodedSecret(v, needle, b64Needle, b64UrlNeedle, pctNeedleLower)) {
+      delete env[k];
+    }
+  }
+  return env;
 }
 
 /** `claude auth status` prints JSON and exits with 1 when signed out. Versions without the command say nothing useful. */

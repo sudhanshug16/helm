@@ -947,4 +947,79 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(never.via).toBe("own");
     expect(never.env.GOOGLE_GEMINI_BASE_URL).toBe("https://hub.test/p/gone");
   }, 20_000);
+
+  test("scrubs raw, URL-encoded, and base64/Basic-auth Hub keys from child env for agy, claude, codex, and gemini (F10)", async () => {
+    const work = mkdtempSync(join(tmpdir(), "helm-f10-scrub-"));
+    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+    const dataDir = join(work, "data");
+    mkdirSync(dataDir);
+
+    const hubKey = "hk_live_secret/with+chars=123456";
+    const pctKey = encodeURIComponent(hubKey);
+    const doublePctKey = encodeURIComponent(pctKey);
+    const b64Key = Buffer.from(hubKey, "utf8").toString("base64");
+    const b64UrlKey = Buffer.from(hubKey, "utf8").toString("base64url");
+    const basicAuth = Buffer.from(`user:${hubKey}`, "utf8").toString("base64"); // 5-byte prefix shifts mod-3 alignment
+    const basicAuth2 = Buffer.from(`u:${hubKey}`, "utf8").toString("base64"); // 2-byte prefix shifts mod-3 alignment
+    const nodeDataUri = Buffer.from(`console.log("${hubKey}")`, "utf8").toString("base64");
+
+    const poisonedEnv: Record<string, string> = {
+      HOME: work,
+      PATH: "/usr/bin:/bin",
+      SAFE_KEEP: "ordinary-value-123",
+      NODE_OPTIONS_SAFE: "--max-old-space-size=4096",
+      HTTPS_PROXY: `http://user:${hubKey}@corp-proxy.local:8080`,
+      HTTP_PROXY: `http://user:${pctKey}@corp-proxy.local:8080/100%`,
+      ALL_PROXY: `http://user:${doublePctKey}@corp-proxy.local:8080`,
+      ANTHROPIC_CUSTOM_HEADERS: `Authorization: Basic ${basicAuth}`,
+      OPENAI_CUSTOM_HEADERS: `Authorization: Basic ${basicAuth2}`,
+      GEMINI_CUSTOM_HEADERS: `X-Tok: ${b64UrlKey}`,
+      EXTRA_B64: b64Key,
+      EXTRA_URL_B64: `Basic%20${encodeURIComponent(basicAuth)}`,
+      EXTRA_URL_PATH_B64: `https://proxy.local/path/${basicAuth}`,
+      NODE_OPTIONS: `--require=data:text/javascript;base64,${nodeDataUri}`,
+    };
+
+    const proxy = new AntigravityHubProxy({ baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}` });
+    cleanups.push(() => proxy.revokeAll());
+
+    const access = new HarnessAccess({
+      env: poisonedEnv,
+      dataDir,
+      clientVersion: "test",
+      logger: silentLogger,
+      antigravityProxy: proxy,
+      hub: {
+        agentMode: () => "hub_first",
+        agentProvider: async (type) => ({ ready: true, url: `https://hub.test/p/${type}`, apiKey: hubKey }),
+      },
+    });
+    cleanups.push(() => access.stop());
+
+    const poisonedNames = [
+      "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_CUSTOM_HEADERS",
+      "GEMINI_CUSTOM_HEADERS", "EXTRA_B64", "EXTRA_URL_B64", "EXTRA_URL_PATH_B64", "NODE_OPTIONS",
+    ];
+
+    const cases: Array<[Exclude<AcpPreset, "custom" | "opencode">, string | undefined]> = [
+      ["antigravity-acp", undefined],
+      ["claude-acp", "ANTHROPIC_AUTH_TOKEN"],
+      ["codex-acp", "HELM_CODEX_HUB_TOKEN"],
+      ["gemini-acp", "GEMINI_API_KEY"],
+    ];
+
+    for (const [preset, expectedKeep] of cases) {
+      const launch = await access.launch(preset);
+      cleanups.push(() => launch.release?.());
+      for (const bad of poisonedNames) {
+        expect(launch.env[bad], `${preset} must drop ${bad}`).toBeUndefined();
+      }
+      expect(launch.env.SAFE_KEEP).toBe("ordinary-value-123");
+      expect(launch.env.NODE_OPTIONS_SAFE).toBe("--max-old-space-size=4096");
+      const varsWithKey = Object.entries(launch.env)
+        .filter(([, v]) => typeof v === "string" && (v.includes(hubKey) || v.includes(b64Key) || v.includes(basicAuth)))
+        .map(([k]) => k);
+      expect(varsWithKey, `${preset} key-bearing env vars`).toEqual(expectedKeep ? [expectedKeep] : []);
+    }
+  });
 });
