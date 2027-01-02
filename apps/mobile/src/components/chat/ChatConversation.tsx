@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, AppState, Platform, Pressable, StyleSheet, Text, TextInput, View,
   type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import type { LegendListRef } from "@legendapp/list/react-native";
+import { KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
+import Animated, { useSharedValue } from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import {
   callsInTheWay, NOBODY, runningCommands, timeline, toolCallName, whoWaits,
   type AgentRun, type ChatUi, type LiveMessage, type MessageDelivery, type MessageId, type RunOn, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
-import { AttachSheet, RunOnSheet } from "../ComposerSheets";
+import { RunOnSheet } from "../ComposerSheets";
+import { Icon } from "../kit";
 import { Banner, Button, EmptyState, useUi } from "../ui";
-import { canUseFiles } from "../../lib/device-files";
+import { canUseFiles, MAX_ATTACHMENT_BYTES, pickFiles } from "../../lib/device-files";
 import { useDraft } from "../../lib/drafts";
+import { hapticSelection } from "../../lib/haptics";
 import {
   chats, chatSync, errorText, outbox, streamStore,
   useActiveRuns, useHelm, useOutbox, usePendingSecrets, usePodNames, useRunPause, useThreadList, useThreadLive, useThreadRunOn,
@@ -67,6 +72,8 @@ const EMPTY_THREADS: never[] = [];
 const REFLOW_ANCHOR_TTL_MS = 400;
 const SPINNER_DELAY_MS = 300;
 const HISTORY_HEADER_HEIGHT = 28;
+const ESTIMATED_COMPOSER_HEIGHT = 64;
+const FEED_END_GAP = 10;
 
 /**
  * Unified mobile conversation view backed by `packages/protocol/src/chat-view.ts` (`timeline`).
@@ -89,6 +96,30 @@ export function ThreadConversation({
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
+  const insets = useSafeAreaInsets();
+  const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
+  // Freeze bottom inset while keyboard is transitioning/visible so the composer never bounces on close.
+  const frozenBottomInsetRef = useRef(insets.bottom);
+  if (!isKeyboardVisible) frozenBottomInsetRef.current = insets.bottom;
+  const bottomInset = isKeyboardVisible ? frozenBottomInsetRef.current : insets.bottom;
+  // Android background IME-hide bug guard (T3 Code): avoid stale keyboardHeight trapping the composer on resume.
+  const composerFocusedRef = useRef(false);
+  const [keyboardStateSuspect, setKeyboardStateSuspect] = useState(false);
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    let prev = AppState.currentState;
+    const sub = AppState.addEventListener("change", (next) => {
+      if (prev !== "active" && next === "active" && !composerFocusedRef.current) {
+        setKeyboardStateSuspect(true);
+      }
+      prev = next;
+    });
+    return () => sub.remove();
+  }, []);
+  useEffect(() => {
+    if (keyboardStateSuspect && !isKeyboardVisible) setKeyboardStateSuspect(false);
+  }, [isKeyboardVisible, keyboardStateSuspect]);
+  const keyboardStickyEnabled = Platform.OS !== "android" || !keyboardStateSuspect;
   const { pod, connection, pods } = useHelm();
   const podNamesById = usePodNames();
   const pauseFor = useRunPause();
@@ -113,9 +144,10 @@ export function ThreadConversation({
   const [draft, setDraft, clearComposerDraft] = useDraft(`composer:thread:${threadId}`, "");
   const [draftNote, setDraftNote] = useState<string>();
   const [files, setFiles] = useState<LocalFile[]>([]);
-  const [delivery, setDelivery] = useState<MessageDelivery>("steer");
   const [choice, setChoice] = useState<RunOn | null>();
-  const [sheet, setSheet] = useState<"attach" | "runOn">();
+  const [runOnSheetOpen, setRunOnSheetOpen] = useState(false);
+  const [composerOverlayHeight, setComposerOverlayHeight] = useState(ESTIMATED_COMPOSER_HEIGHT);
+  const contentInsetEndAdjustment = useSharedValue(ESTIMATED_COMPOSER_HEIGHT + FEED_END_GAP);
   const threadRunOn = useThreadRunOn(threadId);
   const pendingEntry = entries.findLast(
     (entry) => entry.threadId === threadId && entry.state !== "failed" && (entry.runOn !== undefined || entry.pinnedPodId !== undefined),
@@ -140,8 +172,8 @@ export function ThreadConversation({
   const composerInputRef = useRef<TextInput>(null);
   const pagedOlder = useRef(false);
   const pagedOlderRuns = useRef(false);
-  const latest = useRef({ draft, files, delivery });
-  latest.current = { draft, files, delivery };
+  const latest = useRef({ draft, files });
+  latest.current = { draft, files };
   const detailLoads = useRef(new Map<string, Promise<void>>());
   const activeRunRef = useRef<AgentRun | undefined>(undefined);
   const landingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -198,7 +230,6 @@ export function ThreadConversation({
     setIsAtEnd(true);
     setDraftNote(undefined);
     setFiles([]);
-    setDelivery("steer");
     setChoice(undefined);
     setError(undefined);
     setDismissedRunId(undefined);
@@ -295,11 +326,6 @@ export function ThreadConversation({
   const { live: liveStream, activeRun, queuedRuns, lastRun } = threadLive;
   activeRunRef.current = activeRun;
 
-  // Reset delivery back to "steer" when idle.
-  useEffect(() => {
-    if (!activeRun && delivery !== "steer") setDelivery("steer");
-  }, [activeRun, delivery]);
-
   const loadOlder = useCallback(async () => {
     if (!cursor || loadingOlder || !online) return;
     setLoadingOlder(true);
@@ -340,8 +366,8 @@ export function ThreadConversation({
     return load;
   }, [pod, threadId]);
 
-  function send() {
-    const { draft: text, files: attached, delivery: mode } = latest.current;
+  function send(deliveryMode?: MessageDelivery) {
+    const { draft: text, files: attached } = latest.current;
     const content = text.trim();
     if ((!content && !attached.length) || readOnly) return;
     try {
@@ -350,9 +376,9 @@ export function ThreadConversation({
         content,
         files: attached,
         ...(choice !== undefined && { runOn: choice }),
-        ...(activeRun && { delivery: mode }),
+        ...(activeRun && { delivery: deliveryMode ?? "steer" }),
       });
-      latest.current = { draft: "", files: [], delivery: "steer" };
+      latest.current = { draft: "", files: [] };
       clearComposerDraft();
       setDraftNote(undefined);
       setFiles([]);
@@ -362,6 +388,20 @@ export function ThreadConversation({
       setError(errorText(failure));
     }
   }
+
+  const pickAttachmentKind = useCallback(async (kind: "photos" | "files") => {
+    try {
+      const picked = await pickFiles(kind);
+      const large = picked.filter((file) => (file.sizeBytes ?? 0) > MAX_ATTACHMENT_BYTES);
+      if (large.length) {
+        setError(`${large.map((file) => file.name).join(", ")}: attachments can be at most ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB.`);
+      }
+      const valid = picked.filter((file) => !large.includes(file));
+      if (valid.length) setFiles((current) => [...current, ...valid]);
+    } catch (failure) {
+      setError(errorText(failure));
+    }
+  }, []);
 
   async function cancelRun() {
     const run = threadLive.activeRun;
@@ -807,13 +847,24 @@ export function ThreadConversation({
     </View>
   );
 
+  const handleComposerOverlayLayout = useCallback((event: LayoutChangeEvent) => {
+    const height = Math.round(event.nativeEvent.layout.height);
+    if (height <= 0) return;
+    contentInsetEndAdjustment.set(height + bottomInset + FEED_END_GAP);
+    setComposerOverlayHeight((current) => (Math.abs(current - height) > 1 ? height : current));
+  }, [bottomInset, contentInsetEndAdjustment]);
+
+  const attachList = useCallback((list: LegendListRef | null) => {
+    listRef.current = list;
+    const bottom = contentInsetEndAdjustment.get();
+    if (list && bottom > 0) list.reportContentInset({ bottom });
+  }, [contentInsetEndAdjustment]);
+
   const activePause = activeRun ? pauseFor(activeRun) : undefined;
   const composerPlaceholder = activeRun && !activePause && !readOnly
-    ? delivery === "followup"
-      ? "Wait until this turn finishes…"
-      : commandsRunning
-        ? "Message Helm… commands go on"
-        : "Steer Helm…"
+    ? commandsRunning
+      ? "Message Helm… commands go on"
+      : "Steer Helm…"
     : commandsRunning
       ? "Message Helm… commands go on"
       : readOnly
@@ -835,7 +886,7 @@ export function ThreadConversation({
     <View style={{ flex: 1 }}>
       <View style={{ flex: 1 }} onLayout={handleViewportLayout}>
         <KeyboardAwareLegendList
-          ref={listRef}
+          ref={attachList}
           dataKey={feedDataKey}
           style={settling ? { flex: 1, opacity: 0 } : { flex: 1 }}
           data={rows}
@@ -845,6 +896,9 @@ export function ThreadConversation({
           getItemType={getTranscriptItemType}
           applyWorkaroundForContentInsetHitTestBug
           contentInsetAdjustmentBehavior="never"
+          contentInsetEndAdjustment={contentInsetEndAdjustment}
+          keyboardOffset={bottomInset}
+          keyboardLiftBehavior="whenAtEnd"
           alignItemsAtEnd
           initialScrollAtEnd={initialScroll.initialScrollAtEnd}
           {...(initialScroll.initialScrollIndex ? { initialScrollIndex: initialScroll.initialScrollIndex } : {})}
@@ -865,7 +919,7 @@ export function ThreadConversation({
           contentContainerStyle={{
             paddingHorizontal: 16,
             paddingTop: 12,
-            paddingBottom: 6,
+            paddingBottom: Platform.OS === "web" ? composerOverlayHeight + bottomInset + FEED_END_GAP : 6,
           }}
           ListHeaderComponent={topOfHistory}
           onReady={() => {
@@ -896,7 +950,13 @@ export function ThreadConversation({
         />
 
         {rows.length === 0 ? (
-          <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, { justifyContent: "center", paddingHorizontal: 16 }]}>
+          <View
+            pointerEvents="box-none"
+            style={[
+              StyleSheet.absoluteFill,
+              { justifyContent: "center", paddingHorizontal: 16, paddingBottom: composerOverlayHeight + bottomInset },
+            ]}
+          >
             {loaded || !online ? (
               <EmptyState
                 title={online ? "No messages yet" : "Offline"}
@@ -913,102 +973,121 @@ export function ThreadConversation({
             ) : null}
           </View>
         ) : null}
-
-        {showJumpLatest ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Jump to latest messages"
-            onPress={() => scrollToBottom(true)}
-            style={({ pressed }) => ({
-              position: "absolute",
-              right: 16,
-              bottom: 12,
-              width: 36,
-              height: 36,
-              borderRadius: 18,
-              alignItems: "center",
-              justifyContent: "center",
-              borderWidth: 1,
-              borderColor: c.line,
-              backgroundColor: pressed ? c.panelAlt : c.panel,
-            })}
-          >
-            <Text style={{ color: c.text, fontSize: 15, fontWeight: "600" }}>↓</Text>
-          </Pressable>
-        ) : null}
       </View>
 
-      {hasDockContent ? (
-        <View style={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 8, gap: 8 }}>
-          <BackgroundWork
-            parentThreadId={threadId}
-            threads={allActiveThreads}
-            runs={allRunsForHandoffs}
-            pendingSecrets={allPendingSecrets}
-            onOpenThread={openThread}
-          />
-          <PinnedSecretsDock
-            requests={threadLive.pendingSecrets}
-            roleName={roleName}
-            onSubmit={(id, values) => streamStore.submitSecret(id, values)}
-            onCancel={(id) => streamStore.cancelSecret(id)}
-          />
-          {activeRun ? (
-            <ActiveRunBar
-              run={activeRun}
-              doing={threadLive.doing}
-              pause={pauseFor(activeRun)}
-              waits={waits}
-              machineLabel={machineLabelFor(activeRun.podId)}
-              cancelling={cancelling}
-              onCancel={() => void cancelRun()}
-              continuing={continuing}
-              onContinue={activeRun.podId !== NOBODY ? () => void continueRun() : undefined}
-            />
+      <KeyboardStickyView
+        enabled={keyboardStickyEnabled}
+        pointerEvents="box-none"
+        style={StyleSheet.absoluteFill}
+        offset={{ closed: 0, opened: bottomInset }}
+      >
+        <Animated.View
+          pointerEvents="box-none"
+          style={{ position: "absolute", left: 0, right: 0, bottom: bottomInset }}
+        >
+          {showJumpLatest ? (
+            <View pointerEvents="box-none" style={{ alignItems: "center", paddingBottom: 8 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Jump to latest messages"
+                onPress={() => {
+                  hapticSelection();
+                  scrollToBottom(true);
+                }}
+                style={({ pressed }) => ({
+                  width: 40,
+                  height: 40,
+                  borderRadius: 20,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: c.lineStrong,
+                  backgroundColor: pressed ? c.press : c.surface,
+                })}
+              >
+                <Icon name="arrow-down" size={18} color={c.text} />
+              </Pressable>
+            </View>
           ) : null}
-          {error ? <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} /> : null}
-          {!online ? (
-            <Banner
-              tone="gold"
-              title="Offline"
-              body={connection.state === "unpaired" ? "Connect a computer to chat." : "Messages wait on this phone and are sent when Helm reconnects."}
-            />
-          ) : null}
-          {online && readOnly ? (
-            <Banner tone="neutral" title="This chat is archived" body="Unarchive it to keep talking." />
-          ) : null}
-        </View>
-      ) : null}
 
-      <VoiceComposer
-        inputRef={composerInputRef}
-        value={draft}
-        onChangeText={(next) => {
-          setDraft(next);
-          if (!next.trim()) setDraftNote(undefined);
-        }}
-        draftNote={draftNote}
-        onDismissDraftNote={() => setDraftNote(undefined)}
-        onSend={send}
-        disabled={readOnly || connection.state === "unpaired"}
-        offline={!online}
-        running={Boolean(activeRun) && !activePause}
-        delivery={delivery}
-        onDeliveryChange={setDelivery}
-        placeholder={composerPlaceholder}
-        files={files}
-        onRemoveFile={(file) => setFiles((current) => current.filter((other) => other !== file))}
-        onAttach={canUseFiles ? () => setSheet("attach") : undefined}
-        runOn={runOn ? `${machineLabelFor(runOn.podId) ?? runOn.podId}${runOn.only ? "" : " (first)"}` : "Auto"}
-        onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setSheet("runOn") : undefined}
-      />
-      <RunOnSheet visible={sheet === "runOn"} value={runOn} onPick={setChoice} onClose={() => setSheet(undefined)} />
-      <AttachSheet
-        visible={sheet === "attach"}
-        onFiles={(picked) => setFiles((current) => [...current, ...picked])}
-        onError={setError}
-        onClose={() => setSheet(undefined)}
-      />
+          <View onLayout={handleComposerOverlayLayout} style={{ backgroundColor: c.canvas }}>
+            {hasDockContent ? (
+              <View style={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 2, gap: 8 }}>
+                <BackgroundWork
+                  parentThreadId={threadId}
+                  threads={allActiveThreads}
+                  runs={allRunsForHandoffs}
+                  pendingSecrets={allPendingSecrets}
+                  onOpenThread={openThread}
+                />
+                <PinnedSecretsDock
+                  requests={threadLive.pendingSecrets}
+                  roleName={roleName}
+                  onSubmit={(id, values) => streamStore.submitSecret(id, values)}
+                  onCancel={(id) => streamStore.cancelSecret(id)}
+                />
+                {activeRun ? (
+                  <ActiveRunBar
+                    run={activeRun}
+                    doing={threadLive.doing}
+                    pause={pauseFor(activeRun)}
+                    waits={waits}
+                    machineLabel={machineLabelFor(activeRun.podId)}
+                    cancelling={cancelling}
+                    onCancel={() => void cancelRun()}
+                    continuing={continuing}
+                    onContinue={activeRun.podId !== NOBODY ? () => void continueRun() : undefined}
+                  />
+                ) : null}
+                {error ? <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} /> : null}
+                {!online ? (
+                  <Banner
+                    tone="gold"
+                    title="Offline"
+                    body={connection.state === "unpaired" ? "Connect a computer to chat." : "Messages wait on this phone and are sent when Helm reconnects."}
+                  />
+                ) : null}
+                {online && readOnly ? (
+                  <Banner tone="neutral" title="This chat is archived" body="Unarchive it to keep talking." />
+                ) : null}
+              </View>
+            ) : null}
+
+            <VoiceComposer
+              inputRef={composerInputRef}
+              value={draft}
+              onChangeText={(next) => {
+                setDraft(next);
+                if (!next.trim()) setDraftNote(undefined);
+              }}
+              draftNote={draftNote}
+              onDismissDraftNote={() => setDraftNote(undefined)}
+              onSend={send}
+              onStop={activeRun ? () => void cancelRun() : undefined}
+              cancelling={cancelling}
+              disabled={readOnly || connection.state === "unpaired"}
+              offline={!online}
+              running={Boolean(activeRun) && !activePause}
+              placeholder={composerPlaceholder}
+              files={files}
+              onRemoveFile={(file) => setFiles((current) => current.filter((other) => other !== file))}
+              onAttachPhotos={canUseFiles ? () => void pickAttachmentKind("photos") : undefined}
+              onAttachFiles={canUseFiles ? () => void pickAttachmentKind("files") : undefined}
+              onFocus={() => {
+                composerFocusedRef.current = true;
+                setKeyboardStateSuspect(false);
+              }}
+              onBlur={() => {
+                composerFocusedRef.current = false;
+              }}
+              runOn={runOn ? `${machineLabelFor(runOn.podId) ?? runOn.podId}${runOn.only ? "" : " (first)"}` : "Auto"}
+              onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setRunOnSheetOpen(true) : undefined}
+            />
+          </View>
+        </Animated.View>
+      </KeyboardStickyView>
+
+      <RunOnSheet visible={runOnSheetOpen} value={runOn} onPick={setChoice} onClose={() => setRunOnSheetOpen(false)} />
     </View>
   );
 }

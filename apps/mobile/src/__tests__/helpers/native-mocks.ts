@@ -129,22 +129,48 @@ mock.module("react-native-gesture-handler", () => {
 });
 mock.module("react-native-reanimated", () => {
   const AnimatedView = host("AnimatedView");
+  const AnimatedText = host("AnimatedText");
+  const AnimatedScrollView = host("AnimatedScrollView");
+  const sv = <T,>(initial: T) => ({ value: initial, get() { return this.value; }, set(next: T) { this.value = next; } });
   return {
-    default: { View: AnimatedView, Text: host("AnimatedText"), ScrollView: host("AnimatedScrollView") },
-    Easing: { out: (fn: unknown) => fn, cubic: (x: number) => x, quad: (x: number) => x },
-    runOnJS: (fn: (...args: unknown[]) => unknown) => fn,
-    useSharedValue: <T,>(initial: T) => ({ value: initial }),
+    default: { View: AnimatedView, Text: AnimatedText, ScrollView: AnimatedScrollView, createAnimatedComponent: (c: unknown) => c },
+    View: AnimatedView,
+    Text: AnimatedText,
+    ScrollView: AnimatedScrollView,
+    Easing: { out: (fn: unknown) => fn, cubic: (x: number) => x, quad: (x: number) => x, bezier: () => (x: number) => x },
+    ReduceMotion: { System: "system", Always: "always", Never: "never" },
+    runOnJS: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+    runOnUI: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+    measure: () => null,
+    useSharedValue: sv,
+    useDerivedValue: (fn: () => unknown) => sv(fn()),
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
+    useAnimatedRef: () => ({ current: null }),
+    useAnimatedReaction: () => undefined,
+    useReducedMotion: () => false,
     withTiming: <T,>(value: T, _config?: unknown, cb?: () => void) => { cb?.(); return value; },
     withSpring: <T,>(value: T) => value,
   };
 });
-mock.module("react-native-keyboard-controller", () => ({
-  KeyboardProvider: host("KeyboardProvider"),
-  KeyboardStickyView: host("KeyboardStickyView"),
-  KeyboardAwareScrollView: host("KeyboardAwareScrollView"),
-  useKeyboardState: () => false,
-}));
+mock.module("react-native-keyboard-controller", () => {
+  const sv = <T,>(initial: T) => ({ value: initial, get() { return this.value; }, set(next: T) { this.value = next; } });
+  return {
+    KeyboardProvider: ({ children }: { children?: ReactNode }) => createElement(Fragment, null, children),
+    KeyboardStickyView: host("KeyboardStickyView"),
+    KeyboardAwareScrollView: host("KeyboardAwareScrollView"),
+    KeyboardController: {
+      dismiss: async () => undefined,
+      isVisible: () => false,
+      state: () => ({ height: 0, progress: 0 }),
+    },
+    useKeyboardState: (selector?: (s: { isVisible: boolean; height: number }) => unknown) => {
+      const state = { isVisible: false, height: 0 };
+      return selector ? selector(state) : state;
+    },
+    useReanimatedKeyboardAnimation: () => ({ height: sv(0), progress: sv(0) }),
+    useKeyboardHandler: () => undefined,
+  };
+});
 mock.module("react-native-safe-area-context", () => ({
   SafeAreaView: host("SafeAreaView"), useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
@@ -203,72 +229,6 @@ const sharedValue = <T,>(initial: T) => ({
   value: initial,
   get() { return this.value; },
   set(next: T) { this.value = next; },
-});
-const AnimatedView = host("Animated.View");
-const AnimatedText = host("Animated.Text");
-const AnimatedScrollView = host("Animated.ScrollView");
-mock.module("react-native-reanimated", () => ({
-  default: { View: AnimatedView, Text: AnimatedText, ScrollView: AnimatedScrollView, createAnimatedComponent: (c: unknown) => c },
-  View: AnimatedView,
-  Text: AnimatedText,
-  ScrollView: AnimatedScrollView,
-  useSharedValue: sharedValue,
-  useDerivedValue: (fn: () => unknown) => sharedValue(fn()),
-  useAnimatedStyle: (fn: () => unknown) => fn(),
-  useAnimatedRef: () => ({ current: null }),
-  useAnimatedReaction: () => undefined,
-  useReducedMotion: () => false,
-  withTiming: <T,>(v: T) => v,
-  withSpring: <T,>(v: T) => v,
-  Easing: { out: (f: unknown) => f, cubic: (t: number) => t, bezier: () => (t: number) => t },
-  ReduceMotion: { System: "system", Always: "always", Never: "never" },
-  runOnJS: <T extends (...args: never[]) => unknown>(fn: T) => fn,
-  runOnUI: <T extends (...args: never[]) => unknown>(fn: T) => fn,
-  measure: () => null,
-}));
-
-mock.module("react-native-keyboard-controller", () => ({
-  KeyboardProvider: ({ children }: { children?: ReactNode }) => createElement(Fragment, null, children),
-  KeyboardStickyView: host("KeyboardStickyView"),
-  KeyboardController: {
-    dismiss: async () => undefined,
-    isVisible: () => false,
-    state: () => ({ height: 0, progress: 0 }),
-  },
-  useKeyboardState: (selector?: (s: { isVisible: boolean; height: number }) => unknown) => {
-    const state = { isVisible: false, height: 0 };
-    return selector ? selector(state) : state;
-  },
-  useReanimatedKeyboardAnimation: () => ({ height: sharedValue(0), progress: sharedValue(0) }),
-  useKeyboardHandler: () => undefined,
-}));
-
-mock.module("react-native-gesture-handler", () => ({
-  GestureHandlerRootView: host("GestureHandlerRootView"),
-}));
-
-mock.module("expo-haptics", () => ({
-  ImpactFeedbackStyle: { Light: "light", Medium: "medium", Heavy: "heavy" },
-  NotificationFeedbackType: { Success: "success", Warning: "warning", Error: "error" },
-  impactAsync: async () => undefined,
-  selectionAsync: async () => undefined,
-  notificationAsync: async () => undefined,
-}));
-
-mock.module("react-native-svg", () => {
-  const svg = (name: string) => host(name);
-  return {
-    default: svg("Svg"),
-    Svg: svg("Svg"),
-    Path: svg("Path"),
-    Circle: svg("Circle"),
-    Rect: svg("Rect"),
-    Line: svg("Line"),
-    Polyline: svg("Polyline"),
-    Defs: svg("Defs"),
-    LinearGradient: svg("LinearGradient"),
-    Stop: svg("Stop"),
-  };
 });
 
 const createMockLegendList = () =>
