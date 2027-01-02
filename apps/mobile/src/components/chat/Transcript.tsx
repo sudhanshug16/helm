@@ -7,13 +7,13 @@ import {
 } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
 import { hapticSelection } from "../../lib/haptics";
+import { useStreamingMessage } from "../../lib/helm";
 import type { OutboxEntry } from "../../lib/outbox";
 import { radius, space, typeScale, useReducedMotion, useThemeColors } from "../../lib/theme";
 import { Button, Icon, Menu, StatusDot, Text, type MenuItem } from "../kit";
 import { RunFailedBanner, RunMissedBanner } from "./ActiveRunBar";
 import { AttachmentList, CitationCard, ContextChips } from "./ContextParts";
 import { formatTime, formatTokenCount, runTokenUsage } from "./format";
-import { useThrottledLiveStream } from "./live-selectors";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { ToolGroup } from "./ToolGroup";
@@ -543,9 +543,10 @@ const LiveMessageRow = memo(function LiveMessageRow({
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
 }) {
-  // Subscribe ONLY inside this leaf row (~50 ms throttle) so streaming text deltas
-  // never re-render ChatConversation, LegendList, Composer, or settled message rows.
-  const live = useThrottledLiveStream(row.stream.threadId, row.stream.messageId);
+  // Subscribe ONLY inside this leaf row using HelmStreamStore's single ~50 ms batching
+  // so streaming text deltas never re-render ChatConversation, LegendList, Composer, or settled rows.
+  const activeStream = useStreamingMessage(row.stream.threadId);
+  const live = activeStream && activeStream.messageId === row.stream.messageId ? activeStream : undefined;
   const { blocks, parts, tools } = useMemo(() => {
     if (!live) {
       return { blocks: row.blocks, parts: row.parts, tools: row.stream.tools };

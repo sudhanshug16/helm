@@ -11,7 +11,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import {
   callsInTheWay, NOBODY, runningCommands, timeline, toolCallName, whoWaits,
-  type AgentRun, type ChatUi, type LiveMessage, type MessageDelivery, type MessageId, type RunOn, type ThreadId, type ThreadMessage,
+  type AgentRun, type LiveMessage, type MessageDelivery, type MessageId, type RunOn, type ThreadId,
 } from "@helm/protocol";
 import { RunOnSheet } from "../ComposerSheets";
 import { EmptyState, ErrorLine, Icon, Text } from "../kit";
@@ -19,13 +19,15 @@ import { canUseFiles, MAX_ATTACHMENT_BYTES, pickFiles } from "../../lib/device-f
 import { useDraft } from "../../lib/drafts";
 import { hapticSelection, hapticSuccess, hapticWarning } from "../../lib/haptics";
 import {
-  chats, chatSync, outbox, streamStore,
-  useActiveRuns, useHelm, useOutbox, usePendingSecrets, usePodNames, useRunPause, useThreadList, useThreadRunOn,
+  outbox, pod, streamStore,
+  useActiveRuns, useOnline, usePendingSecrets, usePodNames, usePodState, useRunPause,
+  useSavedPods, useStreamingMessageId, useThreadData, useThreadHandoffs, useThreadOutbox,
+  useThreadRun, useThreadRunOn, useThreadSecrets,
 } from "../../lib/helm";
 import type { LocalFile, OutboxEntry } from "../../lib/outbox";
 import { resolveMobilePodLabel } from "../../lib/stream-store";
 import { space, useReducedMotion, useThemeColors } from "../../lib/theme";
-import { mergeMessages, mergeRuns, messageDetails, messagePage, runPage } from "../../lib/tool-preview";
+import { mergeRuns } from "../../lib/tool-preview";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { BackgroundWork } from "./BackgroundWork";
 import { VoiceComposer } from "./Composer";
@@ -38,14 +40,12 @@ import {
   resolveChatReflowAnchor,
   resolveSubmissionAnchor,
   resolveThreadInitialScroll,
-  sameMessages,
-  sameRuns,
   saveThreadScrollPosition,
   transitionHistoryAutoLoad,
   type ChatReflowAnchor,
   type HistoryAutoLoadState,
 } from "./feed-scroll";
-import { useThreadMetaLive } from "./live-selectors";
+import { useLiveToolCalls } from "./live-selectors";
 import { appendDraftFromView } from "./sandbox-gate";
 import { PendingSecretJumpBar } from "./SecretRequestCard";
 import { TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
@@ -56,21 +56,11 @@ function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
   return outbox.mayBeElsewhere(entry) ? "Send anyway" : "Send now";
 }
 
-function mergeUiRecords(stored: readonly ChatUi[], live: readonly ChatUi[]): ChatUi[] {
-  if (!live.length) return stored as ChatUi[];
-  if (!stored.length) return live as ChatUi[];
-  const byId = new Map<string, ChatUi>();
-  for (const ui of stored) byId.set(ui.id, ui);
-  for (const ui of live) byId.set(ui.id, ui);
-  return [...byId.values()];
-}
-
 function getTranscriptItemType(item: TranscriptItem): string {
   if (item.kind === "message") return `message:${item.message.authorType}`;
   return item.kind;
 }
 
-const EMPTY_THREADS: never[] = [];
 const REFLOW_ANCHOR_TTL_MS = 400;
 const SPINNER_DELAY_MS = 300;
 const HISTORY_HEADER_HEIGHT = 28;
@@ -78,9 +68,13 @@ const ESTIMATED_COMPOSER_HEIGHT = 64;
 const FEED_END_GAP = 10;
 
 /**
- * Unified mobile conversation view backed by `packages/protocol/src/chat-view.ts` (`timeline`).
- * Uses `KeyboardAwareLegendList` with end-anchoring, visible content stabilization, session scroll
- * restoration, disclosure anchoring, and automatic older-history prefetching.
+ * Unified mobile conversation view backed by `@helm/protocol`'s `timeline()` and `xd/phone-data`'s
+ * fine-grained hooks (`useThreadData`, `useThreadRun`, `useStreamingMessageId`, `useThreadSecrets`,
+ * `useThreadOutbox`, `useThreadHandoffs`).
+ *
+ * `KeyboardAwareLegendList` + `KeyboardStickyView` provide zero-jump open-at-end, visible-content
+ * stabilization, session scroll restoration, disclosure anchoring, automatic history prefetching,
+ * and isolated ~50 ms streaming inside the single `LiveMessageRow` leaf.
  */
 export function ThreadConversation({
   threadId,
@@ -122,27 +116,31 @@ export function ThreadConversation({
     if (keyboardStateSuspect && !isKeyboardVisible) setKeyboardStateSuspect(false);
   }, [isKeyboardVisible, keyboardStateSuspect]);
   const keyboardStickyEnabled = Platform.OS !== "android" || !keyboardStateSuspect;
-  const { pod, connection, pods } = useHelm();
+
+  const online = useOnline();
+  const podState = usePodState();
+  const pods = useSavedPods();
   const podNamesById = usePodNames();
   const pauseFor = useRunPause();
   const machineLabelFor = useCallback((podId?: string) => resolveMobilePodLabel(podId, podNamesById, pods), [podNamesById, pods]);
-  const online = connection.state === "online";
-  const threadLive = useThreadMetaLive(threadId);
-  const allActiveThreads = useThreadList("active").items ?? EMPTY_THREADS;
+
+  // Fine-grained data hooks from xd/phone-data: single synchronous cache read + combined network commit,
+  // zero re-renders on streamed text deltas or unrelated threads.
+  const threadData = useThreadData(threadId);
+  const { messages, runs, uis: storedUis, cursor, loaded, loadingOlder, loadOlder, loadDetails } = threadData;
+  const runState = useThreadRun(threadId);
+  const { activeRun, queuedRuns, lastRun, doing, moved } = runState;
+  const streamingMessageId = useStreamingMessageId(threadId);
+  const liveToolCalls = useLiveToolCalls(threadId);
+  const pendingSecrets = useThreadSecrets(threadId);
+  const childHandoffs = useThreadHandoffs(threadId);
   const activeRunsMap = useActiveRuns();
   const allPendingSecrets = usePendingSecrets();
-  const entries = useOutbox();
+  const threadOutboxAll = useThreadOutbox(threadId);
+  const threadRunOn = useThreadRunOn(threadId);
 
-  const [messages, setMessages] = useState<ThreadMessage[]>(() => chats.messages(threadId));
-  const [cursor, setCursor] = useState<string>();
-  const [runs, setRuns] = useState<AgentRun[]>(() => chats.threadRuns(threadId));
-  const [runsCursor, setRunsCursor] = useState<string>();
-  const [storedUis, setStoredUis] = useState<ChatUi[]>(() => chats.uis(threadId));
-  const [loaded, setLoaded] = useState(false);
   const [showSpinner, setShowSpinner] = useState(false);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const [olderError, setOlderError] = useState<unknown>();
-  const [error, setError] = useState<unknown>();
+  const [actionError, setActionError] = useState<unknown>();
   const [draft, setDraft, clearComposerDraft] = useDraft(`composer:thread:${threadId}`, "");
   const [draftNote, setDraftNote] = useState<string>();
   const [files, setFiles] = useState<LocalFile[]>([]);
@@ -150,9 +148,8 @@ export function ThreadConversation({
   const [runOnSheetOpen, setRunOnSheetOpen] = useState(false);
   const [composerOverlayHeight, setComposerOverlayHeight] = useState(ESTIMATED_COMPOSER_HEIGHT);
   const contentInsetEndAdjustment = useSharedValue(ESTIMATED_COMPOSER_HEIGHT + FEED_END_GAP);
-  const threadRunOn = useThreadRunOn(threadId);
-  const pendingEntry = entries.findLast(
-    (entry) => entry.threadId === threadId && entry.state !== "failed" && (entry.runOn !== undefined || entry.pinnedPodId !== undefined),
+  const pendingEntry = threadOutboxAll.findLast(
+    (entry) => entry.state !== "failed" && (entry.runOn !== undefined || entry.pinnedPodId !== undefined),
   );
   const pendingRunOn: RunOn | null | undefined = pendingEntry
     ? (pendingEntry.runOn !== undefined ? pendingEntry.runOn : pendingEntry.pinnedPodId ? { podId: pendingEntry.pinnedPodId, only: true } : null)
@@ -180,12 +177,10 @@ export function ThreadConversation({
   const threadIdRef = useRef<string>(threadId);
   threadIdRef.current = threadId;
   const composerInputRef = useRef<TextInput>(null);
-  const pagedOlder = useRef(false);
-  const pagedOlderRuns = useRef(false);
   const latest = useRef({ draft, files });
   latest.current = { draft, files };
-  const detailLoads = useRef(new Map<string, Promise<void>>());
   const activeRunRef = useRef<AgentRun | undefined>(undefined);
+  activeRunRef.current = activeRun;
   const landingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDraggingRef = useRef(false);
   const historyAutoLoadRef = useRef<HistoryAutoLoadState>(INITIAL_HISTORY_AUTO_LOAD_STATE);
@@ -226,22 +221,12 @@ export function ThreadConversation({
   }, []);
 
   useEffect(() => {
-    setMessages(chats.messages(threadId));
-    setCursor(undefined);
-    setRuns(chats.threadRuns(threadId));
-    setRunsCursor(undefined);
-    setStoredUis(chats.uis(threadId));
-    setLoaded(false);
     setShowSpinner(false);
-    setLoadingOlder(false);
-    setOlderError(undefined);
-    pagedOlder.current = false;
-    pagedOlderRuns.current = false;
     setIsAtEnd(true);
     setDraftNote(undefined);
     setFiles([]);
     setChoice(undefined);
-    setError(undefined);
+    setActionError(undefined);
     setDismissedRunId(undefined);
     setAnchorMessageId(null);
     setSendingWithKeyboard(false);
@@ -273,70 +258,27 @@ export function ThreadConversation({
     return () => clearTimeout(timer);
   }, [loaded, messages.length, online]);
 
+  const refreshThread = threadData.refresh;
   useEffect(() => {
     if (!online) return;
-    let active = true;
-    void pod.rpc("threads.messages", messagePage(threadId)).then((page) => {
-      chats.savePage(threadId, page.items);
-      if (!active) return;
-      setMessages((current) => {
-        const merged = mergeMessages(current, page.items);
-        return sameMessages(current, merged) ? current : merged;
-      });
-      if (!pagedOlder.current) setCursor(page.nextCursor);
-      setLoaded(true);
-    }).catch((failure) => { if (active) setError(failure); });
-    void pod.rpc("runs.list", runPage(threadId)).then((page) => {
-      chats.saveRuns(page.items);
-      if (!active) return;
-      setRuns((current) => {
-        const merged = mergeRuns(current, page.items);
-        return sameRuns(current, merged) ? current : merged;
-      });
-      if (!pagedOlderRuns.current) setRunsCursor(page.nextCursor);
-    }).catch(() => undefined);
-    void pod.callSystem("chats.uis", { threadId, includePayloads: true }).then((result) => {
-      chats.saveUis(result.items);
-      if (!active) return;
-      setStoredUis((current) => {
-        if (current.length === result.items.length && current.every((u, i) => u.id === result.items[i]?.id && u.createdAt === result.items[i]?.createdAt)) {
-          return current;
-        }
-        return result.items;
-      });
-    }).catch(() => undefined);
-    return () => { active = false; };
-  }, [connection.revision, connection.streaming, online, pod, threadId]);
-
-  useEffect(() => chatSync.onMessages((arrived) => {
-    const here = arrived.filter((message) => message.threadId === threadId);
-    if (here.length) {
-      setMessages((current) => {
-        const merged = mergeMessages(current, here);
-        return sameMessages(current, merged) ? current : merged;
-      });
-    }
-  }), [threadId]);
-
-  useEffect(() => pod.onEvent((event) => {
-    if ((event.type === "run.started" || event.type === "run.updated" || event.type === "run.finished") && event.run.threadId === threadId) {
-      setRuns((current) => {
-        const prev = current.find((run) => run.id === event.run.id);
-        if (prev && prev.status === event.run.status && prev.summary === event.run.summary && prev.podId === event.run.podId) return current;
-        return mergeRuns(current, [event.run]);
-      });
-    }
-  }), [pod, threadId]);
+    let prevStreaming = pod.getSnapshot().streaming;
+    return pod.subscribeState(() => {
+      const snap = pod.getSnapshot();
+      if (snap.state === "online" && snap.streaming !== prevStreaming) {
+        prevStreaming = snap.streaming;
+        void refreshThread();
+      } else {
+        prevStreaming = snap.streaming;
+      }
+    });
+  }, [online, refreshThread, threadId]);
 
   const newestId = messages[0]?.id;
   useEffect(() => {
     if (!online) return;
     const timer = setTimeout(() => void pod.rpc("threads.markRead", { threadId }).catch(() => undefined), 400);
     return () => clearTimeout(timer);
-  }, [online, newestId, pod, threadId]);
-
-  const { liveMeta, activeRun, queuedRuns, lastRun } = threadLive;
-  activeRunRef.current = activeRun;
+  }, [online, newestId, threadId]);
 
   // Haptics on run done / failed while this chat is open (never on initial mount or thread switch).
   const observedRunRef = useRef<{ threadId: string; activeRunId?: string }>({ threadId });
@@ -352,46 +294,6 @@ export function ThreadConversation({
     }
     observedRunRef.current = { threadId, activeRunId: activeRun?.id };
   }, [activeRun, lastRun, threadId]);
-
-  const loadOlder = useCallback(async () => {
-    if (!cursor || loadingOlder || !online) return;
-    setLoadingOlder(true);
-    setOlderError(undefined);
-    try {
-      const [page, olderRuns] = await Promise.all([
-        pod.rpc("threads.messages", messagePage(threadId, cursor)),
-        runsCursor ? pod.rpc("runs.list", runPage(threadId, runsCursor)).catch(() => undefined) : Promise.resolve(undefined),
-      ]);
-      pagedOlder.current = true;
-      setMessages((current) => {
-        const merged = mergeMessages(current, page.items);
-        return sameMessages(current, merged) ? current : merged;
-      });
-      setCursor(page.nextCursor);
-      if (olderRuns) {
-        chats.saveRuns(olderRuns.items);
-        pagedOlderRuns.current = true;
-        setRuns((current) => {
-          const merged = mergeRuns(current, olderRuns.items);
-          return sameRuns(current, merged) ? current : merged;
-        });
-        setRunsCursor(olderRuns.nextCursor);
-      }
-    } catch (failure) {
-      setOlderError(failure);
-    } finally {
-      setLoadingOlder(false);
-    }
-  }, [cursor, loadingOlder, online, pod, runsCursor, threadId]);
-
-  const loadDetails = useCallback((messageId: MessageId) => {
-    const loads = detailLoads.current;
-    const load = loads.get(messageId) ?? pod.rpc("threads.message", messageDetails(threadId, messageId)).then(({ message }) => {
-      setMessages((current) => current.some((known) => known.id === messageId) ? mergeMessages(current, [message]) : current);
-    }).finally(() => loads.delete(messageId));
-    loads.set(messageId, load);
-    return load;
-  }, [pod, threadId]);
 
   function send(deliveryMode?: MessageDelivery) {
     const { draft: text, files: attached } = latest.current;
@@ -415,7 +317,7 @@ export function ThreadConversation({
       setDraftNote(undefined);
       setFiles([]);
       setChoice(undefined);
-      setError(undefined);
+      setActionError(undefined);
 
       const nextAnchor = resolveSubmissionAnchor({
         currentAnchorMessageId: anchorMessageId,
@@ -451,7 +353,7 @@ export function ThreadConversation({
         });
       }
     } catch (failure) {
-      setError(failure);
+      setActionError(failure);
     }
   }
 
@@ -460,40 +362,38 @@ export function ThreadConversation({
       const picked = await pickFiles(kind);
       const large = picked.filter((file) => (file.sizeBytes ?? 0) > MAX_ATTACHMENT_BYTES);
       if (large.length) {
-        setError(`${large.map((file) => file.name).join(", ")}: attachments can be at most ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB.`);
+        setActionError(`${large.map((file) => file.name).join(", ")}: attachments can be at most ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB.`);
       }
       const valid = picked.filter((file) => !large.includes(file));
       if (valid.length) setFiles((current) => [...current, ...valid]);
     } catch (failure) {
-      setError(failure);
+      setActionError(failure);
     }
   }, []);
 
   async function cancelRun() {
-    const run = threadLive.activeRun;
-    if (!run || cancelling) return;
+    if (!activeRun || cancelling) return;
     setCancelling(true);
-    try { await streamStore.cancelRun(run.id); } catch (failure) { setError(failure); } finally { setCancelling(false); }
+    try { await streamStore.cancelRun(activeRun.id); } catch (failure) { setActionError(failure); } finally { setCancelling(false); }
   }
 
   async function continueRun() {
-    const run = threadLive.activeRun;
-    if (!run || continuing) return;
+    if (!activeRun || continuing) return;
     setContinuing(true);
-    try { await streamStore.continueRunHere(run.id); } catch (failure) { setError(failure); } finally { setContinuing(false); }
+    try { await streamStore.continueRunHere(activeRun.id); } catch (failure) { setActionError(failure); } finally { setContinuing(false); }
   }
 
   const retry = useCallback(async () => {
     if (retrying) return;
     setRetrying(true);
-    setError(undefined);
-    try { await streamStore.retryThread(threadId); } catch (failure) { setError(failure); } finally { setRetrying(false); }
+    setActionError(undefined);
+    try { await streamStore.retryThread(threadId); } catch (failure) { setActionError(failure); } finally { setRetrying(false); }
   }, [retrying, threadId]);
 
   const runMissed = useCallback(async (run: AgentRun) => {
     if (retrying) return;
     setRetrying(true);
-    setError(undefined);
+    setActionError(undefined);
     try {
       if (run.triggerId) {
         await pod.callSystem("triggers.runNow", { id: run.triggerId });
@@ -501,22 +401,23 @@ export function ThreadConversation({
         await streamStore.retryThread(threadId);
       }
     } catch (failure) {
-      setError(failure);
+      setActionError(failure);
     } finally {
       setRetrying(false);
     }
-  }, [pod, retrying, threadId]);
+  }, [retrying, threadId]);
 
-  const liveToolCalls = useMemo(() => liveMeta?.tools.map((t) => t.call) ?? [], [liveMeta?.tools]);
   const commandsRunning = runningCommands(liveToolCalls).length > 0;
   const waits = useMemo(() => {
-    if (activeRun?.status !== "running" || !queuedRuns?.length || !liveMeta || liveMeta.runId !== activeRun.id) return undefined;
+    if (activeRun?.status !== "running" || !queuedRuns?.length) return undefined;
+    const live = streamStore.getStreamingMessage(threadId);
+    if (!live || live.runId !== activeRun.id) return undefined;
     const who = whoWaits(queuedRuns, threadId, messages);
     const what = who && callsInTheWay(liveToolCalls).map(toolCallName).join(", ");
     return who && what ? { who, what } : undefined;
-  }, [activeRun, liveMeta, liveToolCalls, messages, queuedRuns, threadId]);
+  }, [activeRun, liveToolCalls, messages, queuedRuns, threadId]);
 
-  // Keep references stable during streaming so `timeline()` hits its WeakMap history cache on every delta.
+  // Keep references stable during streaming so `timeline()` hits its WeakMap history cache.
   const knownRuns = useMemo(
     () => mergeRuns(runs, [lastRun, activeRun, ...(queuedRuns ?? [])].filter((run): run is AgentRun => Boolean(run))),
     [activeRun, lastRun, queuedRuns, runs],
@@ -525,27 +426,21 @@ export function ThreadConversation({
     () => mergeRuns(knownRuns, Object.values(activeRunsMap)),
     [activeRunsMap, knownRuns],
   );
-  const childHandoffs = useMemo(
-    () => allActiveThreads.filter((t) => t.parentThreadId === threadId && Boolean(t.handoff)),
-    [allActiveThreads, threadId],
-  );
-  const mergedUis = useMemo(
-    () => mergeUiRecords(storedUis, threadLive.uis),
-    [storedUis, threadLive.uis],
-  );
   const liveList = useMemo<LiveMessage[] | undefined>(() => {
-    if (!liveMeta || messages.some((message) => message.id === liveMeta.messageId)) return undefined;
-    // Keep text empty here: `LiveMessageRow` subscribes directly to the throttled stream text so
-    // `timeline()` and `ChatConversation` never re-run on text deltas.
+    if (!streamingMessageId || messages.some((message) => message.id === streamingMessageId)) return undefined;
+    const snap = streamStore.getStreamingMessage(threadId);
+    if (!snap || snap.messageId !== streamingMessageId) return undefined;
+    // Keep text empty here: `LiveMessageRow` subscribes directly to `useStreamingMessage(threadId)` so
+    // `timeline()` and `ChatConversation` do 0 re-renders on streamed text deltas.
     return [{
       threadId,
-      runId: liveMeta.runId as LiveMessage["runId"],
-      messageId: liveMeta.messageId as MessageId,
+      runId: snap.runId as LiveMessage["runId"],
+      messageId: snap.messageId as MessageId,
       text: "",
-      tools: liveMeta.tools,
-      ...(liveMeta.uis?.length && { uis: liveMeta.uis }),
+      tools: snap.tools,
+      ...(snap.uis?.length && { uis: snap.uis }),
     }];
-  }, [liveMeta, messages, threadId]);
+  }, [liveToolCalls, messages, streamingMessageId, threadId]);
 
   const timelineRows = useMemo(
     () => timeline({
@@ -553,22 +448,22 @@ export function ThreadConversation({
       messages,
       runs: allRunsForHandoffs,
       live: liveList,
-      uis: mergedUis,
+      uis: storedUis,
       handoffs: childHandoffs,
       secretRequests: allPendingSecrets,
-      moved: threadLive.moved,
+      moved,
       hasOlder: Boolean(cursor),
     }),
-    [allPendingSecrets, allRunsForHandoffs, childHandoffs, cursor, liveList, mergedUis, messages, threadId, threadLive.moved],
+    [allPendingSecrets, allRunsForHandoffs, childHandoffs, cursor, liveList, moved, messages, storedUis, threadId],
   );
 
   const threadOutbox = useMemo(
-    () => entries.filter((entry) => entry.threadId === threadId && !messages.some((message) => message.id === entry.id)),
-    [entries, messages, threadId],
+    () => threadOutboxAll.filter((entry) => !messages.some((message) => message.id === entry.id)),
+    [messages, threadOutboxAll],
   );
 
   const rows = useMemo<TranscriptItem[]>(() => {
-    const pendingSecretRows: TranscriptItem[] = threadLive.pendingSecrets.map((request) => ({
+    const pendingSecretRows: TranscriptItem[] = pendingSecrets.map((request) => ({
       kind: "secret",
       key: `secret:${request.id}`,
       request,
@@ -579,7 +474,7 @@ export function ThreadConversation({
       ...threadOutbox.map((entry): TranscriptItem => ({ kind: "unsent", key: `unsent:${entry.id}`, entry })),
       ...pendingSecretRows,
     ];
-  }, [threadLive.pendingSecrets, threadOutbox, timelineRows]);
+  }, [pendingSecrets, threadOutbox, timelineRows]);
   rowsRef.current = rows;
 
   // Distinguish empty vs populated dataset so opening an uncached chat still triggers initialScrollAtEnd
@@ -626,6 +521,9 @@ export function ThreadConversation({
     [anchorMessageId, rows],
   );
 
+  const olderError = loaded && cursor ? threadData.error : undefined;
+  const composerError = actionError ?? (!loaded ? threadData.error : undefined);
+
   const historyHasMore = Boolean(cursor) && online;
   const historyLeadingItemId = rows[0]?.key ?? null;
   const historyAutoLoadSuppressed =
@@ -638,7 +536,7 @@ export function ThreadConversation({
   const historySnapshotRef = useRef({
     hasMore: historyHasMore,
     loading: loadingOlder,
-    error: olderError ? String(olderError) : null,
+    error: olderError ?? null,
     cursor: cursor ?? null,
     leadingItemId: historyLeadingItemId,
     suppressed: historyAutoLoadSuppressed,
@@ -647,7 +545,7 @@ export function ThreadConversation({
   historySnapshotRef.current = {
     hasMore: historyHasMore,
     loading: loadingOlder,
-    error: olderError ? String(olderError) : null,
+    error: olderError ?? null,
     cursor: cursor ?? null,
     leadingItemId: historyLeadingItemId,
     suppressed: historyAutoLoadSuppressed,
@@ -871,7 +769,7 @@ export function ThreadConversation({
     if (!clean || readOnly) return;
     setDraft((current) => appendDraftFromView(current, clean));
     setDraftNote("From the view above");
-    setError(undefined);
+    setActionError(undefined);
     composerInputRef.current?.focus();
     requestAnimationFrame(() => composerInputRef.current?.focus());
   }, [readOnly, setDraft]);
@@ -897,7 +795,7 @@ export function ThreadConversation({
     retrying,
     dismissedRunId,
     lastAssistantKey,
-    uis: mergedUis,
+    uis: storedUis,
     machineLabelFor,
     retryLabelFor,
     onLoadDetails: loadDetails,
@@ -914,7 +812,7 @@ export function ThreadConversation({
     onDraftMessage: draftFromView,
   }), [
     cancelSecret, commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, lastAssistantKey, loadDetails,
-    machineLabelFor, mergedUis, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, submitSecret,
+    machineLabelFor, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, storedUis, submitSecret,
   ]);
 
   const renderItem = useCallback(
@@ -952,7 +850,7 @@ export function ThreadConversation({
       {activeRun ? (
         <ActiveRunBar
           run={activeRun}
-          doing={threadLive.doing}
+          doing={doing}
           pause={pauseFor(activeRun)}
           waits={waits}
           machineLabel={machineLabelFor(activeRun.podId)}
@@ -965,7 +863,7 @@ export function ThreadConversation({
       {childHandoffs.length > 0 ? (
         <BackgroundWork
           parentThreadId={threadId}
-          threads={allActiveThreads}
+          threads={childHandoffs}
           runs={allRunsForHandoffs}
           pendingSecrets={allPendingSecrets}
           onOpenThread={openThread}
@@ -999,7 +897,7 @@ export function ThreadConversation({
         : "Message Helm…";
 
   const showJumpLatest = !isAtEnd && !settling && rows.length > 0;
-  const showSecretJumpBar = !isAtEnd && !settling && threadLive.pendingSecrets.length > 0;
+  const showSecretJumpBar = !isAtEnd && !settling && pendingSecrets.length > 0;
 
   return (
     <View style={{ flex: 1 }}>
@@ -1111,7 +1009,7 @@ export function ThreadConversation({
         >
           {showSecretJumpBar ? (
             <PendingSecretJumpBar
-              requests={threadLive.pendingSecrets}
+              requests={pendingSecrets}
               onJump={() => {
                 hapticSelection();
                 scrollToBottom(true);
@@ -1143,9 +1041,9 @@ export function ThreadConversation({
           ) : null}
 
           <View onLayout={handleComposerOverlayLayout} style={{ backgroundColor: c.canvas }}>
-            {error ? (
+            {composerError ? (
               <View style={{ paddingHorizontal: space.md, paddingTop: 4 }}>
-                <ErrorLine error={error} onDismiss={() => setError(undefined)} />
+                <ErrorLine error={composerError} onDismiss={() => setActionError(undefined)} />
               </View>
             ) : null}
             {!online ? (
@@ -1160,7 +1058,7 @@ export function ThreadConversation({
               >
                 <Icon name="wifi-off" size={13} color={c.warn} />
                 <Text variant="caption" tone="muted" numberOfLines={2} style={{ flex: 1 }}>
-                  {connection.state === "unpaired"
+                  {podState === "unpaired"
                     ? "Connect a computer to chat."
                     : "Messages wait on this phone and are sent when Helm reconnects."}
                 </Text>
@@ -1195,7 +1093,7 @@ export function ThreadConversation({
               onSend={send}
               onStop={activeRun ? () => void cancelRun() : undefined}
               cancelling={cancelling}
-              disabled={readOnly || connection.state === "unpaired"}
+              disabled={readOnly || podState === "unpaired"}
               offline={!online}
               running={Boolean(activeRun) && !activePause}
               placeholder={composerPlaceholder}

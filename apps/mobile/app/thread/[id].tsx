@@ -1,46 +1,23 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { chatPreview, runningCallsText, type AgentRole, type AgentRun, type Thread, type ThreadId } from "@helm/protocol";
+import { chatPreview, type AgentRole, type ThreadId } from "@helm/protocol";
 import { runStatusLabel, ThreadConversation } from "../../src/components/chat";
 import { EmptyState, ErrorLine, IconButton, Menu, ScreenHeader, StatusDot, type MenuItem } from "../../src/components/kit";
-import { VOICE_ROUTE, chats, streamStore, useHelm, useRunPause } from "../../src/lib/helm";
+import { VOICE_ROUTE, pod, useOnline, useRunPause, useThreadMeta, useThreadRun } from "../../src/lib/helm";
 import { plainErrorText } from "../../src/lib/plain-error";
 import { useThemeColors } from "../../src/lib/theme";
-import { watchThread } from "../../src/lib/thread-watch";
-
-/** Reads only the active run and current tool status for this thread — never re-renders on streamed text deltas. */
-function useThreadHeaderRun(threadId: ThreadId): { run?: AgentRun; doingText?: string } {
-  const read = useMemo(() => {
-    let lastRun: AgentRun | undefined;
-    let lastDoing: string | undefined;
-    let cached: { run?: AgentRun; doingText?: string } = {};
-    return () => {
-      const snap = streamStore.getSnapshot();
-      const run = snap.activeRunsByThread[threadId];
-      const live = snap.streamingByThread[threadId];
-      const doingText = live ? runningCallsText(live.toolCalls)?.text : undefined;
-      if (run === lastRun && doingText === lastDoing) return cached;
-      lastRun = run;
-      lastDoing = doingText;
-      cached = { run, doingText };
-      return cached;
-    };
-  }, [threadId]);
-  return useSyncExternalStore(streamStore.subscribe, read, read);
-}
 
 export default function ThreadScreen() {
   const params = useLocalSearchParams<{ id: string }>();
   const threadId = String(params.id ?? "") as ThreadId;
   const router = useRouter();
   const c = useThemeColors();
-  const { pod, connection } = useHelm();
+  const live = useOnline();
   const pauseFor = useRunPause();
-  const live = connection.state === "online";
-  const { run, doingText } = useThreadHeaderRun(threadId);
-  const [thread, setThread] = useState<Thread | undefined>(() => chats.thread(threadId));
+  const thread = useThreadMeta(threadId || undefined);
+  const { activeRun: run, doing } = useThreadRun(threadId || undefined);
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -48,12 +25,10 @@ export default function ThreadScreen() {
 
   useEffect(() => {
     if (!live || !threadId) return;
-    setThread((shown) => (shown?.id === threadId ? shown : chats.thread(threadId)));
-    const stopWatching = watchThread(pod, threadId, setThread);
     let active = true;
     void pod.rpc("agents.list", {}).then((result) => { if (active) setRoles(result.roles); }).catch(() => undefined);
-    return () => { active = false; stopWatching(); };
-  }, [connection.revision, live, pod, threadId]);
+    return () => { active = false; };
+  }, [live, threadId]);
 
   const role = roles.find((entry) => entry.id === thread?.roleId);
   const roleName = role?.name;
@@ -62,7 +37,7 @@ export default function ThreadScreen() {
     ? preview.title
     : (roleName ? `${roleName} · New chat` : "Chat");
   const subtitle = [
-    run ? runStatusLabel(run, { doing: doingText, pause: pauseFor(run)?.text }) : undefined,
+    run ? runStatusLabel(run, { doing: doing?.text, pause: pauseFor(run)?.text }) : undefined,
     thread?.status === "archived" ? "Archived" : undefined,
   ].filter(Boolean).join(" · ");
 
@@ -72,11 +47,9 @@ export default function ThreadScreen() {
     setMenuError(undefined);
     try {
       if (thread.status === "archived") {
-        const { thread: restored } = await pod.rpc("threads.unarchive", { threadId });
-        setThread(restored);
+        await pod.rpc("threads.unarchive", { threadId });
       } else {
         await pod.rpc("threads.archive", { threadId });
-        setThread({ ...thread, status: "archived", unreadCount: 0 });
       }
       setMenuOpen(false);
     } catch (error) {
@@ -118,7 +91,7 @@ export default function ThreadScreen() {
       onPress: () => router.push(VOICE_ROUTE),
     });
     return items;
-  }, [busy, live, pod, router, thread, threadId]);
+  }, [busy, live, router, thread, threadId]);
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: c.canvas }} edges={["top", "left", "right"]}>
