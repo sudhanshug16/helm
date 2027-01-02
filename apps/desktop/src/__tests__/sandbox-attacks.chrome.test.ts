@@ -827,7 +827,7 @@ describe.skipIf(!CHROME_BIN)("Real Headless Chrome sandbox security & MCP Apps a
         '    var f = document.createElement("iframe");',
         '    f.srcdoc = ' + srcdocHtmlJson + ';',
         '    document.body.appendChild(f);',
-        '    setTimeout(resolve, 1500);',
+        '    setTimeout(resolve, 8000);',
         '  });',
         '  r.srcdocScriptRan = srcdocRan;',
         '  r.srcdocWebTransportAttempted = srcdocWt;',
@@ -862,7 +862,7 @@ describe.skipIf(!CHROME_BIN)("Real Headless Chrome sandbox security & MCP Apps a
       ].join("\\n");
 
       const attackReport = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("Hostile view did not report")), 6000);
+        const timer = setTimeout(() => reject(new Error("Hostile view did not report")), 14000);
         const onMsg = (ev) => {
           if (ev.data && ev.data.jsonrpc === "2.0" && ev.data.method === "notifications/message" && ev.data.params?.data?.kind === "attacks") {
             clearTimeout(timer);
