@@ -471,7 +471,7 @@ export class AntigravityHubProxy {
           if (bodyDone || bodyTimedOut || bodyTooLarge) return;
           scheduleBodyTimers();
           if (bodyTimedOut) return;
-          let result: ReadableStreamReadResult<Uint8Array>;
+          let result: Awaited<ReturnType<typeof reqReader.read>>;
           try {
             result = await reqReader.read();
           } catch (e) {

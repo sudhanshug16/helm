@@ -208,7 +208,7 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
     let activityCalls = 0;
     const authFirstProxy = new AntigravityHubProxy({
       baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`,
-      fetch: (async () => Response.json({ ok: true })) as typeof fetch,
+      fetch: (async () => Response.json({ ok: true })) as unknown as typeof fetch,
     });
     const probeStream = new ReadableStream<Uint8Array>({
       pull() {
@@ -638,7 +638,7 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
       return reader;
     };
 
-    const expectChunk2NeverDelivered = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+    const expectChunk2NeverDelivered = async (reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> }) => {
       releaseStream?.();
       let leaked = false;
       try {
