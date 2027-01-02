@@ -537,7 +537,7 @@ export class SyncManager implements BrowserPeerDirectory {
         if (r.applied > 0 && (r.needsReload || !peer.lastOkAt)) this.reveal(run);
         p.phase = "pulling";
         this.publish(run);
-        if (!body.more || (r.applied === 0 && r.duplicates === 0)) break;
+        if (!body.more || (r.applied === 0 && r.duplicates === 0 && !r.skipped)) break;
         await yieldToLoop();
       }
 

@@ -135,6 +135,7 @@ interface MeshPeerRow {
   browsers_json: string | null;
   harnesses_json: string | null;
   always_on: number | null;
+  proof_hash: string | null;
   last_seen_at: string;
 }
 
@@ -262,6 +263,14 @@ export class HubSyncCloudStore {
     this.db.query("UPDATE hub_users SET mesh_token = ? WHERE id = ?").run(`hmt_${randomBytes(32).toString("base64url")}`, userId);
   }
 
+  /** Existing mesh peer row for `(userId, podId)`, including which key currently owns it. */
+  getMeshPeer(userId: string, podId: string): { keyId: string | null; podName: string; proofHash: string | null } | null {
+    const row = this.db
+      .query("SELECT key_id, pod_name, proof_hash FROM hub_mesh_peers WHERE user_id = ? AND pod_id = ?")
+      .get(userId, podId) as { key_id: string | null; pod_name: string; proof_hash: string | null } | null;
+    return row ? { keyId: row.key_id, podName: row.pod_name, proofHash: row.proof_hash } : null;
+  }
+
   upsertMeshPeer(
     userId: string,
     keyId: string,
@@ -276,14 +285,15 @@ export class HubSyncCloudStore {
       browsers?: readonly BrowserCapability[] | null;
       harnesses?: readonly PodHarness[] | null;
       alwaysOn?: boolean;
+      proofHash?: string | null;
     },
   ): HubMeshPeer {
     const now = nowIso();
     this.db
       .query(
         `INSERT INTO hub_mesh_peers
-           (user_id, pod_id, key_id, pod_name, advertise_url, tailscale_ip, os, arch, version, browsers_json, harnesses_json, always_on, last_seen_at)
-         VALUES ($user, $podId, $keyId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $browsers, $harnesses, $alwaysOn, $now)
+           (user_id, pod_id, key_id, pod_name, advertise_url, tailscale_ip, os, arch, version, browsers_json, harnesses_json, always_on, proof_hash, last_seen_at)
+         VALUES ($user, $podId, $keyId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $browsers, $harnesses, $alwaysOn, $proofHash, $now)
          ON CONFLICT(user_id, pod_id) DO UPDATE SET
            key_id = excluded.key_id,
            pod_name = CASE WHEN excluded.pod_name <> '' THEN excluded.pod_name ELSE hub_mesh_peers.pod_name END,
@@ -295,6 +305,9 @@ export class HubSyncCloudStore {
            browsers_json = COALESCE(excluded.browsers_json, hub_mesh_peers.browsers_json),
            harnesses_json = COALESCE(excluded.harnesses_json, hub_mesh_peers.harnesses_json),
            always_on = COALESCE(excluded.always_on, hub_mesh_peers.always_on),
+           -- The first proof stays while the same key holds the row: another computer with that shared key cannot replace it.
+           proof_hash = CASE WHEN hub_mesh_peers.key_id = excluded.key_id AND hub_mesh_peers.proof_hash IS NOT NULL
+             THEN hub_mesh_peers.proof_hash ELSE COALESCE(excluded.proof_hash, hub_mesh_peers.proof_hash) END,
            last_seen_at = excluded.last_seen_at`,
       )
       .run({
@@ -310,6 +323,7 @@ export class HubSyncCloudStore {
         browsers: peer.browsers !== undefined && peer.browsers !== null ? JSON.stringify(peer.browsers) : null,
         harnesses: peer.harnesses !== undefined && peer.harnesses !== null ? JSON.stringify(peer.harnesses) : null,
         alwaysOn: peer.alwaysOn === undefined ? null : peer.alwaysOn ? 1 : 0,
+        proofHash: peer.proofHash ?? null,
         now,
       });
     const row = this.db

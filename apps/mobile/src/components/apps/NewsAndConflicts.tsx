@@ -1,12 +1,11 @@
 import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import type { AppNewsBannerDto, AppOrigin, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Button, Feedback, useUi } from "../ui";
-import { ChevronRightIcon, CloseIcon } from "../Icons";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, ErrorLine, Icon, IconButton, StatusDot, Text } from "../kit";
 import { displayValue, formatUpdateDate, isRealUpdateWords } from "./types";
 
-/** Quiet banner shown when the person went back from a company release R. */
+/** Quiet strip shown when the person went back from a company release R. */
 export function AppHeldBackBanner({
   origin,
   offline,
@@ -28,20 +27,10 @@ export function AppHeldBackBanner({
   return (
     <View
       accessibilityRole="alert"
-      style={{
-        backgroundColor: c.panel,
-        borderColor: c.line,
-        borderWidth: 1,
-        borderRadius: 12,
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-      }}
+      style={[styles.heldBack, { backgroundColor: c.surface, borderRadius: radius.sm }]}
     >
-      <Text style={{ flex: 1, color: c.text, fontSize: 13, lineHeight: 18 }}>{text}</Text>
-      <Button size="sm" label="Update" disabled={offline} onPress={onUpdate} />
+      <Text variant="meta" style={styles.flex1}>{text}</Text>
+      <Button size="sm" tone="secondary" label="Update" disabled={offline} onPress={onUpdate} />
     </View>
   );
 }
@@ -80,7 +69,6 @@ export function AppNewsBanner({
   onGoBack: () => void;
   onDismiss: () => void;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const [expanded, setExpanded] = useState(false);
 
@@ -89,46 +77,37 @@ export function AppNewsBanner({
   return (
     <View
       accessibilityRole="alert"
-      style={{
-        backgroundColor: c.accentSoft,
-        borderColor: c.accent + "44",
-        borderWidth: 1,
-        borderRadius: 12,
-        paddingHorizontal: 12,
-        paddingVertical: expanded ? 10 : 8,
-        gap: 8,
-      }}
+      style={[styles.newsBox, { backgroundColor: c.accentSoft, borderRadius: radius.sm }]}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44 }}>
-        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.accent }} />
+      <View style={styles.newsHead}>
+        <StatusDot tone="accent" size={7} />
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`New: ${news.words}`}
-          style={{ flex: 1, minWidth: 0, minHeight: 44, justifyContent: "center" }}
+          style={styles.newsTap}
           onPress={() => setExpanded((v) => !v)}
         >
-          <Text numberOfLines={expanded ? undefined : 1} style={{ color: c.text, fontSize: 13, lineHeight: 18 }}>
-            <Text style={{ fontWeight: "800", color: c.accent }}>New: </Text>
+          <Text variant="meta" numberOfLines={expanded ? undefined : 1}>
+            <Text variant="meta" weight="semibold" tone="accent">New: </Text>
             {news.words}
           </Text>
         </Pressable>
-        <Pressable
-          accessibilityRole="button"
+        <IconButton
+          icon="close"
+          size="sm"
+          iconSize={15}
+          color={c.subtle}
           accessibilityLabel="Dismiss news"
-          hitSlop={6}
           onPress={onDismiss}
-          style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
-        >
-          <CloseIcon size={14} color={c.muted} />
-        </Pressable>
+        />
       </View>
 
       {expanded ? (
-        <View style={{ gap: 8 }}>
-          <Text style={s.muted}>Updated {formatUpdateDate(news.at)}</Text>
-          <View style={s.actions}>
+        <View style={styles.newsExpanded}>
+          <Text variant="caption" tone="muted">Updated {formatUpdateDate(news.at)}</Text>
+          <View style={styles.actions}>
             <Button size="sm" tone="ghost" label="See history" onPress={onSeeHistory} />
-            <Button size="sm" label="Go back" disabled={offline} onPress={onGoBack} />
+            <Button size="sm" tone="secondary" label="Go back" disabled={offline} onPress={onGoBack} />
           </View>
         </View>
       ) : null}
@@ -138,9 +117,7 @@ export function AppNewsBanner({
 
 /**
  * Compact one-line question prompt above the page ("1 question about the update"),
- * opened by a tap so orders stay above the fold. When open:
- * - Single question renders directly inside the card (no box-in-a-box).
- * - Safe answer ("Keep mine") is always the strong primary button.
+ * opened by a tap so records stay above the fold.
  */
 export function QuestionsCard({
   conflicts,
@@ -153,11 +130,10 @@ export function QuestionsCard({
   onAnswer: (answer: ConflictResolutionAnswer) => Promise<void>;
   defaultOpen?: boolean;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const [open, setOpen] = useState(defaultOpen);
   const [busyId, setBusyId] = useState<string>();
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<unknown>();
 
   if (conflicts.length === 0) return null;
 
@@ -169,7 +145,7 @@ export function QuestionsCard({
       const choice: ConflictResolutionAnswer["choice"] = optionId === "combine" ? "both" : optionId;
       await onAnswer({ conflictId: conflict.id, choice });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Couldn't save your choice.");
+      setError(cause);
     } finally {
       setBusyId(undefined);
     }
@@ -186,24 +162,16 @@ export function QuestionsCard({
         accessibilityRole="button"
         accessibilityLabel={summaryTitle}
         onPress={() => setOpen(true)}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          minHeight: 44,
-          backgroundColor: c.panel,
-          borderColor: c.gold + "88",
-          borderWidth: 1,
-          borderRadius: 12,
-          paddingHorizontal: 12,
-          paddingVertical: 8,
-        }}
+        style={({ pressed }) => [
+          styles.collapsedQuestion,
+          { backgroundColor: pressed ? c.press : c.warnSoft, borderRadius: radius.sm },
+        ]}
       >
-        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.gold }} />
-        <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
+        <StatusDot tone="warn" size={7} />
+        <Text variant="meta" weight="medium" numberOfLines={1} style={styles.flex1}>
           {summaryTitle}
         </Text>
-        <ChevronRightIcon size={15} color={c.muted} />
+        <Icon name="chevron-right" size={16} color={c.subtle} />
       </Pressable>
     );
   }
@@ -211,60 +179,56 @@ export function QuestionsCard({
   return (
     <View
       accessibilityRole="alert"
-      style={{
-        backgroundColor: c.panel,
-        borderColor: c.gold + "88",
-        borderWidth: 1,
-        borderRadius: 14,
-        padding: 14,
-        gap: 12,
-      }}
+      style={[styles.openQuestion, { backgroundColor: c.surface, borderRadius: radius.md }]}
     >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Hide ${summaryTitle}`}
         onPress={() => setOpen(false)}
-        style={s.spread}
+        style={styles.spread}
       >
-        <Text style={{ color: c.gold, fontSize: 12, fontWeight: "800" }}>{summaryTitle}</Text>
-        <Text style={s.muted}>Hide</Text>
+        <View style={styles.inlineTitle}>
+          <StatusDot tone="warn" size={7} />
+          <Text variant="meta" weight="medium" tone="warn">{summaryTitle}</Text>
+        </View>
+        <Text variant="meta" tone="muted">Hide</Text>
       </Pressable>
 
       {conflicts.map((conflict, idx) => (
         <View
           key={conflict.id}
           style={[
-            { gap: 10 },
-            idx > 0 ? { borderTopWidth: 1, borderTopColor: c.line, paddingTop: 12 } : null,
+            styles.conflictBlock,
+            idx > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line, paddingTop: space.md } : null,
           ]}
         >
-          <Text style={{ color: c.text, fontSize: 15, fontWeight: "700", lineHeight: 21 }}>
+          <Text variant="body" weight="medium">
             {conflict.question}
           </Text>
 
           {(conflict.mine !== undefined || conflict.theirs !== undefined) ? (
-            <View style={{ gap: 6, backgroundColor: c.panelAlt, borderRadius: 10, padding: 10 }}>
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <Text style={[s.muted, { width: 64, fontWeight: "700" }]}>Yours</Text>
-                <Text style={[s.body, { fontSize: 13, flex: 1 }]} numberOfLines={2}>
+            <View style={[styles.diffList, { borderLeftColor: c.lineStrong }]}>
+              <View style={styles.diffRow}>
+                <Text variant="caption" weight="medium" tone="subtle" style={styles.diffKey}>Yours</Text>
+                <Text variant="meta" style={styles.flex1} numberOfLines={2}>
                   {summarizeValue(conflict.mine)}
                 </Text>
               </View>
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <Text style={[s.muted, { width: 64, fontWeight: "700" }]}>Update</Text>
-                <Text style={[s.body, { fontSize: 13, flex: 1 }]} numberOfLines={2}>
+              <View style={styles.diffRow}>
+                <Text variant="caption" weight="medium" tone="subtle" style={styles.diffKey}>Update</Text>
+                <Text variant="meta" style={styles.flex1} numberOfLines={2}>
                   {summarizeValue(conflict.theirs)}
                 </Text>
               </View>
             </View>
           ) : null}
 
-          <View style={s.actions}>
+          <View style={styles.actions}>
             {conflict.options.map((opt) => (
               <Button
                 key={opt.id}
                 size="sm"
-                tone={opt.id === "mine" ? "primary" : "normal"}
+                tone={opt.id === "mine" ? "primary" : "secondary"}
                 label={opt.label}
                 disabled={offline || Boolean(busyId)}
                 loading={busyId === `${conflict.id}:${opt.id}`}
@@ -276,12 +240,91 @@ export function QuestionsCard({
       ))}
 
       {offline ? (
-        <Text style={[s.muted, { color: c.gold }]}>
-          You're offline. Answer this once your computer is back online — your version stays meanwhile.
+        <Text variant="caption" tone="warn">
+          You&apos;re offline. Answer this once your computer is back online — your version stays meanwhile.
         </Text>
       ) : null}
 
-      <Feedback text={error} error />
+      <ErrorLine error={error} />
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  heldBack: {
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  newsBox: {
+    paddingLeft: space.md,
+    paddingRight: space.xs,
+    paddingVertical: space.xxs,
+    gap: space.xs,
+  },
+  newsHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    minHeight: 40,
+  },
+  newsTap: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 40,
+    justifyContent: "center",
+  },
+  newsExpanded: {
+    paddingBottom: space.sm,
+    paddingRight: space.sm,
+    gap: space.sm,
+  },
+  collapsedQuestion: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    minHeight: 44,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+  },
+  openQuestion: {
+    padding: space.gutter,
+    gap: space.md,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  inlineTitle: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  conflictBlock: {
+    gap: space.sm,
+  },
+  diffList: {
+    borderLeftWidth: 2,
+    paddingLeft: space.md,
+    gap: space.xs,
+  },
+  diffRow: {
+    flexDirection: "row",
+    gap: space.sm,
+  },
+  diffKey: {
+    width: 56,
+  },
+  actions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+  },
+});

@@ -318,7 +318,7 @@ describe("who stops without the Hub", () => {
   test("one that left the Hub says so in its op log, which another one may bring", () => {
     const { time, beat, claim, learn } = keeper();
     beat();
-    const leaves = (by: PodId) => op(by, "set_1", "settings", { key: RUN_HUB_LEFT_PREFIX + laptop, value_json: '"now"' });
+    const leaves = (by: PodId) => op(by, `setting:${RUN_HUB_LEFT_PREFIX}${laptop}`, "settings", { key: RUN_HUB_LEFT_PREFIX + laptop, value_json: '"now"' });
     learn([leaves(server)]); // only its own word counts
     time.now += POD_SILENT_MS;
     expect(claim(checkpoint().runId, server).ok).toBe(true);

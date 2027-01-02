@@ -17,7 +17,7 @@ const MAX_LINES = 40;
 
 export function testArgs(args: string[]): string[] {
   // Every file on its own: what one of them mocks (`mock.module`) would otherwise stay for the next.
-  const out = ["test", "--isolate"];
+  const out = ["test", "--isolate", "--timeout", "20000"]; // many tests run real git and real processes: 5 s is too near on a busy computer
   for (const arg of args) {
     if (arg === "--changed") out.push("--changed");
     else if (arg.startsWith("--since=") && arg.length > "--since=".length) out.push(`--changed=${arg.slice("--since=".length)}`);

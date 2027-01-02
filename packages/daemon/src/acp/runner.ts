@@ -350,7 +350,9 @@ export class AcpRunner {
 
   /** Every harness process, with the runs it works on now. */
   processes(): { pid: number; runIds: string[] }[] {
-    const own = [...this.conns.values()].map((c) => ({ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }));
+    const own = [...this.conns.values()]
+      .filter((c) => c.proc.alive)
+      .map((c) => ({ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }));
     return [...own, ...this.codex.processes(), ...this.claude.processes()];
   }
 

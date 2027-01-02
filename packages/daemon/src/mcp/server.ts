@@ -20,6 +20,34 @@ const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) 
   error: { code, message, ...(data !== undefined ? { data } : {}) },
 });
 
+export interface RetiredTurnScope {
+  threadId: string;
+  runId: string;
+  taskId?: string;
+}
+
+const RETIRED_TURN_THREAD_TOOLS = new Set([
+  "helm_thread_read",
+  "helm_thread_reply",
+  "helm_thread_send",
+  "helm_show",
+  "helm_chat_links_list",
+  "helm_chat_link_attach",
+  "helm_chat_link_update",
+  "helm_chat_link_remove",
+]);
+
+const RETIRED_TURN_TASK_TOOLS = new Set([
+  "helm_task_get",
+  "helm_task_update",
+  "helm_task_move",
+  "helm_task_comment",
+  "helm_task_post_result",
+]);
+
+const unauthorizedResponse = () =>
+  new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } });
+
 /**
  * Helm's native MCP server (Streamable HTTP, JSON responses). External
  * agents — T3 Code, Claude Code, Codex — get the exact tool surface Helm's own
@@ -44,14 +72,71 @@ export class McpServer {
     return helm ? this.core.getRole(helm) : undefined;
   }
 
-  async handle(req: Request, allowSecretWait?: () => void, opts: { forcedThreadId?: string } = {}): Promise<Response> {
-    if (req.method === "GET") return new Response("SSE stream not offered; use POST", { status: 405, headers: { allow: "POST, DELETE" } });
-    if (req.method === "DELETE") return new Response(null, { status: 204 });
-    if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+  /**
+   * Strict allowlist for retired-token calls from a pre-rotation local CLI turn: tools may reach ONLY
+   * that turn's own thread and (if linked) its own task — never other chats, secrets, devices, or settings.
+   */
+  private isToolAllowedForRetiredTurn(name: string, args: Record<string, unknown>, scope: RetiredTurnScope): boolean {
+    if (RETIRED_TURN_TASK_TOOLS.has(name)) {
+      if (!scope.taskId || typeof args.task !== "string") return false;
+      const task = this.core.tasks.get(args.task);
+      return Boolean(task && task.id === scope.taskId);
+    }
+    if (!RETIRED_TURN_THREAD_TOOLS.has(name)) return false;
 
-    // Retired-token grace calls MUST act strictly as the Helm agent in the specified thread, never as owner.
-    if (opts.forcedThreadId && !this.actingRole(opts.forcedThreadId)) {
-      return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } });
+    switch (name) {
+      case "helm_thread_read":
+      case "helm_thread_send":
+        return args.threadId === scope.threadId;
+      case "helm_thread_reply":
+        // Reject attaching arbitrary local file paths under a retired token.
+        if (Array.isArray(args.files) && args.files.length > 0) return false;
+        return args.threadId === scope.threadId;
+      case "helm_show":
+        return args.kind !== "app";
+      case "helm_chat_links_list": {
+        if (args.threadId !== undefined && args.threadId !== scope.threadId) return false;
+        if (args.taskId !== undefined) {
+          if (!scope.taskId || typeof args.taskId !== "string") return false;
+          const task = this.core.tasks.get(args.taskId);
+          if (!task || task.id !== scope.taskId) return false;
+        }
+        return true;
+      }
+      case "helm_chat_link_attach":
+        return args.threadId === undefined || args.threadId === scope.threadId;
+      case "helm_chat_link_update":
+      case "helm_chat_link_remove": {
+        if (typeof args.id !== "string") return false;
+        return this.core.listThreadLinks({ threadId: scope.threadId as ToolContext["threadId"], includeRemoved: true }).some((l) => l.id === args.id);
+      }
+      default:
+        return false;
+    }
+  }
+
+  private isMessageAllowedForRetiredTurn(msg: JsonRpcMessage, scope: RetiredTurnScope): boolean {
+    if (!msg || typeof msg !== "object" || typeof msg.method !== "string") return false;
+    if (msg.method === "initialize" || msg.method === "ping" || msg.method === "tools/list" || msg.method.startsWith("notifications/")) {
+      return true;
+    }
+    if (msg.method === "tools/call") {
+      const name = String(msg.params?.name ?? "");
+      const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+      return this.isToolAllowedForRetiredTurn(name, args, scope);
+    }
+    return false;
+  }
+
+  async handle(req: Request, allowSecretWait?: () => void, opts: { retiredTurn?: RetiredTurnScope } = {}): Promise<Response> {
+    const retired = opts.retiredTurn;
+    if (retired) {
+      if (req.method !== "POST") return unauthorizedResponse();
+      if (!this.actingRole(retired.threadId)) return unauthorizedResponse();
+    } else {
+      if (req.method === "GET") return new Response("SSE stream not offered; use POST", { status: 405, headers: { allow: "POST, DELETE" } });
+      if (req.method === "DELETE") return new Response(null, { status: 204 });
+      if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
     }
 
     let body: unknown;
@@ -60,14 +145,19 @@ export class McpServer {
     } catch {
       return Response.json(rpcError(null, -32700, "Parse error"), { status: 400 });
     }
-    const threadRef = opts.forcedThreadId ?? (req.headers.get("x-helm-thread") ?? undefined);
+    const threadRef = retired?.threadId ?? (req.headers.get("x-helm-thread") ?? undefined);
     const batch = Array.isArray(body);
     const messages = (batch ? body : [body]) as JsonRpcMessage[];
+    if (retired) {
+      if (messages.length === 0 || !messages.every((m) => this.isMessageAllowedForRetiredTurn(m, retired))) {
+        return unauthorizedResponse();
+      }
+    }
     const headers = new Headers({ "content-type": "application/json" });
     const responses: unknown[] = [];
     for (const msg of messages) {
-      if (msg?.method === "tools/call" && msg.params?.name === "helm_request_secret") allowSecretWait?.();
-      const out = await this.dispatch(msg, headers, threadRef, req.signal);
+      if (!retired && msg?.method === "tools/call" && msg.params?.name === "helm_request_secret") allowSecretWait?.();
+      const out = await this.dispatch(msg, headers, threadRef, req.signal, retired);
       if (out !== undefined) responses.push(out);
     }
     if (!responses.length) return new Response(null, { status: 202, headers });
@@ -79,6 +169,7 @@ export class McpServer {
     headers: Headers,
     threadRef: string | undefined,
     signal: AbortSignal,
+    retired?: RetiredTurnScope,
   ): Promise<unknown> {
     if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
       return msg && "id" in msg ? rpcError(msg.id ?? null, -32600, "Invalid request") : undefined;
@@ -107,7 +198,10 @@ export class McpServer {
           return isNotification ? undefined : { jsonrpc: "2.0", id, result: {} };
         case "tools/list": {
           const role = this.actingRole(threadRef);
-          const list = role ? this.tools.forRole(role, threadRef) : this.tools.list();
+          let list = role ? this.tools.forRole(role, threadRef) : this.tools.list();
+          if (retired) {
+            list = list.filter((t) => RETIRED_TURN_THREAD_TOOLS.has(t.name) || (Boolean(retired.taskId) && RETIRED_TURN_TASK_TOOLS.has(t.name)));
+          }
           return {
             jsonrpc: "2.0",
             id,
@@ -124,11 +218,24 @@ export class McpServer {
         }
         case "tools/call": {
           const name = String(msg.params?.name ?? "");
-          const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+          let args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
           const tool = this.tools.get(name);
           if (!tool) return rpcError(id, -32602, `Unknown tool: ${name}`);
           let ctx: ToolContext = { requester: { type: "owner", id: "owner", name: "Owner" } };
-          if (threadRef) {
+          if (retired) {
+            const role = this.actingRole(retired.threadId);
+            if (!role) return rpcError(id, -32602, `Unknown Helm thread: ${retired.threadId}`);
+            if (name === "helm_chat_links_list" && args.threadId === undefined && args.taskId === undefined) {
+              args = { ...args, threadId: retired.threadId };
+            }
+            ctx = {
+              requester: { type: "agent", id: role.id, name: role.name },
+              threadId: retired.threadId as ToolContext["threadId"],
+              runId: retired.runId as ToolContext["runId"],
+              ...(retired.taskId ? { taskId: retired.taskId as ToolContext["taskId"] } : {}),
+              roleId: role.id,
+            };
+          } else if (threadRef) {
             const role = this.actingRole(threadRef);
             if (!role) return rpcError(id, -32602, `Unknown Helm thread: ${threadRef}`);
             const extra = threadRef ? this.threadContext?.(threadRef) : undefined;
@@ -136,7 +243,7 @@ export class McpServer {
             const thread = threadRef ? this.core.getThread(threadRef) : undefined;
             ctx = { requester: { type: "owner", id: "owner", name: "Owner" }, ...(thread && { threadId: thread.id }), ...extra, roleId: role.id };
           }
-          if (name === "helm_request_secret") ctx.signal = ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal;
+          if (!retired && name === "helm_request_secret") ctx.signal = ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal;
           const inv = await this.tools.invoke(name, args, ctx);
           const result =
             inv.status === "ok"

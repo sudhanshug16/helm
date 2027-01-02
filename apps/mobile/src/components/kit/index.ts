@@ -7,6 +7,7 @@ export { ScreenHeader, type ScreenHeaderProps } from "./Header";
 export { Icon, TaskPriorityIcon, TaskStatusIcon, type IconName, type IconProps } from "./Icon";
 export { IconButton, type IconButtonProps, type IconButtonSize, type IconButtonTone } from "./IconButton";
 export { Menu, type MenuItem, type MenuProps } from "./Menu";
+export { OfflineBanner, type OfflineBannerProps } from "./OfflineBanner";
 export { Row, type RowProps } from "./Row";
 export { Section, type SectionProps } from "./Section";
 export { Sheet, type SheetProps } from "./Sheet";

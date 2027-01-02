@@ -127,3 +127,8 @@ export function computePhoneProof(clientId: string, clientSecret: string): strin
 export function hashPhoneProof(clientProof: string): string {
   return sha256HexSync(`${PHONE_MERGE_DOMAIN}${clientProof.trim().toLowerCase()}`);
 }
+
+/** What a computer shows its Hub to prove it is the same one after signing in with a new key. The Hub keeps only a digest of it. */
+export function computerProof(podId: string, localSecret: string): string {
+  return sha256HexSync(`helm-computer-proof:v1:${podId}:${localSecret}`);
+}

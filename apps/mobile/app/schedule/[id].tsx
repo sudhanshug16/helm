@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
+import { KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Switch, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
@@ -8,12 +8,13 @@ import {
 import { RunOnSheet } from "../../src/components/ComposerSheets";
 import { runStatusLabel } from "../../src/components/chat";
 import {
-  BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, Panel, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
-} from "../../src/components/ui";
-import { errorText, useHelm, usePodNames } from "../../src/lib/helm";
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, IconButton, Row, ScreenHeader, Section, StatusDot, Text,
+  type StatusTone,
+} from "../../src/components/kit";
+import { useHelm, usePodNames } from "../../src/lib/helm";
 import { localTimezone } from "../../src/lib/pod-client";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
-import { useThemeColors } from "../../src/lib/theme";
+import { layout, radius, space, useThemeColors } from "../../src/lib/theme";
 
 const WEEKDAYS = [
   { cron: 1, short: "Mon" },
@@ -125,21 +126,21 @@ function formatWhen(iso?: string, timeZone?: string): string {
 function runStatus(
   run: AgentRun,
   modelConfig?: Pick<AgentRole["modelConfig"], "provider" | "acpPreset" | "acpCommand" | "acpCwd">,
-): { label: string; tone: Tone; detail?: string } {
+): { label: string; tone: StatusTone; detail?: string } {
   const label = runStatusLabel(run, { modelConfig });
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
-    return { label: "Waiting", tone: "gold", detail: label };
+    return { label: "Waiting", tone: "warn", detail: label };
   }
   switch (run.status) {
-    case "completed": return { label, tone: "green", detail: run.summary };
-    case "failed": return { label, tone: "red", detail: run.error?.trim() || "Stopped without a reason" };
+    case "completed": return { label, tone: "ok", detail: run.summary };
+    case "failed": return { label, tone: "danger", detail: run.error?.trim() || "Stopped without a reason" };
     case "skipped": {
-      if (run.error?.trim()) return { label, tone: "gold", detail: run.error.trim() };
+      if (run.error?.trim()) return { label, tone: "warn", detail: run.error.trim() };
       const summary = run.summary?.trim();
       return { label, tone: "neutral", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
     }
     case "cancelled": return { label, tone: "neutral" };
-    case "waiting_input": return { label, tone: "gold" };
+    case "waiting_input": return { label, tone: "warn" };
     case "running": return { label, tone: "accent" };
     case "queued": return { label, tone: "neutral" };
   }
@@ -147,7 +148,6 @@ function runStatus(
 
 export default function ScheduleScreen() {
   const router = useRouter();
-  const s = useUi();
   const c = useThemeColors();
   const { id: rawId } = useLocalSearchParams<{ id: string }>();
   const id = String(rawId ?? "new");
@@ -163,8 +163,9 @@ export default function ScheduleScreen() {
   const [runs, setRuns] = useState<AgentRun[]>();
   const [loading, setLoading] = useState(!isNew);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string>();
-  const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const [error, setError] = useState<unknown>();
+  const [formError, setFormError] = useState<unknown>();
+  const [notice, setNotice] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [runOnSheet, setRunOnSheet] = useState(false);
@@ -230,7 +231,7 @@ export default function ScheduleScreen() {
         setError(undefined);
       }
     } catch (cause) {
-      setError(errorText(cause));
+      setError(cause);
     } finally {
       setLoading(false);
     }
@@ -275,25 +276,26 @@ export default function ScheduleScreen() {
   };
 
   async function save() {
-    setFeedback(undefined);
+    setFormError(undefined);
+    setNotice(undefined);
     const trimmedName = name.trim() || say.trim().split(/\r?\n/)[0]?.trim().slice(0, 60) || (kind === "event" ? topic.trim() : "");
-    if (!trimmedName) { setFeedback({ text: "Add a name or what should be done.", error: true }); return; }
-    if (kind !== "event" && !say.trim()) { setFeedback({ text: "Write what Helm should do.", error: true }); return; }
+    if (!trimmedName) { setFormError("Add a name or what should be done."); return; }
+    if (kind !== "event" && !say.trim()) { setFormError("Write what Helm should do."); return; }
     const tz = timezone.trim() || defaultTz;
     let when: When;
     if (kind === "repeat") {
       const expr = (customCron ? cron : cronFromDaysAndTime(days, time)).trim();
-      if (!expr) { setFeedback({ text: "Choose when this repeats.", error: true }); return; }
+      if (!expr) { setFormError("Choose when this repeats."); return; }
       when = { kind: "repeat", cron: expr, timezone: tz };
     } else if (kind === "once") {
       const parsed = new Date(`${onceDate}T${onceTime}`);
       if (!onceDate || !onceTime || Number.isNaN(parsed.getTime())) {
-        setFeedback({ text: "Enter a valid date (YYYY-MM-DD) and time (HH:MM).", error: true });
+        setFormError("Enter a valid date (YYYY-MM-DD) and time (HH:MM).");
         return;
       }
       when = { kind: "once", at: parsed.toISOString(), timezone: tz };
     } else {
-      if (!topic.trim()) { setFeedback({ text: "Enter an event topic.", error: true }); return; }
+      if (!topic.trim()) { setFormError("Enter an event topic."); return; }
       when = { kind: "event", topic: topic.trim(), about: aboutText.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean) };
     }
     setBusy("save");
@@ -307,10 +309,10 @@ export default function ScheduleScreen() {
       };
       const { item } = await pod.callSystem("triggers.save", input);
       setTrigger(item);
-      setFeedback({ text: isNew ? `Created ${item.name}` : `Saved ${item.name}` });
+      setNotice(isNew ? `Created ${item.name}` : `Saved ${item.name}`);
       if (isNew) router.replace(`/schedule/${item.id}` as Href);
     } catch (cause) {
-      setFeedback({ text: errorText(cause), error: true });
+      setFormError(cause);
     } finally {
       setBusy(undefined);
     }
@@ -323,7 +325,7 @@ export default function ScheduleScreen() {
       const { item } = await pod.callSystem("triggers.save", { id: trigger.id, enabled });
       setTrigger(item);
     } catch (cause) {
-      setFeedback({ text: errorText(cause), error: true });
+      setFormError(cause);
     } finally {
       setBusy(undefined);
     }
@@ -332,13 +334,14 @@ export default function ScheduleScreen() {
   async function runNow() {
     if (!trigger) return;
     setBusy("run");
-    setFeedback(undefined);
+    setFormError(undefined);
+    setNotice(undefined);
     try {
       await pod.callSystem("triggers.runNow", { id: trigger.id });
-      setFeedback({ text: `Started ${trigger.name}` });
+      setNotice(`Started ${trigger.name}`);
       void load();
     } catch (cause) {
-      setFeedback({ text: errorText(cause), error: true });
+      setFormError(cause);
     } finally {
       setBusy(undefined);
     }
@@ -352,7 +355,7 @@ export default function ScheduleScreen() {
       await pod.callSystem("triggers.delete", { id: trigger.id });
       router.back();
     } catch (cause) {
-      setFeedback({ text: errorText(cause), error: true });
+      setFormError(cause);
       setConfirmDelete(false);
     } finally {
       setBusy(undefined);
@@ -364,148 +367,240 @@ export default function ScheduleScreen() {
     : "Auto";
   const tz = trigger && trigger.when.kind !== "event" ? trigger.when.timezone : timezone;
 
+  const pillToggle = (label: string, selected: boolean, onPress: () => void) => (
+    <Pressable
+      key={label}
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.togglePill,
+        {
+          backgroundColor: selected ? c.accentSoft : pressed ? c.press : c.surface,
+          borderRadius: radius.sm,
+        },
+      ]}
+    >
+      <Text variant="meta" weight={selected ? "semibold" : "medium"} tone={selected ? "accent" : "muted"}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+
   return (
-    <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
-      <BackHeader
+    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right"]}>
+      <ScreenHeader
+        back
         title={isNew ? "New schedule" : (trigger?.name ?? "Schedule")}
         subtitle={trigger ? (trigger.next ? `Next: ${formatWhen(trigger.next, tz)}` : trigger.inWords) : undefined}
-        right={!isNew ? <Button size="sm" tone="ghost" label="↻" accessibilityLabel="Refresh" loading={refreshing} onPress={() => void refresh()} /> : undefined}
+        right={!isNew ? <IconButton icon="refresh" accessibilityLabel="Refresh" loading={refreshing} onPress={() => void refresh()} /> : undefined}
       />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+      <KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView
-          keyboardShouldPersistTaps="handled" contentContainerStyle={s.page}
-          refreshControl={!isNew ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.muted} colors={[c.accent]} /> : undefined}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={styles.scrollContent}
+          refreshControl={!isNew ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.subtle} colors={[c.accent]} /> : undefined}
         >
-          {!connection.url ? <EmptyState title="No pod paired" body="Pair a pod on the Device tab to manage schedules." />
-            : !online ? <Banner tone="gold" title="Pod offline" body="Schedules load and save when your pod reconnects." /> : null}
-          {error ? <Banner tone="red" title="Couldn't load schedule" body={error} /> : null}
-          {loading && !trigger && online ? <View style={s.row}><ActivityIndicator color={c.muted} /><Text style={s.muted}>Loading…</Text></View> : null}
-          <Feedback {...feedback} />
+          <View style={styles.inner}>
+            {!connection.url ? (
+              <EmptyState icon="computer" title="No computer connected" body="Connect your computer in Settings to manage schedules." />
+            ) : !online ? (
+              <View style={[styles.warnStrip, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+                <Icon name="wifi-off" size={15} color={c.warn} />
+                <Text variant="meta" tone="muted" style={styles.flex1}>
+                  Computer offline. Schedules load and save when it reconnects.
+                </Text>
+              </View>
+            ) : null}
 
-          {trigger?.waits ? <Banner tone="gold" title="Waiting" body={trigger.waits} /> : null}
+            {error ? (
+              <View style={styles.gutterPad}>
+                <ErrorLine error={error} onRetry={() => void load()} />
+              </View>
+            ) : null}
+            {formError ? (
+              <View style={styles.gutterPad}>
+                <ErrorLine error={formError} onDismiss={() => setFormError(undefined)} />
+              </View>
+            ) : null}
+            {notice ? (
+              <View style={styles.gutterPad}>
+                <Text variant="meta" tone="ok">{notice}</Text>
+              </View>
+            ) : null}
 
-          {trigger ? (
-            <Panel>
-              <View style={s.spread}>
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={s.label}>{trigger.enabled ? "Active" : "Paused"}</Text>
-                  <Text style={s.muted}>{trigger.next ? `Next: ${formatWhen(trigger.next, tz)}` : trigger.inWords}</Text>
+            {loading && !trigger && online ? <DelayedSpinner /> : null}
+
+            {trigger?.waits ? (
+              <View style={[styles.warnStrip, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+                <Icon name="clock" size={15} color={c.warn} />
+                <Text variant="meta" tone="warn" style={styles.flex1}>{trigger.waits}</Text>
+              </View>
+            ) : null}
+
+            {trigger ? (
+              <View style={styles.statusGroup}>
+                <Row
+                  title={trigger.enabled ? "Active" : "Paused"}
+                  subtitle={trigger.next ? `Next: ${formatWhen(trigger.next, tz)}` : trigger.inWords}
+                  trailing={
+                    <Switch
+                      accessibilityLabel="Enabled"
+                      value={trigger.enabled}
+                      disabled={busy === "toggle" || !online}
+                      onValueChange={(enabled) => void toggleEnabled(enabled)}
+                      thumbColor={trigger.enabled ? c.ok : c.subtle}
+                      trackColor={{ false: c.surface, true: c.okSoft }}
+                    />
+                  }
+                />
+                <View style={styles.actionRow}>
+                  <Button size="sm" tone="secondary" label="Run now" icon="play" loading={busy === "run"} disabled={!online || Boolean(busy)} onPress={() => void runNow()} />
+                  <Button size="sm" tone="secondary" label="Open chat" icon="chats" onPress={() => router.push(`/thread/${trigger.threadId}` as Href)} />
+                  <Button
+                    size="sm"
+                    tone={confirmDelete ? "danger" : "ghost"}
+                    label={confirmDelete ? "Delete?" : "Delete"}
+                    loading={busy === "delete"}
+                    disabled={!online || Boolean(busy)}
+                    onPress={() => void remove()}
+                  />
                 </View>
-                <Switch
-                  accessibilityLabel="Enabled" value={trigger.enabled} disabled={busy === "toggle" || !online}
-                  onValueChange={(enabled) => void toggleEnabled(enabled)}
-                  thumbColor={trigger.enabled ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
+              </View>
+            ) : null}
+
+            {(isNew || trigger) ? (
+              <View style={styles.form}>
+                <FilterStrip
+                  value={kind}
+                  onChange={setKind}
+                  options={[
+                    { value: "repeat", label: "Repeat" },
+                    { value: "once", label: "Once" },
+                    { value: "event", label: "Event" },
+                  ]}
+                  style={styles.noPad}
+                />
+
+                <Field
+                  label="Name"
+                  value={name}
+                  onChangeText={setName}
+                  maxLength={120}
+                  placeholder={kind === "once" ? "Follow up with Alex" : kind === "event" ? "Merged PRs" : "Morning brief"}
+                />
+                <Field
+                  label="What should Helm do?"
+                  value={say}
+                  onChangeText={setSay}
+                  multiline
+                  placeholder={kind === "event" ? "Optional — leave blank to let the event speak for itself" : "Summarize my calendar and open tasks."}
+                />
+
+                {kind === "repeat" ? (
+                  <View style={styles.subGroup}>
+                    <Text variant="meta" weight="medium" tone="muted">Days</Text>
+                    <View style={styles.wrapRow}>
+                      {pillToggle("Every day", !customCron && sameSet(days, ALL_DAYS), () => setPreset(ALL_DAYS))}
+                      {pillToggle("Weekdays", !customCron && sameSet(days, WORKDAYS), () => setPreset(WORKDAYS))}
+                      {pillToggle("Weekends", !customCron && sameSet(days, WEEKEND), () => setPreset(WEEKEND))}
+                    </View>
+                    <View style={styles.wrapRow}>
+                      {WEEKDAYS.map((day) => pillToggle(day.short, !customCron && days.includes(day.cron), () => toggleDay(day.cron)))}
+                    </View>
+                    <Field
+                      label="Time (24-hour, HH:MM)"
+                      value={time}
+                      onChangeText={updateTime}
+                      placeholder="09:00"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                    <Button size="sm" tone="ghost" style={styles.selfStart} label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
+                    {showMore ? (
+                      <View style={styles.subGroup}>
+                        <Field label="Cron expression" value={cron} onChangeText={updateCron} placeholder="0 9 * * 1-5" autoCapitalize="none" autoCorrect={false} />
+                        <Field label="Timezone" value={timezone} onChangeText={setTimezone} placeholder={defaultTz} autoCapitalize="none" autoCorrect={false} />
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {kind === "once" ? (
+                  <View style={styles.subGroup}>
+                    <Field label="Date (YYYY-MM-DD)" value={onceDate} onChangeText={setOnceDate} placeholder="2027-01-04" autoCapitalize="none" autoCorrect={false} />
+                    <Field label="Time (24-hour, HH:MM)" value={onceTime} onChangeText={setOnceTime} placeholder="09:00" autoCapitalize="none" autoCorrect={false} />
+                    <Button size="sm" tone="ghost" style={styles.selfStart} label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
+                    {showMore ? (
+                      <Field label="Timezone" value={timezone} onChangeText={setTimezone} placeholder={defaultTz} autoCapitalize="none" autoCorrect={false} />
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {kind === "event" ? (
+                  <View style={styles.subGroup}>
+                    <Field label="Event" value={topic} onChangeText={setTopic} placeholder="github.pull_request.merged" autoCapitalize="none" autoCorrect={false} />
+                    <View style={styles.wrapRow}>
+                      {EVENT_SUGGESTIONS.map((item) => pillToggle(item.label, topic === item.topic, () => setTopic(item.topic)))}
+                    </View>
+                    <Field
+                      label="Only from / leave out (optional)"
+                      value={aboutText}
+                      onChangeText={setAboutText}
+                      placeholder="acme/*, !#random"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                  </View>
+                ) : null}
+
+                <Row
+                  title="Computer"
+                  value={computerLabel}
+                  inset={false}
+                  leading={<Icon name="computer" size={17} color={c.subtle} />}
+                  chevron={online}
+                  disabled={!online}
+                  onPress={() => setRunOnSheet(true)}
+                />
+
+                <Button
+                  tone="primary"
+                  fullWidth
+                  label={isNew ? "Create schedule" : "Save changes"}
+                  loading={busy === "save"}
+                  disabled={!online || Boolean(busy)}
+                  onPress={() => void save()}
                 />
               </View>
-              <View style={s.actions}>
-                <Button size="sm" tone="primary" label="Run now" loading={busy === "run"} disabled={!online || Boolean(busy)} onPress={() => void runNow()} />
-                <Button size="sm" label="Open chat" onPress={() => router.push(`/thread/${trigger.threadId}` as Href)} />
-                <Button size="sm" tone={confirmDelete ? "danger" : "ghost"} label={confirmDelete ? "Delete?" : "Delete"}
-                  loading={busy === "delete"} disabled={!online || Boolean(busy)} onPress={() => void remove()} />
-              </View>
-            </Panel>
-          ) : null}
+            ) : null}
 
-          {(isNew || trigger) ? (
-            <Panel>
-              <SegmentedControl
-                value={kind}
-                onChange={setKind}
-                options={[
-                  { value: "repeat", label: "Repeat" },
-                  { value: "once", label: "Once" },
-                  { value: "event", label: "Event" },
-                ]}
-              />
-
-              <Field label="Name" value={name} onChangeText={setName} maxLength={120}
-                placeholder={kind === "once" ? "Follow up with Alex" : kind === "event" ? "Merged PRs" : "Morning brief"} />
-              <Field label="What should Helm do?" value={say} onChangeText={setSay} multiline style={{ minHeight: 88, textAlignVertical: "top" }}
-                placeholder={kind === "event" ? "Optional — leave blank to let the event speak for itself" : "Summarize my calendar and open tasks."} />
-
-              {kind === "repeat" ? (
-                <View style={{ gap: 10 }}>
-                  <View style={s.spread}>
-                    <Text style={s.label}>Days</Text>
-                    <View style={s.actions}>
-                      <Chip label="Every day" selected={!customCron && sameSet(days, ALL_DAYS)} onPress={() => setPreset(ALL_DAYS)} />
-                      <Chip label="Weekdays" selected={!customCron && sameSet(days, WORKDAYS)} onPress={() => setPreset(WORKDAYS)} />
-                      <Chip label="Weekends" selected={!customCron && sameSet(days, WEEKEND)} onPress={() => setPreset(WEEKEND)} />
-                    </View>
+            {!isNew && runs ? (
+              <Section title="Recent runs" detail={runs.length ? String(runs.length) : undefined}>
+                {runs.length === 0 ? (
+                  <View style={styles.gutterPad}>
+                    <Text variant="meta" tone="muted">Has not run yet. Tap Run now to try it.</Text>
                   </View>
-                  <View style={s.actions}>
-                    {WEEKDAYS.map((day) => (
-                      <Chip key={day.cron} label={day.short} selected={!customCron && days.includes(day.cron)} onPress={() => toggleDay(day.cron)} />
-                    ))}
-                  </View>
-                  <Field label="Time (24-hour, HH:MM)" value={time} onChangeText={updateTime} placeholder="09:00" autoCapitalize="none" autoCorrect={false} />
-                  <Button size="sm" tone="ghost" label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
-                  {showMore ? (
-                    <View style={{ gap: 10 }}>
-                      <Field label="Cron expression" value={cron} onChangeText={updateCron} placeholder="0 9 * * 1-5" autoCapitalize="none" autoCorrect={false} />
-                      <Field label="Timezone" value={timezone} onChangeText={setTimezone} placeholder={defaultTz} autoCapitalize="none" autoCorrect={false} />
-                    </View>
-                  ) : null}
-                </View>
-              ) : null}
-
-              {kind === "once" ? (
-                <View style={{ gap: 10 }}>
-                  <Field label="Date (YYYY-MM-DD)" value={onceDate} onChangeText={setOnceDate} placeholder="2027-01-04" autoCapitalize="none" autoCorrect={false} />
-                  <Field label="Time (24-hour, HH:MM)" value={onceTime} onChangeText={setOnceTime} placeholder="09:00" autoCapitalize="none" autoCorrect={false} />
-                  <Button size="sm" tone="ghost" label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
-                  {showMore ? <Field label="Timezone" value={timezone} onChangeText={setTimezone} placeholder={defaultTz} autoCapitalize="none" autoCorrect={false} /> : null}
-                </View>
-              ) : null}
-
-              {kind === "event" ? (
-                <View style={{ gap: 10 }}>
-                  <Field label="Event" value={topic} onChangeText={setTopic} placeholder="github.pull_request.merged" autoCapitalize="none" autoCorrect={false} />
-                  <View style={s.actions}>
-                    {EVENT_SUGGESTIONS.map((item) => (
-                      <Chip key={item.topic} label={item.label} selected={topic === item.topic} onPress={() => setTopic(item.topic)} />
-                    ))}
-                  </View>
-                  <Field label="Only from / leave out (optional)" value={aboutText} onChangeText={setAboutText}
-                    placeholder="acme/*, !#random" autoCapitalize="none" autoCorrect={false} />
-                </View>
-              ) : null}
-
-              <View style={s.spread}>
-                <Text style={s.label}>Computer</Text>
-                <Chip label={computerLabel} disabled={!online} onPress={() => setRunOnSheet(true)} />
-              </View>
-
-              <Button tone="primary" label={isNew ? "Create schedule" : "Save changes"} loading={busy === "save"} disabled={!online || Boolean(busy)} onPress={() => void save()} />
-            </Panel>
-          ) : null}
-
-          {!isNew && runs ? (
-            <>
-              <SectionHeader title="Recent turns" detail={runs.length ? String(runs.length) : undefined} />
-              {runs.length === 0 ? (
-                <Panel><Text style={s.muted}>No turns yet. Tap Run now to try it.</Text></Panel>
-              ) : runs.map((run) => {
-                const cachedRoles = pod.cached("agents.list", {})?.roles;
-                const runRole = cachedRoles?.find((r) => r.id === run.agentId) ?? cachedRoles?.[0];
-                const status = runStatus(run, runRole?.modelConfig);
-                const computer = run.podId === NOBODY ? undefined : resolveMobilePodLabel(run.podId, podNamesById, pods);
-                return (
-                  <View key={run.id} style={[s.panel, { padding: 12, gap: 6 }]}>
-                    <View style={s.spread}>
-                      <View style={[s.row, { flexShrink: 1 }]}>
-                        <StatusDot tone={status.tone} />
-                        <Chip label={status.label} tone={status.tone} selected />
-                        {computer ? <Text style={s.muted} numberOfLines={1}>{computer}</Text> : null}
-                      </View>
-                      <Text style={s.muted}>{formatWhen(run.dueAt ?? run.finishedAt ?? run.startedAt, tz)}</Text>
-                    </View>
-                    {status.detail ? <Text style={status.tone === "red" ? s.error : s.muted}>{status.detail}</Text> : null}
-                  </View>
-                );
-              })}
-            </>
-          ) : null}
+                ) : (
+                  runs.map((run) => {
+                    const cachedRoles = pod.cached("agents.list", {})?.roles;
+                    const runRole = cachedRoles?.find((r) => r.id === run.agentId) ?? cachedRoles?.[0];
+                    const status = runStatus(run, runRole?.modelConfig);
+                    const computer = run.podId === NOBODY ? undefined : resolveMobilePodLabel(run.podId, podNamesById, pods);
+                    return (
+                      <Row
+                        key={run.id}
+                        title={status.label}
+                        meta={formatWhen(run.dueAt ?? run.finishedAt ?? run.startedAt, tz)}
+                        leading={<StatusDot tone={status.tone} size={8} />}
+                        subtitle={[computer, status.detail].filter(Boolean).join(" · ") || undefined}
+                      />
+                    );
+                  })
+                )}
+              </Section>
+            ) : null}
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
 
@@ -513,3 +608,65 @@ export default function ScheduleScreen() {
     </SafeAreaView>
   );
 }
+
+const styles = StyleSheet.create({
+  safe: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingBottom: space.xxl,
+    paddingTop: space.md,
+  },
+  inner: {
+    width: "100%",
+    maxWidth: layout.maxContentWidth,
+    alignSelf: "center",
+    gap: space.md,
+  },
+  gutterPad: {
+    paddingHorizontal: space.gutter,
+  },
+  warnStrip: {
+    marginHorizontal: space.gutter,
+    padding: space.md,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  statusGroup: {
+    gap: space.xs,
+  },
+  actionRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.sm,
+    paddingHorizontal: space.gutter,
+  },
+  form: {
+    paddingHorizontal: space.gutter,
+    gap: space.md,
+  },
+  subGroup: {
+    gap: space.sm,
+  },
+  wrapRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.xs,
+  },
+  togglePill: {
+    minHeight: 36,
+    paddingHorizontal: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  noPad: {
+    paddingHorizontal: 0,
+  },
+  flex1: {
+    flex: 1,
+  },
+  selfStart: {
+    alignSelf: "flex-start",
+  },
+});

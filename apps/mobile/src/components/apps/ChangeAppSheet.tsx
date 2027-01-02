@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ActivityIndicator, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View,
-} from "react-native";
+import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import {
   deterministicId,
   pageAllComponentIds,
   type AppDoc, type ComponentId, type PageId, type StudioComponent, type ThreadId,
 } from "@helm/protocol";
-import { errorText, outbox, useHelm } from "../../lib/helm";
-import { useThemeColors } from "../../lib/theme";
+import { outbox, pod } from "../../lib/helm";
+import { layout, radius, space, useThemeColors } from "../../lib/theme";
 import { ThreadConversation } from "../chat";
-import { Banner, Button, Chip, Feedback, useUi } from "../ui";
+import { Button, DelayedSpinner, ErrorLine, FilterStrip, Text } from "../kit";
 import { loadChangeThreadId, saveChangeThreadId } from "./offline-cache";
 
 function partLabel(cid: ComponentId, comp: StudioComponent): string {
@@ -69,10 +67,7 @@ function suggestionsForPart(comp: StudioComponent | undefined): string[] {
 
 /**
  * Full-height sheet for changing an app in plain words, backed by Helm's canonical
- * `ThreadConversation` / `AgentRuntime` (no bespoke LLM runner).
- *
- * Lets the person point at any part of the current page, tap quick suggestions,
- * talk to Helm to change the app, undo the last change, and tap Done.
+ * `ThreadConversation` / `AgentRuntime`.
  */
 export function ChangeAppSheet({
   visible,
@@ -95,13 +90,11 @@ export function ChangeAppSheet({
   onUndo: () => Promise<void>;
   onClose: () => void;
 }) {
-  const s = useUi();
   const c = useThemeColors();
-  const { pod } = useHelm();
   const [threadId, setThreadId] = useState<ThreadId>();
   const [creating, setCreating] = useState(false);
   const [undoing, setUndoing] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<unknown>();
   const [focusedCid, setFocusedCid] = useState<ComponentId | undefined>(initialFocus?.componentId);
   const sentInitialPrompt = useRef<string | undefined>(undefined);
 
@@ -115,14 +108,16 @@ export function ChangeAppSheet({
   }, [initialFocus?.componentId, visible]);
 
   const page = doc.pages[pageId];
-  const pageParts = useMemo(() => {
-    return pageAllComponentIds(doc, pageId)
-      .map((cid) => {
-        const comp = doc.components[cid];
-        return comp ? { cid, comp, label: partLabel(cid, comp) } : undefined;
-      })
-      .filter((item): item is NonNullable<typeof item> => Boolean(item));
-  }, [doc, pageId]);
+  const pageParts = useMemo(
+    () =>
+      pageAllComponentIds(doc, pageId)
+        .map((cid) => {
+          const comp = doc.components[cid];
+          return comp ? { cid, comp, label: partLabel(cid, comp) } : undefined;
+        })
+        .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+    [doc, pageId],
+  );
 
   const focusedComp = focusedCid ? doc.components[focusedCid] : undefined;
   const suggestions = useMemo(() => suggestionsForPart(focusedComp), [focusedComp]);
@@ -146,7 +141,7 @@ export function ChangeAppSheet({
       await saveChangeThreadId(doc.id, pageId, thread.id);
       setThreadId(thread.id);
     } catch (cause) {
-      setError(errorText(cause));
+      setError(cause);
     } finally {
       setCreating(false);
     }
@@ -168,13 +163,12 @@ export function ChangeAppSheet({
       try {
         outbox.send({ threadId, content });
       } catch (cause) {
-        setError(errorText(cause));
+        setError(cause);
       }
     },
     [doc.id, doc.name, focusedCid, focusedComp, offline, page?.name, threadId],
   );
 
-  // Send an initial prompt automatically when launched from "Ask Helm to fix it" or "What should it do?".
   useEffect(() => {
     if (!visible || !threadId || !initialPrompt || offline) return;
     if (sentInitialPrompt.current === initialPrompt) return;
@@ -182,7 +176,6 @@ export function ChangeAppSheet({
     sendScopedMessage(initialPrompt);
   }, [initialPrompt, offline, sendScopedMessage, threadId, visible]);
 
-  // Refresh the live app automatically when Helm finishes a run on this thread.
   useEffect(() => {
     if (!visible || !threadId) return;
     return pod.onEvent((event) => {
@@ -199,85 +192,55 @@ export function ChangeAppSheet({
     try {
       await onUndo();
     } catch (cause) {
-      setError(errorText(cause));
+      setError(cause);
     } finally {
       setUndoing(false);
     }
   }
 
+  const partOptions = [
+    { value: "__whole__", label: "Whole page" },
+    ...pageParts.map((part) => ({ value: part.cid, label: part.label })),
+  ];
+
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <SafeAreaView style={s.safe} edges={["top", "left", "right", "bottom"]}>
-        {/* Header: Change <App> + Undo + Done */}
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            paddingHorizontal: 14,
-            paddingVertical: 10,
-            borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: c.line,
-            backgroundColor: c.bg,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800" }}>
-              Change {doc.name}
-            </Text>
-            <Text numberOfLines={1} style={s.muted}>
-              Say what should be different — changes happen live
-            </Text>
-          </View>
-          <View style={s.row}>
-            <Button size="sm" label="Undo" loading={undoing} disabled={offline} onPress={() => void handleUndo()} />
+      <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right", "bottom"]}>
+        <View style={[styles.header, { borderBottomColor: c.line }]}>
+          <Text accessibilityRole="header" variant="title" weight="semibold" numberOfLines={1} style={styles.flex1}>
+            Change {doc.name}
+          </Text>
+          <View style={styles.headerActions}>
+            <Button size="sm" tone="secondary" label="Undo" loading={undoing} disabled={offline} onPress={() => void handleUndo()} />
             <Button size="sm" tone="primary" label="Done" onPress={onClose} />
           </View>
         </View>
 
-        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-          {/* Point-to-part strip */}
-          <View style={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 8, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.line, backgroundColor: c.panel }}>
-            <Text style={[s.muted, { fontSize: 12, fontWeight: "700" }]}>
+        <KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+          <View style={[styles.strip, { borderBottomColor: c.line }]}>
+            <Text variant="caption" weight="medium" tone="subtle" style={styles.stripLabel}>
               Point at a part on {page?.name ?? "this page"}
             </Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-              <Chip
-                label="Whole page"
-                selected={!focusedCid}
-                tone="accent"
-                onPress={() => setFocusedCid(undefined)}
-              />
-              {pageParts.map((part) => (
-                <Chip
-                  key={part.cid}
-                  label={part.label}
-                  selected={focusedCid === part.cid}
-                  tone="accent"
-                  onPress={() => setFocusedCid(focusedCid === part.cid ? undefined : part.cid)}
-                />
-              ))}
-            </ScrollView>
+            <FilterStrip
+              scrollable
+              options={partOptions}
+              value={focusedCid ?? "__whole__"}
+              onChange={(next) => setFocusedCid(next === "__whole__" ? undefined : (next as ComponentId))}
+            />
 
-            {/* Quick contextual ideas */}
             {!offline && threadId ? (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.ideasRow}>
                 {suggestions.map((idea) => (
                   <Pressable
                     key={idea}
                     accessibilityRole="button"
                     onPress={() => sendScopedMessage(idea)}
-                    style={({ pressed }) => ({
-                      backgroundColor: pressed ? c.panelAlt : c.bg,
-                      borderWidth: 1,
-                      borderColor: c.line,
-                      borderRadius: 12,
-                      paddingHorizontal: 10,
-                      paddingVertical: 7,
-                    })}
+                    style={({ pressed }) => [
+                      styles.ideaPill,
+                      { backgroundColor: pressed ? c.press : c.surface, borderRadius: radius.sm },
+                    ]}
                   >
-                    <Text style={{ color: c.text, fontSize: 12, fontWeight: "600" }}>{idea}</Text>
+                    <Text variant="caption" weight="medium">{idea}</Text>
                   </Pressable>
                 ))}
               </ScrollView>
@@ -285,42 +248,81 @@ export function ChangeAppSheet({
           </View>
 
           {error ? (
-            <View style={{ paddingHorizontal: 14, paddingTop: 10 }}>
-              <Feedback text={error} error />
+            <View style={styles.pad}>
+              <ErrorLine error={error} onRetry={!threadId && !offline ? () => void ensureThread() : undefined} />
             </View>
           ) : null}
 
           {offline ? (
-            <View style={{ padding: 16 }}>
-              <Banner
-                tone="gold"
-                title="You're offline"
-                body="You can't change this app while your computer is away. Nothing is queued behind your back — try again once you're back online."
-              />
+            <View style={styles.pad}>
+              <View style={[styles.warnBox, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+                <Text variant="meta" weight="medium" tone="warn">You&apos;re offline</Text>
+                <Text variant="meta" tone="muted">
+                  You can&apos;t change this app while your computer is away. Nothing is queued behind your back — try again once you&apos;re back online.
+                </Text>
+              </View>
             </View>
-          ) : error && !threadId && !creating ? (
-            <View style={{ padding: 16 }}>
-              <Banner
-                tone="red"
-                title="Couldn't open change chat"
-                body={error}
-                action={<Button size="sm" tone="primary" label="Try again" onPress={() => void ensureThread()} />}
-              />
-            </View>
-          ) : creating || !threadId ? (
-            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10 }}>
-              <ActivityIndicator color={c.accent} />
-              <Text style={s.muted}>Opening change chat…</Text>
+          ) : error && !threadId && !creating ? null : creating || !threadId ? (
+            <View style={styles.center}>
+              <DelayedSpinner label="Opening change chat…" />
             </View>
           ) : (
-            <ThreadConversation
-              threadId={threadId}
-              roleName="Helm"
-              readOnly={offline}
-            />
+            <ThreadConversation threadId={threadId} roleName="Helm" readOnly={offline} />
           )}
         </KeyboardAvoidingView>
       </SafeAreaView>
     </Modal>
   );
 }
+
+const styles = StyleSheet.create({
+  safe: {
+    flex: 1,
+  },
+  header: {
+    minHeight: layout.headerHeight,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    paddingHorizontal: space.gutter,
+    paddingVertical: space.xs,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  strip: {
+    paddingVertical: space.sm,
+    gap: space.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  stripLabel: {
+    paddingHorizontal: space.gutter,
+  },
+  ideasRow: {
+    paddingHorizontal: space.gutter,
+    gap: space.xs,
+  },
+  ideaPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  pad: {
+    paddingHorizontal: space.gutter,
+    paddingTop: space.md,
+  },
+  warnBox: {
+    padding: space.md,
+    gap: space.xxs,
+  },
+  center: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  flex1: {
+    flex: 1,
+  },
+});

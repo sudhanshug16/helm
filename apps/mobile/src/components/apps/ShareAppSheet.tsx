@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Image, Pressable, Text, TextInput, View } from "react-native";
+import { Image, Pressable, StyleSheet, View } from "react-native";
 import { formatFrozenShareWarning, summarizeAppCapabilities, type AppDoc, type AppOrigin } from "@helm/protocol";
 import { formatRemoteFieldValue, resolveAppDraftCompany, tagAppDraftsCompany, useFieldFormDraft } from "../../lib/drafts";
-import { useThemeColors } from "../../lib/theme";
-import { Banner, Button, Feedback, ModalSheet, SegmentedControl, useUi } from "../ui";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, DelayedSpinner, ErrorLine, Field, FilterStrip, Sheet, Text } from "../kit";
 
 const AUDIENCES = [
   { value: "opt_in", label: "Whoever wants it" },
@@ -36,7 +36,6 @@ export function ShareAppSheet({
   onMakeLiveFirst?: () => void;
   onClose: () => void;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const savedValues = useMemo(
     () => ({
@@ -59,14 +58,19 @@ export function ShareAppSheet({
   const audience = values.audience === "everybody" ? "everybody" : "opt_in";
   const words = String(values.words ?? "");
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ text: string; error?: boolean }>();
+  const [shareError, setShareError] = useState<unknown>();
+  const [shareNotice, setShareNotice] = useState<string>();
   const [previewSrc, setPreviewSrc] = useState<string | null | undefined>(loadPreview ? undefined : null);
 
-  // The page behind makes a new function each time it draws. Only what is shown may start this over, or what the person has open goes away.
   const load = useRef(loadPreview);
   load.current = loadPreview;
   const hasPreview = Boolean(loadPreview);
-  useEffect(() => { if (visible) setResult(undefined); }, [visible, doc.id]);
+  useEffect(() => {
+    if (visible) {
+      setShareError(undefined);
+      setShareNotice(undefined);
+    }
+  }, [visible, doc.id]);
   useEffect(() => {
     if (!visible) return;
     if (!load.current || offline) {
@@ -75,7 +79,8 @@ export function ShareAppSheet({
     }
     let active = true;
     setPreviewSrc(undefined);
-    void load.current()
+    void load
+      .current()
       .then((src) => { if (active) setPreviewSrc(src ?? null); })
       .catch(() => { if (active) setPreviewSrc(null); });
     return () => { active = false; };
@@ -91,7 +96,8 @@ export function ShareAppSheet({
   async function submit(frozenParts?: "omit" | "include") {
     if (offline || busy || !name.trim()) return;
     setBusy(true);
-    setResult(undefined);
+    setShareError(undefined);
+    setShareNotice(undefined);
     try {
       const res = await onShare({
         name: name.trim(),
@@ -102,13 +108,13 @@ export function ShareAppSheet({
       });
       clearForm();
       tagAppDraftsCompany(doc.id, shareCompany);
-      setResult({
-        text: res.state === "waiting"
+      setShareNotice(
+        res.state === "waiting"
           ? `Sent to an admin for approval. ${res.message}`
           : res.message || "Shared with your company.",
-      });
+      );
     } catch (cause) {
-      setResult({ text: cause instanceof Error ? cause.message : "Couldn't share this app.", error: true });
+      setShareError(cause);
     } finally {
       setBusy(false);
     }
@@ -117,22 +123,26 @@ export function ShareAppSheet({
   const isUpdate = Boolean(origin);
 
   return (
-    <ModalSheet
-      visible={visible}
+    <Sheet
+      open={visible}
       onClose={() => { if (!busy) onClose(); }}
+      dismissDisabled={busy}
       title={isUpdate ? "Share the new version" : "Share with the company"}
       footer={
         frozenWarning ? (
-          <View style={{ gap: 8 }}>
+          <View style={styles.frozenFooter}>
             <Button
               tone="primary"
+              fullWidth
               label="Leave them out"
               loading={busy}
               disabled={offline || !name.trim()}
               onPress={() => void submit("omit")}
             />
-            <View style={[s.actions, { justifyContent: "space-between", flexWrap: "wrap" }]}>
+            <View style={styles.frozenRow}>
               <Button
+                size="sm"
+                tone="secondary"
                 label="Make them live first"
                 disabled={busy}
                 onPress={() => {
@@ -141,16 +151,18 @@ export function ShareAppSheet({
                 }}
               />
               <Button
+                size="sm"
+                tone="secondary"
                 label="Share them as they are"
                 disabled={offline || busy || !name.trim()}
                 onPress={() => void submit("include")}
               />
-              <Button label="Cancel" disabled={busy} onPress={onClose} />
+              <Button size="sm" tone="ghost" label="Cancel" disabled={busy} onPress={onClose} />
             </View>
           </View>
         ) : (
-          <View style={[s.actions, { justifyContent: "flex-end" }]}>
-            <Button label="Cancel" disabled={busy} onPress={onClose} />
+          <View style={styles.footerRow}>
+            <Button label="Cancel" tone="ghost" disabled={busy} onPress={onClose} />
             <Button
               tone="primary"
               label={isUpdate ? "Share the new version" : "Share"}
@@ -163,105 +175,174 @@ export function ShareAppSheet({
       }
     >
       {offline ? (
-        <Banner tone="gold" title="You're offline" body="Sharing needs your computer connected." />
+        <View style={[styles.warnBox, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+          <Text variant="meta" weight="medium" tone="warn">You&apos;re offline</Text>
+          <Text variant="caption" tone="muted">Sharing needs your computer connected.</Text>
+        </View>
       ) : null}
 
       {frozenWarning ? (
-        <Banner tone="gold" title="Saved data in this app" body={frozenWarning.sentence} />
+        <View style={[styles.warnBox, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+          <Text variant="meta" weight="medium" tone="warn">Saved data in this app</Text>
+          <Text variant="meta" tone="muted">{frozenWarning.sentence}</Text>
+        </View>
       ) : null}
 
-      <View style={{ gap: 6 }}>
-        <Text style={s.label}>Who gets it</Text>
-        <SegmentedControl options={AUDIENCES} value={audience} onChange={(v) => setField("audience", v)} disabled={busy} />
-        <Text style={s.muted}>
+      <View style={styles.group}>
+        <Text variant="meta" weight="medium" tone="muted">Who gets it</Text>
+        <FilterStrip
+          options={AUDIENCES}
+          value={audience}
+          onChange={(v) => { if (!busy) setField("audience", v); }}
+          style={styles.noPad}
+        />
+        <Text variant="caption" tone="subtle">
           {audience === "everybody"
             ? "Added automatically for everybody in the company."
             : "Teammates can find it under Apps and get it with one tap."}
         </Text>
       </View>
 
-      <View style={{ gap: 6 }}>
-        <Text style={s.label}>Name</Text>
-        <TextInput value={name} onChangeText={(text) => setField("name", text)} placeholder="App name" placeholderTextColor={c.muted} style={s.input} accessibilityLabel="App name" />
+      <View style={styles.group}>
+        <Field
+          label="Name"
+          value={name}
+          onChangeText={(text) => setField("name", text)}
+          placeholder="App name"
+          accessibilityLabel="App name"
+        />
         {Object.prototype.hasOwnProperty.call(remoteChanges, "name") ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+          <View style={styles.remoteRow}>
+            <Text variant="caption" tone="muted" numberOfLines={1} style={styles.flexShrink}>
               Updated elsewhere: {formatRemoteFieldValue(remoteChanges.name)}
             </Text>
             <Pressable accessibilityRole="button" hitSlop={6} onPress={() => useRemoteValue("name")}>
-              <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+              <Text variant="caption" weight="medium" tone="accent">Use it</Text>
             </Pressable>
           </View>
         ) : null}
       </View>
 
-      <View style={{ gap: 6 }}>
-        <Text style={s.label}>One line about it</Text>
-        <TextInput value={about} onChangeText={(text) => setField("about", text)} placeholder="What this app helps people do" placeholderTextColor={c.muted} style={s.input} accessibilityLabel="Description" />
+      <View style={styles.group}>
+        <Field
+          label="One line about it"
+          value={about}
+          onChangeText={(text) => setField("about", text)}
+          placeholder="What this app helps people do"
+          accessibilityLabel="Description"
+        />
         {Object.prototype.hasOwnProperty.call(remoteChanges, "about") ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+          <View style={styles.remoteRow}>
+            <Text variant="caption" tone="muted" numberOfLines={1} style={styles.flexShrink}>
               Updated elsewhere: {formatRemoteFieldValue(remoteChanges.about)}
             </Text>
             <Pressable accessibilityRole="button" hitSlop={6} onPress={() => useRemoteValue("about")}>
-              <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+              <Text variant="caption" weight="medium" tone="accent">Use it</Text>
             </Pressable>
           </View>
         ) : null}
       </View>
 
       {isUpdate ? (
-        <View style={{ gap: 6 }}>
-          <Text style={s.label}>What changed</Text>
-          <TextInput
-            value={words}
-            onChangeText={(text) => setField("words", text)}
-            placeholder="e.g. Added a priority filter and bag count"
-            placeholderTextColor={c.muted}
-            multiline
-            style={[s.input, { minHeight: 68, textAlignVertical: "top" }]}
-            accessibilityLabel="What changed"
-          />
-        </View>
+        <Field
+          label="What changed"
+          value={words}
+          onChangeText={(text) => setField("words", text)}
+          placeholder="e.g. Added a priority filter and bag count"
+          multiline
+          accessibilityLabel="What changed"
+        />
       ) : null}
 
       {loadPreview ? (
-        <View style={[s.panelClear, { padding: 12, gap: 8 }]}>
-          <View style={s.spread}>
-            <Text style={s.label}>Picture admins will see</Text>
-            <Text style={{ color: c.green, fontSize: 12, fontWeight: "700" }}>Sample data only</Text>
+        <View style={[styles.surfaceBox, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+          <View style={styles.spread}>
+            <Text variant="meta" weight="medium">Picture admins will see</Text>
+            <Text variant="caption" weight="medium" tone="ok">Sample data only</Text>
           </View>
           {previewSrc === undefined ? (
-            <View style={[s.row, { justifyContent: "center", paddingVertical: 18 }]}>
-              <ActivityIndicator size="small" color={c.accent} />
-              <Text style={s.muted}>Drawing preview with sample rows…</Text>
-            </View>
+            <DelayedSpinner label="Drawing preview with sample rows…" />
           ) : previewSrc ? (
             <Image
               source={{ uri: previewSrc }}
               accessibilityLabel={`Sample preview of ${name || doc.name}`}
-              style={{ width: "100%", height: 170, borderRadius: 10, backgroundColor: c.panelAlt }}
+              style={[styles.previewImg, { backgroundColor: c.canvas, borderRadius: radius.sm }]}
               resizeMode="contain"
             />
           ) : (
-            <Text style={s.muted}>No picture will be attached from this computer.</Text>
+            <Text variant="caption" tone="muted">No picture will be attached from this computer.</Text>
           )}
-          <Text style={s.muted}>Made with invented sample values — your real records are never included.</Text>
+          <Text variant="caption" tone="subtle">
+            Made with invented sample values — your real records are never included.
+          </Text>
         </View>
       ) : null}
 
-      <View style={[s.panelClear, { padding: 12, gap: 6 }]}>
-        <Text style={s.label}>What teammates will use</Text>
-        <Text style={s.muted}>
+      <View style={[styles.surfaceBox, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+        <Text variant="meta" weight="medium">What teammates will use</Text>
+        <Text variant="caption" tone="muted">
           Reads: {capabilities.reads.length ? capabilities.reads.join(", ") : "No live connections yet"}
         </Text>
-        <Text style={s.muted}>
+        <Text variant="caption" tone="muted">
           Changes: {capabilities.writes.length ? capabilities.writes.join(", ") : "Read-only"}
         </Text>
-        <Text style={s.muted}>Everyone signs in with their own account — your keys are never shared.</Text>
+        <Text variant="caption" tone="subtle">
+          Everyone signs in with their own account — your keys are never shared.
+        </Text>
       </View>
 
-      <Feedback {...result} />
-    </ModalSheet>
+      {shareNotice ? <Text variant="meta" tone="ok">{shareNotice}</Text> : null}
+      <ErrorLine error={shareError} />
+    </Sheet>
   );
 }
+
+const styles = StyleSheet.create({
+  frozenFooter: {
+    gap: space.sm,
+  },
+  frozenRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    gap: space.xs,
+  },
+  footerRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: space.sm,
+  },
+  warnBox: {
+    padding: space.md,
+    gap: 2,
+  },
+  group: {
+    gap: space.xs,
+  },
+  noPad: {
+    paddingHorizontal: 0,
+  },
+  remoteRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  flexShrink: {
+    flexShrink: 1,
+  },
+  surfaceBox: {
+    padding: space.md,
+    gap: space.xs,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  previewImg: {
+    width: "100%",
+    height: 170,
+  },
+});
