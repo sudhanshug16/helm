@@ -518,7 +518,7 @@ describe("Round 5 — Soundness Proofs", () => {
   test("S5-4 [Area 4]: every helmd HTTP route is declared in HTTP_ROUTE_SCOPES, clips enforce COMPUTERS + strict CSP, and phone callers keep files/attachments/WS access", async () => {
     // Static completeness check: every app.<method>("...") route in server.ts appears in HTTP_ROUTE_SCOPES.
     const serverSrc = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
-    const routeRe = /app\.(get|post|put|delete|patch|all)\(\s*(["'`][^"'`]+["'`]|CLIP_UPLOAD_PATH|MCP_OAUTH_CALLBACK_PATH|MESH_SECRETS_PATH|MESH_MCP_PROXY_PATH)/g;
+    const routeRe = /app\.(get|post|put|delete|patch|all)\(\s*(["'`][^"'`]+["'`]|CLIP_UPLOAD_PATH|MCP_OAUTH_CALLBACK_PATH|MESH_SECRETS_PATH|MESH_MCP_PROXY_PATH|ANTIGRAVITY_PROXY_PREFIX)/g;
     const constMap: Record<string, string> = { CLIP_UPLOAD_PATH, MCP_OAUTH_CALLBACK_PATH, MESH_SECRETS_PATH, MESH_MCP_PROXY_PATH, ANTIGRAVITY_PROXY_PREFIX };
     const foundKeys: string[] = [];
     let m: RegExpExecArray | null;
