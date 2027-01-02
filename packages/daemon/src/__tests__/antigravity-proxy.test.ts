@@ -382,14 +382,18 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
     );
     expect(durRes.status).toBe(200);
     const durReader = durRes.body!.getReader();
-    let errored = false;
+    let durText = "";
     try {
-      while (!(await durReader.read()).done) { /* drain until total cap */ }
+      while (true) {
+        const { done, value } = await durReader.read();
+        if (done) break;
+        durText += new TextDecoder().decode(value);
+      }
     } catch {
-      errored = true;
+      // stream error also acceptable
     }
-    expect(errored).toBe(true);
     expect(streamAborted).toBe(true);
+    expect(durText).toContain("DEADLINE_EXCEEDED");
     durGrant.revoke();
   });
 
@@ -535,5 +539,181 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
     expect(t.daemon.antigravityProxy.activeCount()).toBe(0);
     const afterLeave = await fetch(`${grant3.baseUrl}/v1beta/models`, { headers: { "x-goog-api-key": grant3.token } });
     expect(afterLeave.status).toBe(401);
+  }, 20_000);
+
+  test("revokes grants and aborts open SSE streams on secrets.set, secret sync, Hub URL change, hub.join, and Hub 401 signed-out (F8)", async () => {
+    const decoder = new TextDecoder();
+    let signOutMode = false;
+    let releaseStream: (() => void) | undefined;
+    const fakeHub = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/me") {
+          if (signOutMode) {
+            return Response.json(
+              { code: "signed_out", error: "This device was signed out of Helm Hub from another of your devices." },
+              { status: 401 },
+            );
+          }
+          return Response.json({ hubId: "hub_1", userId: "usr_1", email: "a@example.com", name: "A", role: "member" });
+        }
+        if (url.pathname === "/api/providers") {
+          if (signOutMode) {
+            return Response.json(
+              { code: "signed_out", error: "This device was signed out of Helm Hub from another of your devices." },
+              { status: 401 },
+            );
+          }
+          return Response.json({ items: [], vendors: [] });
+        }
+        if (url.pathname === "/api/invites/read") {
+          return Response.json({
+            hubId: "hub_2",
+            hubName: "New Co",
+            email: "a@example.com",
+            name: "A",
+            expiresAt: "2030-01-01T00:00:00.000Z",
+            commands: [],
+          });
+        }
+        if (url.pathname === "/api/invites/accept") {
+          return Response.json({
+            hubUrl: `http://127.0.0.1:${url.port}`,
+            email: "a@example.com",
+            name: "A",
+            apiKey: { key: "hk_joined_company_key_222" },
+          });
+        }
+        if (url.pathname.endsWith(":streamGenerateContent")) {
+          if (signOutMode) {
+            return Response.json(
+              { code: "signed_out", error: "This device was signed out of Helm Hub from another of your devices." },
+              { status: 401 },
+            );
+          }
+          const gate = new Promise<void>((r) => (releaseStream = r));
+          const stream = new ReadableStream<Uint8Array>({
+            async start(c) {
+              c.enqueue(new TextEncoder().encode('data: {"chunk":1}\n\n'));
+              await gate;
+              c.enqueue(new TextEncoder().encode('data: {"chunk":2}\n\n'));
+              c.close();
+            },
+          });
+          return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    cleanups.push(() => fakeHub.stop(true));
+
+    const fakeHub2 = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/me") {
+          return Response.json({ hubId: "hub_2", userId: "usr_2", email: "a@example.com", name: "A", role: "member" });
+        }
+        return Response.json({ items: [], vendors: [] });
+      },
+    });
+    cleanups.push(() => fakeHub2.stop(true));
+
+    const t = await startDaemon({ env: { PATH: "" } });
+    cleanups.push(() => t.stop());
+
+    const openSseAndReadChunk1 = async (token: string) => {
+      const res = await fetch(`${t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { "x-goog-api-key": token, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const first = await reader.read();
+      expect(decoder.decode(first.value)).toContain('"chunk":1');
+      return reader;
+    };
+
+    const expectChunk2NeverDelivered = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+      releaseStream?.();
+      let leaked = false;
+      try {
+        const next = await reader.read();
+        if (!next.done && decoder.decode(next.value).includes('"chunk":2')) leaked = true;
+      } catch {
+        // expected stream abort
+      }
+      expect(leaked).toBe(false);
+    };
+
+    // 1. `secrets.set` rotating `hub_api_key` immediately revokes grants and aborts open SSE stream.
+    await t.rpc("hub.configure", {
+      config: { url: `http://127.0.0.1:${fakeHub.port}`, enabled: true, syncData: false, cloudFolderEnabled: false },
+      apiKey: "hk_old_key_1",
+    });
+    const g1 = t.daemon.antigravityProxy.issue(`http://127.0.0.1:${fakeHub.port}/p/agy`, "hk_old_key_1");
+    const r1 = await openSseAndReadChunk1(g1.token);
+    await t.rpc("secrets.set", { name: "hub_api_key", value: "hk_rotated_key_2" });
+    expect(t.daemon.antigravityProxy.activeCount()).toBe(0);
+    await expectChunk2NeverDelivered(r1);
+    const afterRotate = await fetch(`${g1.baseUrl}/v1beta/models`, { headers: { "x-goog-api-key": g1.token } });
+    expect(afterRotate.status).toBe(401);
+    const afterRotateBody = (await afterRotate.json()) as { error?: { message?: string } };
+    expect(afterRotateBody.error?.message).toContain("Hub key");
+
+    // 2. Sync of secrets from another computer (`mergeSyncState`) updating a custom Hub secret ref revokes grants + aborts stream.
+    t.daemon.secrets.set("custom_hub_key", "hk_synced_old_1");
+    await t.rpc("hub.configure", {
+      config: { url: `http://127.0.0.1:${fakeHub.port}`, apiKeyRef: "secret:custom_hub_key", enabled: true },
+    });
+    const g2 = t.daemon.antigravityProxy.issue(`http://127.0.0.1:${fakeHub.port}/p/agy`, "hk_synced_old_1");
+    const r2 = await openSseAndReadChunk1(g2.token);
+    t.daemon.secrets.mergeSyncState({
+      custom_hub_key: { value: "hk_synced_new_2", updatedAt: Date.now() + 60_000 },
+    });
+    expect(t.daemon.antigravityProxy.activeCount()).toBe(0);
+    await expectChunk2NeverDelivered(r2);
+
+    // 3. Hub URL change via `hub.configure` revokes grants bound to the old Hub address.
+    const g3 = t.daemon.antigravityProxy.issue(`http://127.0.0.1:${fakeHub.port}/p/agy`, "hk_synced_new_2");
+    const r3 = await openSseAndReadChunk1(g3.token);
+    await t.rpc("hub.configure", {
+      config: { url: `http://127.0.0.1:${fakeHub2.port}`, enabled: true },
+      apiKey: "hk_other_hub_key_3",
+    });
+    expect(t.daemon.antigravityProxy.activeCount()).toBe(0);
+    await expectChunk2NeverDelivered(r3);
+
+    // 4. Pairing with a company (`hub.join`) revokes grants made with the previous Hub/key.
+    await t.rpc("hub.configure", {
+      config: { url: `http://127.0.0.1:${fakeHub.port}`, enabled: true },
+      apiKey: "hk_before_join_4",
+    });
+    const g4 = t.daemon.antigravityProxy.issue(`http://127.0.0.1:${fakeHub.port}/p/agy`, "hk_before_join_4");
+    const r4 = await openSseAndReadChunk1(g4.token);
+    await t.rpc("hub.join", { link: `http://127.0.0.1:${fakeHub.port}/join#inv_test_token_1234567890`, agreed: [] });
+    expect(t.daemon.antigravityProxy.activeCount()).toBe(0);
+    await expectChunk2NeverDelivered(r4);
+
+    // 5. A 401 signed-out from the Hub (both during a proxied request and via HubClient) revokes all grants with clear words.
+    const g5a = t.daemon.antigravityProxy.issue(`http://127.0.0.1:${fakeHub.port}/p/agy`, "hk_joined_company_key_222");
+    const g5b = t.daemon.antigravityProxy.issue(`http://127.0.0.1:${fakeHub.port}/p/agy`, "hk_joined_company_key_222");
+    const r5 = await openSseAndReadChunk1(g5a.token);
+    signOutMode = true;
+    const signedOutRes = await fetch(`${g5b.baseUrl}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: { "x-goog-api-key": g5b.token, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(signedOutRes.status).toBe(401);
+    const signedOutBody = (await signedOutRes.json()) as { error?: { message?: string; status?: string } };
+    expect(signedOutBody.error?.status).toBe("UNAUTHENTICATED");
+    expect(signedOutBody.error?.message).toContain("signed out");
+    expect(t.daemon.antigravityProxy.activeCount()).toBe(0);
+    await expectChunk2NeverDelivered(r5);
   }, 20_000);
 });

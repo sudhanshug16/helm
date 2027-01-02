@@ -38,6 +38,7 @@ import {
   DEFAULT_MAIN_AGENT_ID,
   DIRECT_PROVIDER_MODELS,
   type DaemonSystemOutput,
+  HUB_SETTING_KEY,
   type HubMeshPeer,
   POD_FACTS_SETTING_PREFIX,
   PeerUpdateRequest,
@@ -422,11 +423,43 @@ export class HelmDaemon {
 
     const env = opts.env ?? process.env;
     this.env = env;
+    this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env, this.logger);
+    const hubWatchers = new Set<() => void>();
+    const notifyAntigravityHubChange = () => {
+      for (const fn of [...hubWatchers]) fn();
+    };
     this.antigravityProxy = new AntigravityHubProxy({
       baseUrl: () => `${httpUrl(localConnectHost(this.config.host), this.port)}${ANTIGRAVITY_PROXY_PREFIX}`,
       ownPorts: () => this.ownPorts(),
       fetch: opts.fetch,
-      isHubKeyValid: (apiKey) => this.hubClient.agentMode() !== "never" && this.hubClient.getActiveConnection()?.apiKey === apiKey,
+      activeHub: () => {
+        if (!this.hubClient || this.hubClient.agentMode() === "never") return undefined;
+        const conn = this.hubClient.getActiveConnection();
+        if (!conn || this.hubClient.isKeyRefused(conn.apiKey)) return undefined;
+        return conn;
+      },
+      watchChanges: (onChange) => {
+        hubWatchers.add(onChange);
+        const unsubSecrets = this.secrets.subscribe((changed) => {
+          onChange();
+          const ref = this.hubClient?.getConfig().apiKeyRef ?? "";
+          const secretName = ref.startsWith("secret:") ? ref.slice("secret:".length) : undefined;
+          if (secretName && changed.has(secretName)) void this.checkHarnesses();
+        });
+        const unsubOplog = this.core.oplog.subscribe((entry) => {
+          if (entry.payload.table === "settings" && (entry.payload.fields as { key?: string } | undefined)?.key === HUB_SETTING_KEY) {
+            onChange();
+          }
+        });
+        return () => {
+          hubWatchers.delete(onChange);
+          unsubSecrets();
+          unsubOplog();
+        };
+      },
+      onHubSignedOut: (message) => {
+        void this.leaveCompany(message, { publishSignedOut: true }).catch(() => undefined);
+      },
       logger: this.logger,
     });
     this.harnessAccess = new HarnessAccess({
@@ -440,7 +473,6 @@ export class HelmDaemon {
       onRefused: () => void this.checkHarnesses(),
     });
     this.acpModels = new AcpModelRegistry({ access: this.harnessAccess, clientVersion: HELMD_VERSION, logger: this.logger });
-    this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env, this.logger);
     this.llm = new LlmRouter({
       secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders,
       hub: {
@@ -507,10 +539,11 @@ export class HelmDaemon {
         });
         if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
       },
+      onConfigChanged: () => {
+        notifyAntigravityHubChange();
+      },
       onProviders: () => {
-        this.antigravityProxy.revokeExceptKey(
-          this.hubClient.agentMode() === "never" ? undefined : this.hubClient.getActiveConnection()?.apiKey,
-        );
+        notifyAntigravityHubChange();
         void this.checkHarnesses();
       },
     });
@@ -2151,6 +2184,7 @@ export class HelmDaemon {
     this.autoCorrector.stop();
     this.runtime.stop();
     this.harnessAccess.stop();
+    this.antigravityProxy.stop();
     this.secretRequests.stop();
     this.mesh.stop();
     this.triggers.stop();

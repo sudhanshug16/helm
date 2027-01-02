@@ -43,6 +43,11 @@ export interface AntigravityProxyGrant {
   revoke: () => void;
 }
 
+export interface ActiveHubConnection {
+  url: string;
+  apiKey: string;
+}
+
 export interface AntigravityHubProxyOptions {
   /** Base loopback URL of this proxy (e.g. `http://127.0.0.1:4242/api/internal/antigravity-proxy`). */
   baseUrl: () => string;
@@ -56,8 +61,12 @@ export interface AntigravityHubProxyOptions {
   bodyTimeoutMs?: number;
   minBodyBytesPerSec?: number;
   maxDurationMs?: number;
-  /** Optional live check that the Hub key is still active (e.g. company not left, key not deleted/rotated). */
-  isHubKeyValid?: (upstreamApiKey: string) => boolean;
+  /** Live active Hub URL + key (`undefined` when disconnected, signed out, or `agentMode === "never"`). */
+  activeHub?: () => ActiveHubConnection | undefined;
+  /** Subscribe to the single store/config source so the proxy itself revokes stale grants on any change. */
+  watchChanges?: (onChange: () => void) => () => void;
+  /** Called when the upstream Hub returns a 401 signed-out refusal on a proxied request. */
+  onHubSignedOut?: (message: string) => void;
   logger?: Pick<Logger, "debug" | "warn">;
 }
 
@@ -66,15 +75,30 @@ interface StoredGrant {
   upstreamUrl: string;
   upstreamApiKey: string;
   controllers: Set<AbortController>;
+  streams: Set<(err: Error) => void>;
   inflight: number;
   revoked: boolean;
 }
+
+const HUB_CHANGED_MESSAGE = "Your company Hub key changed or is no longer active. Start a new turn to continue.";
 
 function geminiError(status: number, message: string, geminiStatus: string, headers?: Record<string, string>): Response {
   return Response.json(
     { error: { code: status, message, status: geminiStatus } },
     { status, headers },
   );
+}
+
+/** Hub 401 key-refusal body (`{ error: string, code: string }`), distinct from Gemini's `{ error: { ... } }`. */
+function parseHubSignedOut(text: string): string | undefined {
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown; code?: unknown };
+    return typeof parsed?.code === "string" && typeof parsed?.error === "string"
+      ? parsed.error.slice(0, 300)
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function rawPathname(url: string): string {
@@ -142,6 +166,7 @@ export class AntigravityHubProxy {
   private readonly bodyTimeoutMs: number;
   private readonly minBodyBytesPerSec: number;
   private readonly maxDurationMs: number;
+  private readonly unwatch?: () => void;
   private inflightTotal = 0;
 
   constructor(private readonly opts: AntigravityHubProxyOptions) {
@@ -153,6 +178,9 @@ export class AntigravityHubProxy {
     this.bodyTimeoutMs = opts.bodyTimeoutMs ?? Math.min(ANTIGRAVITY_PROXY_BODY_TIMEOUT_MS, this.idleTimeoutMs);
     this.minBodyBytesPerSec = opts.minBodyBytesPerSec ?? ANTIGRAVITY_PROXY_MIN_BODY_BYTES_PER_SEC;
     this.maxDurationMs = opts.maxDurationMs ?? ANTIGRAVITY_PROXY_MAX_DURATION_MS;
+    if (opts.watchChanges) {
+      this.unwatch = opts.watchChanges(() => this.syncActiveHub());
+    }
   }
 
   /** Mint a 32-byte in-memory token bound to one `agy` process launch. */
@@ -162,6 +190,7 @@ export class AntigravityHubProxy {
       upstreamUrl: upstreamUrl.replace(/\/+$/, ""),
       upstreamApiKey,
       controllers: new Set(),
+      streams: new Set(),
       inflight: 0,
       revoked: false,
     };
@@ -178,27 +207,58 @@ export class AntigravityHubProxy {
     return this.grants.size;
   }
 
-  /** Revoke every active grant and abort all in-flight upstream requests. */
-  revokeAll(): void {
-    for (const grant of [...this.grants]) this.revokeGrant(grant);
+  /** Revoke every active grant and abort all in-flight upstream requests and open streams. */
+  revokeAll(reason?: string): void {
+    for (const grant of [...this.grants]) this.revokeGrant(grant, reason);
   }
 
-  /** Revoke every grant whose Hub key does not match `currentHubKey` (or all if `undefined`). */
-  revokeExceptKey(currentHubKey: string | undefined): void {
+  /** Stop watching external stores and revoke every active grant. */
+  stop(): void {
+    this.unwatch?.();
+    this.revokeAll();
+  }
+
+  private matchesActiveHub(grant: StoredGrant, active: ActiveHubConnection | undefined): boolean {
+    if (!active?.url || !active.apiKey) return false;
+    const base = active.url.replace(/\/+$/, "");
+    const urlOk = grant.upstreamUrl === base || grant.upstreamUrl.startsWith(`${base}/`);
+    return urlOk && safeEqual(grant.upstreamApiKey, active.apiKey);
+  }
+
+  /** Revoke every grant whose Hub address or key does not match the current active Hub connection. */
+  syncActiveHub(active: ActiveHubConnection | undefined = this.opts.activeHub?.()): void {
     for (const grant of [...this.grants]) {
-      if (!currentHubKey || !safeEqual(grant.upstreamApiKey, currentHubKey)) {
+      if (!this.matchesActiveHub(grant, active)) {
         this.revokeGrant(grant);
       }
     }
   }
 
-  private revokeGrant(grant: StoredGrant): void {
+  /** Revoke every grant using `hubKey` (e.g. when the Hub rejects it with 401 signed-out). */
+  revokeByKey(hubKey: string, reason?: string): void {
+    for (const grant of [...this.grants]) {
+      if (safeEqual(grant.upstreamApiKey, hubKey)) {
+        this.revokeGrant(grant, reason);
+      }
+    }
+  }
+
+  private revokeGrant(grant: StoredGrant, reason = HUB_CHANGED_MESSAGE): void {
     if (grant.revoked) return;
     grant.revoked = true;
     this.grants.delete(grant);
-    for (const ac of grant.controllers) {
+    const err = new Error(reason);
+    for (const abortStream of [...grant.streams]) {
       try {
-        ac.abort(new Error("Antigravity Hub proxy grant revoked"));
+        abortStream(err);
+      } catch {
+        // already closed
+      }
+    }
+    grant.streams.clear();
+    for (const ac of [...grant.controllers]) {
+      try {
+        ac.abort(err);
       } catch {
         // already aborted
       }
@@ -248,11 +308,11 @@ export class AntigravityHubProxy {
     const presented = req.headers.get("x-goog-api-key") ?? bearerOf(req) ?? url.searchParams.get("key") ?? undefined;
     const grant = this.matchToken(presented);
     if (!grant) {
-      return Response.json({ error: "unauthorized" }, { status: 401 });
+      return geminiError(401, HUB_CHANGED_MESSAGE, "UNAUTHENTICATED");
     }
-    if (this.opts.isHubKeyValid && !this.opts.isHubKeyValid(grant.upstreamApiKey)) {
+    if (this.opts.activeHub && !this.matchesActiveHub(grant, this.opts.activeHub())) {
       this.revokeGrant(grant);
-      return Response.json({ error: "Hub key no longer active" }, { status: 401 });
+      return geminiError(401, HUB_CHANGED_MESSAGE, "UNAUTHENTICATED");
     }
 
     const method = req.method.toUpperCase();
@@ -299,7 +359,7 @@ export class AntigravityHubProxy {
     let totalTimedOut = false;
     let bodyDone = false;
     let cleaned = false;
-    let abortDownstream: ((err: Error) => void) | undefined;
+    let abortDownstream: ((err: Error, sseError?: { status: number; geminiStatus: string }) => void) | undefined;
 
     let reqBodyCancel: (() => void) | undefined;
 
@@ -313,6 +373,7 @@ export class AntigravityHubProxy {
       idleTimer = bodyTimer = bodyStallTimer = totalTimer = undefined;
       req.signal.removeEventListener("abort", onDownstreamAbort);
       grant.controllers.delete(upstreamAbort);
+      if (abortDownstream) grant.streams.delete(abortDownstream);
       grant.inflight = Math.max(0, grant.inflight - 1);
       this.inflightTotal = Math.max(0, this.inflightTotal - 1);
       reqBodyCancel?.();
@@ -324,9 +385,9 @@ export class AntigravityHubProxy {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         timedOut = true;
-        const err = new Error("upstream idle timeout");
+        const err = new Error("Hub upstream timed out.");
         upstreamAbort.abort(err);
-        abortDownstream?.(err);
+        abortDownstream?.(err, { status: 504, geminiStatus: "DEADLINE_EXCEEDED" });
       }, this.idleTimeoutMs);
       (idleTimer as { unref?: () => void }).unref?.();
     };
@@ -340,9 +401,9 @@ export class AntigravityHubProxy {
 
     totalTimer = setTimeout(() => {
       totalTimedOut = true;
-      const err = new Error("Hub upstream response exceeded maximum duration");
+      const err = new Error("Hub upstream response exceeded maximum duration.");
       upstreamAbort.abort(err);
-      abortDownstream?.(err);
+      abortDownstream?.(err, { status: 504, geminiStatus: "DEADLINE_EXCEEDED" });
     }, this.maxDurationMs);
     (totalTimer as { unref?: () => void }).unref?.();
 
@@ -481,7 +542,7 @@ export class AntigravityHubProxy {
         return geminiError(504, "Hub upstream timed out.", "DEADLINE_EXCEEDED");
       }
       if (grant.revoked) {
-        return geminiError(401, "Your company Hub key changed or is no longer active. Start a new turn to continue.", "UNAUTHENTICATED");
+        return geminiError(401, HUB_CHANGED_MESSAGE, "UNAUTHENTICATED");
       }
       if (req.signal.aborted) {
         return new Response(null, { status: 499 });
@@ -495,8 +556,27 @@ export class AntigravityHubProxy {
       const value = upstreamRes.headers.get(name);
       if (value) outHeaders.set(name, value);
     }
-    if ((outHeaders.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
+    const isSse = (outHeaders.get("content-type") ?? "").toLowerCase().includes("text/event-stream");
+    if (isSse) {
       outHeaders.set("cache-control", "no-cache");
+    }
+
+    if (upstreamRes.status === 401) {
+      const rawText = await upstreamRes.text().catch(() => "");
+      cleanup();
+      const signedOutMsg = parseHubSignedOut(rawText);
+      if (signedOutMsg) {
+        this.revokeByKey(grant.upstreamApiKey, signedOutMsg);
+        this.opts.onHubSignedOut?.(signedOutMsg);
+        return geminiError(401, signedOutMsg, "UNAUTHENTICATED");
+      }
+      return new Response(rawText, { status: upstreamRes.status, statusText: upstreamRes.statusText, headers: outHeaders });
+    }
+
+    if (grant.revoked) {
+      cleanup();
+      void upstreamRes.body?.cancel().catch(() => {});
+      return geminiError(401, HUB_CHANGED_MESSAGE, "UNAUTHENTICATED");
     }
 
     if (!upstreamRes.body) {
@@ -508,17 +588,28 @@ export class AntigravityHubProxy {
     const reader = upstreamRes.body.getReader();
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let streamTerminated = false;
-    abortDownstream = (err: Error) => {
+    abortDownstream = (err: Error, sseError?: { status: number; geminiStatus: string }) => {
       if (streamTerminated) return;
       streamTerminated = true;
       cleanup();
       try {
-        streamController?.error(err);
+        if (isSse && streamController) {
+          const code = sseError?.status ?? 401;
+          const geminiStatus = sseError?.geminiStatus ?? "UNAUTHENTICATED";
+          const frame = `data: ${JSON.stringify({ error: { code, message: err.message, status: geminiStatus } })}\n\n`;
+          streamController.enqueue(new TextEncoder().encode(frame));
+        }
+        streamController?.close();
       } catch {
         // already errored or closed
       }
       void reader.cancel(err).catch(() => {});
     };
+    grant.streams.add(abortDownstream);
+    if (grant.revoked) {
+      abortDownstream(new Error(HUB_CHANGED_MESSAGE));
+      return geminiError(401, HUB_CHANGED_MESSAGE, "UNAUTHENTICATED");
+    }
 
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {

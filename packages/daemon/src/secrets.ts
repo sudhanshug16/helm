@@ -56,12 +56,19 @@ export class SecretStore {
   private metaCache?: Record<string, SecretMeta>;
   /** Set while the file exists but is unusable and could not be moved aside: reads see no secrets, writes are refused. */
   private blocked?: string;
+  private readonly listeners = new Set<(changed: ReadonlySet<string>) => void>();
 
   constructor(
     private readonly file: string | undefined,
     private readonly env: Record<string, string | undefined> = process.env,
     private readonly logger?: Logger,
   ) {}
+
+  /** Subscribe to any persisted change in stored secrets (`set`, `setMany`, `setLocalOnly`, `delete`, `mergeSyncState`). */
+  subscribe(listener: (changed: ReadonlySet<string>) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
 
   private get metaFile(): string | undefined {
     return this.file ? `${this.file}.meta.json` : undefined;
@@ -144,13 +151,22 @@ export class SecretStore {
     return meta;
   }
 
-  private persist(all: Record<string, string>, meta: Record<string, SecretMeta>): void {
+  private persist(all: Record<string, string>, meta: Record<string, SecretMeta>, changed?: ReadonlySet<string>): void {
     if (this.file) {
       writePrivateAtomic(this.file, JSON.stringify(all, null, 2));
       writePrivateAtomic(this.metaFile!, JSON.stringify(meta, null, 2));
     }
     this.cache = all;
     this.metaCache = meta;
+    if (changed && changed.size > 0) {
+      for (const listener of [...this.listeners]) {
+        try {
+          listener(changed);
+        } catch {
+          // listener errors never affect secret persistence
+        }
+      }
+    }
   }
 
   /** The stored values, or an error when they cannot be read: writing on top of a failed read would drop the rest. */
@@ -188,7 +204,7 @@ export class SecretStore {
         ...(keepLocalOnly ? { localOnly: true } : {}),
       };
     }
-    this.persist(all, meta);
+    this.persist(all, meta, new Set(entries.map(([name]) => name)));
   }
 
   /** True when `name` is marked "only on this computer" (built-in or user-selected). */
@@ -208,7 +224,7 @@ export class SecretStore {
     const meta = { ...this.meta() };
     // Tombstone, so deleting a secret on one pod removes it from mesh peers too.
     meta[name] = { updatedAt: Math.max(Date.now(), (meta[name]?.updatedAt ?? 0) + 1), deleted: true };
-    this.persist(all, meta);
+    this.persist(all, meta, new Set([name]));
   }
 
   /**
@@ -237,7 +253,7 @@ export class SecretStore {
     const meta = { ...this.meta() };
     let applied = 0;
     let deleted = 0;
-    let changed = false;
+    const changed = new Set<string>();
     for (const [name, raw] of Object.entries(incoming as Record<string, unknown>)) {
       if (!NAME.test(name) || NOT_SYNCED.has(name) || !raw || typeof raw !== "object") continue;
       const entry = raw as Partial<SecretSyncEntry>;
@@ -256,9 +272,9 @@ export class SecretStore {
         meta[name] = { updatedAt: entry.updatedAt };
         applied++;
       }
-      changed = true;
+      changed.add(name);
     }
-    if (changed) this.persist(all, meta);
+    if (changed.size > 0) this.persist(all, meta, changed);
     return { applied, deleted };
   }
 
