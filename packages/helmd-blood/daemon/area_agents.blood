@@ -51,7 +51,7 @@ pub fn area_agents_on_op(
 pub fn run_executor_start(req: RunStartRequest) -> RunStartResult {
     RunStartResult {
         started: false,
-        run_id: req.run_id,
+        run_id: req.run_id.clone(),
         error: .Some("not_in_blood_yet"),
     }
 }
