@@ -1,0 +1,680 @@
+namespace helmd_agents
+
+// ============================================================================
+// Generic ACP v1 Client & Runner (`agy acp`, `gemini`, `opencode`, custom).
+// Mirrors `packages/daemon/src/acp/client.ts` and `packages/daemon/src/acp/runner.ts`.
+// ============================================================================
+
+pub const ACP_PROTOCOL_VERSION: i64 = 1i64
+pub const ACP_ERR_AUTH_REQUIRED: i64 = -32000i64
+pub const ACP_ERR_RESOURCE_NOT_FOUND: i64 = -32002i64
+pub const ACP_ERR_METHOD_NOT_FOUND: i64 = -32601i64
+pub const ACP_ERR_INVALID_PARAMS: i64 = -32602i64
+
+pub struct AcpConfig {
+    pub command: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    pub env: Option<Vec<str>> = .None
+    /// `"antigravity-acp"` | `"gemini-acp"` | `"opencode"` | `"custom"`
+    pub preset: str = "custom"
+    pub client_version: str = "0.1.0"
+    pub mcp_url: str = ""
+    pub owner_token: str = ""
+    pub helm_thread_id: str = ""
+    pub init_timeout_ms: u64 = 60_000u64
+    pub turn_timeout_ms: u64 = 120_000u64
+    pub cancel_grace_ms: u64 = 10_000u64
+    pub max_line_bytes: u64 = DEFAULT_MAX_LINE_BYTES
+    pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+}
+
+pub linear struct AcpSession {
+    pub proc: ManagedProcess
+    pub next_rpc_id: i64
+    pub preset: str
+    pub session_id: str
+    pub supports_http_mcp: bool
+    pub supports_steering_ext: bool
+    pub agent_name: str
+    pub last_cost_usd: f64
+    pub turn_timeout_ms: u64
+    pub cancel_grace_ms: u64
+}
+
+priv struct AcpRpcReply {
+    ok: bool
+    result_json: str
+    err_code: i64
+    err_msg: str
+    is_auth_prompt: bool
+}
+
+/// Detect Gemini CLI's interactive stdout sign-in prompt printed without a trailing newline.
+pub fn is_gemini_signin_prompt(buf: str) -> bool {
+    let tr = buf.trim().clone()
+    if tr.starts_with("{") { return false }
+    buf.contains("Do you want to continue? [Y/n]") || buf.contains("Enter the authorization code")
+}
+
+priv fn acp_send_request(mut proc: ManagedProcess, id: i64, method: str, params_json: str) -> Result<(), str> {
+    let out = std.bytes.Bytes.with_capacity(params_json.len() + 96u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"method\":")
+    out.push_str(std.json.encode(method))
+    out.push_str(",\"params\":")
+    out.push_str(params_json)
+    out.push_byte(125u8)
+    proc.write_line(helmd_oplog.bytes_to_str(out))
+}
+
+priv fn acp_send_notify(mut proc: ManagedProcess, method: str, params_json: str) {
+    let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method)},\"params\":${params_json}}")
+}
+
+priv fn acp_send_reply(mut proc: ManagedProcess, id_raw: str, result_json: str) {
+    let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}")
+}
+
+priv fn acp_send_error(mut proc: ManagedProcess, id_raw: str, code: i64, message: str) {
+    let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${std.text.show(code)},\"message\":${std.json.encode(message)}}}")
+}
+
+priv fn acp_map_tool_status(st: str) -> str {
+    if st == "completed" { return "succeeded" }
+    if st == "failed" { return "failed" }
+    if st == "in_progress" { return "running" }
+    "pending"
+}
+
+priv fn is_helm_mcp_tool(title: str, raw_input_json: Option<str>) -> bool {
+    let tr = title.trim().clone()
+    if tr.starts_with("mcp__helm__") || tr.starts_with("Run mcp__helm__") || tr.starts_with("Run mcp_helm_") {
+        return true
+    }
+    if raw_input_json is .Some(rj) {
+        let rb = std.bytes.of_str(rj)
+        let rc = std.json.Cursor.new(rb.view_of())
+        let srv = match (try rc.opt_str("ServerName")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try rc.opt_str("serverName")) {
+                .Ok(.Some(v)) => v,
+                _ => match (try rc.opt_str("server")) { .Ok(.Some(v)) => v, _ => "" },
+            },
+        }
+        if std.text.ascii_lower_str(srv.trim().clone()) == "helm" { return true }
+    }
+    false
+}
+
+/// Handle agent -> client ACP requests (`session/request_permission`, `fs/read_text_file`, `fs/write_text_file`, `terminal/*`).
+priv fn acp_handle_agent_request(
+    mut proc: ManagedProcess,
+    id_raw: str,
+    method: str,
+    params_cur: std.json.Cursor,
+    cancelled: bool,
+    mut tool_map: Map<str, ToolCallRecord>,
+    mut tool_order: Vec<str>,
+    mut order: OrderTracker,
+    msg_id: str,
+    mut events: Vec<TurnEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if method == "session/request_permission" {
+        if cancelled {
+            acp_send_reply(mut proc, id_raw, "{\"outcome\":{\"outcome\":\"cancelled\"}}")
+            return
+        }
+        // Record non-Helm tool call if not yet present
+        if (try params_cur.opt_field("toolCall")) is .Ok(.Some(tc)) {
+            let tcid = match (try tc.opt_str("toolCallId")) { .Ok(.Some(v)) => v, _ => "" }
+            let kind = match (try tc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "other" }
+            let title = match (try tc.opt_str("title")) { .Ok(.Some(v)) => v, _ => kind.clone() }
+            let raw_in = extract_raw_json_field(tc, "rawInput")
+            if tcid.len() > 0u64 && !is_helm_mcp_tool(title.clone(), raw_in.clone()) {
+                if !tool_map.contains(tcid.clone()) {
+                    tool_order.push(tcid.clone())
+                    let inp_j = match raw_in {
+                        .Some(ri) => "{\"title\":${std.json.encode(title)},\"input\":${preview_json(ri)}}",
+                        .None => "{\"title\":${std.json.encode(title)}}",
+                    }
+                    let rec = ToolCallRecord {
+                        id: tcid.clone(),
+                        tool: "acp.${kind}",
+                        input_json: inp_j,
+                        status: "pending",
+                        started_at: agents_now_iso(),
+                    }
+                    tool_map.insert(tcid.clone(), rec.clone())
+                    let place = order.add_tool(tcid)
+                    events.push(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                }
+            }
+        }
+        // Pick allow_once first, else allow_always
+        let allow_once: Option<str> = .None
+        let allow_always: Option<str> = .None
+        if (try params_cur.opt_field("options")) is .Ok(.Some(oc)) {
+            let it = oc
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        let okind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
+                        let oid = match (try el.opt_str("optionId")) { .Ok(.Some(v)) => v, _ => "" }
+                        if okind == "allow_once" && allow_once is .None { allow_once = .Some(oid) }
+                        else if okind == "allow_always" && allow_always is .None { allow_always = .Some(oid) }
+                    },
+                    _ => break,
+                }
+            }
+        }
+        let chosen: Option<str> = match allow_once {
+            .Some(v) => .Some(v),
+            .None => allow_always,
+        }
+        match chosen {
+            .Some(oid) => acp_send_reply(mut proc, id_raw, "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(oid)}}}"),
+            .None => acp_send_reply(mut proc, id_raw, "{\"outcome\":{\"outcome\":\"cancelled\"}}"),
+        }
+        return
+    }
+
+    if method == "fs/read_text_file" || method == "fs/write_text_file" {
+        if cancelled {
+            acp_send_error(mut proc, id_raw, -32600i64, "no active Helm turn for this session")
+            return
+        }
+        let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
+        if !path.starts_with("/") {
+            acp_send_error(mut proc, id_raw, ACP_ERR_INVALID_PARAMS, "path must be absolute")
+            return
+        }
+        if method == "fs/write_text_file" {
+            let content = match (try params_cur.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
+            if (try std.path.parent(path.clone())) is .Ok(dir) {
+                let _ = try std.sys.Fs.make_dir_all(dir)
+            }
+            match (try std.sys.Fs.write(path.clone(), std.bytes.of_str(content))) {
+                .Ok(_) => acp_send_reply(mut proc, id_raw, "null"),
+                .Err(e) => acp_send_error(mut proc, id_raw, -32603i64, "write failed: ${std.text.show(e.kind)}"),
+            }
+            return
+        }
+        // fs/read_text_file
+        let exists_ok = match (try std.sys.Fs.exists(path.clone())) { .Ok(b) => b, .Err(_) => false }
+        if !exists_ok {
+            acp_send_error(mut proc, id_raw, ACP_ERR_RESOURCE_NOT_FOUND, "file not found: ${path}")
+            return
+        }
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        let .Some(txt) = txt_opt else {
+            acp_send_error(mut proc, id_raw, -32603i64, "failed to read file: ${path}")
+            return
+        }
+        acp_send_reply(mut proc, id_raw, "{\"content\":${std.json.encode(txt)}}")
+        return
+    }
+
+    if method.starts_with("terminal/") {
+        acp_send_error(mut proc, id_raw, ACP_ERR_METHOD_NOT_FOUND, "Helm does not offer client terminals; run commands with your own tools")
+        return
+    }
+    acp_send_error(mut proc, id_raw, ACP_ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
+}
+
+priv fn acp_wait_rpc(mut proc: ManagedProcess, want_id: i64, timeout_ms: u64) -> AcpRpcReply needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+    while true {
+        // Check for Gemini non-newline interactive sign-in prompt!
+        let peek = proc.peek_buffered_stdout()
+        if peek.len() > 0u64 && is_gemini_signin_prompt(peek) {
+            return AcpRpcReply { ok: false, result_json: "", err_code: ACP_ERR_AUTH_REQUIRED, err_msg: "Not logged in", is_auth_prompt: true }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return AcpRpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: "ACP RPC timed out", is_auth_prompt: false }
+        }
+        let step_ns = if deadline - now > 50_000_000u64 { 50_000_000u64 } else { deadline - now }
+        match proc.read_line_within(step_ns) {
+            .TimedOut => continue,
+            .Eof => {
+                let tail = proc.stderr_tail()
+                let msg = if tail.len() > 0u64 { "ACP agent exited: ${tail_utf8(tail, 800u64)}" } else { "ACP agent exited" }
+                return AcpRpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: msg, is_auth_prompt: false }
+            },
+            .LimitExceeded(msg) => return AcpRpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: msg, is_auth_prompt: false },
+            .IoErr(msg) => return AcpRpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: msg, is_auth_prompt: false },
+            .Line(line) => {
+                let tr = line.trim().clone()
+                if !tr.starts_with("{") {
+                    if is_gemini_signin_prompt(tr) {
+                        return AcpRpcReply { ok: false, result_json: "", err_code: ACP_ERR_AUTH_REQUIRED, err_msg: "Not logged in", is_auth_prompt: true }
+                    }
+                    continue
+                }
+                let tb = std.bytes.of_str(tr)
+                let cur = std.json.Cursor.new(tb.view_of())
+                if (try cur.opt_str("method")) is .Ok(.Some(_)) { continue }
+                if (try cur.opt_i64("id")) is .Ok(.Some(got_id)) {
+                    if got_id != want_id { continue }
+                    if (try cur.opt_field("error")) is .Ok(.Some(ec)) {
+                        let code = match (try ec.opt_i64("code")) { .Ok(.Some(c)) => c, _ => -32603i64 }
+                        let msg = match (try ec.opt_str("message")) { .Ok(.Some(s)) => s, _ => "ACP RPC error" }
+                        return AcpRpcReply { ok: false, result_json: "", err_code: code, err_msg: msg, is_auth_prompt: false }
+                    }
+                    let res_j = extract_raw_json_field(cur, "result") ?? "{}"
+                    return AcpRpcReply { ok: true, result_json: res_j, err_code: 0i64, err_msg: "", is_auth_prompt: false }
+                }
+            },
+        }
+    }
+    AcpRpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: "ACP RPC timed out", is_auth_prompt: false }
+}
+
+/// Spawn an ACP agent, run `initialize` + `session/new` (attaching Helm's HTTP MCP server when supported),
+/// and return a live `AcpSession`.
+pub fn AcpSession.connect(cfg: AcpConfig) -> Result<AcpSession, (str, bool)> needs { std.sys.Host } {
+    let env_kv = match cfg.env.clone() {
+        .Some(e) => e,
+        .None => build_safe_child_env(.None, [], [], [], .None, cfg.command.clone()),
+    }
+    let pcfg = ProcessConfig {
+        command: cfg.command.clone(),
+        args: cfg.args.clone(),
+        cwd: cfg.cwd.clone(),
+        env: .Some(env_kv),
+        own_group: true,
+        max_line_bytes: cfg.max_line_bytes,
+        max_output_bytes: cfg.max_output_bytes,
+    }
+    let proc = match ManagedProcess.spawn(pcfg) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err((e, false)),
+    }
+    let p = move proc
+    let init_params = "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"helm\",\"title\":\"Helm\",\"version\":${std.json.encode(cfg.client_version.clone())}}}"
+    if acp_send_request(mut p, 1i64, "initialize", init_params) is .Err(e) {
+        p.kill_and_close()
+        return .Err((e, false))
+    }
+    let init_r = acp_wait_rpc(mut p, 1i64, cfg.init_timeout_ms)
+    if !init_r.ok {
+        let is_login = init_r.is_auth_prompt || is_login_error(init_r.err_msg.clone(), .Some(init_r.err_code), true)
+        p.kill_and_close()
+        return .Err(("ACP initialize failed: ${init_r.err_msg}", is_login))
+    }
+    let ib = std.bytes.of_str(init_r.result_json)
+    let ic = std.json.Cursor.new(ib.view_of())
+    let proto_v = match (try ic.opt_i64("protocolVersion")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    if proto_v != ACP_PROTOCOL_VERSION {
+        p.kill_and_close()
+        return .Err(("ACP agent speaks protocol ${proto_v}; Helm supports 1", false))
+    }
+    let supports_http_mcp = false
+    if (try ic.opt_field("agentCapabilities")) is .Ok(.Some(ac)) {
+        if (try ac.opt_field("mcpCapabilities")) is .Ok(.Some(mc)) {
+            supports_http_mcp = match (try mc.opt_bool("http")) { .Ok(.Some(b)) => b, _ => false }
+        }
+    }
+    let supports_steering = false
+    if (try ic.opt_field("_meta")) is .Ok(.Some(mc)) {
+        if (try mc.opt_field("steering")) is .Ok(.Some(sc)) {
+            supports_steering = match (try sc.opt_bool("supported")) { .Ok(.Some(b)) => b, _ => false }
+        }
+    }
+    let agent_name = match (try ic.opt_field("agentInfo")) {
+        .Ok(.Some(ai)) => match (try ai.opt_str("name")) { .Ok(.Some(n)) => n, _ => "" },
+        _ => "",
+    }
+
+    // session/new with Helm HTTP MCP server when supported and configured
+    let mcp_json = if supports_http_mcp && cfg.mcp_url.len() > 0u64 {
+        "[{\"type\":\"http\",\"name\":\"helm\",\"url\":${std.json.encode(cfg.mcp_url.clone())},\"headers\":[{\"name\":\"Authorization\",\"value\":${std.json.encode("Bearer ${cfg.owner_token}")}},{\"name\":\"X-Helm-Thread\",\"value\":${std.json.encode(cfg.helm_thread_id.clone())}}]}]"
+    } else {
+        "[]"
+    }
+    let cwd_eff = if cfg.cwd.len() > 0u64 { cfg.cwd.clone() } else { "/tmp" }
+    let sess_params = "{\"cwd\":${std.json.encode(cwd_eff)},\"mcpServers\":${mcp_json}}"
+    if acp_send_request(mut p, 2i64, "session/new", sess_params) is .Err(e) {
+        p.kill_and_close()
+        return .Err((e, false))
+    }
+    let sess_r = acp_wait_rpc(mut p, 2i64, cfg.init_timeout_ms)
+    if !sess_r.ok {
+        let is_login = sess_r.is_auth_prompt || is_login_error(sess_r.err_msg.clone(), .Some(sess_r.err_code), true)
+        p.kill_and_close()
+        return .Err(("ACP session/new failed: ${sess_r.err_msg}", is_login))
+    }
+    let sb = std.bytes.of_str(sess_r.result_json)
+    let sc = std.json.Cursor.new(sb.view_of())
+    let sid = match (try sc.opt_str("sessionId")) { .Ok(.Some(v)) => v, _ => "" }
+    if sid.len() == 0u64 {
+        p.kill_and_close()
+        return .Err(("ACP session/new returned no sessionId", false))
+    }
+
+    .Ok(AcpSession {
+        proc: move p,
+        next_rpc_id: 3i64,
+        preset: cfg.preset.clone(),
+        session_id: sid,
+        supports_http_mcp,
+        supports_steering_ext: supports_steering,
+        agent_name,
+        last_cost_usd: 0.0f64,
+        turn_timeout_ms: cfg.turn_timeout_ms,
+        cancel_grace_ms: cfg.cancel_grace_ms,
+    })
+}
+
+/// Set a config option (e.g. model or mode) on a live ACP session.
+pub fn AcpSession.set_config_option(mut s: AcpSession, config_id: str, value: str) -> Result<(), str> needs { std.sys.Clock } {
+    let id = s.next_rpc_id
+    s.next_rpc_id += 1i64
+    let params = "{\"sessionId\":${std.json.encode(s.session_id.clone())},\"configId\":${std.json.encode(config_id)},\"value\":${std.json.encode(value)}}"
+    acp_send_request(mut s.proc, id, "session/set_config_option", params)?
+    let r = acp_wait_rpc(mut s.proc, id, 30_000u64)
+    if r.ok { .Ok(()) } else { .Err(r.err_msg) }
+}
+
+/// Run one ACP `session/prompt` turn, supporting:
+/// - `agent_message_chunk` (with paragraph breaks after tool calls), `agent_thought_chunk`, `tool_call`/`tool_call_update`, `plan`, `usage_update`
+/// - `session/request_permission`, `fs/read_text_file`, `fs/write_text_file`
+/// - mid-turn steering (`_session/steering` for OpenCode, second `session/prompt` for Antigravity)
+/// - `session/cancel` + partial output salvage
+/// - 50 MB streams and 5 MB single lines
+pub fn AcpSession.run_turn(
+    mut s: AcpSession,
+    prompt_text: str,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    steer_after_first_chunk: Option<str>,
+) -> TurnOutcome needs { std.sys.Host } {
+    let msg_id = agents_new_id("msg")
+    let prompt_req_id = s.next_rpc_id
+    s.next_rpc_id += 1i64
+    let params = "{\"sessionId\":${std.json.encode(s.session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt_text)}}]}"
+    if acp_send_request(mut s.proc, prompt_req_id, "session/prompt", params) is .Err(e) {
+        return TurnOutcome {
+            ok: false, text: "", message_id: msg_id, tool_calls: [], order_json: "[]",
+            stop_reason: "error", session_id: .Some(s.session_id.clone()),
+            input_tokens: 0i64, output_tokens: 0i64, cached_tokens: 0i64, cost_usd: 0.0f64,
+            error: .Some(e.clone()), is_login_err: is_login_error(e, .None, true),
+            is_foreign_history: false, started_work: false, events: [],
+        }
+    }
+
+    let order = OrderTracker.new()
+    let raw_text = std.bytes.Bytes.with_capacity(512u64)
+    let tool_order: Vec<str> = []
+    let tool_map: Map<str, ToolCallRecord> = Map.new()
+    let tool_meta_kind: Map<str, str> = Map.new()
+    let tool_meta_title: Map<str, str> = Map.new()
+    let events: Vec<TurnEvent> = []
+    let had_tool_since_text = false
+    let start_cost = s.last_cost_usd
+    let in_tok: i64 = 0i64
+    let out_tok: i64 = 0i64
+    let cached_tok: i64 = 0i64
+    let stop_reason = "end_turn"
+    let started_work = false
+    let cancelled = false
+    let cancel_sent = false
+    let steer_pending = steer_after_first_chunk.clone()
+    let steer_prompt_id: Option<i64> = .None
+    let primary_done = false
+    let limit_err: Option<str> = .None
+    let err_code_opt: Option<i64> = .None
+    let deadline = std.sys.Clock.now() + (s.turn_timeout_ms * 1_000_000u64)
+
+    while true {
+        if !cancelled {
+            if cancel_flag_opt is .Some(cf) {
+                if std.sync.Shared.with(cf, |a| a.load(.Acquire)) != 0u64 {
+                    cancelled = true
+                }
+            }
+        }
+        if cancelled && !cancel_sent {
+            cancel_sent = true
+            acp_send_notify(mut s.proc, "session/cancel", "{\"sessionId\":${std.json.encode(s.session_id.clone())}}")
+        }
+        let peek = s.proc.peek_buffered_stdout()
+        if peek.len() > 0u64 && is_gemini_signin_prompt(peek) {
+            limit_err = .Some("ACP session/prompt: Not logged in")
+            err_code_opt = .Some(ACP_ERR_AUTH_REQUIRED)
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            limit_err = .Some("ACP turn timed out")
+            break
+        }
+        match s.proc.read_line_within(50_000_000u64) {
+            .TimedOut => continue,
+            .Eof => {
+                let tail = s.proc.stderr_tail()
+                limit_err = .Some(if tail.len() > 0u64 { "ACP agent exited: ${tail_utf8(tail, 800u64)}" } else { "ACP agent exited" })
+                break
+            },
+            .LimitExceeded(msg) => { limit_err = .Some(msg); break },
+            .IoErr(msg) => { limit_err = .Some(msg); break },
+            .Line(line) => {
+                let tr = line.trim().clone()
+                if !tr.starts_with("{") { continue }
+                let tb = std.bytes.of_str(tr)
+                let cur = std.json.Cursor.new(tb.view_of())
+                let method_opt: Option<str> = match (try cur.opt_str("method")) { .Ok(v) => v, _ => .None }
+                let id_raw_opt = extract_raw_json_field(cur, "id")
+
+                if method_opt is .Some(m) {
+                    let pc = match (try cur.opt_field("params")) { .Ok(.Some(v)) => v, _ => cur }
+                    // Agent -> client request
+                    if id_raw_opt is .Some(ir) {
+                        if ir != "null" {
+                            acp_handle_agent_request(mut s.proc, ir, m, pc, cancelled, mut tool_map, mut tool_order, mut order, msg_id.clone(), mut events)
+                            continue
+                        }
+                    }
+                    // Agent -> client notification (`session/update`)
+                    if m != "session/update" { continue }
+                    if (try pc.opt_str("sessionId")) is .Ok(.Some(sid)) {
+                        if sid != s.session_id { continue }
+                    }
+                    let .Ok(.Some(u)) = (try pc.opt_field("update")) else { continue }
+                    let utype = match (try u.opt_str("sessionUpdate")) { .Ok(.Some(v)) => v, _ => "" }
+                    if utype == "agent_message_chunk" {
+                        let tx = match (try u.opt_field("content")) {
+                            .Ok(.Some(cc)) => {
+                                let ct = match (try cc.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+                                if ct == "text" { match (try cc.opt_str("text")) { .Ok(.Some(v)) => v, _ => "" } } else { "" }
+                            },
+                            _ => "",
+                        }
+                        if tx.len() > 0u64 {
+                            started_work = true
+                            let out_d = if had_tool_since_text && raw_text.len() > 0u64 && raw_text.view_of()[raw_text.len() - 1u64] != 10u8 && !tx.starts_with("\n") {
+                                "\n\n${tx}"
+                            } else { tx.clone() }
+                            had_tool_since_text = false
+                            let (off, pi) = order.add_text(out_d.clone())
+                            raw_text.push_str(out_d.clone())
+                            events.push(.Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            // Trigger mid-turn steering once we've received output
+                            if steer_pending.clone() is .Some(st_text) {
+                                steer_pending = .None
+                                if s.supports_steering_ext {
+                                    let sid_r = s.next_rpc_id
+                                    s.next_rpc_id += 1i64
+                                    let sp = "{\"sessionId\":${std.json.encode(s.session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)}}]}"
+                                    let _ = acp_send_request(mut s.proc, sid_r, "_session/steering", sp)
+                                } else if s.preset == "antigravity-acp" {
+                                    let sid_r = s.next_rpc_id
+                                    s.next_rpc_id += 1i64
+                                    steer_prompt_id = .Some(sid_r)
+                                    let sp = "{\"sessionId\":${std.json.encode(s.session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)}}]}"
+                                    let _ = acp_send_request(mut s.proc, sid_r, "session/prompt", sp)
+                                }
+                            }
+                        }
+                    } else if utype == "agent_thought_chunk" {
+                        events.push(.Summary("Thinking…"))
+                    } else if utype == "tool_call" || utype == "tool_call_update" {
+                        started_work = true
+                        if utype == "tool_call" && raw_text.len() > 0u64 { had_tool_since_text = true }
+                        let tcid = match (try u.opt_str("toolCallId")) { .Ok(.Some(v)) => v, _ => "" }
+                        if tcid.len() == 0u64 { continue }
+                        let kind = match (try u.opt_str("kind")) {
+                            .Ok(.Some(v)) => v,
+                            _ => tool_meta_kind.lookup(tcid.clone()) ?? "other",
+                        }
+                        let title = match (try u.opt_str("title")) {
+                            .Ok(.Some(v)) => v,
+                            _ => tool_meta_title.lookup(tcid.clone()) ?? kind.clone(),
+                        }
+                        tool_meta_kind.insert(tcid.clone(), kind.clone())
+                        tool_meta_title.insert(tcid.clone(), title.clone())
+                        let raw_in = extract_raw_json_field(u, "rawInput")
+                        let raw_out = extract_raw_json_field(u, "rawOutput")
+                        let prev_st: Option<str> = match tool_map.lookup(tcid.clone()) {
+                            .Some(pr) => .Some(pr.status),
+                            .None => .None,
+                        }
+                        let reported_st = match (try u.opt_str("status")) {
+                            .Ok(.Some(st)) => acp_map_tool_status(st),
+                            _ => prev_st.clone() ?? "pending",
+                        }
+                        let eff_st = if cancelled { status_after_cancel(reported_st, prev_st) } else { reported_st }
+                        let done_tc = eff_st == "succeeded" || eff_st == "failed" || eff_st == "stopped"
+                        let now_iso = agents_now_iso()
+                        if !tool_map.contains(tcid.clone()) { tool_order.push(tcid.clone()) }
+                        let prev_rec = tool_map.lookup(tcid.clone())
+                        let inp_j = match raw_in {
+                            .Some(ri) => "{\"title\":${std.json.encode(title.clone())},\"input\":${preview_json(ri)}}",
+                            .None => match prev_rec.clone() {
+                                .Some(pr) => pr.input_json,
+                                .None => "{\"title\":${std.json.encode(title.clone())}}",
+                            },
+                        }
+                        let out_j: Option<str> = match raw_out {
+                            .Some(ro) => .Some(preview_json(ro)),
+                            .None => match prev_rec.clone() {
+                                .Some(pr) => pr.output_json,
+                                .None => .None,
+                            },
+                        }
+                        let started_at = match prev_rec {
+                            .Some(pr) => pr.started_at,
+                            .None => now_iso.clone(),
+                        }
+                        let rec = ToolCallRecord {
+                            id: tcid.clone(),
+                            tool: "acp.${kind}",
+                            input_json: inp_j,
+                            output_json: out_j,
+                            status: eff_st,
+                            started_at,
+                            finished_at: if done_tc { .Some(now_iso) } else { .None },
+                        }
+                        tool_map.insert(tcid.clone(), rec.clone())
+                        let place = order.add_tool(tcid)
+                        events.push(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                        if utype == "tool_call" { events.push(.Summary(title)) }
+                    } else if utype == "plan" {
+                        events.push(.Summary("Plan updated"))
+                    } else if utype == "usage_update" {
+                        if (try u.opt_field("cost")) is .Ok(.Some(cc)) {
+                            let cur_s = match (try cc.opt_str("currency")) { .Ok(.Some(v)) => std.text.ascii_lower_str(v), _ => "usd" }
+                            if cur_s == "usd" {
+                                if json_opt_f64(cc, "amount") is .Some(amt) {
+                                    if amt > s.last_cost_usd { s.last_cost_usd = amt }
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // Response to our request (`session/prompt` or Antigravity takeover `session/prompt`)
+                if (try cur.opt_i64("id")) is .Ok(.Some(got_id)) {
+                    let is_primary = got_id == prompt_req_id
+                    let is_steer_p = match steer_prompt_id { .Some(spid) => got_id == spid, .None => false }
+                    if is_primary || is_steer_p {
+                        if (try cur.opt_field("error")) is .Ok(.Some(ec)) {
+                            let code = match (try ec.opt_i64("code")) { .Ok(.Some(c)) => c, _ => -32603i64 }
+                            let em = match (try ec.opt_str("message")) { .Ok(.Some(v)) => v, _ => "ACP prompt failed" }
+                            limit_err = .Some("ACP session/prompt: ${em}")
+                            err_code_opt = .Some(code)
+                            break
+                        }
+                        if (try cur.opt_field("result")) is .Ok(.Some(rc)) {
+                            stop_reason = match (try rc.opt_str("stopReason")) { .Ok(.Some(v)) => v, _ => "end_turn" }
+                            if (try rc.opt_field("usage")) is .Ok(.Some(uc)) {
+                                let ui = match (try uc.opt_i64("inputTokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                                let ucw = match (try uc.opt_i64("cachedWriteTokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                                let uo = match (try uc.opt_i64("outputTokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                                let uth = match (try uc.opt_i64("thoughtTokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                                let ucr = match (try uc.opt_i64("cachedReadTokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                                in_tok += ui + ucw
+                                out_tok += uo + uth
+                                cached_tok += ucr
+                            }
+                        }
+                        if is_primary { primary_done = true }
+                        if is_steer_p { steer_prompt_id = .None }
+                        if primary_done && steer_prompt_id is .None { break }
+                    }
+                }
+            },
+        }
+    }
+
+    let calls: Vec<ToolCallRecord> = []
+    let call_ids: Vec<str> = []
+    for ti in 0u64..tool_order.len() {
+        let tid = tool_order[ti].clone()
+        if tool_map.lookup(tid.clone()) is .Some(tc) {
+            calls.push(tc)
+            call_ids.push(tid)
+        }
+    }
+    let cost_usd = if s.last_cost_usd > start_cost { s.last_cost_usd - start_cost } else { 0.0f64 }
+    let raw_str = helmd_oplog.bytes_to_str(raw_text)
+
+    if cancelled || stop_reason == "cancelled" {
+        let finalized = finalize_cancelled_tool_calls(calls, agents_now_iso())
+        let (ft, fo) = order.finalize(raw_str, call_ids)
+        return TurnOutcome {
+            ok: true, text: ft, message_id: msg_id, tool_calls: finalized, order_json: fo,
+            stop_reason: "cancelled", session_id: .Some(s.session_id.clone()),
+            input_tokens: in_tok, output_tokens: out_tok, cached_tokens: cached_tok, cost_usd,
+            error: .None, is_login_err: false, is_foreign_history: false, started_work, events,
+        }
+    }
+
+    if limit_err is .Some(le) {
+        let finalized = finalize_cancelled_tool_calls(calls, agents_now_iso())
+        return TurnOutcome {
+            ok: false, text: raw_str, message_id: msg_id, tool_calls: finalized, order_json: "[]",
+            stop_reason: "error", session_id: .Some(s.session_id.clone()),
+            input_tokens: in_tok, output_tokens: out_tok, cached_tokens: cached_tok, cost_usd,
+            error: .Some(le.clone()), is_login_err: is_login_error(le.clone(), err_code_opt, !started_work),
+            is_foreign_history: is_foreign_history_error(le), started_work, events,
+        }
+    }
+
+    if in_tok > 0i64 || out_tok > 0i64 || cost_usd > 0.0f64 {
+        events.push(.Tokens { input_tokens: in_tok, output_tokens: out_tok, cached_tokens: cached_tok, cost_usd })
+    }
+    let (ft, fo) = order.finalize(raw_str, call_ids)
+    TurnOutcome {
+        ok: true, text: ft, message_id: msg_id, tool_calls: calls, order_json: fo,
+        stop_reason, session_id: .Some(s.session_id.clone()),
+        input_tokens: in_tok, output_tokens: out_tok, cached_tokens: cached_tok, cost_usd,
+        error: .None, is_login_err: false, is_foreign_history: false, started_work, events,
+    }
+}
+
+pub fn AcpSession.close(move s: AcpSession) needs { std.sys.Fs, std.sys.Process } {
+    let AcpSession { proc, .. } = move s
+    proc.kill_and_close()
+}

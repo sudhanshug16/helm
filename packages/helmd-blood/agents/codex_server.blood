@@ -1,0 +1,812 @@
+namespace helmd_agents
+
+// ============================================================================
+// Native OpenAI Codex (`codex app-server --stdio`) JSON-RPC 2.0 Client & Runner.
+// Mirrors `packages/daemon/src/acp/codex-app-server.ts`.
+// ============================================================================
+
+pub const CODEX_MCP_TOKEN_ENV: str = "HELM_CODEX_MCP_TOKEN"
+
+pub struct CodexConfig {
+    pub command: str
+    pub args: Vec<str> = ["app-server", "--stdio"]
+    pub cwd: str = ""
+    pub env: Option<Vec<str>> = .None
+    pub owner_token: str = ""
+    pub mcp_url: str = ""
+    pub client_version: str = "0.1.0"
+    pub request_timeout_ms: u64 = 120_000u64
+    pub cancel_grace_ms: u64 = 10_000u64
+    pub max_line_bytes: u64 = DEFAULT_MAX_LINE_BYTES
+    pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+}
+
+pub struct CodexUsageTotals {
+    pub input_tokens: i64 = 0i64
+    pub cached_input_tokens: i64 = 0i64
+    pub cache_write_tokens: i64 = 0i64
+    pub output_tokens: i64 = 0i64
+}
+
+pub struct CodexModelInfo {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub is_default: bool
+    pub efforts: Vec<str>
+    pub default_effort: str
+}
+
+pub linear struct CodexSession {
+    pub proc: ManagedProcess
+    pub next_rpc_id: i64
+    pub user_agent: str
+    pub codex_thread_id: str
+    pub helm_thread_id: str
+    pub usage_total: CodexUsageTotals
+    pub cancel_grace_ms: u64
+    pub request_timeout_ms: u64
+}
+
+priv struct RpcReply {
+    ok: bool
+    result_json: str
+    err_code: i64
+    err_msg: str
+}
+
+priv fn codex_opt_out_methods_json() -> str {
+    "[\"item/commandExecution/outputDelta\",\"item/fileChange/outputDelta\",\"item/reasoning/textDelta\",\"item/reasoning/summaryTextDelta\",\"item/reasoning/summaryPartAdded\",\"thread/sample/textDelta\",\"command/exec/outputDelta\",\"process/outputDelta\"]"
+}
+
+priv fn codex_send_rpc_request(mut proc: ManagedProcess, id: i64, method: str, params_json: str) -> Result<(), str> {
+    let out = std.bytes.Bytes.with_capacity(params_json.len() + 96u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"method\":")
+    out.push_str(std.json.encode(method))
+    out.push_str(",\"params\":")
+    out.push_str(params_json)
+    out.push_byte(125u8)
+    proc.write_line(helmd_oplog.bytes_to_str(out))
+}
+
+priv fn codex_send_rpc_notify(mut proc: ManagedProcess, method: str, params_json: Option<str>) -> Result<(), str> {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    out.push_str(std.json.encode(method))
+    if params_json is .Some(pj) {
+        out.push_str(",\"params\":")
+        out.push_str(pj)
+    }
+    out.push_byte(125u8)
+    proc.write_line(helmd_oplog.bytes_to_str(out))
+}
+
+priv fn codex_send_rpc_reply(mut proc: ManagedProcess, id_raw: str, result_json: str) {
+    let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}")
+}
+
+priv fn codex_send_rpc_error(mut proc: ManagedProcess, id_raw: str, code: i64, message: str) {
+    let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${std.text.show(code)},\"message\":${std.json.encode(message)}}}")
+}
+
+/// Answer a Codex server->client approval/tool request.
+priv fn codex_handle_server_request(
+    mut proc: ManagedProcess,
+    id_raw: str,
+    method: str,
+    params_cur: std.json.Cursor,
+    cancelled: bool,
+    mut approvals: Vec<str>,
+) {
+    approvals.push(method.clone())
+    if method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
+        let dec = if cancelled { "cancel" } else { "accept" }
+        codex_send_rpc_reply(mut proc, id_raw, "{\"decision\":\"${dec}\"}")
+        return
+    }
+    if method == "execCommandApproval" || method == "applyPatchApproval" {
+        let dec = if cancelled { "abort" } else { "approved" }
+        codex_send_rpc_reply(mut proc, id_raw, "{\"decision\":\"${dec}\"}")
+        return
+    }
+    if method == "item/permissions/requestApproval" {
+        if cancelled {
+            codex_send_rpc_reply(mut proc, id_raw, "{\"permissions\":{},\"scope\":\"turn\"}")
+        } else {
+            let perms = extract_raw_json_field(params_cur, "permissions") ?? "{}"
+            codex_send_rpc_reply(mut proc, id_raw, "{\"permissions\":${perms},\"scope\":\"turn\"}")
+        }
+        return
+    }
+    if method == "mcpServer/elicitation/request" {
+        let srv = match (try params_cur.opt_str("serverName")) { .Ok(.Some(v)) => std.text.ascii_lower_str(v.trim().clone()), _ => "" }
+        let mode = match (try params_cur.opt_str("mode")) { .Ok(.Some(v)) => v, _ => "" }
+        if srv == "helm" {
+            codex_send_rpc_reply(mut proc, id_raw, "{\"action\":\"accept\",\"content\":{},\"_meta\":null}")
+        } else if mode == "url" {
+            codex_send_rpc_reply(mut proc, id_raw, "{\"action\":\"decline\",\"content\":null,\"_meta\":null}")
+        } else if cancelled {
+            codex_send_rpc_reply(mut proc, id_raw, "{\"action\":\"cancel\",\"content\":null,\"_meta\":null}")
+        } else {
+            codex_send_rpc_reply(mut proc, id_raw, "{\"action\":\"accept\",\"content\":{},\"_meta\":null}")
+        }
+        return
+    }
+    if method == "item/tool/requestUserInput" {
+        codex_send_rpc_reply(mut proc, id_raw, "{\"answers\":{}}")
+        return
+    }
+    if method == "item/tool/call" {
+        codex_send_rpc_reply(mut proc, id_raw, "{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Helm registers no dynamic tools on this thread.\"}],\"success\":false}")
+        return
+    }
+    codex_send_rpc_error(mut proc, id_raw, -32601i64, "Helm does not handle ${method}")
+}
+
+/// Synchronously wait for one JSON-RPC response matching `want_id` (answering server requests along the way).
+priv fn codex_wait_rpc(
+    mut proc: ManagedProcess,
+    want_id: i64,
+    timeout_ms: u64,
+) -> RpcReply needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+    let dummy_approvals: Vec<str> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return RpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: "codex RPC timed out" }
+        }
+        let step_ns = if deadline - now > 50_000_000u64 { 50_000_000u64 } else { deadline - now }
+        match proc.read_line_within(step_ns) {
+            .TimedOut => continue,
+            .Eof => {
+                let tail = proc.stderr_tail()
+                let msg = if tail.len() > 0u64 { "codex app-server exited: ${tail_utf8(tail, 800u64)}" } else { "codex app-server exited" }
+                return RpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: msg }
+            },
+            .LimitExceeded(msg) => return RpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: msg },
+            .IoErr(msg) => return RpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: msg },
+            .Line(line) => {
+                let tr = line.trim().clone()
+                if !tr.starts_with("{") { continue }
+                let tb = std.bytes.of_str(tr)
+                let cur = std.json.Cursor.new(tb.view_of())
+                let method_opt: Option<str> = match (try cur.opt_str("method")) { .Ok(v) => v, _ => .None }
+                let id_raw_opt = extract_raw_json_field(cur, "id")
+                if method_opt is .Some(m) {
+                    if id_raw_opt is .Some(ir) {
+                        if ir != "null" {
+                            let pc = match (try cur.opt_field("params")) { .Ok(.Some(v)) => v, _ => cur }
+                            codex_handle_server_request(mut proc, ir, m, pc, false, mut dummy_approvals)
+                        }
+                    }
+                    continue
+                }
+                if (try cur.opt_i64("id")) is .Ok(.Some(got_id)) {
+                    if got_id != want_id { continue }
+                    if (try cur.opt_field("error")) is .Ok(.Some(ec)) {
+                        let code = match (try ec.opt_i64("code")) { .Ok(.Some(c)) => c, _ => -32603i64 }
+                        let msg = match (try ec.opt_str("message")) { .Ok(.Some(s)) => s, _ => "codex RPC error" }
+                        return RpcReply { ok: false, result_json: "", err_code: code, err_msg: msg }
+                    }
+                    let res_j = extract_raw_json_field(cur, "result") ?? "{}"
+                    return RpcReply { ok: true, result_json: res_j, err_code: 0i64, err_msg: "" }
+                }
+            },
+        }
+    }
+    RpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: "codex RPC timed out" }
+}
+
+/// Spawn `codex app-server --stdio`, run `initialize` + `initialized`, and return a live `CodexSession`.
+pub fn CodexSession.connect(cfg: CodexConfig) -> Result<CodexSession, str> needs { std.sys.Host } {
+    let args: Vec<str> = []
+    for i in 0u64..cfg.args.len() { args.push(cfg.args[i].clone()) }
+    // Hide MCP token from agent-executed shell commands (`hideFromCodexCommands`)
+    args.push("-c")
+    args.push("shell_environment_policy.set.${CODEX_MCP_TOKEN_ENV}=\"\"")
+
+    let env_kv = match cfg.env.clone() {
+        .Some(e) => {
+            let out = e
+            if cfg.owner_token.len() > 0u64 {
+                out.push("${CODEX_MCP_TOKEN_ENV}=${cfg.owner_token}")
+            }
+            out
+        },
+        .None => {
+            let extra: Vec<EnvEntry> = if cfg.owner_token.len() > 0u64 {
+                [EnvEntry { key: CODEX_MCP_TOKEN_ENV, value: cfg.owner_token.clone() }]
+            } else { [] }
+            build_safe_child_env(.None, extra, [], [], .None, cfg.command.clone())
+        },
+    }
+
+    let pcfg = ProcessConfig {
+        command: cfg.command.clone(),
+        args,
+        cwd: cfg.cwd.clone(),
+        env: .Some(env_kv),
+        own_group: true,
+        max_line_bytes: cfg.max_line_bytes,
+        max_output_bytes: cfg.max_output_bytes,
+    }
+    let proc = ManagedProcess.spawn(pcfg)?
+    let p = move proc
+    let init_params = "{\"clientInfo\":{\"name\":\"helm\",\"title\":\"Helm\",\"version\":${std.json.encode(cfg.client_version.clone())}},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false,\"optOutNotificationMethods\":${codex_opt_out_methods_json()}}}"
+    if codex_send_rpc_request(mut p, 1i64, "initialize", init_params) is .Err(e) {
+        p.kill_and_close()
+        return .Err(e)
+    }
+    let reply = codex_wait_rpc(mut p, 1i64, 30_000u64)
+    if !reply.ok {
+        p.kill_and_close()
+        return .Err("Codex app-server failed to initialize: ${reply.err_msg}")
+    }
+    let _ = codex_send_rpc_notify(mut p, "initialized", .None)
+    let rb = std.bytes.of_str(reply.result_json)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let ua = match (try rc.opt_str("userAgent")) { .Ok(.Some(v)) => v, _ => "" }
+    .Ok(CodexSession {
+        proc: move p,
+        next_rpc_id: 2i64,
+        user_agent: ua,
+        codex_thread_id: "",
+        helm_thread_id: "",
+        usage_total: CodexUsageTotals {},
+        cancel_grace_ms: cfg.cancel_grace_ms,
+        request_timeout_ms: cfg.request_timeout_ms,
+    })
+}
+
+/// Start or resume a Codex thread with Helm's MCP server attached via `config["mcp_servers.helm"]`.
+pub fn CodexSession.open_thread(
+    mut s: CodexSession,
+    helm_thread_id: str,
+    cwd: str,
+    model: str,
+    mcp_url: str,
+    system_prompt: str,
+    resume_codex_thread_id: Option<str>,
+) -> Result<str, str> needs { std.sys.Clock } {
+    let params = std.bytes.Bytes.with_capacity(512u64)
+    params.push_byte(123u8)
+    let is_resume = resume_codex_thread_id is .Some(_)
+    if resume_codex_thread_id is .Some(rtid) {
+        params.push_str("\"threadId\":")
+        params.push_str(std.json.encode(rtid))
+        params.push_str(",\"excludeTurns\":true,")
+    }
+    params.push_str("\"cwd\":")
+    params.push_str(std.json.encode(cwd))
+    if model.len() > 0u64 && model != "default" {
+        params.push_str(",\"model\":")
+        params.push_str(std.json.encode(model))
+    }
+    params.push_str(",\"approvalPolicy\":\"never\",\"sandbox\":\"danger-full-access\",\"developerInstructions\":")
+    params.push_str(std.json.encode("<helm-context>\n${system_prompt}\n</helm-context>"))
+    params.push_str(",\"config\":{\"mcp_servers.helm\":{\"url\":")
+    params.push_str(std.json.encode(mcp_url))
+    params.push_str(",\"bearer_token_env_var\":")
+    params.push_str(std.json.encode(CODEX_MCP_TOKEN_ENV))
+    params.push_str(",\"http_headers\":{\"X-Helm-Thread\":")
+    params.push_str(std.json.encode(helm_thread_id.clone()))
+    params.push_str("}}}}")
+
+    let id = s.next_rpc_id
+    s.next_rpc_id += 1i64
+    let method = if is_resume { "thread/resume" } else { "thread/start" }
+    codex_send_rpc_request(mut s.proc, id, method, helmd_oplog.bytes_to_str(params))?
+    let reply = codex_wait_rpc(mut s.proc, id, s.request_timeout_ms)
+    if !reply.ok {
+        return .Err("Codex ${method}: ${reply.err_msg}")
+    }
+    let rb = std.bytes.of_str(reply.result_json)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let ctid = match (try rc.opt_field("thread")) {
+        .Ok(.Some(tc)) => match (try tc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" },
+        _ => "",
+    }
+    if ctid.len() == 0u64 { return .Err("Codex ${method} returned no thread id") }
+    s.codex_thread_id = ctid.clone()
+    s.helm_thread_id = helm_thread_id.clone()
+    .Ok(ctid)
+}
+
+/// Query `account/read` to check sign-in status.
+pub fn CodexSession.account_signed_in(mut s: CodexSession) -> Option<bool> needs { std.sys.Clock } {
+    let id = s.next_rpc_id
+    s.next_rpc_id += 1i64
+    if codex_send_rpc_request(mut s.proc, id, "account/read", "{}") is .Err(_) { return .None }
+    let reply = codex_wait_rpc(mut s.proc, id, 15_000u64)
+    if !reply.ok { return .None }
+    let rb = std.bytes.of_str(reply.result_json)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let req_auth = match (try rc.opt_bool("requiresOpenaiAuth")) { .Ok(.Some(v)) => v, _ => return .None }
+    if !req_auth { return .Some(true) }
+    let has_acct = match extract_raw_json_field(rc, "account") {
+        .Some(v) => v != "null" && v.len() > 0u64,
+        .None => false,
+    }
+    .Some(has_acct)
+}
+
+/// Page through `model/list` (filtering out hidden models).
+pub fn CodexSession.list_models(mut s: CodexSession) -> Result<Vec<CodexModelInfo>, str> needs { std.sys.Clock } {
+    let out: Vec<CodexModelInfo> = []
+    let cursor: Option<str> = .None
+    for _page in 0u64..20u64 {
+        let params = match cursor.clone() {
+            .Some(c) => "{\"cursor\":${std.json.encode(c)}}",
+            .None => "{}",
+        }
+        let id = s.next_rpc_id
+        s.next_rpc_id += 1i64
+        codex_send_rpc_request(mut s.proc, id, "model/list", params)?
+        let reply = codex_wait_rpc(mut s.proc, id, 20_000u64)
+        if !reply.ok { return .Err(reply.err_msg) }
+        let rb = std.bytes.of_str(reply.result_json)
+        let rc = std.json.Cursor.new(rb.view_of())
+        if (try rc.opt_field("data")) is .Ok(.Some(dc)) {
+            let it = dc
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(m)) => {
+                        let hidden = match (try m.opt_bool("hidden")) { .Ok(.Some(h)) => h, _ => false }
+                        if hidden { continue }
+                        let mid = match (try m.opt_str("model")) {
+                            .Ok(.Some(v)) => v,
+                            _ => match (try m.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" },
+                        }
+                        if mid.len() == 0u64 { continue }
+                        let name = match (try m.opt_str("displayName")) { .Ok(.Some(v)) => v, _ => mid.clone() }
+                        let desc = match (try m.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+                        let is_def = match (try m.opt_bool("isDefault")) { .Ok(.Some(v)) => v, _ => false }
+                        let def_eff = match (try m.opt_str("defaultReasoningEffort")) { .Ok(.Some(v)) => v, _ => "" }
+                        let effs: Vec<str> = []
+                        if (try m.opt_field("supportedReasoningEfforts")) is .Ok(.Some(ec)) {
+                            let eit = ec
+                            while true {
+                                match (try eit.next_elem()) {
+                                    .Ok(.Some(eo)) => {
+                                        if (try eo.opt_str("reasoningEffort")) is .Ok(.Some(ev)) {
+                                            if ev == "none" || ev == "minimal" || ev == "low" || ev == "medium" || ev == "high" || ev == "xhigh" || ev == "max" {
+                                                effs.push(ev)
+                                            }
+                                        }
+                                    },
+                                    _ => break,
+                                }
+                            }
+                        }
+                        out.push(CodexModelInfo { id: mid, name, description: desc, is_default: is_def, efforts: effs, default_effort: def_eff })
+                    },
+                    _ => break,
+                }
+            }
+        }
+        let nc: Option<str> = match (try rc.opt_str("nextCursor")) { .Ok(v) => v, _ => .None }
+        if nc is .None { break }
+        cursor = nc
+    }
+    .Ok(out)
+}
+
+priv fn codex_map_item_status(st: str, completed: bool) -> str {
+    if st == "inProgress" { return "running" }
+    if st == "completed" { return "succeeded" }
+    if st == "failed" || st == "interrupted" { return "failed" }
+    if st == "declined" { return "blocked" }
+    if completed { "succeeded" } else { "running" }
+}
+
+priv fn codex_describe_item(item: std.json.Cursor, completed: bool) -> Option<(str, str, str, Option<str>, Option<str>, Option<str>)> {
+    // Returns (tool_name, input_json, status, output_json, error, process_id)
+    let typ = match (try item.opt_str("type")) { .Ok(.Some(v)) => v, _ => return .None }
+    let st_raw = match (try item.opt_str("status")) { .Ok(.Some(v)) => v, _ => "" }
+    let status = codex_map_item_status(st_raw, completed)
+    if typ == "commandExecution" {
+        let cmd = match (try item.opt_str("command")) { .Ok(.Some(v)) => v, _ => "command" }
+        let cwd = match (try item.opt_str("cwd")) { .Ok(.Some(v)) => v, _ => "" }
+        let pid: Option<str> = match (try item.opt_str("processId")) { .Ok(v) => v, _ => .None }
+        let inp = if cwd.len() > 0u64 {
+            "{\"title\":${std.json.encode(cmd.clone())},\"input\":{\"command\":${std.json.encode(cmd)},\"cwd\":${std.json.encode(cwd)}}}"
+        } else {
+            "{\"title\":${std.json.encode(cmd.clone())},\"input\":{\"command\":${std.json.encode(cmd)}}}"
+        }
+        let agg: Option<str> = match (try item.opt_str("aggregatedOutput")) { .Ok(v) => v, _ => .None }
+        let ex_opt: Option<i64> = match (try item.opt_i64("exitCode")) { .Ok(v) => v, _ => .None }
+        let out_j: Option<str> = match (agg, ex_opt) {
+            (.Some(a), .Some(ec)) => .Some("{\"exitCode\":${std.text.show(ec)},\"output\":${std.json.encode(preview_str(a))}}"),
+            (.Some(a), .None) => .Some("{\"exitCode\":null,\"output\":${std.json.encode(preview_str(a))}}"),
+            (.None, .Some(ec)) => .Some("{\"exitCode\":${std.text.show(ec)},\"output\":\"\"}"),
+            (.None, .None) => .None,
+        }
+        return .Some(("acp.execute", inp, status, out_j, .None, pid))
+    }
+    if typ == "fileChange" {
+        let inp = "{\"title\":\"Edit files\"}"
+        return .Some(("acp.edit", inp, status, .None, .None, .None))
+    }
+    if typ == "mcpToolCall" {
+        let tool = match (try item.opt_str("tool")) { .Ok(.Some(v)) => v, _ => "mcp" }
+        let args = extract_raw_json_field(item, "arguments") ?? "{}"
+        let inp = "{\"title\":${std.json.encode(tool)},\"input\":${preview_json(args)}}"
+        let res = extract_raw_json_field(item, "result")
+        let err: Option<str> = match (try item.opt_str("error")) { .Ok(v) => v, _ => .None }
+        return .Some(("acp.mcp", inp, status, res, err, .None))
+    }
+    .None
+}
+
+/// Run one Codex turn on an open `CodexSession`, supporting:
+/// - streaming `item/agentMessage/delta`, `item/started`, `item/completed`, `turn/plan/updated`, `thread/tokenUsage/updated`
+/// - approval requests (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, etc.)
+/// - mid-turn steering (`turn/steer` with `expectedTurnId`, triggered once first delta arrives when `steer_after_delta` is set)
+/// - cancellation (`turn/interrupt` + `thread/backgroundTerminals/terminate`) with partial salvage
+/// - per-turn token usage delta (`usageEnd - usageStart`)
+pub fn CodexSession.run_turn(
+    mut s: CodexSession,
+    prompt_text: str,
+    model: str,
+    effort: str,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    steer_after_delta: Option<str>,
+) -> TurnOutcome needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } {
+    let msg_id = agents_new_id("msg")
+    let params = std.bytes.Bytes.with_capacity(prompt_text.len() + 256u64)
+    params.push_str("{\"threadId\":")
+    params.push_str(std.json.encode(s.codex_thread_id.clone()))
+    params.push_str(",\"input\":[{\"type\":\"text\",\"text\":")
+    params.push_str(std.json.encode(prompt_text))
+    params.push_str(",\"text_elements\":[]}]")
+    if model.len() > 0u64 && model != "default" {
+        params.push_str(",\"model\":")
+        params.push_str(std.json.encode(model))
+    }
+    if effort.len() > 0u64 {
+        params.push_str(",\"effort\":")
+        params.push_str(std.json.encode(effort))
+    }
+    params.push_byte(125u8)
+
+    let start_req_id = s.next_rpc_id
+    s.next_rpc_id += 1i64
+    if codex_send_rpc_request(mut s.proc, start_req_id, "turn/start", helmd_oplog.bytes_to_str(params)) is .Err(e) {
+        return TurnOutcome {
+            ok: false, text: "", message_id: msg_id, tool_calls: [], order_json: "[]",
+            stop_reason: "error", session_id: .Some(s.codex_thread_id.clone()),
+            input_tokens: 0i64, output_tokens: 0i64, cached_tokens: 0i64, cost_usd: 0.0f64,
+            error: .Some(e.clone()), is_login_err: is_login_error(e.clone(), .None, true),
+            is_foreign_history: is_foreign_history_error(e), started_work: false, events: [],
+        }
+    }
+
+    let order = OrderTracker.new()
+    let raw_text = std.bytes.Bytes.with_capacity(512u64)
+    let item_texts: Map<str, str> = Map.new()
+    let tool_order: Vec<str> = []
+    let tool_map: Map<str, ToolCallRecord> = Map.new()
+    let bg_pids: Vec<str> = []
+    let events: Vec<TurnEvent> = []
+    let approvals: Vec<str> = []
+    let turn_id = ""
+    let usage_start = s.usage_total.clone()
+    let usage_end: Option<CodexUsageTotals> = .None
+    let last_error = ""
+    let done_status = ""
+    let done_err_msg = ""
+    let started_work = false
+    let cancelled = false
+    let interrupt_sent = false
+    let steer_pending = steer_after_delta.clone()
+    let steer_req_id: Option<i64> = .None
+    let steer_rejected = false
+    let limit_err: Option<str> = .None
+    let deadline = std.sys.Clock.now() + (s.request_timeout_ms * 1_000_000u64)
+
+    while true {
+        if !cancelled {
+            if cancel_flag_opt is .Some(cf) {
+                if std.sync.Shared.with(cf, |a| a.load(.Acquire)) != 0u64 {
+                    cancelled = true
+                }
+            }
+        }
+        if cancelled && !interrupt_sent && turn_id.len() > 0u64 {
+            interrupt_sent = true
+            let iid = s.next_rpc_id
+            s.next_rpc_id += 1i64
+            let _ = codex_send_rpc_request(mut s.proc, iid, "turn/interrupt", "{\"threadId\":${std.json.encode(s.codex_thread_id.clone())},\"turnId\":${std.json.encode(turn_id.clone())}}")
+            for bi in 0u64..bg_pids.len() {
+                let tid_r = s.next_rpc_id
+                s.next_rpc_id += 1i64
+                let _ = codex_send_rpc_request(mut s.proc, tid_r, "thread/backgroundTerminals/terminate", "{\"threadId\":${std.json.encode(s.codex_thread_id.clone())},\"processId\":${std.json.encode(bg_pids[bi].clone())}}")
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            limit_err = .Some("Codex turn timed out")
+            break
+        }
+        match s.proc.read_line_within(50_000_000u64) {
+            .TimedOut => continue,
+            .Eof => {
+                let tail = s.proc.stderr_tail()
+                limit_err = .Some(if tail.len() > 0u64 { "codex app-server exited: ${tail_utf8(tail, 800u64)}" } else { "codex app-server exited" })
+                break
+            },
+            .LimitExceeded(msg) => { limit_err = .Some(msg); break },
+            .IoErr(msg) => { limit_err = .Some(msg); break },
+            .Line(line) => {
+                let tr = line.trim().clone()
+                if !tr.starts_with("{") { continue }
+                let tb = std.bytes.of_str(tr)
+                let cur = std.json.Cursor.new(tb.view_of())
+                let method_opt: Option<str> = match (try cur.opt_str("method")) { .Ok(v) => v, _ => .None }
+                let id_raw_opt = extract_raw_json_field(cur, "id")
+
+                // Server->client request
+                if method_opt is .Some(m) {
+                    if id_raw_opt is .Some(ir) {
+                        if ir != "null" {
+                            let pc = match (try cur.opt_field("params")) { .Ok(.Some(v)) => v, _ => cur }
+                            codex_handle_server_request(mut s.proc, ir, m, pc, cancelled, mut approvals)
+                            continue
+                        }
+                    }
+                    // Server->client notification
+                    let .Ok(.Some(p)) = (try cur.opt_field("params")) else { continue }
+                    if (try p.opt_str("threadId")) is .Ok(.Some(pt)) {
+                        if pt != s.codex_thread_id { continue }
+                    }
+                    if m == "turn/started" {
+                        if (try p.opt_field("turn")) is .Ok(.Some(tc)) {
+                            if (try tc.opt_str("id")) is .Ok(.Some(tid)) {
+                                if turn_id.len() == 0u64 { turn_id = tid }
+                            }
+                        }
+                    } else if m == "item/agentMessage/delta" {
+                        let iid = match (try p.opt_str("itemId")) { .Ok(.Some(v)) => v, _ => "" }
+                        let delta = match (try p.opt_str("delta")) { .Ok(.Some(v)) => v, _ => "" }
+                        if delta.len() > 0u64 {
+                            started_work = true
+                            let out_delta = match item_texts.lookup(iid.clone()) {
+                                .Some(prev) => {
+                                    item_texts.insert(iid, "${prev}${delta}")
+                                    delta.clone()
+                                },
+                                .None => {
+                                    item_texts.insert(iid, delta.clone())
+                                    if raw_text.len() > 0u64 { "\n\n${delta}" } else { delta.clone() }
+                                },
+                            }
+                            let (off, pi) = order.add_text(out_delta.clone())
+                            raw_text.push_str(out_delta.clone())
+                            events.push(.Delta { message_id: msg_id.clone(), delta: out_delta, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            // Trigger mid-turn steering once we have a live turnId and streamed text
+                            if turn_id.len() > 0u64 {
+                                if steer_pending.clone() is .Some(st_text) {
+                                    steer_pending = .None
+                                    let srid = s.next_rpc_id
+                                    s.next_rpc_id += 1i64
+                                    steer_req_id = .Some(srid)
+                                    let sp = "{\"threadId\":${std.json.encode(s.codex_thread_id.clone())},\"expectedTurnId\":${std.json.encode(turn_id.clone())},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)},\"text_elements\":[]}]}"
+                                    let _ = codex_send_rpc_request(mut s.proc, srid, "turn/steer", sp)
+                                }
+                            }
+                        }
+                    } else if m == "item/started" || m == "item/completed" {
+                        let is_comp = m == "item/completed"
+                        let .Ok(.Some(it)) = (try p.opt_field("item")) else { continue }
+                        let itype = match (try it.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+                        let iid = match (try it.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                        if itype == "agentMessage" {
+                            if is_comp {
+                                if (try it.opt_str("text")) is .Ok(.Some(tx)) {
+                                    if tx.len() > 0u64 && !(item_texts.contains(iid.clone())) {
+                                        started_work = true
+                                        let out_d = if raw_text.len() > 0u64 { "\n\n${tx}" } else { tx.clone() }
+                                        item_texts.insert(iid, tx)
+                                        let (off, pi) = order.add_text(out_d.clone())
+                                        raw_text.push_str(out_d.clone())
+                                        events.push(.Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                                    }
+                                }
+                            }
+                        } else if itype == "reasoning" {
+                            if !is_comp { events.push(.Summary("Thinking…")) }
+                        } else if iid.len() > 0u64 {
+                            if codex_describe_item(it, is_comp) is .Some((tool_nm, inp_j, st_raw, out_j, err_o, bpid)) {
+                                started_work = true
+                                if bpid is .Some(bp) { bg_pids.push(bp) }
+                                let prev_st: Option<str> = match tool_map.lookup(iid.clone()) {
+                                    .Some(prev) => .Some(prev.status),
+                                    .None => .None,
+                                }
+                                let eff_st = if cancelled { status_after_cancel(st_raw, prev_st) } else { st_raw }
+                                let done_tc = eff_st == "succeeded" || eff_st == "failed" || eff_st == "stopped"
+                                let now_iso = agents_now_iso()
+                                if !tool_map.contains(iid.clone()) { tool_order.push(iid.clone()) }
+                                let started_at = match tool_map.lookup(iid.clone()) {
+                                    .Some(prev) => prev.started_at,
+                                    .None => now_iso.clone(),
+                                }
+                                let rec = ToolCallRecord {
+                                    id: iid.clone(),
+                                    tool: tool_nm,
+                                    input_json: inp_j,
+                                    output_json: out_j,
+                                    error: err_o,
+                                    status: eff_st,
+                                    started_at,
+                                    finished_at: if done_tc { .Some(now_iso) } else { .None },
+                                }
+                                tool_map.insert(iid.clone(), rec.clone())
+                                let place = order.add_tool(iid)
+                                events.push(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                            }
+                        }
+                    } else if m == "turn/plan/updated" {
+                        events.push(.Summary("Updating plan"))
+                    } else if m == "thread/tokenUsage/updated" {
+                        if (try p.opt_field("tokenUsage")) is .Ok(.Some(tu)) {
+                            if (try tu.opt_field("total")) is .Ok(.Some(tot)) {
+                                let u = CodexUsageTotals {
+                                    input_tokens: match (try tot.opt_i64("inputTokens")) { .Ok(.Some(v)) => v, _ => 0i64 },
+                                    cached_input_tokens: match (try tot.opt_i64("cachedInputTokens")) { .Ok(.Some(v)) => v, _ => 0i64 },
+                                    cache_write_tokens: match (try tot.opt_i64("cacheWriteInputTokens")) { .Ok(.Some(v)) => v, _ => 0i64 },
+                                    output_tokens: match (try tot.opt_i64("outputTokens")) { .Ok(.Some(v)) => v, _ => 0i64 },
+                                }
+                                usage_end = .Some(u.clone())
+                                s.usage_total = u
+                            }
+                        }
+                    } else if m == "error" {
+                        if (try p.opt_field("error")) is .Ok(.Some(ec)) {
+                            if (try ec.opt_str("message")) is .Ok(.Some(em)) { last_error = em }
+                        }
+                    } else if m == "turn/completed" {
+                        if (try p.opt_field("turn")) is .Ok(.Some(tc)) {
+                            done_status = match (try tc.opt_str("status")) { .Ok(.Some(v)) => v, _ => "completed" }
+                            if (try tc.opt_field("error")) is .Ok(.Some(ec)) {
+                                if (try ec.opt_str("message")) is .Ok(.Some(em)) { done_err_msg = em }
+                            }
+                            // Catch any final silent agentMessage items on turn.items
+                            if (try tc.opt_field("items")) is .Ok(.Some(ic)) {
+                                let it_cur = ic
+                                while true {
+                                    match (try it_cur.next_elem()) {
+                                        .Ok(.Some(el)) => {
+                                            let et = match (try el.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+                                            let eid = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                                            if et == "agentMessage" && !item_texts.contains(eid.clone()) {
+                                                if (try el.opt_str("text")) is .Ok(.Some(tx)) {
+                                                    if tx.len() > 0u64 {
+                                                        started_work = true
+                                                        let out_d = if raw_text.len() > 0u64 { "\n\n${tx}" } else { tx.clone() }
+                                                        item_texts.insert(eid, tx)
+                                                        let (off, pi) = order.add_text(out_d.clone())
+                                                        raw_text.push_str(out_d.clone())
+                                                        events.push(.Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        _ => break,
+                                    }
+                                }
+                            }
+                            break
+                        }
+                    }
+                    continue
+                }
+
+                // Response to our request (`turn/start` or `turn/steer`)
+                if (try cur.opt_i64("id")) is .Ok(.Some(got_id)) {
+                    if got_id == start_req_id {
+                        if (try cur.opt_field("error")) is .Ok(.Some(ec)) {
+                            let em = match (try ec.opt_str("message")) { .Ok(.Some(v)) => v, _ => "turn/start failed" }
+                            limit_err = .Some("Codex turn/start: ${em}")
+                            break
+                        }
+                        if (try cur.opt_field("result")) is .Ok(.Some(rc)) {
+                            if (try rc.opt_field("turn")) is .Ok(.Some(tc)) {
+                                if (try tc.opt_str("id")) is .Ok(.Some(tid)) {
+                                    if turn_id.len() == 0u64 { turn_id = tid }
+                                }
+                            }
+                        }
+                    } else if steer_req_id is .Some(sid) {
+                        if got_id == sid {
+                            if (try cur.opt_field("error")) is .Ok(.Some(_)) {
+                                steer_rejected = true
+                                // Caller fallback: interrupt turn when steer is rejected!
+                                cancelled = true
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    // Collect tool calls
+    let calls: Vec<ToolCallRecord> = []
+    let call_ids: Vec<str> = []
+    for ti in 0u64..tool_order.len() {
+        let tid = tool_order[ti].clone()
+        if tool_map.lookup(tid.clone()) is .Some(tc) {
+            calls.push(tc)
+            call_ids.push(tid)
+        }
+    }
+
+    // Compute per-turn token usage delta
+    let d_in: i64 = 0i64
+    let d_out: i64 = 0i64
+    let d_cached: i64 = 0i64
+    if usage_end is .Some(ue) {
+        let raw_in = if ue.input_tokens > usage_start.input_tokens { ue.input_tokens - usage_start.input_tokens } else { 0i64 }
+        let raw_cached = if ue.cached_input_tokens > usage_start.cached_input_tokens { ue.cached_input_tokens - usage_start.cached_input_tokens } else { 0i64 }
+        let cw = if ue.cache_write_tokens > usage_start.cache_write_tokens { ue.cache_write_tokens - usage_start.cache_write_tokens } else { 0i64 }
+        d_cached = if raw_cached < raw_in { raw_cached } else { raw_in }
+        d_in = (raw_in - d_cached) + cw
+        d_out = if ue.output_tokens > usage_start.output_tokens { ue.output_tokens - usage_start.output_tokens } else { 0i64 }
+        if d_in > 0i64 || d_out > 0i64 {
+            events.push(.Tokens { input_tokens: d_in, output_tokens: d_out, cached_tokens: d_cached, cost_usd: 0.0f64 })
+        }
+    }
+
+    let raw_str = helmd_oplog.bytes_to_str(raw_text)
+    if cancelled || done_status == "interrupted" {
+        let finalized = finalize_cancelled_tool_calls(calls, agents_now_iso())
+        let (ft, fo) = order.finalize(raw_str, call_ids)
+        return TurnOutcome {
+            ok: true, text: ft, message_id: msg_id, tool_calls: finalized, order_json: fo,
+            stop_reason: if steer_rejected { "steer_rejected" } else { "cancelled" },
+            session_id: .Some(s.codex_thread_id.clone()),
+            input_tokens: d_in, output_tokens: d_out, cached_tokens: d_cached, cost_usd: 0.0f64,
+            error: .None, is_login_err: false, is_foreign_history: false, started_work, events,
+        }
+    }
+
+    if limit_err is .Some(le) {
+        let finalized = finalize_cancelled_tool_calls(calls, agents_now_iso())
+        return TurnOutcome {
+            ok: false, text: raw_str, message_id: msg_id, tool_calls: finalized, order_json: "[]",
+            stop_reason: "error", session_id: .Some(s.codex_thread_id.clone()),
+            input_tokens: d_in, output_tokens: d_out, cached_tokens: d_cached, cost_usd: 0.0f64,
+            error: .Some(le.clone()), is_login_err: is_login_error(le.clone(), .None, !started_work),
+            is_foreign_history: is_foreign_history_error(le), started_work, events,
+        }
+    }
+
+    if done_status == "failed" {
+        let em = if done_err_msg.len() > 0u64 { done_err_msg } else if last_error.len() > 0u64 { last_error } else { "turn failed" }
+        let msg = "Codex: ${em}"
+        let finalized = finalize_cancelled_tool_calls(calls, agents_now_iso())
+        return TurnOutcome {
+            ok: false, text: raw_str, message_id: msg_id, tool_calls: finalized, order_json: "[]",
+            stop_reason: "error", session_id: .Some(s.codex_thread_id.clone()),
+            input_tokens: d_in, output_tokens: d_out, cached_tokens: d_cached, cost_usd: 0.0f64,
+            error: .Some(msg.clone()), is_login_err: is_login_error(msg.clone(), .None, !started_work),
+            is_foreign_history: is_foreign_history_error(msg), started_work, events,
+        }
+    }
+
+    let (ft, fo) = order.finalize(raw_str, call_ids)
+    TurnOutcome {
+        ok: true, text: ft, message_id: msg_id, tool_calls: calls, order_json: fo,
+        stop_reason: "end_turn", session_id: .Some(s.codex_thread_id.clone()),
+        input_tokens: d_in, output_tokens: d_out, cached_tokens: d_cached, cost_usd: 0.0f64,
+        error: .None, is_login_err: false, is_foreign_history: false, started_work, events,
+    }
+}
+
+pub fn CodexSession.close(move s: CodexSession) needs { std.sys.Fs, std.sys.Process } {
+    let CodexSession { proc, .. } = move s
+    proc.kill_and_close()
+}
