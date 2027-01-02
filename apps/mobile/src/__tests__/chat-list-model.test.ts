@@ -4,7 +4,10 @@ import { messageFixture, runFixture, secretFixture, threadFixture } from "./help
 import type { AgentRole, Thread } from "@helm/protocol";
 import {
   buildChatListItems,
+  buildChatListSlots,
+  buildSingleRowModel,
   chatListItemsAreEqual,
+  chatListSlotsAreEqual,
   formatRowTime,
   mergeSearchResults,
   searchLocalChats,
@@ -127,6 +130,50 @@ describe("chat-list-model", () => {
     const afterUnlock = stabilizeChatListItems(liveNext, "active", false, locked.snapshot);
     expect(afterUnlock.items.filter((i) => i.kind === "thread").map((i) => i.thread.id)).toEqual([t3.id, t4.id, t1.id, t2.id]);
     expect(afterUnlock.pendingNewCount).toBe(0);
+  });
+
+  test("older thread paging in at the bottom after an archive never triggers pendingNewCount", () => {
+    const t1 = threadFixture({ title: "Top", updatedAt: new Date(NOW - 10_000).toISOString() });
+    const t2 = threadFixture({ title: "Mid", updatedAt: new Date(NOW - 20_000).toISOString() });
+    const tOld = threadFixture({ title: "Old paged in", updatedAt: new Date(NOW - 5 * 86_400_000).toISOString() });
+
+    const byId = new Map([[t1.id, t1], [t2.id, t2], [tOld.id, tOld]]);
+    const initialSlots = buildChatListSlots({
+      ids: [t1.id, t2.id],
+      getThread: (id) => byId.get(id),
+      filter: "active",
+      activeRuns: {},
+      pendingSecrets: [],
+      outbox: [],
+      nowMs: NOW,
+    });
+    const base = stabilizeChatListItems(initialSlots, "active", false, null);
+
+    // Simulate archiving t2 while locked -> tOld slides onto the bottom of the page.
+    const nextSlots = buildChatListSlots({
+      ids: [t1.id, tOld.id],
+      getThread: (id) => byId.get(id),
+      filter: "active",
+      activeRuns: {},
+      pendingSecrets: [],
+      outbox: [],
+      nowMs: NOW,
+    });
+    const locked = stabilizeChatListItems(nextSlots, "active", true, base.snapshot);
+    expect(locked.pendingNewCount).toBe(0);
+    expect(locked.items.filter((i) => i.kind === "thread").map((i) => i.threadId)).toEqual([t1.id]);
+
+    // Slot equality and per-row buildSingleRowModel work consistently.
+    expect(chatListSlotsAreEqual(initialSlots[0]!, initialSlots[0]!)).toBe(true);
+    const single = buildSingleRowModel({
+      thread: t1,
+      group: "today",
+      pendingSecrets: [],
+      roleName: "Helm",
+      nowMs: NOW,
+    });
+    expect(single.title).toBe("Top");
+    expect(single.timeLabel).toBe("now");
   });
 
   test("local search finds titles, lastMessage previews, and cached messages immediately, then merges remote hits", () => {

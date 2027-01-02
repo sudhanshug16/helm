@@ -2,7 +2,7 @@ import { Tabs } from "expo-router";
 import { Platform, StyleSheet } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Icon, type IconName } from "../../src/components/kit";
-import { useBadges } from "../../src/lib/helm";
+import { useUnreadCount } from "../../src/lib/helm";
 import { emitTabScrollToTop, type RootTabName } from "../../src/lib/tab-scroll";
 import { fontWeight, useThemeColors } from "../../src/lib/theme";
 
@@ -14,7 +14,7 @@ const TABS: { name: RootTabName; title: string; icon: IconName }[] = [
 
 export default function TabsLayout() {
   const c = useThemeColors();
-  const badges = useBadges();
+  const unreadThreads = useUnreadCount();
   const insets = useSafeAreaInsets();
   const bottomPad = Math.max(insets.bottom, Platform.OS === "android" ? 8 : 6);
 
@@ -60,7 +60,7 @@ export default function TabsLayout() {
           options={{
             title,
             tabBarAccessibilityLabel: title,
-            tabBarBadge: name === "chat" && badges.unreadThreads > 0 ? badges.unreadThreads : undefined,
+            tabBarBadge: name === "chat" && unreadThreads > 0 ? unreadThreads : undefined,
             tabBarIcon: ({ color, focused }) => (
               <Icon name={icon} size={21} color={color} strokeWidth={focused ? 2 : 1.75} />
             ),

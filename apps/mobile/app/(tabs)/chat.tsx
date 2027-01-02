@@ -31,40 +31,38 @@ import {
   Text,
   type MenuItem,
 } from "../../src/components/kit";
-import {
-  ChatSwipeRow,
-  SwipeableScrollGateProvider,
-  useSwipeableScrollGate,
-} from "../../src/components/home/ChatSwipeRow";
+import { ChatSwipeRow } from "../../src/components/home/ChatSwipeRow";
 import { UndoBar } from "../../src/components/home/UndoBar";
 import {
-  buildChatListItems,
-  chatListItemsAreEqual,
+  buildChatListSlots,
+  chatListSlotsAreEqual,
   formatRowTime,
   mergeSearchResults,
   searchLocalChats,
   stabilizeChatListItems,
   type ChatFilter,
-  type ChatListItem,
+  type ChatListSlot,
   type ChatSearchResult,
   type OrderLockSnapshot,
 } from "../../src/lib/chat-list-model";
 import { copyText } from "../../src/lib/clipboard";
 import {
   chats,
+  pod,
+  prefetchThread,
+  streamStore,
   useActiveRuns,
+  useConnection,
   useDictation,
-  useHelm,
-  useLastRuns,
   useOutbox,
   usePendingSecrets,
   usePolled,
-  useRunPause,
-  useThreadList,
+  useSavedPods,
+  useThreadIds,
+  useUnreadCount,
 } from "../../src/lib/helm";
 import { onTabScrollToTop } from "../../src/lib/tab-scroll";
 import { layout, radius, space, typeScale, useThemeColors } from "../../src/lib/theme";
-import { prefetchThread } from "../../src/lib/thread-prefetch";
 
 export { formatRowTime as timeAgo } from "../../src/lib/chat-list-model";
 
@@ -80,10 +78,12 @@ interface ToastState {
 export default function ChatScreen() {
   const router = useRouter();
   const c = useThemeColors();
-  const { pod, pods, connection, refresh, streamStore } = useHelm("agent");
-  const pauseFor = useRunPause();
+
+  // Fine-grained subscriptions from xd/phone-data: never re-renders on streamed tokens or unrelated slices.
+  const connection = useConnection();
+  const pods = useSavedPods();
+  const unreadCount = useUnreadCount();
   const activeRuns = useActiveRuns();
-  const lastRuns = useLastRuns();
   const pendingSecrets = usePendingSecrets();
   const outbox = useOutbox();
 
@@ -92,7 +92,7 @@ export default function ChatScreen() {
 
   const [filter, setFilter] = useState<ChatFilter>("active");
   const status = filter === "archived" ? "archived" : "active";
-  const { items: threads, error: threadsError } = useThreadList(status);
+  const { ids: threadIds, loaded: listLoaded, error: threadsError } = useThreadIds(status);
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
   const [refreshing, setRefreshing] = useState(false);
   const [retryingConnection, setRetryingConnection] = useState(false);
@@ -119,16 +119,39 @@ export default function ChatScreen() {
   const dictation = useDictation();
   const { controller } = dictation;
 
-  // List scroll, swipe & stable-order lock state
+  // Ref-based scroll/touch lock so starting or ending a fling causes ZERO React re-renders!
   const listRef = useRef<LegendListRef>(null);
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const lockSnapshotRef = useRef<OrderLockSnapshot | null>(null);
   const touchReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const scrollYRef = useRef(0);
-  const [touching, setTouching] = useState(false);
-  const [scrolling, setScrolling] = useState(false);
-  const [scrolledAway, setScrolledAway] = useState(false);
-  const [swipeOpen, setSwipeOpen] = useState(false);
+  const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchingRef = useRef(false);
+  const scrollingRef = useRef(false);
+  const scrolledAwayRef = useRef(false);
+  const swipeOpenRef = useRef(false);
+  const hasDeferredOrderRef = useRef(false);
+  const [orderFlushTick, setOrderFlushTick] = useState(0);
+
+  const isInteractionLocked = () =>
+    touchingRef.current ||
+    scrollingRef.current ||
+    scrolledAwayRef.current ||
+    swipeOpenRef.current ||
+    Boolean(actionThread) ||
+    Boolean(renameThread);
+
+  const flushOrderIfUnlocked = useCallback(() => {
+    if (!hasDeferredOrderRef.current) return;
+    if (
+      !touchingRef.current &&
+      !scrollingRef.current &&
+      !scrolledAwayRef.current &&
+      !swipeOpenRef.current
+    ) {
+      hasDeferredOrderRef.current = false;
+      setOrderFlushTick((v) => v + 1);
+    }
+  }, []);
 
   const showToast = useCallback((next: ToastState, durationMs = 4500) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -142,6 +165,7 @@ export default function ChatScreen() {
   useEffect(() => () => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     if (touchReleaseTimerRef.current) clearTimeout(touchReleaseTimerRef.current);
+    if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
   }, []);
 
   const loadRoles = useCallback(async () => {
@@ -149,26 +173,27 @@ export default function ChatScreen() {
     const { revision } = pod.getSnapshot();
     const agents = await pod.rpc("agents.list", {}).catch(() => undefined);
     if (agents && pod.getSnapshot().revision === revision) setRoles(agents.roles);
-  }, [live, pod]);
+  }, [live]);
 
   useFocusEffect(useCallback(() => {
     void loadRoles();
-  }, [loadRoles, refresh, connection.revision, connection.streaming]));
+  }, [loadRoles, connection.revision, connection.streaming]));
 
-  useEffect(() => (status === "archived" ? streamStore.watchArchived() : undefined), [status, streamStore]);
+  useEffect(() => (status === "archived" ? streamStore.watchArchived() : undefined), [status]);
   useEffect(() => {
     if (live && !pod.getSnapshot().streaming) void streamStore.refreshThreads(status);
-  }, [live, pod, refresh, status, streamStore]);
+  }, [live, status]);
   useEffect(() => {
     if (threadsError) setError(threadsError.message);
   }, [threadsError]);
 
-  // Active tab press scrolls smoothly to top and unlocks any held order.
+  // Active tab press scrolls smoothly to top and unlocks any deferred order.
   useEffect(() => onTabScrollToTop("chat", () => {
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
-    scrollYRef.current = 0;
-    setScrolledAway(false);
-  }), []);
+    scrolledAwayRef.current = false;
+    scrollingRef.current = false;
+    flushOrderIfUnlocked();
+  }), [flushOrderIfUnlocked]);
 
   // Debounced remote search (runs alongside instant local results).
   useEffect(() => {
@@ -200,48 +225,46 @@ export default function ChatScreen() {
       active = false;
       clearTimeout(timer);
     };
-  }, [live, pod, search]);
+  }, [live, search]);
 
-  const localLatestFor = useCallback((threadId: ThreadId) => chats.messages(threadId, 1)[0], []);
+  // Tick only when any visible thread's formatted relative time changes (0 renders on no-op health polls).
+  const timeStampTick = usePolled(() => {
+    const items = streamStore.getSnapshot().threads[status]?.items;
+    return items ? items.map((t) => formatRowTime(t.updatedAt)).join(",") : "";
+  });
 
-  const unreadIds = useMemo(
-    () => (threads ?? []).filter((t) => t.status === "active" && !t.handoff && t.kind !== "system_internal" && t.unreadCount > 0).map((t) => t.id),
-    [threads],
-  );
+  const primaryRoleName = roles[0]?.name;
 
-  // Tick only when any visible row's formatted relative time changes (0 renders on no-op health polls).
-  const timeStampTick = usePolled(() => (threads ?? []).map((t) => formatRowTime(t.updatedAt)).join(","));
-
-  const rawItems = useMemo(() => {
+  const rawSlots = useMemo(() => {
     void timeStampTick;
-    return buildChatListItems({
-      threads: threads ?? [],
+    return buildChatListSlots({
+      ids: threadIds,
+      getThread: (id) => streamStore.getThread(id),
       filter,
       activeRuns,
-      lastRuns,
       pendingSecrets,
       outbox,
-      roles,
-      pauseFor,
-      localLatestFor,
     });
-  }, [activeRuns, filter, lastRuns, localLatestFor, outbox, pauseFor, pendingSecrets, roles, threads, timeStampTick]);
-
-  // Freeze order whenever finger is down, list is scrolling/scrolled, swipe is open, or a menu is open.
-  const orderLocked = touching || scrolling || scrolledAway || swipeOpen || Boolean(actionThread) || Boolean(renameThread);
+  }, [activeRuns, filter, outbox, pendingSecrets, threadIds, timeStampTick]);
 
   const stabilized = useMemo(() => {
-    const result = stabilizeChatListItems(rawItems, filter, orderLocked, lockSnapshotRef.current);
+    void orderFlushTick;
+    const locked = isInteractionLocked();
+    const result = stabilizeChatListItems(rawSlots, filter, locked, lockSnapshotRef.current);
     lockSnapshotRef.current = result.snapshot;
+    hasDeferredOrderRef.current = result.hasDeferredChanges;
     return result;
-  }, [filter, orderLocked, rawItems]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- ref lock state is intentionally flushed via orderFlushTick
+  }, [actionThread, filter, orderFlushTick, rawSlots, renameThread]);
 
   // Instant local search from what the phone already has, seamlessly merged with remote results.
   const hasSearchQuery = search.trim().length > 0;
   const searchResults = useMemo<ChatSearchResult[]>(() => {
     if (!hasSearchQuery) return [];
     const pool = new Map<string, Thread>();
-    for (const t of threads ?? []) pool.set(t.id, t);
+    const snapThreads = streamStore.getSnapshot().threads;
+    for (const t of snapThreads.active?.items ?? []) pool.set(t.id, t);
+    for (const t of snapThreads.archived?.items ?? []) if (!pool.has(t.id)) pool.set(t.id, t);
     for (const t of chats.threads("active", 200)) if (!pool.has(t.id)) pool.set(t.id, t);
     for (const t of chats.threads("archived", 100)) if (!pool.has(t.id)) pool.set(t.id, t);
     const local = searchLocalChats(
@@ -251,64 +274,93 @@ export default function ChatScreen() {
       30,
     );
     return mergeSearchResults(local, remoteHits, search);
-  }, [hasSearchQuery, remoteHits, search, threads]);
+  }, [hasSearchQuery, remoteHits, search]);
 
   const handleSwipeableWillOpen = useCallback((methods: SwipeableMethods) => {
     if (openSwipeableRef.current && openSwipeableRef.current !== methods) {
       openSwipeableRef.current.close();
     }
     openSwipeableRef.current = methods;
-    setSwipeOpen(true);
+    swipeOpenRef.current = true;
   }, []);
 
   const handleSwipeableClose = useCallback((methods: SwipeableMethods) => {
     if (openSwipeableRef.current === methods) {
       openSwipeableRef.current = null;
-      setSwipeOpen(false);
+      swipeOpenRef.current = false;
+      flushOrderIfUnlocked();
     }
-  }, []);
+  }, [flushOrderIfUnlocked]);
+
+  const scheduleScrollSettle = useCallback((delayMs: number) => {
+    if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
+    scrollSettleTimerRef.current = setTimeout(() => {
+      scrollSettleTimerRef.current = null;
+      scrollingRef.current = false;
+      flushOrderIfUnlocked();
+    }, delayMs);
+  }, [flushOrderIfUnlocked]);
 
   const handleScrollBeginDrag = useCallback(() => {
+    scrollingRef.current = true;
+    if (scrollSettleTimerRef.current) {
+      clearTimeout(scrollSettleTimerRef.current);
+      scrollSettleTimerRef.current = null;
+    }
     if (openSwipeableRef.current) {
       openSwipeableRef.current.close();
       openSwipeableRef.current = null;
-      setSwipeOpen(false);
+      swipeOpenRef.current = false;
     }
   }, []);
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const y = event.nativeEvent.contentOffset.y;
-    scrollYRef.current = y;
     const away = y > 4;
-    setScrolledAway((prev) => (prev === away ? prev : away));
-    // Pulling down past top on iOS reveals the search bar.
+    const wasAway = scrolledAwayRef.current;
+    scrolledAwayRef.current = away;
+    if (wasAway && !away) {
+      flushOrderIfUnlocked();
+    }
     if (y < -36 && !searchOpen) {
       setSearchOpen(true);
     }
-  }, [searchOpen]);
+  }, [flushOrderIfUnlocked, searchOpen]);
 
-  const { swipeEnabled, scrollGateHandlers } = useSwipeableScrollGate({
-    onScroll: handleScroll,
-    onScrollBeginDrag: handleScrollBeginDrag,
-    onScrollActivityChange: setScrolling,
-  });
+  const handleScrollEndDrag = useCallback(() => {
+    scheduleScrollSettle(180);
+  }, [scheduleScrollSettle]);
+
+  const handleMomentumScrollBegin = useCallback(() => {
+    scrollingRef.current = true;
+    scheduleScrollSettle(350);
+  }, [scheduleScrollSettle]);
+
+  const handleMomentumScrollEnd = useCallback(() => {
+    if (scrollSettleTimerRef.current) {
+      clearTimeout(scrollSettleTimerRef.current);
+      scrollSettleTimerRef.current = null;
+    }
+    scrollingRef.current = false;
+    flushOrderIfUnlocked();
+  }, [flushOrderIfUnlocked]);
 
   const handleTouchStart = useCallback(() => {
     if (touchReleaseTimerRef.current) {
       clearTimeout(touchReleaseTimerRef.current);
       touchReleaseTimerRef.current = null;
     }
-    setTouching(true);
+    touchingRef.current = true;
   }, []);
 
   const handleTouchEnd = useCallback(() => {
     if (touchReleaseTimerRef.current) clearTimeout(touchReleaseTimerRef.current);
-    // Short grace window so an incoming stream update doesn't jump a row the millisecond the finger lifts.
     touchReleaseTimerRef.current = setTimeout(() => {
       touchReleaseTimerRef.current = null;
-      setTouching(false);
+      touchingRef.current = false;
+      flushOrderIfUnlocked();
     }, 260);
-  }, []);
+  }, [flushOrderIfUnlocked]);
 
   const openSearch = useCallback(() => {
     setSearchOpen(true);
@@ -323,7 +375,6 @@ export default function ChatScreen() {
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    // On Android, pulling down at top also reveals the search bar cleanly.
     if (Platform.OS === "android" && !searchOpen) {
       setSearchOpen(true);
     }
@@ -332,7 +383,7 @@ export default function ChatScreen() {
     } finally {
       setRefreshing(false);
     }
-  }, [loadRoles, searchOpen, status, streamStore]);
+  }, [loadRoles, searchOpen, status]);
 
   const retryConnection = useCallback(async () => {
     if (retryingConnection) return;
@@ -345,7 +396,7 @@ export default function ChatScreen() {
     } finally {
       setRetryingConnection(false);
     }
-  }, [loadRoles, pod, retryingConnection, status, streamStore]);
+  }, [loadRoles, retryingConnection, status]);
 
   const openThread = useCallback((threadId: ThreadId) => {
     openSwipeableRef.current?.close();
@@ -357,7 +408,7 @@ export default function ChatScreen() {
   }, [openThread]);
 
   const handlePressInRow = useCallback((threadId: ThreadId) => {
-    prefetchThread(threadId);
+    void prefetchThread(threadId);
   }, []);
 
   const handleToggleRead = useCallback(async (thread: Thread) => {
@@ -371,7 +422,7 @@ export default function ChatScreen() {
     } catch (failure) {
       setError(failure);
     }
-  }, [live, pod, streamStore]);
+  }, [live]);
 
   const handleArchiveToggle = useCallback(async (thread: Thread) => {
     if (!live) return;
@@ -399,21 +450,24 @@ export default function ChatScreen() {
     } catch (failure) {
       setError(failure);
     }
-  }, [live, pod, showToast, streamStore]);
+  }, [live, showToast]);
 
   const markAllRead = useCallback(async () => {
-    if (!unreadIds.length || !live) return;
+    if (!live) return;
+    const items = streamStore.getSnapshot().threads.active?.items ?? [];
+    const ids = items.filter((t) => !t.handoff && t.kind !== "system_internal" && t.unreadCount > 0).map((t) => t.id);
+    if (!ids.length) return;
     try {
       await streamStore.changeThreads(
-        unreadIds,
-        () => pod.rpc("threads.bulk", { threadIds: unreadIds, action: "mark_read" }),
+        ids,
+        () => pod.rpc("threads.bulk", { threadIds: ids, action: "mark_read" }),
         { unreadCount: 0 },
       );
       showToast({ message: "All chats marked read" }, 2500);
     } catch (failure) {
       setError(failure);
     }
-  }, [live, pod, showToast, streamStore, unreadIds]);
+  }, [live, showToast]);
 
   const startRename = useCallback((thread: Thread) => {
     setRenameThread(thread);
@@ -435,7 +489,7 @@ export default function ChatScreen() {
     } finally {
       setRenaming(false);
     }
-  }, [live, pod, renameText, renameThread, renaming, streamStore]);
+  }, [live, renameText, renameThread, renaming]);
 
   const startTalk = useCallback(async () => {
     if (controller.busy || !live) return;
@@ -468,7 +522,7 @@ export default function ChatScreen() {
       },
       {
         key: "unread",
-        label: unreadIds.length > 0 ? `Unread (${unreadIds.length})` : "Unread",
+        label: unreadCount > 0 ? `Unread (${unreadCount})` : "Unread",
         icon: "inbox",
         selected: filter === "unread",
         onPress: () => setFilter("unread"),
@@ -481,7 +535,7 @@ export default function ChatScreen() {
         onPress: () => setFilter("archived"),
       },
     ];
-    if (unreadIds.length > 0 && live) {
+    if (unreadCount > 0 && live) {
       items.push({
         key: "mark_all_read",
         label: "Mark all read",
@@ -490,7 +544,7 @@ export default function ChatScreen() {
       });
     }
     return items;
-  }, [filter, live, markAllRead, unreadIds.length]);
+  }, [filter, live, markAllRead, unreadCount]);
 
   const actionMenuItems = useMemo<MenuItem[]>(() => {
     if (!actionThread) return [];
@@ -550,7 +604,7 @@ export default function ChatScreen() {
     return items;
   }, [actionThread, handleArchiveToggle, handleToggleRead, live, openThread, router, showToast, startRename]);
 
-  const renderChatListItem = useCallback(({ item }: { item: ChatListItem }) => {
+  const renderChatListItem = useCallback(({ item }: { item: ChatListSlot }) => {
     if (item.kind === "group") {
       return (
         <View style={styles.groupHeader}>
@@ -562,7 +616,10 @@ export default function ChatScreen() {
     }
     return (
       <ChatSwipeRow
-        row={item}
+        threadId={item.threadId}
+        group={item.group}
+        roleName={primaryRoleName}
+        timeTick={timeStampTick}
         online={live}
         onPress={handleOpenRow}
         onPressIn={handlePressInRow}
@@ -581,13 +638,15 @@ export default function ChatScreen() {
     handleSwipeableWillOpen,
     handleToggleRead,
     live,
+    primaryRoleName,
+    timeStampTick,
   ]);
 
   const renderSearchItem = useCallback(({ item }: { item: ChatSearchResult }) => (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={item.title}
-      onPressIn={() => prefetchThread(item.threadId)}
+      onPressIn={() => void prefetchThread(item.threadId)}
       onPress={() => openThread(item.threadId)}
       unstable_pressDelay={0}
       style={({ pressed }) => [
@@ -609,7 +668,6 @@ export default function ChatScreen() {
     </Pressable>
   ), [c.canvas, c.press, openThread]);
 
-  // Unpaired state
   if (connection.state === "unpaired") {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: c.canvas }} edges={["top", "left", "right"]}>
@@ -637,7 +695,7 @@ export default function ChatScreen() {
   }
 
   const listData = stabilized.items;
-  const showInitialSpinner = threads === undefined && live && !hasSearchQuery;
+  const showInitialSpinner = !listLoaded && live && !hasSearchQuery;
   const headerTitle = filter === "unread" ? "Unread" : filter === "archived" ? "Archived" : "Chats";
 
   return (
@@ -766,58 +824,60 @@ export default function ChatScreen() {
           onTouchEnd={handleTouchEnd}
           onTouchCancel={handleTouchEnd}
         >
-          <SwipeableScrollGateProvider enabled={swipeEnabled}>
-            <LegendList
-              ref={listRef}
-              data={listData}
-              keyExtractor={(item) => item.key}
-              getItemType={(item) => item.kind}
-              itemsAreEqual={chatListItemsAreEqual}
-              renderItem={renderChatListItem}
-              estimatedItemSize={ESTIMATED_ROW_HEIGHT}
-              drawDistance={DRAW_DISTANCE}
-              recycleItems
-              maintainVisibleContentPosition
-              keyboardDismissMode="on-drag"
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-              scrollEventThrottle={16}
-              {...scrollGateHandlers}
-              refreshControl={
-                live ? (
-                  <RefreshControl
-                    refreshing={refreshing}
-                    onRefresh={() => void onRefresh()}
-                    tintColor={c.subtle}
-                    colors={[c.accent]}
-                  />
-                ) : undefined
-              }
-              contentContainerStyle={styles.listContent}
-              ListEmptyComponent={
-                <EmptyState
-                  title={
-                    !live
-                      ? "No saved chats on this phone"
-                      : filter === "unread"
-                        ? "You're caught up"
-                        : filter === "archived"
-                          ? "No archived chats"
-                          : "No chats yet"
-                  }
-                  body={
-                    !live
-                      ? "Chats you open while online stay readable here."
-                      : filter === "active"
-                        ? "Start a chat with Helm."
-                        : undefined
-                  }
-                  actionLabel={filter === "active" && live ? "New chat" : undefined}
-                  onAction={filter === "active" && live ? () => router.push("/thread/new") : undefined}
+          <LegendList
+            ref={listRef}
+            data={listData}
+            keyExtractor={(item) => item.key}
+            getItemType={(item) => item.kind}
+            itemsAreEqual={chatListSlotsAreEqual}
+            renderItem={renderChatListItem}
+            estimatedItemSize={ESTIMATED_ROW_HEIGHT}
+            drawDistance={DRAW_DISTANCE}
+            recycleItems
+            maintainVisibleContentPosition
+            keyboardDismissMode="on-drag"
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+            scrollEventThrottle={16}
+            onScroll={handleScroll}
+            onScrollBeginDrag={handleScrollBeginDrag}
+            onScrollEndDrag={handleScrollEndDrag}
+            onMomentumScrollBegin={handleMomentumScrollBegin}
+            onMomentumScrollEnd={handleMomentumScrollEnd}
+            refreshControl={
+              live ? (
+                <RefreshControl
+                  refreshing={refreshing}
+                  onRefresh={() => void onRefresh()}
+                  tintColor={c.subtle}
+                  colors={[c.accent]}
                 />
-              }
-            />
-          </SwipeableScrollGateProvider>
+              ) : undefined
+            }
+            contentContainerStyle={styles.listContent}
+            ListEmptyComponent={
+              <EmptyState
+                title={
+                  !live
+                    ? "No saved chats on this phone"
+                    : filter === "unread"
+                      ? "You're caught up"
+                      : filter === "archived"
+                        ? "No archived chats"
+                        : "No chats yet"
+                }
+                body={
+                  !live
+                    ? "Chats you open while online stay readable here."
+                    : filter === "active"
+                      ? "Start a chat with Helm."
+                      : undefined
+                }
+                actionLabel={filter === "active" && live ? "New chat" : undefined}
+                onAction={filter === "active" && live ? () => router.push("/thread/new") : undefined}
+              />
+            }
+          />
 
           {stabilized.pendingNewCount > 0 ? (
             <Pressable
@@ -825,9 +885,11 @@ export default function ChatScreen() {
               accessibilityLabel={`${stabilized.pendingNewCount} new chats, jump to top`}
               onPress={() => {
                 listRef.current?.scrollToOffset({ offset: 0, animated: true });
-                scrollYRef.current = 0;
-                setScrolledAway(false);
-                setTouching(false);
+                scrolledAwayRef.current = false;
+                touchingRef.current = false;
+                scrollingRef.current = false;
+                hasDeferredOrderRef.current = false;
+                setOrderFlushTick((v) => v + 1);
               }}
               style={[styles.newPill, { backgroundColor: c.surface, borderColor: c.lineStrong }]}
             >
@@ -839,7 +901,6 @@ export default function ChatScreen() {
         </View>
       )}
 
-      {/* Bottom undo toast */}
       {toast ? (
         <View style={styles.toastWrap} pointerEvents="box-none">
           <UndoBar
@@ -851,7 +912,6 @@ export default function ChatScreen() {
         </View>
       ) : null}
 
-      {/* Round bottom-right New Chat FAB */}
       {!hasSearchQuery ? (
         <Pressable
           accessibilityRole="button"
@@ -872,7 +932,6 @@ export default function ChatScreen() {
         </Pressable>
       ) : null}
 
-      {/* Filter menu */}
       <Menu
         open={filterMenuOpen}
         onClose={() => setFilterMenuOpen(false)}
@@ -880,18 +939,22 @@ export default function ChatScreen() {
         items={filterMenuItems}
       />
 
-      {/* Long-press row action menu */}
       <Menu
         open={Boolean(actionThread)}
-        onClose={() => setActionThread(undefined)}
+        onClose={() => {
+          setActionThread(undefined);
+          flushOrderIfUnlocked();
+        }}
         title={actionThread?.title.trim() || "Chat"}
         items={actionMenuItems}
       />
 
-      {/* Rename chat sheet */}
       <Sheet
         open={Boolean(renameThread)}
-        onClose={() => setRenameThread(undefined)}
+        onClose={() => {
+          setRenameThread(undefined);
+          flushOrderIfUnlocked();
+        }}
         title="Rename chat"
         scrollable={false}
         footer={
@@ -921,7 +984,6 @@ export default function ChatScreen() {
         </View>
       </Sheet>
 
-      {/* Talk to agent sheet */}
       <Sheet
         open={talkOpen}
         onClose={closeTalk}

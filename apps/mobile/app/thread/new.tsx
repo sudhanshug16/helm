@@ -14,7 +14,7 @@ import {
 } from "../../src/components/kit";
 import { canUseFiles } from "../../src/lib/device-files";
 import { useDraft } from "../../src/lib/drafts";
-import { chats, outbox, useHelm, usePodNames } from "../../src/lib/helm";
+import { chats, outbox, pod, useOnline, usePodNames, useSavedPods } from "../../src/lib/helm";
 import type { LocalFile } from "../../src/lib/outbox";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { radius, space, typeScale, useThemeColors } from "../../src/lib/theme";
@@ -25,9 +25,9 @@ export default function NewChatScreen() {
   const router = useRouter();
   const c = useThemeColors();
   const insets = useSafeAreaInsets();
-  const { pod, connection, pods } = useHelm();
+  const online = useOnline();
+  const pods = useSavedPods();
   const podNamesById = usePodNames();
-  const online = connection.state === "online";
 
   const [draft, setDraft, clearDraft] = useDraft("composer:new-chat", "");
   const [files, setFiles] = useState<LocalFile[]>([]);

@@ -1,5 +1,5 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
-import { withAndroidManifest } from "expo/config-plugins";
+import { withAndroidManifest, withMainActivity } from "expo/config-plugins";
 
 const DEFAULT_RELEASE_VERSION = "0.1.0";
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
@@ -19,10 +19,56 @@ function resolveReleaseVersion(raw: string | undefined): { version: string; vers
 
 const iconBackground = "#0B0D10";
 
+/**
+ * Bridge Android 13+ predictive back (`enableOnBackInvokedCallback="true"`) into React Native's
+ * `onBackPressed()` on targetSdk 35 (RN 0.81 only wires `OnBackPressedDispatcher` on targetSdk 36+).
+ */
+function withPredictiveBackBridge(config: ExpoConfig): ExpoConfig {
+  return withMainActivity(config, (mod) => {
+    let src = mod.modResults.contents;
+    if (src.includes("helmBackCallback")) return mod;
+    src = src.replace(
+      "import android.os.Bundle",
+      "import android.os.Bundle\nimport androidx.activity.OnBackPressedCallback",
+    );
+    src = src.replace(
+      "class MainActivity : ReactActivity() {",
+      `class MainActivity : ReactActivity() {
+  private val helmBackCallback = object : OnBackPressedCallback(true) {
+    override fun handleOnBackPressed() {
+      isEnabled = false
+      onBackPressed()
+      isEnabled = true
+    }
+  }
+`,
+    );
+    src = src.replace(
+      "super.onCreate(null)",
+      `super.onCreate(null)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      onBackPressedDispatcher.addCallback(this, helmBackCallback)
+    }`,
+    );
+    src = src.replace(
+      "override fun invokeDefaultOnBackPressed() {",
+      `override fun onResume() {
+    super.onResume()
+    helmBackCallback.isEnabled = true
+  }
+
+  override fun invokeDefaultOnBackPressed() {
+      helmBackCallback.isEnabled = false`,
+    );
+    mod.modResults.contents = src;
+    return mod;
+  });
+}
+
 export default ({ config }: ConfigContext): ExpoConfig => {
   const { version, versionCode } = resolveReleaseVersion(process.env.HELM_RELEASE_VERSION);
 
-  return withAndroidManifest({
+  return withPredictiveBackBridge(withAndroidManifest({
     ...config,
     name: "Helm",
     slug: "helm-mobile",
@@ -65,5 +111,5 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       application.$["android:enableOnBackInvokedCallback"] = "true";
     }
     return mod;
-  });
+  }));
 };

@@ -67,6 +67,17 @@ export interface ChatGroupHeaderModel {
 
 export type ChatListItem = ChatGroupHeaderModel | ChatRowModel;
 
+/** Lightweight list structure entry for fine-grained per-row rendering (`useThreadRow`). */
+export type ChatListSlot =
+  | ChatGroupHeaderModel
+  | {
+      readonly kind: "thread";
+      readonly key: string;
+      readonly threadId: ThreadId;
+      readonly group: ChatGroupKey;
+      readonly updatedAt: string;
+    };
+
 /** Short compact relative time for chat rows (keeps `now` / `5m` / `3h` / `Yesterday` / weekday / date). */
 export function formatRowTime(iso: string | undefined, nowMs = Date.now()): string {
   if (!iso) return "";
@@ -137,9 +148,9 @@ function formatSnippetLine(opts: {
     if (unsent.files.length) return unsent.files.length === 1 ? "Attachment" : `${unsent.files.length} attachments`;
   }
 
-  // Prefer local message if it exists and is at least as recent as the thread's updatedAt,
-  // or when the server hasn't attached `thread.lastMessage`.
-  if (localLatest && (!thread.lastMessage || localLatest.createdAt >= thread.updatedAt)) {
+  // Prefer server-computed lastMessage (zero SQLite roundtrips during list scroll/fling!).
+  // Only fall back to local SQLite message when lastMessage is missing or localLatest is explicitly newer.
+  if (localLatest && (!thread.lastMessage || localLatest.createdAt > thread.updatedAt)) {
     const preview = chatPreview({ thread, latestMessage: localLatest });
     if (preview.line) {
       return withSpeakerPrefix(preview.line, localLatest.authorType, localLatest.authorName, roleName);
@@ -185,6 +196,159 @@ export function withSpeakerPrefix(
   return `${speaker}: ${clean}`;
 }
 
+/** Derive one row's display model from its fine-grained `useThreadRow(threadId)` slice. */
+export function buildSingleRowModel(input: {
+  readonly thread: Thread;
+  readonly group: ChatGroupKey;
+  readonly activeRun?: AgentRun;
+  readonly lastRun?: AgentRun;
+  readonly pendingSecrets: readonly SecretRequest[];
+  readonly unsent?: OutboxEntry;
+  readonly pause?: { checking: boolean; text: string };
+  readonly roleName?: string;
+  readonly localLatest?: ThreadMessage;
+  readonly nowMs?: number;
+}): ChatRowModel {
+  const nowMs = input.nowMs ?? Date.now();
+  const { thread, activeRun, lastRun, pendingSecrets, unsent, pause, roleName } = input;
+  const threadRuns = [activeRun, lastRun].filter((r): r is AgentRun => Boolean(r));
+  const preview = chatPreview({
+    thread,
+    runs: threadRuns,
+    secretRequests: [...pendingSecrets],
+    now: nowMs,
+  });
+  const title = preview.title === "Untitled chat"
+    ? (roleName ? `${roleName} · New chat` : "New chat")
+    : preview.title;
+  const needsYou = preview.status === "waiting" || pendingSecrets.length > 0 || activeRun?.status === "waiting_input";
+
+  let stateKind: ChatRowStateKind = "idle";
+  let stateLabel = "";
+  if (needsYou) {
+    stateKind = "needs_you";
+    stateLabel = "Needs you";
+  } else if (unsent?.state === "failed" || preview.status === "failed") {
+    stateKind = "failed";
+    stateLabel = "Failed";
+  } else if (pause || unsent?.state === "waiting") {
+    stateKind = "waits";
+    stateLabel = "Waits";
+  } else if (activeRun || unsent?.state === "sending") {
+    stateKind = "working";
+    stateLabel = "Working";
+  } else if (preview.status === "missed") {
+    stateKind = "failed";
+    stateLabel = "Missed";
+  } else if (thread.unreadCount > 0) {
+    stateKind = "unread";
+    stateLabel = "";
+  }
+
+  const snippet = formatSnippetLine({
+    thread,
+    localLatest: !thread.lastMessage ? input.localLatest : undefined,
+    unsent,
+    roleName,
+  });
+
+  return {
+    kind: "thread",
+    key: `thread:${thread.id}`,
+    thread,
+    group: input.group,
+    title,
+    timeLabel: formatRowTime(thread.updatedAt, nowMs),
+    snippet,
+    stateKind,
+    stateLabel,
+    unread: thread.unreadCount > 0,
+    canArchive: thread.kind !== "role_main",
+  };
+}
+
+/**
+ * Build lightweight list slots (`group` headers + `threadId` slots) from fine-grained `useThreadIds`
+ * + active runs / pending secrets / outbox, without running per-row SQLite reads.
+ */
+export function buildChatListSlots(input: {
+  readonly ids: readonly ThreadId[];
+  readonly getThread: (id: ThreadId) => Thread | undefined;
+  readonly filter: ChatFilter;
+  readonly activeRuns: Readonly<Record<string, AgentRun>>;
+  readonly pendingSecrets: readonly SecretRequest[];
+  readonly outbox: readonly OutboxEntry[];
+  readonly nowMs?: number;
+}): ChatListSlot[] {
+  const nowMs = input.nowMs ?? Date.now();
+  const status = input.filter === "archived" ? "archived" : "active";
+  const threads: Thread[] = [];
+  for (const id of input.ids) {
+    const t = input.getThread(id);
+    if (!t) continue;
+    const ok = status === "archived"
+      ? !t.handoff && t.kind !== "system_internal"
+      : isListedChat(t);
+    if (!ok) continue;
+    if (input.filter === "unread" && t.unreadCount <= 0) continue;
+    threads.push(t);
+  }
+  if (threads.length === 0) return [];
+
+  const activeRunsList = Object.values(input.activeRuns);
+  const waitingIds = waitingChatIds({
+    threads,
+    runs: activeRunsList,
+    secretRequests: [...input.pendingSecrets],
+  });
+  const outboxActive = new Set<string>();
+  for (const entry of input.outbox) {
+    if (entry.state === "waiting" || entry.state === "sending") outboxActive.add(entry.threadId);
+  }
+
+  const grouped = new Map<ChatGroupKey, { threadId: ThreadId; updatedAt: string }[]>();
+  for (const key of CHAT_GROUP_ORDER) grouped.set(key, []);
+
+  for (const thread of threads) {
+    let group: ChatGroupKey;
+    if (input.filter === "active") {
+      const activeRun = input.activeRuns[thread.id];
+      if (waitingIds.has(thread.id) || activeRun?.status === "waiting_input") {
+        group = "needs_you";
+      } else if (activeRun || outboxActive.has(thread.id)) {
+        group = "working";
+      } else {
+        group = timeGroupFor(thread.updatedAt, nowMs);
+      }
+    } else {
+      group = timeGroupFor(thread.updatedAt, nowMs);
+    }
+    grouped.get(group)!.push({ threadId: thread.id, updatedAt: thread.updatedAt });
+  }
+
+  const slots: ChatListSlot[] = [];
+  for (const groupKey of CHAT_GROUP_ORDER) {
+    const rows = grouped.get(groupKey)!;
+    if (rows.length === 0) continue;
+    slots.push({
+      kind: "group",
+      key: `group:${groupKey}`,
+      group: groupKey,
+      label: CHAT_GROUP_LABELS[groupKey],
+    });
+    for (const row of rows) {
+      slots.push({
+        kind: "thread",
+        key: `thread:${row.threadId}`,
+        threadId: row.threadId,
+        group: groupKey,
+        updatedAt: row.updatedAt,
+      });
+    }
+  }
+  return slots;
+}
+
 export function buildChatListItems(input: BuildChatListInput): ChatListItem[] {
   const nowMs = input.nowMs ?? Date.now();
   const status = input.filter === "archived" ? "archived" : "active";
@@ -217,71 +381,35 @@ export function buildChatListItems(input: BuildChatListInput): ChatListItem[] {
     const role = roleById.get(thread.roleId);
     const activeRun = input.activeRuns[thread.id];
     const lastRun = input.lastRuns[thread.id];
-    const threadRuns = [activeRun, lastRun].filter((r): r is AgentRun => Boolean(r));
-    const preview = chatPreview({
-      thread,
-      runs: threadRuns,
-      secretRequests: [...input.pendingSecrets],
-      now: nowMs,
-    });
-    const title = preview.title === "Untitled chat"
-      ? (role?.name ? `${role.name} · New chat` : "New chat")
-      : preview.title;
     const unsent = outboxByThread.get(thread.id);
     const pause = activeRun ? input.pauseFor(activeRun) : undefined;
-    const needsYou = preview.status === "waiting" || waitingIds.has(thread.id);
-
-    let stateKind: ChatRowStateKind = "idle";
-    let stateLabel = "";
-    if (needsYou) {
-      stateKind = "needs_you";
-      stateLabel = "Needs you";
-    } else if (unsent?.state === "failed" || preview.status === "failed") {
-      stateKind = "failed";
-      stateLabel = "Failed";
-    } else if (pause || unsent?.state === "waiting") {
-      stateKind = "waits";
-      stateLabel = "Waits";
-    } else if (activeRun || unsent?.state === "sending") {
-      stateKind = "working";
-      stateLabel = "Working";
-    } else if (preview.status === "missed") {
-      stateKind = "failed";
-      stateLabel = "Missed";
-    } else if (thread.unreadCount > 0) {
-      stateKind = "unread";
-      stateLabel = "";
-    }
+    const threadSecrets = input.pendingSecrets.filter(
+      (req) => req.status === "pending" && (req.threadId === thread.id || (Boolean(thread.taskId) && req.taskId === thread.taskId)),
+    );
+    const needsYou = waitingIds.has(thread.id) || activeRun?.status === "waiting_input" || threadSecrets.length > 0;
 
     let group: ChatGroupKey;
     if (input.filter === "active") {
-      if (stateKind === "needs_you") group = "needs_you";
-      else if (stateKind === "working" || stateKind === "waits") group = "working";
+      if (needsYou) group = "needs_you";
+      else if (activeRun || pause || unsent?.state === "waiting" || unsent?.state === "sending") group = "working";
       else group = timeGroupFor(thread.updatedAt, nowMs);
     } else {
       group = timeGroupFor(thread.updatedAt, nowMs);
     }
 
-    const snippet = formatSnippetLine({
-      thread,
-      localLatest: input.localLatestFor?.(thread.id),
-      unsent,
-      roleName: role?.name,
-    });
-
-    grouped.get(group)!.push({
-      kind: "thread",
-      key: `thread:${thread.id}`,
+    const row = buildSingleRowModel({
       thread,
       group,
-      title,
-      timeLabel: formatRowTime(thread.updatedAt, nowMs),
-      snippet,
-      stateKind,
-      stateLabel,
-      unread: thread.unreadCount > 0,
-      canArchive: thread.kind !== "role_main",
+      activeRun,
+      lastRun,
+      pendingSecrets: threadSecrets,
+      unsent,
+      pause,
+      roleName: role?.name,
+      localLatest: !thread.lastMessage ? input.localLatestFor?.(thread.id) : undefined,
+      nowMs,
     });
+    grouped.get(group)!.push(row);
   }
 
   const items: ChatListItem[] = [];
@@ -308,75 +436,125 @@ export interface OrderLockSnapshot {
   readonly order: readonly string[];
   /** Group each thread was placed in when locked. */
   readonly groupById: ReadonlyMap<string, ChatGroupKey>;
+  /** Newest `updatedAt` among locked rows (so older rows paging onto the bottom never count as "new"). */
+  readonly newestUpdatedAt: string;
   /** Filter the snapshot belongs to (changing filter always resets the lock). */
   readonly filter: ChatFilter;
 }
 
-export interface StabilizedChatList {
-  readonly items: readonly ChatListItem[];
+type LockableEntry = ChatListItem | ChatListSlot;
+
+function entryThreadId(entry: LockableEntry): string | undefined {
+  if (entry.kind !== "thread") return undefined;
+  return "thread" in entry ? entry.thread.id : entry.threadId;
+}
+
+function entryUpdatedAt(entry: LockableEntry): string {
+  if (entry.kind !== "thread") return "";
+  return "thread" in entry ? entry.thread.updatedAt : entry.updatedAt;
+}
+
+export interface StabilizedList<T extends LockableEntry> {
+  readonly items: readonly T[];
   readonly snapshot: OrderLockSnapshot;
-  /** Count of newly arrived threads waiting outside the locked view. */
+  /** Count of newly arrived top-of-list threads waiting outside the locked view. */
   readonly pendingNewCount: number;
+  /** True when the live list wanted to reorder/add rows while locked. */
+  readonly hasDeferredChanges: boolean;
 }
 
 /**
  * Keeps row order and group placement frozen while `locked` is true (finger down, scrolling,
  * scrolled away from top, swipe open, or menu open). Row content updates in place without moving
- * rows; explicitly removed/archived threads disappear cleanly; newly arriving threads wait in
- * `pendingNewCount` until unlocked.
+ * rows; explicitly removed/archived threads disappear cleanly; newly arriving top-of-list threads
+ * wait in `pendingNewCount` until unlocked (older rows paging in at the bottom never trigger it).
  */
-export function stabilizeChatListItems(
-  nextItems: readonly ChatListItem[],
+export function stabilizeChatListItems<T extends LockableEntry>(
+  nextItems: readonly T[],
   filter: ChatFilter,
   locked: boolean,
   previous: OrderLockSnapshot | null,
-): StabilizedChatList {
-  const nextRowsById = new Map<string, ChatRowModel>();
+): StabilizedList<T> {
+  const nextRowsById = new Map<string, T>();
+  let newestUpdatedAt = "";
   for (const item of nextItems) {
-    if (item.kind === "thread") nextRowsById.set(item.thread.id, item);
+    const id = entryThreadId(item);
+    if (!id) continue;
+    nextRowsById.set(id, item);
+    const at = entryUpdatedAt(item);
+    if (at > newestUpdatedAt) newestUpdatedAt = at;
   }
 
   if (!locked || !previous || previous.filter !== filter || previous.order.length === 0) {
     const order: string[] = [];
     const groupById = new Map<string, ChatGroupKey>();
     for (const item of nextItems) {
-      if (item.kind === "thread") {
-        order.push(item.thread.id);
-        groupById.set(item.thread.id, item.group);
+      const id = entryThreadId(item);
+      if (id) {
+        order.push(id);
+        groupById.set(id, item.group);
       }
     }
     return {
       items: nextItems,
-      snapshot: { order, groupById, filter },
+      snapshot: { order, groupById, newestUpdatedAt, filter },
       pendingNewCount: 0,
+      hasDeferredChanges: false,
     };
   }
 
   // Rebuild items strictly in the locked order & groups, skipping only removed rows.
   const keptOrder: string[] = [];
   const keptGroupById = new Map<string, ChatGroupKey>();
-  const grouped = new Map<ChatGroupKey, ChatRowModel[]>();
+  const grouped = new Map<ChatGroupKey, T[]>();
   for (const key of CHAT_GROUP_ORDER) grouped.set(key, []);
 
   const lockedSet = new Set<string>();
+  let hasDeferredChanges = false;
+  let keptNewest = previous.newestUpdatedAt;
+
   for (const id of previous.order) {
     const fresh = nextRowsById.get(id);
     if (!fresh) continue;
     lockedSet.add(id);
     const lockedGroup = previous.groupById.get(id) ?? fresh.group;
+    if (fresh.group !== lockedGroup) hasDeferredChanges = true;
     keptOrder.push(id);
     keptGroupById.set(id, lockedGroup);
     grouped.get(lockedGroup)!.push(
-      fresh.group === lockedGroup ? fresh : { ...fresh, group: lockedGroup },
+      fresh.group === lockedGroup ? fresh : ({ ...fresh, group: lockedGroup } as T),
     );
   }
 
-  let pendingNewCount = 0;
-  for (const id of nextRowsById.keys()) {
-    if (!lockedSet.has(id)) pendingNewCount++;
+  // Check if relative order of kept items changed in nextItems.
+  if (!hasDeferredChanges) {
+    let idx = 0;
+    for (const item of nextItems) {
+      const id = entryThreadId(item);
+      if (!id || !lockedSet.has(id)) continue;
+      if (keptOrder[idx] !== id) {
+        hasDeferredChanges = true;
+        break;
+      }
+      idx++;
+    }
   }
 
-  const items: ChatListItem[] = [];
+  // Only count brand-new rows arriving at the top (needs_you / working / newer than previous newest).
+  // Older threads sliding onto the bottom of a 100-item page after an archive are NOT "new".
+  let pendingNewCount = 0;
+  for (const [id, item] of nextRowsById) {
+    if (lockedSet.has(id)) continue;
+    hasDeferredChanges = true;
+    const at = entryUpdatedAt(item);
+    const isTopArrival =
+      item.group === "needs_you" ||
+      item.group === "working" ||
+      (keptNewest !== "" && at > keptNewest);
+    if (isTopArrival) pendingNewCount++;
+  }
+
+  const items: T[] = [];
   for (const groupKey of CHAT_GROUP_ORDER) {
     const rows = grouped.get(groupKey)!;
     if (rows.length === 0) continue;
@@ -385,14 +563,15 @@ export function stabilizeChatListItems(
       key: `group:${groupKey}`,
       group: groupKey,
       label: CHAT_GROUP_LABELS[groupKey],
-    });
+    } as T);
     for (const row of rows) items.push(row);
   }
 
   return {
     items,
-    snapshot: { order: keptOrder, groupById: keptGroupById, filter },
+    snapshot: { order: keptOrder, groupById: keptGroupById, newestUpdatedAt: keptNewest, filter },
     pendingNewCount,
+    hasDeferredChanges,
   };
 }
 
@@ -415,6 +594,16 @@ export function chatListItemsAreEqual(a: ChatListItem, b: ChatListItem): boolean
       a.thread.status === b.thread.status &&
       a.thread.taskId === b.thread.taskId
     );
+  }
+  return false;
+}
+
+export function chatListSlotsAreEqual(a: ChatListSlot, b: ChatListSlot): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key) return false;
+  if (a.kind === "group" && b.kind === "group") return a.label === b.label;
+  if (a.kind === "thread" && b.kind === "thread") {
+    return a.threadId === b.threadId && a.group === b.group;
   }
   return false;
 }
@@ -466,7 +655,6 @@ export function searchLocalChats(
       continue;
     }
 
-    // Check lastMessage preview first (cheapest).
     const previewText = thread.lastMessage?.text ?? "";
     if (previewText && tokens.every((tok) => previewText.toLowerCase().includes(tok))) {
       seen.add(thread.id);
@@ -480,7 +668,6 @@ export function searchLocalChats(
       continue;
     }
 
-    // Check locally cached messages in SQLite if available.
     if (messagesFor) {
       const msgs = messagesFor(thread.id);
       for (const msg of msgs) {
@@ -515,7 +702,6 @@ export function mergeSearchResults(
   const byId = new Map<string, ChatSearchResult>();
   const ordered: ChatSearchResult[] = [];
 
-  // Keep local matches first in their instant order, enriching snippet if remote has a message match.
   const remoteById = new Map(remote.map((hit) => [hit.threadId, hit]));
   for (const item of local) {
     const server = remoteById.get(item.threadId);
@@ -530,7 +716,6 @@ export function mergeSearchResults(
     ordered.push(merged);
   }
 
-  // Append remote-only matches (e.g. older messages not cached on the phone).
   for (const hit of remote) {
     if (byId.has(hit.threadId)) continue;
     const item: ChatSearchResult = {

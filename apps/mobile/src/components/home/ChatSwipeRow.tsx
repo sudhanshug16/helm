@@ -1,21 +1,5 @@
-import {
-  createContext,
-  memo,
-  use,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import {
-  Platform,
-  Pressable,
-  StyleSheet,
-  View,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
-} from "react-native";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { Platform, Pressable, StyleSheet, View } from "react-native";
 import ReanimatedSwipeable, {
   type SwipeableMethods,
 } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -28,142 +12,25 @@ import Animated, {
   type SharedValue,
 } from "react-native-reanimated";
 import type { Thread, ThreadId } from "@helm/protocol";
-import type { ChatRowModel } from "../../lib/chat-list-model";
+import {
+  buildSingleRowModel,
+  type ChatGroupKey,
+  type ChatRowModel,
+} from "../../lib/chat-list-model";
+import { chats, useThreadRow } from "../../lib/helm";
 import { layout, space, useThemeColors } from "../../lib/theme";
 import { Icon, StatusDot, Text, hapticSelection } from "../kit";
 
 const SWIPE_ACTION_WIDTH = 76;
 const SWIPE_THRESHOLD = 64;
 const FAIL_OFFSET_Y: [number, number] = [-10, 10];
+const ACTIVE_OFFSET_X: [number, number] = [-16, 16];
 const SWIPE_SPRING = {
   damping: 26,
   mass: 0.7,
   overshootClamping: true,
   stiffness: 330,
 };
-
-/**
- * Scroll gate context (adapted from T3 Code's `useSwipeableScrollGate`, MIT).
- * Keeps vertical scrolling smooth and prevents accidental horizontal swipes during flings.
- */
-const SwipeableScrollGateContext = createContext(true);
-
-export function SwipeableScrollGateProvider({
-  enabled,
-  children,
-}: {
-  enabled: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <SwipeableScrollGateContext.Provider value={enabled}>
-      {children}
-    </SwipeableScrollGateContext.Provider>
-  );
-}
-
-export function useSwipeableScrollGate(options?: {
-  onScroll?: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
-  onScrollBeginDrag?: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
-  onScrollActivityChange?: (scrolling: boolean) => void;
-}) {
-  const [gateActive, setGateActive] = useState(false);
-  const gateActiveRef = useRef(false);
-  const draggingRef = useRef(false);
-  const momentumRef = useRef(false);
-  const dragStartYRef = useRef(0);
-  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const externalOnScroll = options?.onScroll;
-  const externalOnScrollBeginDrag = options?.onScrollBeginDrag;
-  const onScrollActivityChange = options?.onScrollActivityChange;
-
-  const update = useCallback((next: boolean) => {
-    if (gateActiveRef.current !== next) {
-      gateActiveRef.current = next;
-      setGateActive(next);
-    }
-  }, []);
-
-  const clearSettle = useCallback(() => {
-    if (settleTimerRef.current !== null) {
-      clearTimeout(settleTimerRef.current);
-      settleTimerRef.current = null;
-    }
-  }, []);
-
-  const settleScroll = useCallback(() => {
-    clearSettle();
-    momentumRef.current = false;
-    update(false);
-    onScrollActivityChange?.(false);
-  }, [clearSettle, onScrollActivityChange, update]);
-
-  const scheduleSettle = useCallback(
-    (delayMs: number) => {
-      clearSettle();
-      settleTimerRef.current = setTimeout(settleScroll, delayMs);
-    },
-    [clearSettle, settleScroll],
-  );
-
-  useEffect(() => () => clearSettle(), [clearSettle]);
-
-  const onScrollBeginDrag = useCallback(
-    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      draggingRef.current = true;
-      momentumRef.current = false;
-      dragStartYRef.current = event.nativeEvent.contentOffset.y;
-      clearSettle();
-      onScrollActivityChange?.(true);
-      externalOnScrollBeginDrag?.(event);
-    },
-    [clearSettle, externalOnScrollBeginDrag, onScrollActivityChange],
-  );
-
-  const onScroll = useCallback(
-    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (
-        draggingRef.current &&
-        !gateActiveRef.current &&
-        Math.abs(event.nativeEvent.contentOffset.y - dragStartYRef.current) > 4
-      ) {
-        update(true);
-      }
-      if (momentumRef.current) {
-        scheduleSettle(350);
-      }
-      externalOnScroll?.(event);
-    },
-    [externalOnScroll, scheduleSettle, update],
-  );
-
-  const onScrollEndDrag = useCallback(() => {
-    draggingRef.current = false;
-    scheduleSettle(160);
-  }, [scheduleSettle]);
-
-  const onMomentumScrollBegin = useCallback(() => {
-    momentumRef.current = true;
-    onScrollActivityChange?.(true);
-    scheduleSettle(350);
-  }, [onScrollActivityChange, scheduleSettle]);
-
-  const onMomentumScrollEnd = useCallback(() => {
-    settleScroll();
-  }, [settleScroll]);
-
-  return {
-    swipeEnabled: !gateActive,
-    scrollGateHandlers: {
-      onScroll,
-      onScrollBeginDrag,
-      onScrollEndDrag,
-      onMomentumScrollBegin,
-      onMomentumScrollEnd,
-    },
-  };
-}
 
 function SwipeActionPill({
   side,
@@ -226,7 +93,10 @@ function SwipeActionPill({
 }
 
 export interface ChatSwipeRowProps {
-  readonly row: ChatRowModel;
+  readonly threadId: ThreadId;
+  readonly group: ChatGroupKey;
+  readonly roleName?: string;
+  readonly timeTick: string;
   readonly online: boolean;
   readonly onPress: (thread: Thread) => void;
   readonly onPressIn: (threadId: ThreadId) => void;
@@ -320,8 +190,17 @@ function RowBody({
   );
 }
 
+/**
+ * Per-row subscribed chat item (`useThreadRow(threadId)`).
+ * - Only THIS row re-renders when its thread metadata, run, or unread dot changes (0 renders of sibling rows).
+ * - Swipe actions mount lazily only when the user actually starts swiping this row (0 Reanimated hooks during fling).
+ * - Vertical flings reject horizontal pan natively via `failOffsetY` / `activeOffsetX` with zero JS re-renders.
+ */
 export const ChatSwipeRow = memo(function ChatSwipeRow({
-  row,
+  threadId,
+  group,
+  roleName,
+  timeTick,
   online,
   onPress,
   onPressIn,
@@ -332,35 +211,72 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
   onSwipeableClose,
 }: ChatSwipeRowProps) {
   const c = useThemeColors();
-  const gateEnabled = use(SwipeableScrollGateContext);
+  const rowState = useThreadRow(threadId);
   const swipeableRef = useRef<SwipeableMethods | null>(null);
-  const isArchived = row.thread.status === "archived";
-  const allowArchive = online && (isArchived || row.canArchive);
-  const allowReadToggle = online && !isArchived;
+  // Lazily mount the animated swipe actions ONLY while this row is actively being swiped (T3 Code pattern).
+  const [actionsMounted, setActionsMounted] = useState(false);
+
+  const thread = rowState.thread;
+
+  const row = useMemo(() => {
+    void timeTick;
+    if (!thread) return undefined;
+    return buildSingleRowModel({
+      thread,
+      group,
+      activeRun: rowState.activeRun,
+      lastRun: rowState.lastRun,
+      pendingSecrets: rowState.pendingSecrets,
+      unsent: rowState.unsent,
+      pause: rowState.pause,
+      roleName,
+      localLatest: !thread.lastMessage ? chats.messages(thread.id, 1)[0] : undefined,
+    });
+  }, [
+    group,
+    roleName,
+    rowState.activeRun,
+    rowState.lastRun,
+    rowState.pause,
+    rowState.pendingSecrets,
+    rowState.unsent,
+    thread,
+    timeTick,
+  ]);
 
   const handlePress = useCallback(() => {
+    if (!thread) return;
     swipeableRef.current?.close();
-    onPress(row.thread);
-  }, [onPress, row.thread]);
+    onPress(thread);
+  }, [onPress, thread]);
 
   const handlePressIn = useCallback(() => {
-    onPressIn(row.thread.id);
-  }, [onPressIn, row.thread.id]);
+    onPressIn(threadId);
+  }, [onPressIn, threadId]);
 
   const handleLongPress = useCallback(() => {
+    if (!thread) return;
     swipeableRef.current?.close();
-    onLongPress(row.thread);
-  }, [onLongPress, row.thread]);
+    onLongPress(thread);
+  }, [onLongPress, thread]);
 
   const handleArchive = useCallback(() => {
+    if (!thread) return;
     swipeableRef.current?.close();
-    onSwipeArchive(row.thread);
-  }, [onSwipeArchive, row.thread]);
+    onSwipeArchive(thread);
+  }, [onSwipeArchive, thread]);
 
   const handleToggleRead = useCallback(() => {
+    if (!thread) return;
     swipeableRef.current?.close();
-    onSwipeToggleRead(row.thread);
-  }, [onSwipeToggleRead, row.thread]);
+    onSwipeToggleRead(thread);
+  }, [onSwipeToggleRead, thread]);
+
+  if (!row || !thread) return null;
+
+  const isArchived = thread.status === "archived";
+  const allowArchive = online && (isArchived || row.canArchive);
+  const allowReadToggle = online && !isArchived;
 
   const body = (
     <RowBody
@@ -378,16 +294,21 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
   return (
     <ReanimatedSwipeable
       ref={swipeableRef}
-      enabled={gateEnabled}
       animationOptions={SWIPE_SPRING}
       friction={1.2}
       failOffsetY={FAIL_OFFSET_Y}
+      activeOffsetX={ACTIVE_OFFSET_X}
       leftThreshold={SWIPE_THRESHOLD}
       rightThreshold={SWIPE_THRESHOLD}
       overshootLeft={false}
       overshootRight={false}
       containerStyle={{ backgroundColor: c.canvas }}
+      onSwipeableOpenStartDrag={() => {
+        setActionsMounted(true);
+        if (swipeableRef.current) onSwipeableWillOpen(swipeableRef.current);
+      }}
       onSwipeableWillOpen={() => {
+        setActionsMounted(true);
         if (swipeableRef.current) onSwipeableWillOpen(swipeableRef.current);
       }}
       onSwipeableOpen={(direction) => {
@@ -398,35 +319,44 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
         }
       }}
       onSwipeableClose={() => {
+        setActionsMounted(false);
         if (swipeableRef.current) onSwipeableClose(swipeableRef.current);
       }}
       renderLeftActions={
         allowReadToggle
           ? (_progress, translation) => (
-              <SwipeActionPill
-                side="left"
-                translation={translation}
-                icon={row.unread ? "check" : "inbox"}
-                label={row.unread ? "Read" : "Unread"}
-                bgColor={c.accentSoft}
-                inkColor={c.accent}
-                onPress={handleToggleRead}
-              />
+              <View style={styles.swipeSlotPlaceholder}>
+                {actionsMounted ? (
+                  <SwipeActionPill
+                    side="left"
+                    translation={translation}
+                    icon={row.unread ? "check" : "inbox"}
+                    label={row.unread ? "Read" : "Unread"}
+                    bgColor={c.accentSoft}
+                    inkColor={c.accent}
+                    onPress={handleToggleRead}
+                  />
+                ) : null}
+              </View>
             )
           : undefined
       }
       renderRightActions={
         allowArchive
           ? (_progress, translation) => (
-              <SwipeActionPill
-                side="right"
-                translation={translation}
-                icon={isArchived ? "archive-restore" : "archive"}
-                label={isArchived ? "Restore" : "Archive"}
-                bgColor={isArchived ? c.okSoft : c.surface}
-                inkColor={isArchived ? c.ok : c.text}
-                onPress={handleArchive}
-              />
+              <View style={styles.swipeSlotPlaceholder}>
+                {actionsMounted ? (
+                  <SwipeActionPill
+                    side="right"
+                    translation={translation}
+                    icon={isArchived ? "archive-restore" : "archive"}
+                    label={isArchived ? "Restore" : "Archive"}
+                    bgColor={isArchived ? c.okSoft : c.surface}
+                    inkColor={isArchived ? c.ok : c.text}
+                    onPress={handleArchive}
+                  />
+                ) : null}
+              </View>
             )
           : undefined
       }
@@ -473,8 +403,13 @@ const styles = StyleSheet.create({
     gap: 5,
     flexShrink: 0,
   },
+  swipeSlotPlaceholder: {
+    width: SWIPE_ACTION_WIDTH,
+    height: "100%",
+  },
   swipeSlot: {
     width: SWIPE_ACTION_WIDTH,
+    height: "100%",
     justifyContent: "center",
     alignItems: "center",
   },
