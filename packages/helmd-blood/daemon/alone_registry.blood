@@ -526,7 +526,7 @@ pub fn alone_dispatch_registered_rpc(
     mut st: AloneState,
     ctx: AloneRpcCtx,
     ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
     // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
     if area_continuity_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_agents_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
@@ -548,7 +548,7 @@ pub fn alone_dispatch_registered_http(
     ctx: AloneHttpCtx,
     req: http.Request,
     ws_hub: view AloneWsHub,
-) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
     // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
     if area_continuity_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
     if area_agents_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }

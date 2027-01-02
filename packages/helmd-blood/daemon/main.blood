@@ -3,6 +3,7 @@ namespace helmd_blood
 priv struct CliOpts {
     worker_mode: bool = false
     alone_mode: bool = false
+    alone_supervised: bool = false
     tz_check_mode: bool = false
     host: str = "127.0.0.1"
     port: u16 = 0u16
@@ -22,8 +23,10 @@ priv fn parse_args(args: Vec<str>) -> CliOpts {
         let a = args[i].clone()
         if a == "--worker" {
             opts.worker_mode = true
-        } else if a == "--alone" {
+        } else if a == "--alone" || a == "d" || a == "daemon" {
             opts.alone_mode = true
+        } else if a == "--alone-supervised" {
+            opts.alone_supervised = true
         } else if a == "--tz-check" {
             opts.tz_check_mode = true
         } else if a == "--host" && i + 1u64 < args.len() {
@@ -205,9 +208,37 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
         }
         return
     }
+    if opts.alone_supervised {
+        provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live } {
+            let eff = opts.clone()
+            if eff.port == 0u16 {
+                if std.sys.Env.var("HELM_PORT") is .Some(ps) { eff.port = (std.num.parse_u64(ps) ?? 0u64).to_u16() }
+                eff.public_port = eff.port
+            }
+            if eff.data_dir.len() == 0u64 {
+                if std.sys.Env.var("HELM_DATA_DIR") is .Some(dd) { eff.data_dir = dd }
+            }
+            if eff.host == "127.0.0.1" {
+                if std.sys.Env.var("HELM_HOST") is .Some(hs) { if hs.len() > 0u64 { eff.host = hs } }
+            }
+            run_alone_supervised(eff)
+        }
+        return
+    }
     if opts.alone_mode {
         provide { std.sys.Host, std.sys.Threads.Live, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
-            run_alone_server(opts)
+            let eff = opts.clone()
+            if eff.port == 0u16 {
+                if std.sys.Env.var("HELM_PORT") is .Some(ps) { eff.port = (std.num.parse_u64(ps) ?? 0u64).to_u16() }
+                eff.public_port = eff.port
+            }
+            if eff.data_dir.len() == 0u64 {
+                if std.sys.Env.var("HELM_DATA_DIR") is .Some(dd) { eff.data_dir = dd }
+            }
+            if eff.host == "127.0.0.1" {
+                if std.sys.Env.var("HELM_HOST") is .Some(hs) { if hs.len() > 0u64 { eff.host = hs } }
+            }
+            run_alone_server(eff)
         }
         return
     }

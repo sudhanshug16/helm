@@ -74,29 +74,18 @@ priv fn hub_http_req(
     }
 }
 
-/// Read active Hub connection `(url, apiKey)` from local settings (`local.hub.config` / `hub.config` + `local.hub.apiKey`).
-priv fn load_hub_conn(st: view AloneState) -> Option<(str, str)> needs { helmd_sqlite.Sqlite } {
-    let url = ""
-    let enabled = true
-    if st.eng.db.get_setting("hub.config") is .Some(hc) {
-        let c = std.json.Cursor.new(std.bytes.of_str(hc).view_of())
-        if (try c.opt_str("url")) is .Ok(.Some(u)) { url = u.trim().clone() }
-        if (try c.opt_bool("enabled")) is .Ok(.Some(e)) { enabled = e }
+/// Read active Hub connection `(url, apiKey)` via `SecretStore` (`hub.config.apiKeyRef` -> `secret:hub_api_key`)
+/// with fallback to `local.hub.apiKey`.
+priv fn load_hub_conn(st: view AloneState) -> Option<(str, str)> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env } {
+    match hub_load_full_config(st.eng.db, st.data_dir.clone()) {
+        .Some((url, api_key, _, _, _)) => .Some((url, api_key)),
+        .None => .None,
     }
-    if !enabled || url.len() == 0u64 { return .None }
-    let api_key = match st.eng.db.get_setting("local.hub.apiKey") {
-        .Some(v) => {
-            let c = std.json.Cursor.new(std.bytes.of_str(v).view_of())
-            match (try c.as_str()) { .Ok(s) => s, .Err(_) => "" }
-        },
-        .None => "",
-    }
-    if api_key.len() == 0u64 { return .None }
-    .Some((url, api_key))
 }
 
-priv fn save_hub_local_key(mut st: AloneState, api_key: str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
-    let _ = commit_setting_json(mut st, "local.hub.apiKey", std.json.encode(api_key))
+priv fn save_hub_local_key(mut st: AloneState, api_key: str) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // Store in `<dataDir>/secrets.json` (`secret:hub_api_key`), matching TS `SecretStore`!
+    let _ = secrets_set_value(st.data_dir.clone(), "hub_api_key", api_key, .Some(true))
 }
 
 priv fn build_hub_status_json(st: view AloneState, connected: bool, identity_json: str, err_opt: Option<str>) -> str needs { helmd_sqlite.Sqlite } {
@@ -120,7 +109,7 @@ priv fn build_hub_status_json(st: view AloneState, connected: bool, identity_jso
         .Some(e) => json_push_kv_str(mut out, "error", e, false),
         .None => json_push_kv_raw(mut out, "error", "null", false),
     }
-    let cfg_j = "{\"enabled\":${if enabled { "true" } else { "false" }},\"url\":${std.json.encode(url)},\"apiKeyRef\":\"hub.api_key\",\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
+    let cfg_j = "{\"enabled\":${if enabled { "true" } else { "false" }},\"url\":${std.json.encode(url)},\"apiKeyRef\":\"secret:hub_api_key\",\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
     json_push_kv_raw(mut out, "config", cfg_j, false)
     out.push_byte(125u8)
     helmd_oplog.bytes_to_str(out)
@@ -204,7 +193,7 @@ pub fn alone_hub_rpc(
         let acc_j = "{\"hubId\":${std.json.encode(hub_id)},\"url\":${std.json.encode(hub_url.clone())},\"email\":${std.json.encode(email)}}"
         let _ = commit_setting_json(mut st, "local.hub.account", acc_j)
         save_hub_local_key(mut st, api_key.clone())
-        let hc_j = "{\"enabled\":true,\"url\":${std.json.encode(hub_url.clone())},\"apiKeyRef\":\"hub.api_key\",\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
+        let hc_j = "{\"enabled\":true,\"url\":${std.json.encode(hub_url.clone())},\"apiKeyRef\":\"secret:hub_api_key\",\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
         let _ = commit_setting_json(mut st, "hub.config", hc_j)
 
         // 4. Verify identity with `GET /api/me`
