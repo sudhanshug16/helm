@@ -192,7 +192,8 @@ export function describeVendorError(
   rawBody?: string,
   opts: { requestDependent429?: boolean } = {},
 ): { status: number; kind: string; message: string; shouldRetry?: boolean } {
-  const lower = (rawBody ?? "").toLowerCase();
+  const sample = rawBody && rawBody.length > MAX_VENDOR_ERROR_INSPECT_BYTES ? rawBody.slice(0, MAX_VENDOR_ERROR_INSPECT_BYTES) : (rawBody ?? "");
+  const lower = sample.toLowerCase();
   const mentionsSize =
     /\b(?:request_too_large|context_length_exceeded|string_above_max_length)\b/.test(lower) ||
     /\b(?:request|prompt|input|message|payload)\s+(?:is\s+)?too\s+(?:large|long|big)\b/.test(lower) ||
@@ -280,65 +281,142 @@ export function describeVendorError(
   };
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Maximum number of characters inspected by any error regex or member allow-list filter (64 KB). */
+export const MAX_VENDOR_ERROR_INSPECT_BYTES = 64 * 1024;
+
+function isTokenWordChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 97 && code <= 122) || // a-z
+    code === 45 || // -
+    code === 95 // _
+  );
+}
+
+/** Linear O(N) token boundary check; treats `-` and `_` as word characters so `max` never matches `max_tokens` and `pro` never matches `gemini-2.5-pro`. */
+function containsBoundedToken(lowerText: string, lowerToken: string): boolean {
+  let pos = lowerText.indexOf(lowerToken);
+  while (pos !== -1) {
+    const leftOk = pos === 0 || !isTokenWordChar(lowerText.charCodeAt(pos - 1));
+    const end = pos + lowerToken.length;
+    const rightOk = end === lowerText.length || !isTokenWordChar(lowerText.charCodeAt(end));
+    if (leftOk && rightOk) return true;
+    pos = lowerText.indexOf(lowerToken, pos + 1);
+  }
+  return false;
+}
+
+function isEmailLocalChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 46 || // .
+    code === 95 || // _
+    code === 37 || // %
+    code === 43 || // +
+    code === 45 // -
+  );
+}
+
+function isEmailDomainChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 46 || // .
+    code === 45 // -
+  );
+}
+
+/** Strictly O(N) zero-regex email scanner (immune to quadratic ReDoS on hyphenated/dotted payloads). */
+function containsEmailAddress(text: string): boolean {
+  let idx = text.indexOf("@");
+  while (idx !== -1) {
+    let l = idx;
+    while (l > 0 && idx - l < 64 && isEmailLocalChar(text.charCodeAt(l - 1))) l--;
+    let r = idx + 1;
+    while (r < text.length && r - (idx + 1) < 253 && isEmailDomainChar(text.charCodeAt(r))) r++;
+    if (l < idx && r > idx + 3) {
+      const domain = text.slice(idx + 1, r);
+      const lastDot = domain.lastIndexOf(".");
+      if (lastDot > 0 && domain.length - lastDot - 1 >= 2 && domain.length - lastDot - 1 <= 24) {
+        let tldOk = true;
+        for (let i = lastDot + 1; i < domain.length; i++) {
+          const ch = domain.charCodeAt(i);
+          if (!((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122))) {
+            tldOk = false;
+            break;
+          }
+        }
+        if (tldOk) return true;
+      }
+    }
+    idx = text.indexOf("@", idx + 1);
+  }
+  return false;
 }
 
 /**
- * True when an upstream vendor error payload mentions any Hub account identity (id, label, email,
- * org/workspace/project) or generic email / org-proj-acct id / billing / credit / plan /
- * subscription / organisation-settings / disabled-access wording.
+ * Second-belt check: true when a vendor error payload mentions any real Hub account identity
+ * (email, vendor account/org/workspace/project id, numeric project number, Codex org id/title) or
+ * generic email / org-proj-acct id / tier / billing / credit / plan / subscription / org-settings /
+ * disabled-access wording.
  *
- * Used by BOTH HTTP error passthrough (400/404/413/422/request-dependent 429) and SSE stream
- * error filtering so request errors reach tools unchanged while account details never leak.
+ * Inspects at most the first 64 KB with strictly linear, non-backtracking scans (< 5 ms even on 5 MB).
  */
 export function mentionsAccountBehindHub(rawText: string, knownAccountTokens: readonly string[] = []): boolean {
   if (!rawText || !rawText.trim()) return false;
+  const sample = rawText.length > MAX_VENDOR_ERROR_INSPECT_BYTES ? rawText.slice(0, MAX_VENDOR_ERROR_INSPECT_BYTES) : rawText;
 
-  // 1. Check every known Hub account identifier (id, label, email, vendor accountId, projectId, org).
-  const lower = rawText.toLowerCase();
-  for (const token of knownAccountTokens) {
-    const clean = token.trim();
-    if (clean.length < 3) continue;
-    const cleanLower = clean.toLowerCase();
-    if (!lower.includes(cleanLower)) continue;
-    // Short/word-like tokens (e.g. a short admin label like "Sub" or "Dev") require non-alphanumeric boundaries
-    // so they never collide with normal vendor error words like "max_tokens" or "subject".
-    const looksStructuredId = /[@/_.:-]/.test(clean) || clean.length >= 10;
-    if (looksStructuredId) return true;
-    const bounded = new RegExp(`(?<![a-z0-9])${escapeRegExp(cleanLower)}(?![a-z0-9])`, "i");
-    if (bounded.test(rawText)) return true;
+  // 1. Check every vendor-known Hub account identifier (email, account_id, project_id, org uuid/name/list).
+  if (knownAccountTokens.length > 0) {
+    const lower = sample.toLowerCase();
+    for (const token of knownAccountTokens) {
+      const clean = token.trim();
+      if (clean.length < 3) continue;
+      const cleanLower = clean.toLowerCase();
+      if (!lower.includes(cleanLower)) continue;
+      const looksStructuredId = /[@/.]/.test(clean) || clean.length >= 12;
+      if (looksStructuredId) return true;
+      if (containsBoundedToken(lower, cleanLower)) return true;
+    }
   }
 
-  // 2. Any email address or GCP service account.
-  if (/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/i.test(rawText)) return true;
+  // 2. Any email address or GCP service account (O(N), zero regex).
+  if (sample.includes("@") && containsEmailAddress(sample)) return true;
 
-  // 3. Any org-/proj-/acct-/ws-/acc-/tenant-/key-like identifier or GCP `projects/<id>` / `organizations/<id>`.
+  // 3. Any org-/proj-/acct-/ws-/acc-/tenant-/key-like identifier, GCP project path, or numeric GCP project number.
   if (
-    /\b(?:org|proj|acct|ws|acc|workspace|tenant|cust|cus|team)[-_][a-z0-9][a-z0-9_-]{2,}\b/i.test(rawText) ||
-    /\b(?:projects|organizations)\/[a-z0-9][a-z0-9_.:-]{2,}/i.test(rawText) ||
-    /\b(?:sk-ant-|sk-proj-|sk-live-|AIza[0-9A-Za-z_-]{10})/i.test(rawText)
+    /\b(?:org|proj|acct|ws|acc|workspace|tenant|cust|cus|team)[-_][a-z0-9][a-z0-9_-]{2,64}\b/i.test(sample) ||
+    /\b(?:projects|organizations)\/[a-z0-9][a-z0-9_.:-]{2,64}/i.test(sample) ||
+    /\b(?:project(?:_number|_id)?[\s:#'"`]{1,4}\d{6,20}|consumer\s+['"`]?project)/i.test(sample) ||
+    /\b(?:sk-ant-|sk-proj-|sk-live-|AIza[0-9A-Za-z_-]{10,64})/i.test(sample)
   ) {
     return true;
   }
 
-  // 4. Billing, credit, plan, subscription, organisation/workspace settings, or disabled/suspended access.
+  // 4. Billing, credit, plan, tier, verification, settings URLs, org/workspace settings, or disabled access.
   if (
     /\b(?:billing|credit\s+balance|out\s+of\s+credit|credits?\s+(?:depleted|exhausted|remaining|too\s+low|balance)|payment\s+(?:required|method|failed|issue)|invoice|unpaid|past\s+due|spend(?:ing)?\s+limit|hard\s+limit)\b/i.test(
-      rawText,
+      sample,
     ) ||
-    /\b(?:subscription|plan\s+(?:limit|tier|selection|type|upgrade|expired|inactive)|(?:free|pro|max|team|enterprise|business|personal)\s+plan|upgrade\s+your\s+plan)\b/i.test(
-      rawText,
+    /\b(?:subscription|plan\s+(?:limit|tier|selection|type|upgrade|expired|inactive)|(?:free|pro|max|team|enterprise|business|personal)\s+plan|upgrade\s+your\s+plan|usage\s+tier\s+\d{1,4}|current\s+tier\b|tier\s+\d{1,4}\b)\b/i.test(
+      sample,
     ) ||
+    /\b(?:your\s+(?:current\s+|personal\s+|openai\s+|anthropic\s+|claude\s+|google\s+|chatgpt\s+)?account\b|account\s+(?:limits?|verification|must\s+be\s+verified|not\s+(?:verified|eligible))|oauth\s+token)\b/i.test(
+      sample,
+    ) ||
+    /\/settings\/(?:organization|limits|billing|plan)\b/i.test(sample) ||
     /\b(?:organi[sz]ation(?:'s)?|workspace(?:'s)?|tenant(?:'s)?)\b[^.\n]{0,60}\b(?:settings?|policy|policies|compliance|suspended|disabled|blocked|restricted|limit|quota|billing|tier|access|admin|owner|member|hook|spend|denied)\b/i.test(
-      rawText,
+      sample,
     ) ||
-    /\b(?:organi[sz]ation|workspace|billing\s+account)\s+['"`]?[A-Za-z0-9]/i.test(rawText) ||
+    /\b(?:organi[sz]ation|workspace|billing\s+account)\s+['"`]?[A-Za-z0-9]/i.test(sample) ||
     /\b(?:account|access|user|key|project)\s+(?:has\s+been\s+|is\s+)?(?:suspended|disabled|banned|terminated|revoked|deactivated|locked|restricted|blocked)\b/i.test(
-      rawText,
+      sample,
     ) ||
     /\b(?:ACCOUNT_DISABLED|BILLING_DISABLED|USER_SUSPENDED|ACCOUNT_SUSPENDED|PERMISSION_DENIED|IAM\s+denied|workspace_access_denied|workspace_owner_credits_depleted|workspace_member_credits_depleted|organization_spend_limit_exceeded|project_spend_limit_exceeded|api_key_spend_limit_exceeded|insufficient_quota|billing_hard_limit_reached|billing_not_active|credit_balance_too_low)\b/i.test(
-      rawText,
+      sample,
     )
   ) {
     return true;
@@ -349,83 +427,168 @@ export function mentionsAccountBehindHub(rawText: string, knownAccountTokens: re
 
 const PASSTHROUGH_REQUEST_ERROR_STATUSES = new Set([400, 404, 413, 422]);
 
+const KNOWN_VENDOR_ERROR_TYPES = new Set([
+  "invalid_request_error",
+  "not_found_error",
+  "request_too_large",
+  "unprocessable_entity_error",
+  "rate_limit_error",
+  "overloaded_error",
+  "api_error",
+  "server_error",
+]);
+
+const KNOWN_VENDOR_ERROR_CODES = new Set([
+  "context_length_exceeded",
+  "previous_response_not_found",
+  "invalid_encrypted_content",
+  "invalid_prompt",
+  "invalid_image_request",
+  "invalid_audio_input",
+  "model_not_found",
+  "tool_collision",
+  "content_policy_violation",
+  "string_above_max_length",
+  "invalid_value",
+  "missing_required_parameter",
+  "unknown_parameter",
+  "unsupported_parameter",
+  "unsupported_value",
+  "invalid_type",
+  "invalid_json_format",
+  "item_not_found",
+  "max_tokens_exceeded",
+  "rate_limit_exceeded",
+  "usage_limit_reached",
+  "server_overloaded",
+]);
+
+const SAFE_PARAM_RE = /^[a-zA-Z0-9_.\[\]-]{1,80}$/;
+
 /**
- * Single decision for HTTP vendor errors (>= 400):
- * - 400, 404, 413, 422, and request-dependent 429: pass back the vendor's exact status, JSON shape,
- *   type, code, param, details, and message UNCHANGED, UNLESS the text speaks about the account
- *   behind the Hub (`mentionsAccountBehindHub`) or is not valid JSON.
- * - 401, 402, 403, non-request-dependent 429, 5xx (and any redacted 4xx): plain Hub text in the
- *   vendor's error JSON shape with the right status and `Retry-After`.
+ * Member allow-list of real vendor request-error sentences that CLI tools act on or that help the
+ * caller fix their own prompt/request. Each pattern matches ONLY the vendor's real sentence (no
+ * nested or overlapping quantifiers, bounded input <= 4 KB) so surrounding account/org text never
+ * passes through.
  */
-export function buildSafeVendorErrorResponse(params: {
-  providerType: HubProviderType;
-  providerLabel: string;
-  upstreamStatus: number;
-  rawBody: string;
-  knownAccountTokens: readonly string[];
-  headers?: Headers;
-  retryAfterSec?: number | null;
-  resetAt?: string | null;
-  requestDependent429?: boolean;
-  onRedacted?: (brief: string) => void;
-}): Response {
-  const {
-    providerType,
-    providerLabel: label,
-    upstreamStatus,
-    rawBody,
-    knownAccountTokens,
-    headers,
-    retryAfterSec,
-    resetAt,
-    requestDependent429,
-    onRedacted,
-  } = params;
+const ALLOWED_VENDOR_ERROR_SENTENCES: readonly RegExp[] = [
+  // 1. Too long / context / max_tokens
+  /\bprompt is too long:\s*\d{1,12}\s+tokens\s*>\s*\d{1,12}\s+maximum/i,
+  /\binput length and `?max_tokens`? exceed context limit:\s*\d{1,12}\s*\+\s*\d{1,12}\s*>\s*\d{1,12}(?:,\s*decrease input length or `?max_tokens`? and try again)?/i,
+  /\bmax_tokens:\s*\d{1,12}\s*>\s*\d{1,12},\s*which is the maximum allowed number of output tokens for [a-zA-Z0-9._:/-]{1,80}\.?/i,
+  /\bRequest exceeds the maximum size\.?/i,
+  /\bRequest size exceeds maximum allowed\.?/i,
+  /\bYour input exceeds the context window of this model\.(?:\s*Please adjust your input and try again\.)?/i,
+  /\bThe context window for this model has been exceeded\.?/i,
+  /\bThis model's maximum context length is \d{1,12} tokens\.(?:\s*However, (?:your messages|you requested) [0-9,]{1,16} tokens[^.\n]{0,120}\.)?/i,
+  /\bInput tokens exceed the configured limit of \d{1,12} tokens\.?/i,
+  /\bExpected a string with maximum length \d{1,12}, but got a string with length \d{1,12} instead\.?/i,
+  /\bThe input token count(?:\s*\(\d{1,12}\))?\s+exceeds the maximum number of tokens allowed(?:\s*\(\d{1,12}\))?(?:\s+for model [a-zA-Z0-9._:/-]{1,80})?\.?/i,
+  /\bRequest payload size exceeds the limit:\s*\d{1,16}\s+bytes\.?/i,
 
-  const eligibleForPassthrough =
-    PASSTHROUGH_REQUEST_ERROR_STATUSES.has(upstreamStatus) ||
-    (upstreamStatus === 429 && (requestDependent429 ?? isRequestDependentLimitError(rawBody)));
+  // 2. Image, PDF, and media limits
+  /(?:\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*)?Could not process (?:image|PDF)\.?/i,
+  /(?:\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*)?image exceeds \d{1,12} (?:MB|bytes|pixels) maximum(?::\s*\d{1,12} (?:MB|bytes|pixels) > \d{1,12} (?:MB|bytes|pixels))?\.?/i,
+  /(?:\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*)?(?:PDF|document) (?:has too many pages|exceeds \d{1,8} pages|is password[- ]protected|exceeds maximum size)(?:[^.\n]{0,80})\.?/i,
+  /\bAt most \d{1,6} (?:images|PDFs|documents) are allowed per request\.?/i,
+  /\bimage dimensions exceed max allowed size(?:[^.\n]{0,80})\.?/i,
+  /\bInvalid (?:image data|audio input)\.?/i,
+  /\bUnsupported (?:image|audio)(?:\s+(?:format|type))?\.?/i,
+  /\bUnable to process input image\.?/i,
 
-  if (eligibleForPassthrough && rawBody.trim()) {
-    let isValidJsonError = false;
-    try {
-      const parsed: unknown = JSON.parse(rawBody);
-      isValidJsonError =
-        isRecord(parsed) ||
-        (Array.isArray(parsed) && parsed.length > 0 && isRecord(parsed[0]) && isRecord(parsed[0].error));
-    } catch {
-      isValidJsonError = false;
-    }
-    if (isValidJsonError && !mentionsAccountBehindHub(rawBody, knownAccountTokens)) {
-      const outHeaders = headers ? new Headers(headers) : new Headers();
-      outHeaders.set("content-type", "application/json; charset=utf-8");
-      if (upstreamStatus === 429) outHeaders.set("x-should-retry", "false");
-      return new Response(rawBody, { status: upstreamStatus, headers: outHeaders });
-    }
+  // 3. Thinking blocks, signatures, and encrypted content
+  /(?:\bmessages\.\d{1,6}\.content\.\d{1,6}:\s*)?`?thinking`? or `?redacted_thinking`? blocks in the latest assistant message cannot be modified\.?/i,
+  /(?:\bmessages\.\d{1,6}\.content\.\d{1,6}:\s*)?Invalid `?signature`? in `?thinking`? block\.?/i,
+  /(?:\bmessages\.\d{1,6}\.content\.\d{1,6}:\s*)?Expected `?thinking`? or `?redacted_thinking`?, but found `?[^`\n]{1,32}`?\.?/i,
+  /\b`?(?:thinking\.)?budget_tokens`? must be (?:less than `?max_tokens`?|at least \d{1,8})(?:[^.\n]{0,60})\.?/i,
+  /\bFunction call is missing a thought_signature in functionCall parts\.?/i,
+  /\b(?:Invalid|Corrupted) thought_signature(?:[^.\n]{0,80})\.?/i,
+  /\bInvalid encrypted content\.?/i,
+  /\bThe encrypted content for item [a-zA-Z0-9_-]{1,80} could not be verified\.?/i,
+
+  // 4. Tool-use pairs, previous response, and schema / field validation
+  /(?:\bmessages\.\d{1,6}\.content\.\d{1,6}:\s*)?`?tool_use`? ids? were found without `?tool_result`? blocks immediately after:\s*[a-zA-Z0-9_, -]{1,200}\.?/i,
+  /(?:\bmessages\.\d{1,6}\.content\.\d{1,6}:\s*)?unexpected `?tool_use_id`? found in `?tool_result`? blocks:\s*[a-zA-Z0-9_, -]{1,200}\.?/i,
+  /\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*(?:Field required|Extra inputs are not permitted|Input should be [^.\n]{1,100}|String should match pattern [^.\n]{1,100}|Value error, [^.\n]{1,100}|List should have at least \d{1,6} items?|all messages must have non-empty content[^.\n]{0,60}|roles must alternate[^.\n]{0,60})\.?/i,
+  /\btools\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){0,8}:\s*(?:Field required|Extra inputs are not permitted|Input should be [^.\n]{1,100}|Tool names must be unique|Invalid [^.\n]{1,100})\.?/i,
+  /\bPrevious response with id '[a-zA-Z0-9_-]{1,80}' not found\.?/i,
+  /\bNo tool call found for function call output with call_id [a-zA-Z0-9_-]{1,80}\.?/i,
+  /\bNo tool output found for function call [a-zA-Z0-9_-]{1,80}\.?/i,
+  /\bDuplicate (?:tool|function) name(?::\s*[a-zA-Z0-9_.-]{1,80})?\.?/i,
+  /\bMissing required parameter:\s*'[a-zA-Z0-9_.\[\]-]{1,80}'\.?/i,
+  /\bUnknown parameter:\s*'[a-zA-Z0-9_.\[\]-]{1,80}'\.?/i,
+  /\bUnsupported parameter:\s*'[a-zA-Z0-9_.\[\]-]{1,80}'(?:\s+is not supported with this model)?\.?/i,
+  /\bInvalid (?:value|schema) for (?:function |response_format )?'[a-zA-Z0-9_.\[\]-]{1,80}':\s*[^.\n]{1,120}\.?/i,
+  /\bInvalid prompt\.?/i,
+  /\bYour request was rejected as a result of our safety system\.?/i,
+  /\bUnsupported schema construct in responseSchema\.?/i,
+  /\bPlease ensure that function call turn comes immediately after a user turn or after a function response turn\.?/i,
+  /\bPlease ensure that the number of function response parts is equal to the number of function call parts of the function call turn\.?/i,
+  /\bInvalid value at '[a-zA-Z0-9_.\[\]-]{1,80}'(?:\s*\([A-Z_]{1,32}\))?,\s*[^.\n]{1,120}\.?/i,
+  /\bAt least one message is required\.?/i,
+
+  // 5. Unknown or unsupported model
+  /^model:\s*[a-zA-Z0-9._:/-]{1,80}$/,
+  /\bThe model `[a-zA-Z0-9._:/-]{1,80}` does not exist\.?/i,
+  /\bThe model '[a-zA-Z0-9._:/-]{1,80}' does not exist\.?/i,
+  /\bModel [a-zA-Z0-9._:/-]{1,80} is not supported\.?/i,
+  /\bmodels\/[a-zA-Z0-9._:/-]{1,80} is not found for API version [a-zA-Z0-9._-]{1,32}(?:,\s*or is not supported for [a-zA-Z0-9_]{1,40})?\.?/i,
+];
+
+function extractAllowedVendorMessage(rawMessage: string): string | null {
+  const trimmed = rawMessage.trim();
+  if (!trimmed) return null;
+  const sample = trimmed.length > 4096 ? trimmed.slice(0, 4096) : trimmed;
+  for (const re of ALLOWED_VENDOR_ERROR_SENTENCES) {
+    const m = re.exec(sample);
+    if (m && m[0]) return m[0].trim();
   }
+  return null;
+}
 
-  const brief = briefVendorError(rawBody);
-  if (brief) onRedacted?.(brief);
-
-  const desc = describeVendorError(label, upstreamStatus, rawBody, {
-    requestDependent429: upstreamStatus === 429 && (requestDependent429 ?? isRequestDependentLimitError(rawBody)),
-  });
-  return buildVendorErrorResponse({
-    providerType,
-    status: desc.status,
-    kind: desc.kind,
-    message: desc.message,
-    retryAfterSec,
-    resetAt,
-    shouldRetry: desc.shouldRetry,
-    headers,
-  });
+function sanitizeBadRequestDetails(details: unknown, knownAccountTokens: readonly string[]): unknown[] | undefined {
+  if (!Array.isArray(details)) return undefined;
+  const out: unknown[] = [];
+  for (const item of details) {
+    if (out.length >= 8) break;
+    if (!isRecord(item)) continue;
+    if (item["@type"] !== "type.googleapis.com/google.rpc.BadRequest") continue;
+    const cleanEntry: Record<string, unknown> = { "@type": "type.googleapis.com/google.rpc.BadRequest" };
+    if (Array.isArray(item.fieldViolations)) {
+      const cleanViolations: Array<{ field?: string; description?: string }> = [];
+      for (const v of item.fieldViolations) {
+        if (cleanViolations.length >= 16) break;
+        if (!isRecord(v)) continue;
+        const field = typeof v.field === "string" && SAFE_PARAM_RE.test(v.field.trim()) ? v.field.trim() : undefined;
+        const rawDesc = typeof v.description === "string" ? v.description.trim() : "";
+        let description: string | undefined;
+        if (
+          rawDesc &&
+          rawDesc.length <= 200 &&
+          !/https?:\/\//i.test(rawDesc) &&
+          !mentionsAccountBehindHub(rawDesc, knownAccountTokens)
+        ) {
+          description = rawDesc;
+        }
+        if (field || description) {
+          cleanViolations.push({
+            ...(field ? { field } : {}),
+            ...(description ? { description } : {}),
+          });
+        }
+      }
+      if (cleanViolations.length > 0) cleanEntry.fieldViolations = cleanViolations;
+    }
+    out.push(cleanEntry);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 const SAFE_STREAM_REQUEST_ERROR_TYPES = new Set([
   "invalid_request_error",
   "not_found_error",
   "request_too_large",
+  "unprocessable_entity_error",
   "context_length_exceeded",
   "invalid_prompt",
   "invalid_image_request",
@@ -458,129 +621,438 @@ function inferStreamErrorHttpStatus(errObj: Record<string, unknown>, rawText: st
   return 500;
 }
 
-function isSafeStreamRequestError(errObj: Record<string, unknown>, rawText: string, knownAccountTokens: readonly string[]): boolean {
-  if (mentionsAccountBehindHub(rawText, knownAccountTokens)) return false;
-  const numericCode = typeof errObj.code === "number" ? errObj.code : Number.NaN;
-  if (Number.isFinite(numericCode)) {
-    if (PASSTHROUGH_REQUEST_ERROR_STATUSES.has(numericCode)) return true;
-    if (numericCode === 429 && isRequestDependentLimitError(rawText)) return true;
-    if (numericCode >= 400) return false;
-  }
-  const typeStr = typeof errObj.type === "string" ? errObj.type.trim().toLowerCase() : "";
-  const codeStr = typeof errObj.code === "string" ? errObj.code.trim().toLowerCase() : "";
-  const statusStr = typeof errObj.status === "string" ? errObj.status.trim().toLowerCase() : "";
-  if (
-    SAFE_STREAM_REQUEST_ERROR_TYPES.has(typeStr) ||
-    SAFE_STREAM_REQUEST_ERROR_TYPES.has(codeStr) ||
-    SAFE_STREAM_REQUEST_ERROR_TYPES.has(statusStr)
-  ) {
-    return true;
-  }
-  if ((typeStr === "rate_limit_error" || codeStr === "rate_limit_exceeded" || statusStr === "resource_exhausted") && isRequestDependentLimitError(rawText)) {
-    return true;
-  }
-  return false;
-}
-
 export interface StreamErrorSanitizeOptions {
   providerType: HubProviderType;
   providerLabel: string;
   knownAccountTokens: readonly string[];
+  viewerIsAdmin?: boolean;
   onAccountError?: (brief: string) => void;
 }
 
+interface FilterVendorErrorOptions extends StreamErrorSanitizeOptions {
+  httpStatus?: number;
+  requestDependent429?: boolean;
+}
+
+function buildFilteredVendorErrorPayload(
+  errObj: Record<string, unknown>,
+  rawErrText: string,
+  envelope: "top" | "codex_flat" | "codex_failed_inner",
+  hasTopTypeError: boolean,
+  opts: FilterVendorErrorOptions,
+): { status: number; payload: unknown; shouldRetry?: boolean } {
+  const effectiveStatus = opts.httpStatus ?? inferStreamErrorHttpStatus(errObj, rawErrText);
+  const reqDep429 = effectiveStatus === 429 && (opts.requestDependent429 ?? isRequestDependentLimitError(rawErrText));
+  const eligible = PASSTHROUGH_REQUEST_ERROR_STATUSES.has(effectiveStatus) || reqDep429;
+
+  const rawType = typeof errObj.type === "string" ? errObj.type.trim() : "";
+  const rawCode = typeof errObj.code === "string" ? errObj.code.trim() : "";
+  const rawParam = typeof errObj.param === "string" ? errObj.param.trim() : "";
+  const rawMsg = typeof errObj.message === "string" ? errObj.message : "";
+
+  const knownType = KNOWN_VENDOR_ERROR_TYPES.has(rawType) ? rawType : undefined;
+  const knownCode = KNOWN_VENDOR_ERROR_CODES.has(rawCode) ? rawCode : undefined;
+  const safeParam = SAFE_PARAM_RE.test(rawParam) ? rawParam : undefined;
+
+  if (eligible) {
+    const matchedSentence = extractAllowedVendorMessage(rawMsg);
+    if (matchedSentence) {
+      let candidate: Record<string, unknown>;
+      if (envelope === "codex_failed_inner") {
+        candidate = {
+          ...(knownCode ? { code: knownCode } : {}),
+          message: matchedSentence,
+          ...(safeParam ? { param: safeParam } : {}),
+        };
+      } else if (envelope === "codex_flat") {
+        candidate = {
+          type: "error",
+          ...(knownCode ? { code: knownCode } : {}),
+          message: matchedSentence,
+        };
+      } else if (opts.providerType === "claude") {
+        candidate = {
+          type: "error",
+          error: {
+            type: knownType ?? (effectiveStatus === 404 ? "not_found_error" : effectiveStatus === 413 ? "request_too_large" : "invalid_request_error"),
+            ...(knownCode ? { code: knownCode } : {}),
+            message: matchedSentence,
+          },
+        };
+      } else if (opts.providerType === "antigravity") {
+        const cleanDetails = sanitizeBadRequestDetails(errObj.details, opts.knownAccountTokens);
+        const grpcStatus =
+          typeof errObj.status === "string" && ["INVALID_ARGUMENT", "NOT_FOUND", "OUT_OF_RANGE", "FAILED_PRECONDITION"].includes(errObj.status)
+            ? errObj.status
+            : grpcStatusForHttp(effectiveStatus);
+        candidate = {
+          error: {
+            code: effectiveStatus,
+            status: grpcStatus,
+            message: matchedSentence,
+            ...(cleanDetails ? { details: cleanDetails } : {}),
+          },
+        };
+      } else {
+        candidate = {
+          ...(hasTopTypeError ? { type: "error" } : {}),
+          error: {
+            ...(knownType ? { type: knownType } : {}),
+            ...(knownCode ? { code: knownCode } : {}),
+            message: matchedSentence,
+            ...(safeParam ? { param: safeParam } : {}),
+          },
+        };
+      }
+
+      // Second belt: verify the reconstructed response itself contains zero account identities/markers.
+      const serialized = JSON.stringify(candidate);
+      if (!mentionsAccountBehindHub(serialized, opts.knownAccountTokens)) {
+        if (matchedSentence !== rawMsg.trim() && mentionsAccountBehindHub(rawErrText, opts.knownAccountTokens)) {
+          const brief = briefVendorError(rawErrText);
+          if (brief) opts.onAccountError?.(brief);
+        }
+        return {
+          status: effectiveStatus,
+          payload: candidate,
+          shouldRetry: effectiveStatus === 429 ? false : undefined,
+        };
+      }
+    }
+  }
+
+  // Fallback: plain Hub text, preserving known safe vendor `type` / `code` when eligible.
+  const brief = briefVendorError(rawErrText);
+  if (brief) opts.onAccountError?.(brief);
+  const desc = describeVendorError(opts.providerLabel, effectiveStatus, rawErrText, { requestDependent429: reqDep429 });
+  const fallbackType = eligible && knownType ? knownType : desc.kind;
+  const fallbackCode = eligible && knownCode ? knownCode : desc.status === 429 ? "usage_limit_reached" : desc.kind;
+
+  if (envelope === "codex_failed_inner") {
+    return {
+      status: desc.status,
+      payload: { code: fallbackCode, message: desc.message },
+      shouldRetry: desc.shouldRetry,
+    };
+  }
+  if (envelope === "codex_flat") {
+    return {
+      status: desc.status,
+      payload: { type: "error", code: fallbackCode, message: desc.message },
+      shouldRetry: desc.shouldRetry,
+    };
+  }
+  if (opts.providerType === "claude") {
+    return {
+      status: desc.status,
+      payload: { type: "error", error: { type: fallbackType, message: desc.message } },
+      shouldRetry: desc.shouldRetry,
+    };
+  }
+  if (opts.providerType === "antigravity") {
+    return {
+      status: desc.status,
+      payload: {
+        error: {
+          code: desc.status,
+          status: grpcStatusForHttp(desc.status),
+          type: fallbackType,
+          message: desc.message,
+        },
+      },
+      shouldRetry: desc.shouldRetry,
+    };
+  }
+  if (opts.providerType === "codex") {
+    return {
+      status: desc.status,
+      payload: {
+        ...(hasTopTypeError ? { type: "error" } : {}),
+        error: { type: fallbackType, code: fallbackCode, message: desc.message },
+      },
+      shouldRetry: desc.shouldRetry,
+    };
+  }
+  return {
+    status: desc.status,
+    payload: { error: { type: fallbackType, code: fallbackCode, message: desc.message } },
+    shouldRetry: desc.shouldRetry,
+  };
+}
+
 /**
- * Sanitize an in-stream JSON error payload (Claude `error`, Codex `response.failed` / `error`,
- * Antigravity/Gemini `{ error: ... }`, OpenAI `{ error: ... }`).
- * Safe request errors pass through UNCHANGED; account/billing/org/busy/5xx errors are rewritten to
- * plain Hub text while keeping the vendor's event JSON shape.
+ * ONE unified filter for every JSON vendor error payload across the entire Hub:
+ * - HTTP 400/404/413/422/429/5xx error bodies
+ * - Google JSON arrays (`[{ error: ... }]`) on HTTP 4xx, HTTP 200, or SSE
+ * - HTTP 200 JSON bodies containing an error object (`{ error }`, `{ status: "failed", error }`)
+ * - SSE stream error events (Claude `error`, Codex `response.failed` / `error`, Antigravity chunks)
+ *
+ * Rules:
+ * - Admins get 400/404/413/422 and request-dependent 429 UNCHANGED, always, also in streams.
+ * - Members pass through an anchored allow-list + clean structural reconstruction + second-belt
+ *   account check; everything else becomes plain Hub text while keeping known safe `type` / `code`.
  */
-export function sanitizeVendorErrorJsonPayload(rawJson: string, opts: StreamErrorSanitizeOptions): string {
+export function filterVendorErrorJson(
+  rawJson: string,
+  opts: FilterVendorErrorOptions,
+): { isError: boolean; text: string; status: number; shouldRetry?: boolean } {
+  const defaultStatus = opts.httpStatus ?? 200;
   const trimmed = rawJson.trim();
-  if (!trimmed || trimmed === "[DONE]") return rawJson;
+  if (!trimmed || trimmed === "[DONE]") {
+    return { isError: false, text: rawJson, status: defaultStatus };
+  }
+
+  const isHttpError = opts.httpStatus !== undefined && opts.httpStatus >= 400;
+
+  // Admin fast-path for HTTP 400/404/413/422 and request-dependent 429: exact vendor body unchanged.
+  if (opts.viewerIsAdmin && isHttpError) {
+    const reqDep429 = opts.httpStatus === 429 && (opts.requestDependent429 ?? isRequestDependentLimitError(rawJson));
+    if (PASSTHROUGH_REQUEST_ERROR_STATUSES.has(opts.httpStatus!) || reqDep429) {
+      if (mentionsAccountBehindHub(rawJson, opts.knownAccountTokens)) {
+        const brief = briefVendorError(rawJson.slice(0, MAX_VENDOR_ERROR_INSPECT_BYTES));
+        if (brief) opts.onAccountError?.(brief);
+      }
+      return {
+        isError: true,
+        text: rawJson,
+        status: opts.httpStatus!,
+        shouldRetry: opts.httpStatus === 429 ? false : undefined,
+      };
+    }
+  }
+
+  // Oversized guard (> 64 KB) for members: never parse or regex-scan multi-MB error bodies.
+  if (!opts.viewerIsAdmin && rawJson.length > MAX_VENDOR_ERROR_INSPECT_BYTES) {
+    if (isHttpError) {
+      const head = rawJson.slice(0, 2048);
+      const brief = briefVendorError(head);
+      if (brief) opts.onAccountError?.(brief);
+      const reqDep429 = opts.httpStatus === 429 && (opts.requestDependent429 ?? isRequestDependentLimitError(head));
+      const desc = describeVendorError(opts.providerLabel, opts.httpStatus!, head, { requestDependent429: reqDep429 });
+      const resPayload = buildFilteredVendorErrorPayload({}, head, "top", false, { ...opts, httpStatus: opts.httpStatus, requestDependent429: reqDep429 });
+      return { isError: true, text: JSON.stringify(resPayload.payload), status: desc.status, shouldRetry: desc.shouldRetry };
+    }
+    // For HTTP 200 / SSE payloads > 64 KB, only treat as an error if the opening envelope starts with an error object.
+    const head = trimmed.slice(0, 1024);
+    const looksLikeErrorEnvelope =
+      /^(?:\[\s*)?\{\s*"(?:error|type)"\s*:\s*(?:\{|"(?:error|response\.failed)")/.test(head) ||
+      /^\{\s*"status"\s*:\s*"failed"/.test(head);
+    if (!looksLikeErrorEnvelope) {
+      return { isError: false, text: rawJson, status: defaultStatus };
+    }
+    const resPayload = buildFilteredVendorErrorPayload({}, head, "top", false, { ...opts, httpStatus: 500 });
+    return { isError: true, text: JSON.stringify(resPayload.payload), status: resPayload.status, shouldRetry: resPayload.shouldRetry };
+  }
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return rawJson;
+    if (!isHttpError) return { isError: false, text: rawJson, status: defaultStatus };
+    const reqDep429 = opts.httpStatus === 429 && (opts.requestDependent429 ?? isRequestDependentLimitError(rawJson));
+    const fallback = buildFilteredVendorErrorPayload({}, rawJson, "top", false, { ...opts, requestDependent429: reqDep429 });
+    return { isError: true, text: JSON.stringify(fallback.payload), status: fallback.status, shouldRetry: fallback.shouldRetry };
   }
-  if (!isRecord(parsed)) return rawJson;
 
-  // 1. Codex Responses `response.failed` event (`{ type: "response.failed", response: { ..., error: {...} } }`)
-  //    or buffered Codex failed response (`{ status: "failed", error: {...} }`).
+  // 1. Google / Antigravity JSON array error: `[{ error: ... }]`
+  if (Array.isArray(parsed)) {
+    const hasErrorItem = parsed.some((item) => isRecord(item) && isRecord(item.error));
+    if (!hasErrorItem) {
+      if (!isHttpError) return { isError: false, text: rawJson, status: defaultStatus };
+      const fallback = buildFilteredVendorErrorPayload({}, trimmed, "top", false, opts);
+      return { isError: true, text: JSON.stringify(fallback.payload), status: fallback.status, shouldRetry: fallback.shouldRetry };
+    }
+    if (opts.viewerIsAdmin) {
+      const firstErr = parsed.find((item) => isRecord(item) && isRecord(item.error)) as Record<string, unknown>;
+      const errObj = firstErr.error as Record<string, unknown>;
+      const inferred = opts.httpStatus ?? inferStreamErrorHttpStatus(errObj, trimmed);
+      const reqDep429 = inferred === 429 && (opts.requestDependent429 ?? isRequestDependentLimitError(trimmed));
+      if (PASSTHROUGH_REQUEST_ERROR_STATUSES.has(inferred) || reqDep429) {
+        if (mentionsAccountBehindHub(trimmed, opts.knownAccountTokens)) {
+          const brief = briefVendorError(trimmed);
+          if (brief) opts.onAccountError?.(brief);
+        }
+        return { isError: true, text: rawJson, status: inferred, shouldRetry: inferred === 429 ? false : undefined };
+      }
+    }
+    let finalStatus = opts.httpStatus ?? 200;
+    let shouldRetry: boolean | undefined;
+    const mapped = parsed.map((item) => {
+      if (!isRecord(item) || !isRecord(item.error)) return item;
+      const errText = JSON.stringify(item.error);
+      const res = buildFilteredVendorErrorPayload(item.error, errText, "top", false, opts);
+      finalStatus = res.status;
+      if (res.shouldRetry !== undefined) shouldRetry = res.shouldRetry;
+      return res.payload;
+    });
+    return { isError: true, text: JSON.stringify(mapped), status: finalStatus, shouldRetry };
+  }
+
+  if (!isRecord(parsed)) {
+    if (!isHttpError) return { isError: false, text: rawJson, status: defaultStatus };
+    const fallback = buildFilteredVendorErrorPayload({}, trimmed, "top", false, opts);
+    return { isError: true, text: JSON.stringify(fallback.payload), status: fallback.status, shouldRetry: fallback.shouldRetry };
+  }
+
+  // 2. Codex Responses `response.failed` event (`{ type: "response.failed", response: { ..., error: {...} } }`)
   if (parsed.type === "response.failed" && isRecord(parsed.response) && isRecord(parsed.response.error)) {
     const errObj = parsed.response.error;
     const errText = JSON.stringify(errObj);
-    if (isSafeStreamRequestError(errObj, errText, opts.knownAccountTokens)) return rawJson;
-    const brief = briefVendorError(errText);
-    if (brief) opts.onAccountError?.(brief);
-    const httpStatus = inferStreamErrorHttpStatus(errObj, errText);
-    const desc = describeVendorError(opts.providerLabel, httpStatus, errText);
-    return JSON.stringify({
-      ...parsed,
-      response: {
-        ...parsed.response,
-        error: {
-          code: desc.status === 429 ? "usage_limit_reached" : desc.kind,
-          message: desc.message,
-        },
-      },
-    });
+    if (opts.viewerIsAdmin) {
+      const inferred = opts.httpStatus ?? inferStreamErrorHttpStatus(errObj, errText);
+      const reqDep429 = inferred === 429 && isRequestDependentLimitError(errText);
+      if (PASSTHROUGH_REQUEST_ERROR_STATUSES.has(inferred) || reqDep429) {
+        if (mentionsAccountBehindHub(errText, opts.knownAccountTokens)) {
+          const brief = briefVendorError(errText);
+          if (brief) opts.onAccountError?.(brief);
+        }
+        return { isError: true, text: rawJson, status: inferred };
+      }
+    }
+    const res = buildFilteredVendorErrorPayload(errObj, errText, "codex_failed_inner", false, opts);
+    return {
+      isError: true,
+      text: JSON.stringify({ ...parsed, response: { ...parsed.response, error: res.payload } }),
+      status: res.status,
+      shouldRetry: res.shouldRetry,
+    };
   }
+
+  // 3. Codex buffered failed response (`{ status: "failed", error: {...} }`)
   if (parsed.status === "failed" && isRecord(parsed.error)) {
     const errObj = parsed.error;
     const errText = JSON.stringify(errObj);
-    if (isSafeStreamRequestError(errObj, errText, opts.knownAccountTokens)) return rawJson;
-    const brief = briefVendorError(errText);
-    if (brief) opts.onAccountError?.(brief);
-    const httpStatus = inferStreamErrorHttpStatus(errObj, errText);
-    const desc = describeVendorError(opts.providerLabel, httpStatus, errText);
-    return JSON.stringify({
-      ...parsed,
-      error: {
-        code: desc.status === 429 ? "usage_limit_reached" : desc.kind,
-        message: desc.message,
-      },
-    });
+    if (opts.viewerIsAdmin) {
+      const inferred = opts.httpStatus ?? inferStreamErrorHttpStatus(errObj, errText);
+      const reqDep429 = inferred === 429 && isRequestDependentLimitError(errText);
+      if (PASSTHROUGH_REQUEST_ERROR_STATUSES.has(inferred) || reqDep429) {
+        if (mentionsAccountBehindHub(errText, opts.knownAccountTokens)) {
+          const brief = briefVendorError(errText);
+          if (brief) opts.onAccountError?.(brief);
+        }
+        return { isError: true, text: rawJson, status: inferred };
+      }
+    }
+    const res = buildFilteredVendorErrorPayload(errObj, errText, "codex_failed_inner", false, opts);
+    return {
+      isError: true,
+      text: JSON.stringify({ ...parsed, error: res.payload }),
+      status: res.status,
+      shouldRetry: res.shouldRetry,
+    };
   }
 
-  // 2. Top-level error object: Claude `{ type: "error", error: {...} }`, OpenAI/Codex `{ type: "error", error: {...} }`
-  //    or `{ type: "error", code, message }`, Gemini/Antigravity `{ error: { code, status, message, details } }`.
-  const isErrorEvent = parsed.type === "error" || isRecord(parsed.error);
-  if (!isErrorEvent) return rawJson;
+  // 4. Top-level error object (Claude, Codex, Antigravity/Gemini, OpenAI-compat)
+  const isErrorObj = parsed.type === "error" || isRecord(parsed.error);
+  if (!isErrorObj) {
+    if (!isHttpError) return { isError: false, text: rawJson, status: defaultStatus };
+    const fallback = buildFilteredVendorErrorPayload(parsed, trimmed, "top", false, opts);
+    return { isError: true, text: JSON.stringify(fallback.payload), status: fallback.status, shouldRetry: fallback.shouldRetry };
+  }
 
   const errObj = isRecord(parsed.error) ? parsed.error : parsed;
-  if (isSafeStreamRequestError(errObj, trimmed, opts.knownAccountTokens)) return rawJson;
-
-  const brief = briefVendorError(trimmed);
-  if (brief) opts.onAccountError?.(brief);
-  const httpStatus = inferStreamErrorHttpStatus(errObj, trimmed);
-  const desc = describeVendorError(opts.providerLabel, httpStatus, trimmed);
-
-  if (opts.providerType === "claude") {
-    return JSON.stringify({ type: "error", error: { type: desc.kind, message: desc.message } });
-  }
-  if (opts.providerType === "antigravity") {
-    return JSON.stringify({
-      error: {
-        code: desc.status,
-        status: grpcStatusForHttp(desc.status),
-        type: desc.kind,
-        message: desc.message,
-      },
-    });
-  }
-  if (opts.providerType === "codex") {
-    const code = desc.status === 429 ? "usage_limit_reached" : desc.kind;
-    if (parsed.type === "error" && !isRecord(parsed.error)) {
-      return JSON.stringify({ type: "error", code, message: desc.message });
+  if (opts.viewerIsAdmin) {
+    const inferred = opts.httpStatus ?? inferStreamErrorHttpStatus(errObj, trimmed);
+    const reqDep429 = inferred === 429 && (opts.requestDependent429 ?? isRequestDependentLimitError(trimmed));
+    if (PASSTHROUGH_REQUEST_ERROR_STATUSES.has(inferred) || reqDep429) {
+      if (mentionsAccountBehindHub(trimmed, opts.knownAccountTokens)) {
+        const brief = briefVendorError(trimmed);
+        if (brief) opts.onAccountError?.(brief);
+      }
+      return { isError: true, text: rawJson, status: inferred, shouldRetry: inferred === 429 ? false : undefined };
     }
-    return JSON.stringify({
-      ...(parsed.type === "error" ? { type: "error" } : {}),
-      error: { type: code, code, message: desc.message },
-    });
   }
-  return JSON.stringify({ error: { type: desc.kind, code: desc.kind, message: desc.message } });
+
+  const envelope = opts.providerType === "codex" && parsed.type === "error" && !isRecord(parsed.error) ? "codex_flat" : "top";
+  const res = buildFilteredVendorErrorPayload(errObj, trimmed, envelope, parsed.type === "error", opts);
+  return {
+    isError: true,
+    text: JSON.stringify(res.payload),
+    status: res.status,
+    shouldRetry: res.shouldRetry,
+  };
+}
+
+/**
+ * Single HTTP exit for vendor errors (>= 400): delegates to `filterVendorErrorJson` so HTTP 4xx,
+ * Google JSON arrays, HTTP 200 error bodies, and SSE streams all share one rule.
+ */
+export function buildSafeVendorErrorResponse(params: {
+  providerType: HubProviderType;
+  providerLabel: string;
+  upstreamStatus: number;
+  rawBody: string;
+  knownAccountTokens: readonly string[];
+  viewerIsAdmin?: boolean;
+  headers?: Headers;
+  retryAfterSec?: number | null;
+  resetAt?: string | null;
+  requestDependent429?: boolean;
+  onRedacted?: (brief: string) => void;
+}): Response {
+  const {
+    providerType,
+    providerLabel: label,
+    upstreamStatus,
+    rawBody,
+    knownAccountTokens,
+    viewerIsAdmin,
+    headers,
+    retryAfterSec,
+    resetAt,
+    requestDependent429,
+    onRedacted,
+  } = params;
+
+  const filtered = filterVendorErrorJson(rawBody, {
+    providerType,
+    providerLabel: label,
+    knownAccountTokens,
+    viewerIsAdmin,
+    httpStatus: upstreamStatus,
+    requestDependent429,
+    onAccountError: onRedacted,
+  });
+
+  if (filtered.isError) {
+    const outHeaders = headers ? new Headers(headers) : new Headers();
+    outHeaders.set("content-type", "application/json; charset=utf-8");
+    if (filtered.shouldRetry === false) outHeaders.set("x-should-retry", "false");
+    let retrySec: number | undefined;
+    if (typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+      retrySec = Math.max(1, Math.ceil(retryAfterSec));
+    } else if (resetAt) {
+      const resetMs = Date.parse(resetAt);
+      if (Number.isFinite(resetMs) && resetMs > Date.now()) {
+        retrySec = Math.max(1, Math.ceil((resetMs - Date.now()) / 1000));
+      }
+    }
+    if (retrySec !== undefined) outHeaders.set("Retry-After", String(retrySec));
+    return new Response(filtered.text, { status: filtered.status, headers: outHeaders });
+  }
+
+  const desc = describeVendorError(label, upstreamStatus, rawBody, {
+    requestDependent429: upstreamStatus === 429 && (requestDependent429 ?? isRequestDependentLimitError(rawBody)),
+  });
+  const brief = briefVendorError(rawBody.slice(0, 2048));
+  if (brief) onRedacted?.(brief);
+  return buildVendorErrorResponse({
+    providerType,
+    status: desc.status,
+    kind: desc.kind,
+    message: desc.message,
+    retryAfterSec,
+    resetAt,
+    shouldRetry: desc.shouldRetry,
+    headers,
+  });
+}
+
+/**
+ * Sanitize an in-stream or HTTP 200 JSON error payload via the unified `filterVendorErrorJson`.
+ */
+export function sanitizeVendorErrorJsonPayload(rawJson: string, opts: StreamErrorSanitizeOptions): string {
+  return filterVendorErrorJson(rawJson, opts).text;
 }
 
 /**
@@ -604,7 +1076,7 @@ export function sanitizeVendorSseEvent(eventText: string, opts: StreamErrorSanit
   if (dataLines.length === 0) return eventText;
 
   const joined = dataLines.join("\n");
-  const sanitized = sanitizeVendorErrorJsonPayload(joined, opts);
+  const sanitized = filterVendorErrorJson(joined, opts).text;
   if (sanitized === joined) return eventText;
 
   const outLines = [...otherLines, `data: ${sanitized}`];

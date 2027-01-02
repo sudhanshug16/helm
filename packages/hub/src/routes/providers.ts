@@ -777,12 +777,12 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         for (const h of STRIPPED_RESPONSE_HEADERS) outHeaders.delete(h);
         attachHubHeaders(outHeaders);
 
+        const viewerIsAdmin = isAdmin(c.get("principal"));
+
         // Single vendor error exit:
-        // - 400, 404, 413, 422, and request-dependent 429 pass back the vendor's exact JSON shape,
-        //   status, type, code, param, details, and message UNCHANGED unless it mentions any account
-        //   detail behind the Hub.
-        // - 401, 402, 403, non-request-dependent 429, 5xx (and any account-leaking 4xx): plain Hub text
-        //   in the vendor's shape; original kept on the admin page / server log.
+        // - Admins get 400/404/413/422 and request-dependent 429 UNCHANGED, always, also in streams.
+        // - Members pass through an anchored allow-list + clean structure + second-belt account check;
+        //   everything else becomes plain Hub text while keeping known safe `type` / `code`.
         if (upstream.status >= 400) {
           const ttftMs = Date.now() - startedAt;
           const rawErr = await upstream.text().catch(() => "");
@@ -799,6 +799,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
             upstreamStatus: upstream.status,
             rawBody: rawErr,
             knownAccountTokens,
+            viewerIsAdmin,
             retryAfterSec: retrySec,
             headers: outHeaders,
             onRedacted: (brief) => {
@@ -814,6 +815,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
           providerType: provider.type,
           providerLabel: providerLabel(provider),
           knownAccountTokens: streamKnownTokens,
+          viewerIsAdmin,
           onAccountError: (brief: string) => {
             ctx.log(`upstream ${provider.slug} stream error redacted: ${brief}`);
             if (accountId && brief) {
