@@ -39,6 +39,7 @@ export const PEOPLE_DASHBOARD_STYLE = `
 .pp-prov-checks { display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; }
 .pp-prov-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); cursor: pointer; user-select: none; min-height: 28px; }
 .pp-prov-check input { margin: 0; accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+.pp-prov-joined-note { font-size: 12px; color: var(--warn, #e3b341); }
 @media (max-width: 640px) {
   .pp-offboard { padding: 10px; }
   .pp-prov-check { min-height: 44px; font-size: 13.5px; }
@@ -229,7 +230,29 @@ var HelmPeople = (function () {
     return s;
   }
 
-  function providerChoices(providers, extraAllowed) {
+  function joinedTargetFor(raw, joinedAddresses) {
+    if (!joinedAddresses || typeof joinedAddresses !== "object") return "";
+    var val = String(raw || "").trim();
+    if (!val) return "";
+    var norm = val.toLowerCase().replace(/^(?:llm[:/]|p[:/])/, "");
+    return joinedAddresses[val] || joinedAddresses[norm] || "";
+  }
+
+  function joinedBlockedProviders(allowed, joinedAddresses) {
+    if (!Array.isArray(allowed) || allowed.length === 0 || !joinedAddresses) return [];
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < allowed.length; i++) {
+      var target = joinedTargetFor(allowed[i], joinedAddresses);
+      if (!target || seen[target]) continue;
+      if (isProviderSelected(target, allowed)) continue;
+      seen[target] = true;
+      out.push({ slug: target, name: canonicalProviderName(target, []) });
+    }
+    return out;
+  }
+
+  function providerChoices(providers, extraAllowed, joinedAddresses) {
     var out = POOLED_PROVIDERS.map(function (p) { return { slug: p.slug, name: p.name }; });
     var seen = { claude: true, codex: true, antigravity: true };
     (Array.isArray(providers) ? providers : []).forEach(function (p) {
@@ -242,6 +265,7 @@ var HelmPeople = (function () {
       var val = String(raw || "").trim();
       var norm = val.toLowerCase().replace(/^(?:llm[:/]|p[:/])/, "");
       if (!val || val === "*" || seen[val] || seen[norm]) return;
+      if (joinedTargetFor(val, joinedAddresses)) return;
       seen[val] = true;
       out.push({ slug: val, name: canonicalProviderName(val, providers) });
     });
@@ -260,11 +284,12 @@ var HelmPeople = (function () {
     return false;
   }
 
-  function providerNames(allowed, providers) {
+  function providerNames(allowed, providers, joinedAddresses) {
     if (!Array.isArray(allowed) || !allowed.length) return "";
     var names = [];
     var seen = {};
     allowed.forEach(function (raw) {
+      if (joinedTargetFor(raw, joinedAddresses)) return;
       var n = canonicalProviderName(raw, providers);
       if (n && !seen[n]) {
         seen[n] = true;
@@ -274,11 +299,16 @@ var HelmPeople = (function () {
     return names.join(", ");
   }
 
-  function providerCheckboxes(providers, selected, attrName, attrVal, h) {
-    var choices = providerChoices(providers, selected);
+  function providerCheckboxes(providers, selected, attrName, attrVal, h, joinedAddresses) {
+    var choices = providerChoices(providers, selected, joinedAddresses);
+    var blocked = joinedBlockedProviders(selected, joinedAddresses);
     var attr = attrName ? (" " + attrName + '="' + h.esc(attrVal) + '"') : "";
+    var notesHtml = blocked.map(function (b) {
+      return '<div class="pp-prov-joined-note">' + h.esc(b.name + ": not allowed since the accounts were joined") + "</div>";
+    }).join("");
     return '<fieldset class="pp-prov-set">' +
       '<legend>AI providers</legend>' +
+      notesHtml +
       '<div class="pp-prov-checks">' +
         choices.map(function (c) {
           var checked = isProviderSelected(c.slug, selected);
@@ -311,6 +341,7 @@ var HelmPeople = (function () {
     appsCell: appsCell,
     offboardPanel: offboardPanel,
     filterUsers: filterUsers,
+    joinedBlockedProviders: joinedBlockedProviders,
     providerChoices: providerChoices,
     providerNames: providerNames,
     providerCheckboxes: providerCheckboxes,
@@ -348,14 +379,27 @@ export interface PeopleDashboardApi {
     filter: { search?: string; role?: string; status?: string },
   ) => Array<Record<string, unknown>>;
   POOLED_PROVIDERS: Array<{ slug: string; name: string }>;
-  providerChoices: (providers?: Array<Record<string, unknown>>, extraAllowed?: string[]) => Array<{ slug: string; name: string }>;
-  providerNames: (allowed: string[] | undefined, providers?: Array<Record<string, unknown>>) => string;
+  joinedBlockedProviders: (
+    allowed: string[] | undefined,
+    joinedAddresses?: Record<string, string>,
+  ) => Array<{ slug: string; name: string }>;
+  providerChoices: (
+    providers?: Array<Record<string, unknown>>,
+    extraAllowed?: string[],
+    joinedAddresses?: Record<string, string>,
+  ) => Array<{ slug: string; name: string }>;
+  providerNames: (
+    allowed: string[] | undefined,
+    providers?: Array<Record<string, unknown>>,
+    joinedAddresses?: Record<string, string>,
+  ) => string;
   providerCheckboxes: (
     providers: Array<Record<string, unknown>> | undefined,
     selected: string[] | undefined,
     attrName: string,
     attrVal: string,
     helpers: Record<string, unknown>,
+    joinedAddresses?: Record<string, string>,
   ) => string;
   readProviderCheckboxes: (boxes: Array<{ value: string; checked: boolean }>) => { ok: boolean; value?: string[]; error?: string };
 }

@@ -5,6 +5,7 @@ import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
 import { accountKindAllowed, budgetMessage } from "../providers/access";
 import { askForUsage, assertMetered, dictationUse, notServed, type DictationVendor } from "../providers/paths";
+import { stripIncomingRequestHeaders } from "../providers/types";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
 
@@ -80,23 +81,6 @@ function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string)
       break;
   }
 }
-
-/** Client headers never forwarded upstream (hub credentials, hop-by-hop). */
-const STRIPPED_REQUEST_HEADERS = [
-  "authorization",
-  "x-api-key",
-  "x-goog-api-key",
-  "api-subscription-key",
-  "x-management-key",
-  "x-helm-chat",
-  "host",
-  "connection",
-  "content-length",
-  "transfer-encoding",
-  "keep-alive",
-  "cookie",
-  "accept-encoding",
-];
 
 /** Upstream response headers we drop (body is re-framed / decoded by fetch). What a page may do here, only the Hub says (`server.ts`). */
 export const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie", "content-security-policy"];
@@ -518,8 +502,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const target = `${base}${rest}${qs ? `?${qs}` : ""}`;
 
     const req = c.req.raw;
-    const headers = new Headers(req.headers);
-    for (const h of STRIPPED_REQUEST_HEADERS) headers.delete(h);
+    const headers = stripIncomingRequestHeaders(new Headers(req.headers));
     setUpstreamAuth(headers, provider, upstreamKey);
 
     const hasBody = req.method !== "GET" && req.method !== "HEAD";

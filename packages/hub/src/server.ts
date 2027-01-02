@@ -282,7 +282,14 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   let server: Server<ProxyWsData> | null = null;
   let sweeping: ReturnType<typeof setInterval> | undefined;
   let sweep: Promise<void> | undefined;
-  const sweepOnce = () => { sweep ??= sweepAccounts(ctx).catch((err: unknown) => log(`account sweep failed: ${err instanceof Error ? err.message : String(err)}`)).finally(() => { sweep = undefined; }); };
+  const sweepOnce = () => {
+    try {
+      ctx.recheckRestingAccounts?.();
+    } catch {
+      /* background rest recheck is best-effort */
+    }
+    sweep ??= sweepAccounts(ctx).catch((err: unknown) => log(`account sweep failed: ${err instanceof Error ? err.message : String(err)}`)).finally(() => { sweep = undefined; });
+  };
 
   return {
     app,

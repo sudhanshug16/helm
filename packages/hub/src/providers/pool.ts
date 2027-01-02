@@ -19,8 +19,12 @@ export const QUOTA_FRESH_MS = 15 * 60_000;
 export const DEFAULT_REST_MS = 60_000;
 /** Minimum rest duration for an explicit 429 retry hint. */
 export const MIN_REST_MS = 5_000;
-/** Defensive upper bound on parsed rest durations (30 days; never caps real multi-hour vendor resets). */
-export const MAX_REST_MS = 30 * 86_400_000;
+/** Upper bound on rest durations parsed from unstructured free-text error messages (1 hour). */
+export const MAX_FREE_TEXT_REST_MS = 60 * 60_000;
+/** Upper bound on rest durations parsed from structured headers/fields/quota windows (8 days). */
+export const MAX_STRUCTURED_REST_MS = 8 * 86_400_000;
+/** Rests longer than 15 minutes are rechecked in the background at most once per 15 minutes per account. */
+export const REST_RECHECK_INTERVAL_MS = 15 * 60_000;
 /** Recent new-chat assignments penalize room for up to 60 s until fresh quota reflects them. */
 export const RECENT_ASSIGN_WINDOW_MS = 60_000;
 
@@ -94,6 +98,95 @@ export function isRestingForModel(
   nowMs: number,
 ): boolean {
   return restEndForModelMs(account, limits, providerType, model, nowMs) > nowMs;
+}
+
+/** Latest active rest deadline (epoch ms) across whole-account cooldown and any per-model-group limit. */
+export function maxActiveRestEndMs(
+  account: Pick<HubProviderAccount, "cooldownUntil">,
+  limits: readonly AccountLimitEntry[] | undefined,
+  nowMs: number,
+): number {
+  let untilMs = parseFutureMs(account.cooldownUntil, nowMs);
+  if (limits) {
+    for (const lim of limits) {
+      const limMs = parseFutureMs(lim.until, nowMs);
+      if (limMs > untilMs) untilMs = limMs;
+    }
+  }
+  return untilMs;
+}
+
+/**
+ * True when a resting subscription account should be rechecked in the background with its own
+ * quota numbers (rest longer than 15 minutes, at most once per 15 minutes per account).
+ */
+export function shouldRecheckLongRest(
+  account: Pick<HubProviderAccount, "kind" | "disabled" | "cooldownUntil" | "lastError" | "quotaUpdatedAt" | "quota">,
+  limits: readonly AccountLimitEntry[] | undefined,
+  nowMs: number,
+  lastRecheckMs?: number,
+  knownLongRestUntilMs?: number,
+): boolean {
+  if (account.disabled || account.kind !== "subscription") return false;
+  if (account.lastError === "Out of credit") return false;
+  const restEndMs = maxActiveRestEndMs(account, limits, nowMs);
+  if (restEndMs <= nowMs) return false;
+  const isLongRest =
+    restEndMs - nowMs > REST_RECHECK_INTERVAL_MS ||
+    (knownLongRestUntilMs !== undefined && knownLongRestUntilMs > nowMs);
+  if (!isLongRest) return false;
+  if (lastRecheckMs !== undefined && Number.isFinite(lastRecheckMs)) {
+    return nowMs - lastRecheckMs >= REST_RECHECK_INTERVAL_MS;
+  }
+  const updatedIso = account.quotaUpdatedAt ?? account.quota?.fetchedAt;
+  const updatedMs = updatedIso ? Date.parse(updatedIso) : Number.NaN;
+  if (Number.isFinite(updatedMs) && nowMs - updatedMs < REST_RECHECK_INTERVAL_MS) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * True when a 429 / limit message depends on the caller's request itself (prompt/context too long,
+ * unknown/invalid/unsupported model) rather than the account's quota. Such errors must NEVER rest
+ * a shared account or fail over to another account.
+ */
+export function isRequestDependentLimitError(bodyText?: string): boolean {
+  if (!bodyText || !bodyText.trim()) return false;
+  const fragments: string[] = [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    parsed = undefined;
+  }
+  const collect = (obj: Record<string, unknown>) => {
+    for (const key of ["type", "code", "message", "status", "reason"]) {
+      const v = obj[key];
+      if (typeof v === "string" && v.trim()) fragments.push(v.trim());
+    }
+  };
+  if (isRecord(parsed)) {
+    collect(parsed);
+    if (isRecord(parsed.error)) {
+      collect(parsed.error);
+      if (Array.isArray(parsed.error.details)) {
+        for (const d of parsed.error.details) {
+          if (isRecord(d)) collect(d);
+        }
+      }
+    }
+  }
+  const combined = fragments.length > 0 ? fragments.join("\n") : bodyText;
+  return (
+    /\b(?:request_too_large|context_length_exceeded|model_not_found|invalid_model|unsupported_model|string_above_max_length)\b/i.test(combined) ||
+    /\b(?:request|prompt|input|message|payload)\s+(?:is\s+)?too\s+(?:large|long|big)\b/i.test(combined) ||
+    /\b(?:exceeds?|over)\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:context|prompt|input|request)\s+(?:length|size|limit|tokens)\b/i.test(combined) ||
+    /\b(?:maximum|max)\s+context\s+length\b/i.test(combined) ||
+    /\btoo\s+many\s+tokens\s+in\s+(?:a\s+single\s+|this\s+)?request\b/i.test(combined) ||
+    /\b(?:unknown|invalid|unsupported|unrecognized)\s+model\b/i.test(combined) ||
+    /\bmodel\b[^.\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:supported|valid|available))\b/i.test(combined)
+  );
 }
 
 /**
@@ -637,9 +730,9 @@ export function parseDurationMs(raw: unknown): number | undefined {
   return matched && totalMs > 0 ? Math.ceil(totalMs) : undefined;
 }
 
-function clampRestUntilMs(targetMs: number, nowMs: number): number | undefined {
+function clampRestUntilMs(targetMs: number, nowMs: number, maxMs: number = MAX_STRUCTURED_REST_MS): number | undefined {
   if (!Number.isFinite(targetMs) || targetMs <= nowMs) return undefined;
-  const delta = Math.max(MIN_REST_MS, Math.min(MAX_REST_MS, targetMs - nowMs));
+  const delta = Math.max(MIN_REST_MS, Math.min(maxMs, targetMs - nowMs));
   return nowMs + delta;
 }
 
@@ -648,20 +741,20 @@ function parseRetryAfterMs(headers: Headers, nowMs: number): number | undefined 
   if (!raw) return undefined;
   if (/^\d+(?:\.\d+)?$/.test(raw)) {
     const secs = Number(raw);
-    if (Number.isFinite(secs) && secs > 0) return clampRestUntilMs(nowMs + Math.ceil(secs * 1000), nowMs);
+    if (Number.isFinite(secs) && secs > 0) return clampRestUntilMs(nowMs + Math.ceil(secs * 1000), nowMs, MAX_STRUCTURED_REST_MS);
   }
   const dateMs = Date.parse(raw);
-  if (Number.isFinite(dateMs) && dateMs > nowMs) return clampRestUntilMs(dateMs, nowMs);
+  if (Number.isFinite(dateMs) && dateMs > nowMs) return clampRestUntilMs(dateMs, nowMs, MAX_STRUCTURED_REST_MS);
   return undefined;
 }
 
-function parseBodyRestMs(bodyText: string | undefined, nowMs: number): number | undefined {
+function parseStructuredBodyRestMs(bodyText: string | undefined, nowMs: number): number | undefined {
   if (!bodyText || !bodyText.trim()) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(bodyText);
   } catch {
-    parsed = undefined;
+    return undefined;
   }
 
   const checkObj = (o: Record<string, unknown>): number | undefined => {
@@ -669,7 +762,7 @@ function parseBodyRestMs(bodyText: string | undefined, nowMs: number): number | 
     for (const key of ["resets_at", "reset_at", "resetAt", "quotaResetTimeStamp", "quota_reset_timestamp"]) {
       const iso = parseIsoOrEpochTimestamp(o[key]);
       if (iso) {
-        const ms = clampRestUntilMs(Date.parse(iso), nowMs);
+        const ms = clampRestUntilMs(Date.parse(iso), nowMs, MAX_STRUCTURED_REST_MS);
         if (ms) return ms;
       }
     }
@@ -677,7 +770,7 @@ function parseBodyRestMs(bodyText: string | undefined, nowMs: number): number | 
     for (const key of ["resets_in_seconds", "reset_after_seconds", "retry_after_seconds", "retry_after", "retryDelay", "quotaResetDelay"]) {
       const dur = parseDurationMs(o[key]);
       if (dur) {
-        const ms = clampRestUntilMs(nowMs + dur, nowMs);
+        const ms = clampRestUntilMs(nowMs + dur, nowMs, MAX_STRUCTURED_REST_MS);
         if (ms) return ms;
       }
     }
@@ -703,18 +796,32 @@ function parseBodyRestMs(bodyText: string | undefined, nowMs: number): number | 
         }
         if (bestMs) return bestMs;
       }
-
-      // Free-text fallback in error.message (e.g. "reset after 2h14m5s")
-      if (typeof errObj.message === "string") {
-        const m = /(?:reset|try again|retry)\s+(?:after|in)\s+([0-9.\s dhms]+)/i.exec(errObj.message);
-        if (m) {
-          const dur = parseDurationMs(m[1]);
-          if (dur) return clampRestUntilMs(nowMs + dur, nowMs);
-        }
-      }
     }
   }
   return undefined;
+}
+
+function parseFreeTextBodyRestMs(bodyText: string | undefined, nowMs: number): number | undefined {
+  if (!bodyText || !bodyText.trim()) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const errObj = isRecord(parsed.error) ? parsed.error : undefined;
+  const message =
+    typeof errObj?.message === "string"
+      ? errObj.message
+      : typeof parsed.message === "string"
+        ? parsed.message
+        : undefined;
+  if (!message) return undefined;
+  const m = /(?:reset|try again|retry)\s+(?:after|in)\s+([0-9.\s dhms]+)/i.exec(message);
+  if (!m) return undefined;
+  const dur = parseDurationMs(m[1]);
+  return dur ? clampRestUntilMs(nowMs + dur, nowMs, MAX_FREE_TEXT_REST_MS) : undefined;
 }
 
 function parseFullQuotaWindowRestMs(
@@ -730,7 +837,7 @@ function parseFullQuotaWindowRestMs(
     const rem = effectiveWindowRemainingPercent(w, nowMs);
     const isFull = w.status === "rejected" || (rem !== undefined && rem <= 0);
     if (!isFull || !w.resetAt) continue;
-    const ms = clampRestUntilMs(Date.parse(w.resetAt), nowMs);
+    const ms = clampRestUntilMs(Date.parse(w.resetAt), nowMs, MAX_STRUCTURED_REST_MS);
     if (ms && (!latestMs || ms > latestMs)) latestMs = ms;
   }
   return latestMs;
@@ -740,12 +847,17 @@ export interface RestDecision {
   scope: "account" | "group";
   group?: string;
   until: string;
+  source?: "structured" | "free_text" | "default";
 }
 
 /**
  * Determine rest scope (per-model-group vs whole-account) and exact end timestamp on a 429.
- * Priority: Retry-After header -> vendor body (`resets_at`, `resets_in_seconds`, Google `RetryInfo`/`quotaResetDelay`)
- * -> full quota window -> 60 s fallback. Never caps a vendor-specified later time at 1 hour.
+ * Priority:
+ * 1. Structured Retry-After header (<= 8 days)
+ * 2. Structured vendor body fields (`resets_at`, `resets_in_seconds`, Google `RetryInfo`/`quotaResetDelay`) (<= 8 days)
+ * 3. Full quota window from passive headers or stored quota snapshot (<= 8 days)
+ * 4. Free-text fallback in `error.message` (<= 1 hour)
+ * 5. 60 s default fallback
  */
 export function parseRestDecision(params: {
   providerType: HubProviderType;
@@ -758,12 +870,15 @@ export function parseRestDecision(params: {
 }): RestDecision {
   const { providerType, model, headers, bodyText, passiveQuota, storedQuota, nowMs } = params;
 
-  const untilMs =
+  const structuredMs =
     parseRetryAfterMs(headers, nowMs) ??
-    parseBodyRestMs(bodyText, nowMs) ??
+    parseStructuredBodyRestMs(bodyText, nowMs) ??
     parseFullQuotaWindowRestMs(providerType, model, passiveQuota, nowMs) ??
-    parseFullQuotaWindowRestMs(providerType, model, storedQuota, nowMs) ??
-    nowMs + DEFAULT_REST_MS;
+    parseFullQuotaWindowRestMs(providerType, model, storedQuota, nowMs);
+  const freeTextMs = structuredMs === undefined ? parseFreeTextBodyRestMs(bodyText, nowMs) : undefined;
+  const source: RestDecision["source"] =
+    structuredMs !== undefined ? "structured" : freeTextMs !== undefined ? "free_text" : "default";
+  const untilMs = structuredMs ?? freeTextMs ?? nowMs + DEFAULT_REST_MS;
   const until = new Date(untilMs).toISOString();
 
   // Decide scope: per model group vs whole account.
@@ -771,9 +886,9 @@ export function parseRestDecision(params: {
     const accountWide = Boolean(bodyText && /ACCOUNT_DISABLED|BILLING_DISABLED|USER_SUSPENDED|ACCOUNT_SUSPENDED/i.test(bodyText));
     const group = modelGroupFor("antigravity", model);
     if (!accountWide && group !== "all") {
-      return { scope: "group", group, until };
+      return { scope: "group", group, until, source };
     }
-    return { scope: "account", until };
+    return { scope: "account", until, source };
   }
 
   if (providerType === "claude") {
@@ -794,14 +909,14 @@ export function parseRestDecision(params: {
         });
         if (rejectedModelWin) {
           const group = modelGroupFor("claude", rejectedModelWin.name);
-          if (group !== "all") return { scope: "group", group, until };
+          if (group !== "all") return { scope: "group", group, until, source };
         }
       }
     }
-    return { scope: "account", until };
+    return { scope: "account", until, source };
   }
 
-  return { scope: "account", until };
+  return { scope: "account", until, source };
 }
 
 // ---------------------------------------------------------------------------

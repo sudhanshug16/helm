@@ -358,7 +358,7 @@ const SCRIPT = `
   // Company apps & approvals tab state.
   var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], shotData: {}, isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
   // People tab state (filter, offboarding panel, cached users/people/apps/providers).
-  var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], providers: [], error: "", offline: false };
+  var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], providers: [], joinedAddresses: {}, error: "", offline: false };
   var root = document.getElementById("app");
 
   function isEditorSession() { return !!(state.session && (state.session.isAdmin || state.session.role === "editor")); }
@@ -1453,9 +1453,13 @@ const SCRIPT = `
       var gone = !u.disabled ? "" : '<div class="muted">' + (u.deleteAt ? "Everything is deleted on " + esc(until(u.deleteAt)) : "The data stays until you delete the account") + "</div>";
       var offboardHtml = !u.disabled && peopleSt.offboardOpen[u.id] ? HelmPeople.offboardPanel(u, owned, editorsAndAdmins, ui) : "";
       var roleVal = HelmPeople.normalizeRole(u.role);
-      var allowedLabel = u.allowedProviders && u.allowedProviders.length ? HelmPeople.providerNames(u.allowedProviders, peopleSt.providers) : "";
+      var allowedLabel = u.allowedProviders && u.allowedProviders.length ? HelmPeople.providerNames(u.allowedProviders, peopleSt.providers, peopleSt.joinedAddresses) : "";
+      var joinedBlocked = HelmPeople.joinedBlockedProviders(u.allowedProviders || [], peopleSt.joinedAddresses);
+      var joinedBlockedHtml = joinedBlocked.map(function (b) {
+        return '<div class="pp-prov-joined-note">' + esc(b.name + ": not allowed since the accounts were joined") + "</div>";
+      }).join("");
       return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">Left the company</span>' : "") + '</div><div class="muted">' + esc(u.email) + "</div>" + gone + (person ? HelmPeople.activity(person, ui) : "") +
-        (allowedLabel ? '<div class="muted">AI: ' + esc(allowedLabel) + "</div>" : "") + "</td>" +
+        (allowedLabel ? '<div class="muted">AI: ' + esc(allowedLabel) + "</div>" : "") + joinedBlockedHtml + "</td>" +
         '<td><div class="pp-role-box">' +
           (!u.disabled
             ? '<select class="field" aria-label="Role for ' + esc(u.name) + '" data-role-for="' + esc(u.id) + '">' + HelmPeople.roleOptions(roleVal) + "</select>"
@@ -1471,7 +1475,7 @@ const SCRIPT = `
             '<label class="usr-lim-field"><span>Mo USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-monthly-for="' + esc(u.id) + '" value="' + esc(u.limitMonthlyUsd == null ? "" : u.limitMonthlyUsd) + '" placeholder="\u221e"></label>' +
             '<label class="usr-lim-field"><span>Mo Tokens</span><input class="field" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="\u221e"></label>' +
           "</div>" +
-          HelmPeople.providerCheckboxes(peopleSt.providers, u.allowedProviders || [], "data-prov-check-for", u.id, ui) +
+          HelmPeople.providerCheckboxes(peopleSt.providers, u.allowedProviders || [], "data-prov-check-for", u.id, ui, peopleSt.joinedAddresses) +
           '<label class="usr-lim-field" style="margin-top:5px"><span>Accounts</span><select class="field" data-access-for="' + esc(u.id) + '">' + accessOptions(u.accountAccess) + "</select></label>" +
           '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></details></td>' +
         '<td class="num"><div>' + usd(u.usage ? u.usage.estimatedCostUsd : 0) + '</div><div class="muted" style="font-size:11.5px">' + num(tokens) + " tok</div></td>" +
@@ -1507,6 +1511,7 @@ const SCRIPT = `
         api("GET", "/api/admin/providers").catch(function () { return { items: [] }; }),
       ]);
       peopleSt.users = res[0].users || [];
+      peopleSt.joinedAddresses = res[0].joinedAddresses || {};
       peopleSt.people = res[1].people || [];
       peopleSt.apps = res[2].items || [];
       peopleSt.providers = res[3].items || [];
