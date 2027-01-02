@@ -1015,9 +1015,14 @@ async function setUp(dir: string, flags: Flags): Promise<World> {
   for (const pod of all) pod.id = (await rpc(pod, "mesh.status")).podId;
 
   if (!flags.noMesh) {
-    const { meshToken } = await rpc(all[0]!, "mesh.join_info");
-    // Everybody meets the first one first, and takes over its token.
-    for (const peer of all) for (const pod of all) if (pod !== peer) await rpc(pod, "mesh.add_peer", { url: peer.peerUrl, meshToken });
+    // Everybody meets the first one first via one-time pairing tickets, and takes over its mesh token.
+    for (const peer of all) {
+      for (const pod of all) {
+        if (pod === peer) continue;
+        const { code } = await rpc(peer, "mesh.ticket.create", { kind: "computer" });
+        await rpc(pod, "mesh.add_peer", { url: peer.peerUrl, pairCode: code });
+      }
+    }
   }
   const made = await post(`${hub.url}/api/admin/users`, { email: `sim-${crypto.randomUUID().slice(0, 8)}@example.com` }, hub.adminKey);
   const { apiKey } = await post(`${hub.url}/api/invites/accept`, { token: made.invite?.url.split("#")[1], deviceName: "Simulation" });
