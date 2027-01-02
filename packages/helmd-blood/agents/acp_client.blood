@@ -272,12 +272,11 @@ priv fn acp_wait_rpc(mut proc: ManagedProcess, want_id: i64, timeout_ms: u64) ->
     AcpRpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: "ACP RPC timed out", is_auth_prompt: false }
 }
 
-/// Spawn an ACP agent, run `initialize` + `session/new` (attaching Helm's HTTP MCP server when supported),
-/// and return a live `AcpSession`.
-pub fn AcpSession.connect(cfg: AcpConfig) -> Result<AcpSession, (str, bool)> needs { std.sys.Host } {
+/// Spawn an ACP agent using an explicit pre-snapshotted `base_env` (safe on worker threads).
+pub fn AcpSession.connect_with_env(cfg: AcpConfig, base_env: Vec<EnvEntry>) -> Result<AcpSession, (str, bool)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let env_kv = match cfg.env.clone() {
         .Some(e) => e,
-        .None => build_safe_child_env(.None, [], [], [], .None, cfg.command.clone()),
+        .None => build_safe_child_env_from(base_env, [], [], [], .None, cfg.command.clone()),
     }
     let pcfg = ProcessConfig {
         command: cfg.command.clone(),
@@ -368,6 +367,12 @@ pub fn AcpSession.connect(cfg: AcpConfig) -> Result<AcpSession, (str, bool)> nee
     })
 }
 
+/// Spawn an ACP agent, run `initialize` + `session/new` (attaching Helm's HTTP MCP server when supported),
+/// and return a live `AcpSession`.
+pub fn AcpSession.connect(cfg: AcpConfig) -> Result<AcpSession, (str, bool)> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    AcpSession.connect_with_env(cfg, snapshot_env())
+}
+
 /// Set a config option (e.g. model or mode) on a live ACP session.
 pub fn AcpSession.set_config_option(mut s: AcpSession, config_id: str, value: str) -> Result<(), str> needs { std.sys.Clock } {
     let id = s.next_rpc_id
@@ -389,7 +394,18 @@ pub fn AcpSession.run_turn(
     prompt_text: str,
     cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
     steer_after_first_chunk: Option<str>,
-) -> TurnOutcome needs { std.sys.Host } {
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    s.run_turn_live(prompt_text, cancel_flag_opt, steer_after_first_chunk, .None, .None)
+}
+
+pub fn AcpSession.run_turn_live(
+    mut s: AcpSession,
+    prompt_text: str,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    steer_after_first_chunk: Option<str>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let msg_id = agents_new_id("msg")
     let prompt_req_id = s.next_rpc_id
     s.next_rpc_id += 1i64
@@ -445,6 +461,48 @@ pub fn AcpSession.run_turn(
             err_code_opt = .Some(ACP_ERR_AUTH_REQUIRED)
             break
         }
+        if !cancelled {
+            if steer_rx is .Some(srx) {
+                while true {
+                    match srx.try_recv() {
+                        .Ok(st_text) => {
+                            let sent_steer = false
+                            if s.supports_steering_ext {
+                                let sid_r = s.next_rpc_id
+                                s.next_rpc_id += 1i64
+                                let sp = "{\"sessionId\":${std.json.encode(s.session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)}}]}"
+                                if acp_send_request(mut s.proc, sid_r, "_session/steering", sp) is .Ok(_) {
+                                    sent_steer = true
+                                }
+                            } else if s.preset == "antigravity-acp" {
+                                let sid_r = s.next_rpc_id
+                                s.next_rpc_id += 1i64
+                                steer_prompt_id = .Some(sid_r)
+                                let sp = "{\"sessionId\":${std.json.encode(s.session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)}}]}"
+                                if acp_send_request(mut s.proc, sid_r, "session/prompt", sp) is .Ok(_) {
+                                    sent_steer = true
+                                }
+                            }
+                            if sent_steer && raw_text.len() > 0u64 {
+                                let cut_raw = helmd_oplog.bytes_to_str(raw_text)
+                                let (cut_txt, cut_ord) = order.finalize(cut_raw, [])
+                                emit_turn_ev(mut events, live_tx, .ReplyCut {
+                                    message_id: msg_id.clone(),
+                                    text: cut_txt,
+                                    tool_calls: [],
+                                    order_json: cut_ord,
+                                })
+                                raw_text = std.bytes.Bytes.with_capacity(256u64)
+                                order = OrderTracker.new()
+                                msg_id = agents_new_id("msg")
+                                had_tool_since_text = false
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
         if std.sys.Clock.now() >= deadline {
             limit_err = .Some("ACP turn timed out")
             break
@@ -498,7 +556,7 @@ pub fn AcpSession.run_turn(
                             had_tool_since_text = false
                             let (off, pi) = order.add_text(out_d.clone())
                             raw_text.push_str(out_d.clone())
-                            events.push(.Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                             // Trigger mid-turn steering once we've received output
                             if steer_pending.clone() is .Some(st_text) {
                                 steer_pending = .None
@@ -517,7 +575,7 @@ pub fn AcpSession.run_turn(
                             }
                         }
                     } else if utype == "agent_thought_chunk" {
-                        events.push(.Summary("Thinking…"))
+                        emit_turn_ev(mut events, live_tx, .Summary("Thinking…"))
                     } else if utype == "tool_call" || utype == "tool_call_update" {
                         started_work = true
                         if utype == "tool_call" && raw_text.len() > 0u64 { had_tool_since_text = true }
@@ -577,10 +635,10 @@ pub fn AcpSession.run_turn(
                         }
                         tool_map.insert(tcid.clone(), rec.clone())
                         let place = order.add_tool(tcid)
-                        events.push(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
-                        if utype == "tool_call" { events.push(.Summary(title)) }
+                        emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                        if utype == "tool_call" { emit_turn_ev(mut events, live_tx, .Summary(title)) }
                     } else if utype == "plan" {
-                        events.push(.Summary("Plan updated"))
+                        emit_turn_ev(mut events, live_tx, .Summary("Plan updated"))
                     } else if utype == "usage_update" {
                         if (try u.opt_field("cost")) is .Ok(.Some(cc)) {
                             let cur_s = match (try cc.opt_str("currency")) { .Ok(.Some(v)) => std.text.ascii_lower_str(v), _ => "usd" }

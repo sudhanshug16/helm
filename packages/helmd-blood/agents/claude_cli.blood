@@ -407,21 +407,50 @@ pub fn is_newer_semver(ver: str, baseline: str) -> bool {
 /// - mid-turn stdin steering (`--input-format stream-json --replay-user-messages`) with reply cuts
 /// - cancellation (`SIGINT` -> grace -> `kill_trees`) with partial text & tool call salvage
 /// - 50 MB output streaming and 5 MB lines
+/// Run one Claude Code CLI turn with optional live `TurnEvent` sink and live mid-turn steering channel.
+pub fn run_claude_turn_live_with_env(
+    cfg: ClaudeCliConfig,
+    prompt: str,
+    prev_session_cost: f64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    pre_queued_steers: Vec<ClaudeSteerInput>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+    base_env: Vec<EnvEntry>,
+    tmp_dir: str,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let first = run_claude_attempt(cfg.clone(), prompt.clone(), prev_session_cost, cancel_flag_opt, pre_queued_steers.clone(), false, live_tx, steer_rx, base_env.clone(), tmp_dir.clone())
+    if first.resume_missing && cfg.resume_session_id is .Some(_) {
+        let fresh_cfg = cfg.clone()
+        fresh_cfg.resume_session_id = .None
+        let retry = run_claude_attempt(fresh_cfg, prompt, 0.0f64, cancel_flag_opt, pre_queued_steers, true, live_tx, steer_rx, base_env, tmp_dir)
+        return retry.outcome
+    }
+    first.outcome
+}
+
+pub fn run_claude_turn_live(
+    cfg: ClaudeCliConfig,
+    prompt: str,
+    prev_session_cost: f64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    pre_queued_steers: Vec<ClaudeSteerInput>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let base_env = snapshot_env()
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    run_claude_turn_live_with_env(cfg, prompt, prev_session_cost, cancel_flag_opt, pre_queued_steers, live_tx, steer_rx, base_env, tmp)
+}
+
 pub fn run_claude_turn(
     cfg: ClaudeCliConfig,
     prompt: str,
     prev_session_cost: f64,
     cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
     pre_queued_steers: Vec<ClaudeSteerInput>,
-) -> TurnOutcome needs { std.sys.Host } {
-    let first = run_claude_attempt(cfg.clone(), prompt.clone(), prev_session_cost, cancel_flag_opt, pre_queued_steers.clone(), false)
-    if first.resume_missing && cfg.resume_session_id is .Some(_) {
-        let fresh_cfg = cfg.clone()
-        fresh_cfg.resume_session_id = .None
-        let retry = run_claude_attempt(fresh_cfg, prompt, 0.0f64, cancel_flag_opt, pre_queued_steers, true)
-        return retry.outcome
-    }
-    first.outcome
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    run_claude_turn_live(cfg, prompt, prev_session_cost, cancel_flag_opt, pre_queued_steers, .None, .None)
 }
 
 priv struct ClaudeAttemptResult {
@@ -431,8 +460,7 @@ priv struct ClaudeAttemptResult {
 
 /// Create a private `0700` temp directory and write `mcp.json` atomically with `0600` mode from its first byte
 /// (`std.sys.Fs.write` uses `save_atomic` with `O_CREAT | O_EXCL` mode `0600`, never exposing the bearer token).
-pub fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+pub fn make_claude_temp_mcp_file_in(cfg: ClaudeCliConfig, tmp: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let base = if tmp.ends_with("/") { tmp } else { "${tmp}/" }
     let dir = "${base}helm-claude-${agents_new_id("mcp")}"
     let _ = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
@@ -442,6 +470,11 @@ pub fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> nee
         .Ok(_) => .Some((dir, file)),
         .Err(_) => .None,
     }
+}
+
+pub fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    make_claude_temp_mcp_file_in(cfg, tmp)
 }
 
 pub fn cleanup_temp_dir(dir: str, file: str) needs { std.sys.Fs } {
@@ -456,10 +489,14 @@ priv fn run_claude_attempt(
     cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
     steers: Vec<ClaudeSteerInput>,
     is_retry: bool,
-) -> ClaudeAttemptResult needs { std.sys.Host } {
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+    base_env: Vec<EnvEntry>,
+    tmp_dir: str,
+) -> ClaudeAttemptResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let _ = is_retry
     let msg_id = agents_new_id("msg")
-    let .Some((tmp_dir, mcp_path)) = make_claude_temp_mcp_file(cfg.clone()) else {
+    let .Some((tmp_dir_created, mcp_path)) = make_claude_temp_mcp_file_in(cfg.clone(), tmp_dir) else {
         return ClaudeAttemptResult {
             resume_missing: false,
             outcome: TurnOutcome {
@@ -470,7 +507,7 @@ priv fn run_claude_attempt(
             },
         }
     }
-    defer cleanup_temp_dir(tmp_dir, mcp_path)
+    defer cleanup_temp_dir(tmp_dir_created, mcp_path)
 
     let fresh = cfg.resume_session_id is .None
     let new_sid: Option<str> = if fresh { .Some(agents_random_uuid()) } else { .None }
@@ -485,7 +522,7 @@ priv fn run_claude_attempt(
 
     let env_kv = match cfg.env.clone() {
         .Some(e) => e,
-        .None => build_safe_child_env(.None, [EnvEntry { key: "ENABLE_PROMPT_CACHING_1H", value: "1" }], [], [], .None, cfg.command.clone()),
+        .None => build_safe_child_env_from(base_env, [EnvEntry { key: "ENABLE_PROMPT_CACHING_1H", value: "1" }], [], [], .None, cfg.command.clone()),
     }
 
     let pcfg = ProcessConfig {
@@ -558,6 +595,21 @@ priv fn run_claude_attempt(
                 break
             }
         }
+        // Drain live mid-turn steering channel
+        if !stdin_ended {
+            if steer_rx is .Some(srx) {
+                while true {
+                    match srx.try_recv() {
+                        .Ok(st_text) => {
+                            let su = agents_random_uuid()
+                            pending_steers.insert(su.clone(), ClaudeSteerInput { id: su.clone(), text: st_text.clone() })
+                            let _ = p.write_line(claude_user_ndjson_line(st_text, su))
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
         let now = std.sys.Clock.now()
         if now >= deadline {
             limit_err = .Some("Claude Code turn timed out")
@@ -599,7 +651,7 @@ priv fn run_claude_attempt(
                                 if last_b != 10u8 {
                                     let (off, pi) = order.add_text("\n\n")
                                     text_acc.push_str("\n\n")
-                                    events.push(.Delta { message_id: msg_id.clone(), delta: "\n\n", offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                                    emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: "\n\n", offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                                 }
                             }
                         },
@@ -608,7 +660,7 @@ priv fn run_claude_attempt(
                             started_work = true
                             let (off, pi) = order.add_text(tx.clone())
                             text_acc.push_str(tx.clone())
-                            events.push(.Delta { message_id: msg_id.clone(), delta: tx, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: tx, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                         },
                         .AssistantText(tx) => {
                             started_work = true
@@ -620,11 +672,11 @@ priv fn run_claude_attempt(
                             if !streamed {
                                 let (off, pi) = order.add_text(tx.clone())
                                 text_acc.push_str(tx.clone())
-                                events.push(.Delta { message_id: msg_id.clone(), delta: tx, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                                emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: tx, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                             }
                         },
                         .Thinking => {
-                            events.push(.Summary("Thinking…"))
+                            emit_turn_ev(mut events, live_tx, .Summary("Thinking…"))
                         },
                         .ToolUse { id, name, input_json } => {
                             started_work = true
@@ -654,9 +706,9 @@ priv fn run_claude_attempt(
                             }
                             tool_map.insert(id.clone(), rec.clone())
                             let place = order.add_tool(id.clone())
-                            events.push(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                            emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
                             if !existed {
-                                events.push(.Summary("Running ${name}"))
+                                emit_turn_ev(mut events, live_tx, .Summary("Running ${name}"))
                             }
                         },
                         .ToolResult { tool_use_id, is_error, output_json } => {
@@ -690,7 +742,7 @@ priv fn run_claude_attempt(
                             }
                             tool_map.insert(tool_use_id.clone(), rec.clone())
                             let place = order.add_tool(tool_use_id)
-                            events.push(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                            emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
                         },
                         .Taken(uuid) => {
                             if pending_steers.remove(uuid) is .Some(_) {
@@ -716,7 +768,7 @@ priv fn run_claude_attempt(
                                 }
                                 if raw_so_far.trim().len() > 0u64 || finished_calls.len() > 0u64 {
                                     let (cut_text, cut_order) = order.finalize(raw_so_far, finished_ids.clone())
-                                    events.push(.ReplyCut {
+                                    emit_turn_ev(mut events, live_tx, .ReplyCut {
                                         message_id: msg_id.clone(),
                                         text: cut_text,
                                         tool_calls: finished_calls,
@@ -742,7 +794,7 @@ priv fn run_claude_attempt(
                                 if !ok { next.error = .Some(summary ?? "The background command failed.") }
                                 tool_map.insert(tool_use_id.clone(), next.clone())
                                 let place = order.add_tool(tool_use_id)
-                                events.push(.ToolCall { message_id: msg_id.clone(), tool_call: next, at: place.at, part_index: place.part_index })
+                                emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: next, at: place.at, part_index: place.part_index })
                             }
                         },
                         .Background(_) => (),

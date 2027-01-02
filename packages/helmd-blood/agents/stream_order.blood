@@ -587,6 +587,17 @@ pub struct TurnOutcome {
     pub events: Vec<TurnEvent>
 }
 
+pub fn emit_turn_ev(
+    mut events: Vec<TurnEvent>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    ev: TurnEvent,
+) {
+    if live_tx is .Some(tx) {
+        let _ = tx.send(ev.clone())
+    }
+    events.push(ev.clone())
+}
+
 pub fn extract_raw_json_field(cur: std.json.Cursor, key: str) -> Option<str> {
     let fc = match (try cur.opt_field(key)) {
         .Ok(.Some(v)) => v,

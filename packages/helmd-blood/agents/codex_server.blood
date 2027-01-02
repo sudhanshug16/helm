@@ -200,8 +200,8 @@ priv fn codex_wait_rpc(
     RpcReply { ok: false, result_json: "", err_code: -1i64, err_msg: "codex RPC timed out" }
 }
 
-/// Spawn `codex app-server --stdio`, run `initialize` + `initialized`, and return a live `CodexSession`.
-pub fn CodexSession.connect(cfg: CodexConfig) -> Result<CodexSession, str> needs { std.sys.Host } {
+/// Spawn `codex app-server --stdio` using an explicit pre-snapshotted `base_env` (safe on worker threads).
+pub fn CodexSession.connect_with_env(cfg: CodexConfig, base_env: Vec<EnvEntry>) -> Result<CodexSession, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let args: Vec<str> = []
     for i in 0u64..cfg.args.len() { args.push(cfg.args[i].clone()) }
     // Hide MCP token from agent-executed shell commands (`hideFromCodexCommands`)
@@ -220,7 +220,7 @@ pub fn CodexSession.connect(cfg: CodexConfig) -> Result<CodexSession, str> needs
             let extra: Vec<EnvEntry> = if cfg.owner_token.len() > 0u64 {
                 [EnvEntry { key: CODEX_MCP_TOKEN_ENV, value: cfg.owner_token.clone() }]
             } else { [] }
-            build_safe_child_env(.None, extra, [], [], .None, cfg.command.clone())
+            build_safe_child_env_from(base_env, extra, [], [], .None, cfg.command.clone())
         },
     }
 
@@ -259,6 +259,11 @@ pub fn CodexSession.connect(cfg: CodexConfig) -> Result<CodexSession, str> needs
         cancel_grace_ms: cfg.cancel_grace_ms,
         request_timeout_ms: cfg.request_timeout_ms,
     })
+}
+
+/// Spawn `codex app-server --stdio`, run `initialize` + `initialized`, and return a live `CodexSession`.
+pub fn CodexSession.connect(cfg: CodexConfig) -> Result<CodexSession, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    CodexSession.connect_with_env(cfg, snapshot_env())
 }
 
 /// Start or resume a Codex thread with Helm's MCP server attached via `config["mcp_servers.helm"]`.
@@ -455,6 +460,19 @@ pub fn CodexSession.run_turn(
     cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
     steer_after_delta: Option<str>,
 ) -> TurnOutcome needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } {
+    s.run_turn_live(prompt_text, model, effort, cancel_flag_opt, steer_after_delta, .None, .None)
+}
+
+pub fn CodexSession.run_turn_live(
+    mut s: CodexSession,
+    prompt_text: str,
+    model: str,
+    effort: str,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    steer_after_delta: Option<str>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+) -> TurnOutcome needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } {
     let msg_id = agents_new_id("msg")
     let params = std.bytes.Bytes.with_capacity(prompt_text.len() + 256u64)
     params.push_str("{\"threadId\":")
@@ -526,6 +544,22 @@ pub fn CodexSession.run_turn(
                 let _ = codex_send_rpc_request(mut s.proc, tid_r, "thread/backgroundTerminals/terminate", "{\"threadId\":${std.json.encode(s.codex_thread_id.clone())},\"processId\":${std.json.encode(bg_pids[bi].clone())}}")
             }
         }
+        if !cancelled && turn_id.len() > 0u64 {
+            if steer_rx is .Some(srx) {
+                while true {
+                    match srx.try_recv() {
+                        .Ok(st_text) => {
+                            let srid = s.next_rpc_id
+                            s.next_rpc_id += 1i64
+                            steer_req_id = .Some(srid)
+                            let sp = "{\"threadId\":${std.json.encode(s.codex_thread_id.clone())},\"expectedTurnId\":${std.json.encode(turn_id.clone())},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)},\"text_elements\":[]}]}"
+                            let _ = codex_send_rpc_request(mut s.proc, srid, "turn/steer", sp)
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
         if std.sys.Clock.now() >= deadline {
             limit_err = .Some("Codex turn timed out")
             break
@@ -584,7 +618,7 @@ pub fn CodexSession.run_turn(
                             }
                             let (off, pi) = order.add_text(out_delta.clone())
                             raw_text.push_str(out_delta.clone())
-                            events.push(.Delta { message_id: msg_id.clone(), delta: out_delta, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: out_delta, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                             // Trigger mid-turn steering once we have a live turnId and streamed text
                             if turn_id.len() > 0u64 {
                                 if steer_pending.clone() is .Some(st_text) {
@@ -611,12 +645,12 @@ pub fn CodexSession.run_turn(
                                         item_texts.insert(iid, tx)
                                         let (off, pi) = order.add_text(out_d.clone())
                                         raw_text.push_str(out_d.clone())
-                                        events.push(.Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                                        emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                                     }
                                 }
                             }
                         } else if itype == "reasoning" {
-                            if !is_comp { events.push(.Summary("Thinking…")) }
+                            if !is_comp { emit_turn_ev(mut events, live_tx, .Summary("Thinking…")) }
                         } else if iid.len() > 0u64 {
                             if codex_describe_item(it, is_comp) is .Some((tool_nm, inp_j, st_raw, out_j, err_o, bpid)) {
                                 started_work = true
@@ -645,11 +679,11 @@ pub fn CodexSession.run_turn(
                                 }
                                 tool_map.insert(iid.clone(), rec.clone())
                                 let place = order.add_tool(iid)
-                                events.push(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                                emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
                             }
                         }
                     } else if m == "turn/plan/updated" {
-                        events.push(.Summary("Updating plan"))
+                        emit_turn_ev(mut events, live_tx, .Summary("Updating plan"))
                     } else if m == "thread/tokenUsage/updated" {
                         if (try p.opt_field("tokenUsage")) is .Ok(.Some(tu)) {
                             if (try tu.opt_field("total")) is .Ok(.Some(tot)) {
@@ -689,7 +723,7 @@ pub fn CodexSession.run_turn(
                                                         item_texts.insert(eid, tx)
                                                         let (off, pi) = order.add_text(out_d.clone())
                                                         raw_text.push_str(out_d.clone())
-                                                        events.push(.Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                                                        emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                                                     }
                                                 }
                                             }
