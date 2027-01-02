@@ -1,5 +1,5 @@
 import type { HelmCore, PromptMessage } from "@helm/core";
-import { CHECKPOINT_VALUE_CHARS, newId, NOBODY, toolInputLine, trimOrderedText, type AgentRun, type MessageId, type MessageOrder, type MessageOrderEntry, type PodId, type RunCheckpoint, type ThreadMessage, type ToolCall, type UnsentFile } from "@helm/protocol";
+import { CHECKPOINT_VALUE_CHARS, newId, NOBODY, sanitizeDisplayName, toolInputLine, trimOrderedText, type AgentRun, type MessageId, type MessageOrder, type MessageOrderEntry, type PodId, type RunCheckpoint, type ThreadMessage, type ToolCall, type UnsentFile } from "@helm/protocol";
 import { postAgentMessage } from "../agents/messages";
 import { WAIT_TOOL } from "./wait-tool";
 
@@ -133,7 +133,7 @@ export function goOnNote(core: HelmCore, run: AgentRun, history: readonly Prompt
   const back = moved && parts.slice(0, parts.indexOf(last)).some((m) => m.podId === core.podId);
   /** It worked here last, and helmd was started again. */
   const restarted = parts.at(-1) !== last;
-  const plainName = (podId: string | undefined) => (podId && core.podName(podId)) || "another computer";
+  const plainName = (podId: string | undefined) => (podId && sanitizeDisplayName(core.podName(podId))) || "another computer";
   const name = (podId: string | undefined) => quoted(plainName(podId));
   const here = name(core.podId);
   const names = [...new Set(elsewhere.map((m) => name(m.podId)))].join(" and ");
@@ -198,7 +198,7 @@ export function leftNote(core: HelmCore, left: readonly AgentRun[]): string | un
       return "An earlier turn of this chat has not begun: it waits for a computer that can do it, and starts there by itself. You do not see its message.";
     }
     const messages = left.flatMap((run) => (run.podId === podId ? run.waiting ?? [] : []));
-    return `An earlier part of this chat is left to the computer "${core.podName(podId) ?? "another computer"}" and goes on there by itself once that is online.${messages.length ? ` It answers ${messages.map((id) => `[${id}]`).join(", ")}.` : ""}`;
+    return `An earlier part of this chat is left to the computer "${sanitizeDisplayName(core.podName(podId)) || "another computer"}" and goes on there by itself once that is online.${messages.length ? ` It answers ${messages.map((id) => `[${id}]`).join(", ")}.` : ""}`;
   });
   return lines.length ? [...lines, "Do not do that here, unless the owner asks for it now."].join("\n") : undefined;
 }
@@ -208,7 +208,7 @@ export function computerChangedNote(core: HelmCore, run: AgentRun, history: read
   const last = history.findLast((m) => m.authorType === "agent" && !!m.runId && core.runs.get(m.runId)?.threadId === run.threadId);
   // Of this turn's own parts `goOnNote` tells.
   if (!last?.podId || last.podId === core.podId || last.runId === run.id) return undefined;
-  const name = (podId: PodId, otherwise: string) => { const named = core.podName(podId); return named ? `"${named}"` : otherwise; };
+  const name = (podId: PodId, otherwise: string) => { const named = sanitizeDisplayName(core.podName(podId)); return named ? `"${named}"` : otherwise; };
   return `The last turn of this chat ran on ${name(last.podId, "another computer")}; you are on ${name(core.podId, "this one")} now. Files and programs may be left there.`;
 }
 

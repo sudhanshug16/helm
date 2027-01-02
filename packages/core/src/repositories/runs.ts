@@ -44,6 +44,7 @@ interface RunRow {
   summary: string | null;
   error: string | null;
   waiting_json: string | null;
+  tried_json: string | null;
   created_at: string;
 }
 
@@ -71,6 +72,7 @@ const runFromRow = (r: RunRow): AgentRun =>
     summary: opt(r.summary),
     error: opt(r.error),
     waiting: r.waiting_json ? JSON.parse(r.waiting_json) as MessageId[] : undefined,
+    tried: r.tried_json ? JSON.parse(r.tried_json) as string[] : undefined,
   });
 
 export interface NewRunInput {
@@ -182,6 +184,7 @@ export class RunRepository {
       summary: null,
       error: input.error ?? null,
       waiting_json: input.messageId ? JSON.stringify([input.messageId]) : null,
+      tried_json: null,
       created_at: now,
     });
     return this.get(id) as AgentRun;
@@ -231,13 +234,16 @@ export class RunRepository {
    * Past `MAX_RUN_STALLS` consecutive starts without progress it fails instead. `stays`: nobody else may take it from
    * that pod. `progressed`: the previous start finished a step or wrote text, resetting the stall count.
    */
-  move(id: string, { stays = false, progressed = false, ...to }: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean }): AgentRun {
+  move(id: string, { stays = false, progressed = false, tried, ...to }: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean; tried?: readonly string[] }): AgentRun {
     return this.ctx.db.tx(() => {
       const run = this.require(id);
       if (isTerminalRunStatus(run.status)) throw conflict(`run ${id} already ${run.status}`);
       if (to.epoch <= run.epoch) throw conflict(`run ${id} is already at epoch ${run.epoch}, on ${run.podId}`);
       const stalls = progressed ? 0 : run.status === "queued" ? (run.stalls ?? 0) : (run.stalls ?? 0) + 1;
       const broken = stalls > MAX_RUN_STALLS;
+      const mergedTried = tried?.length || run.tried?.length
+        ? [...new Set([...(run.tried ?? []), ...(tried ?? [])])]
+        : undefined;
       return this.write({ id: run.id, ...to }, {
         status: broken ? "failed" : "queued",
         // What only that computer has stays there, also when it starts again.
@@ -245,6 +251,7 @@ export class RunRepository {
         stalls,
         // The messages it has from now on. The pod that had it compares them with the ones it knows of.
         waiting_json: run.waiting ? JSON.stringify(run.waiting) : null,
+        tried_json: mergedTried?.length ? JSON.stringify(mergedTried) : null,
         finished_at: broken ? nowOf(this.ctx) : null,
         error: broken ? "started many times without finishing" : null,
         summary: null,

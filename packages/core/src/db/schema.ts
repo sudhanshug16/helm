@@ -1317,6 +1317,13 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE triggers ADD COLUMN from_outside INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 27,
+    name: "tried computer+AI pairs on agent runs",
+    sql: /* sql */ `
+      ALTER TABLE agent_runs ADD COLUMN tried_json TEXT;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

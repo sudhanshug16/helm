@@ -263,6 +263,8 @@ export const AgentRun = z.object({
   error: z.string().optional(),
   /** The messages it is to answer, the one it was queued for first: those left for it, and those that came into it since it began. */
   waiting: z.array(MessageId).optional(),
+  /** `${podId}:${harnessKey}` pairs already tried for this turn and unable to start (replicated with handovers so no pair is tried twice). */
+  tried: z.array(z.string()).optional(),
 });
 export type AgentRun = z.infer<typeof AgentRun>;
 

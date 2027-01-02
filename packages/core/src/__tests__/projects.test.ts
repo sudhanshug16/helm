@@ -78,6 +78,7 @@ function downgradeToV1(path: string): void {
     DROP TABLE IF EXISTS automation_kv;
     DROP TABLE IF EXISTS issue_reports;
     ALTER TABLE agent_runs DROP COLUMN waiting_json;
+    ALTER TABLE agent_runs DROP COLUMN tried_json;
     DROP TABLE IF EXISTS t3_mcp_watches;
     DROP TABLE IF EXISTS thread_links;
     DROP TABLE IF EXISTS thread_link_watch_state;

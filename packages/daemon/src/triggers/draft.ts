@@ -1,5 +1,5 @@
 import { badRequest, type HelmCore } from "@helm/core";
-import { checkWhen, whenInWords, type PodId, type RunOn, type TriggerDraft, type When } from "@helm/protocol";
+import { checkWhen, sanitizeDisplayName, whenInWords, type PodId, type RunOn, type TriggerDraft, type When } from "@helm/protocol";
 import { z } from "zod";
 import type { AgentRuntime } from "../agents/runtime";
 import { momentOf } from "../agents/trigger-tools";
@@ -41,7 +41,7 @@ export async function draftScheduleFromWords(
   const tz = validTimezone(input.timezone, core.ownerTimezone());
   const computers = core.listPods().computers.map(({ podId, online }) => ({
     id: podId,
-    name: core.podName(podId) ?? podId,
+    name: sanitizeDisplayName(core.podName(podId)) || podId,
     online,
     isThis: podId === core.podId,
   }));

@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { HelmCore } from "@helm/core";
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,11 +7,11 @@ import {
   DaemonSystemMethods,
   formatComputerFacts,
   mergePhoneDevices,
+  newId,
   PairExchangeResult,
   parseHubJoinLink,
   parsePairCode,
   parsePhonePairInput,
-  type PodId,
 } from "@helm/protocol";
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { issueApiKey } from "../../../hub/src/auth";
@@ -110,8 +111,8 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     await studio.rpc("hub.configure", { config: { url: hubUrl, enabled: true }, apiKey: studioKey.key });
 
     // Simulate the always-on container (only reachable through Hub: empty advertiseUrl, NO local `pods` row on Air!).
-    const containerPodId = "pod_01CLD00000000000000000001" as PodId;
-    const oldContainerPodId = "pod_01CLD00000000000000000002" as PodId;
+    const containerPodId = newId("pod");
+    const oldContainerPodId = newId("pod");
 
     // Container 1 (new): announces version, browsers, harnesses, alwaysOn to Hub.
     await fetch(`${hubUrl}/api/mesh/announce`, {
@@ -143,11 +144,17 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
         version: "0.2.26",
       }),
     });
-    air.daemon.core.settings.set(`run_pod.${oldContainerPodId}`, {
-      harnesses: ["claude-acp", "codex-acp"],
-      folders: [],
-      alwaysOn: true,
-    });
+    const legacyCore = new HelmCore({ path: ":memory:", podId: oldContainerPodId });
+    try {
+      legacyCore.settings.set(`run_pod.${oldContainerPodId}`, {
+        harnesses: ["claude-acp", "codex-acp"],
+        folders: [],
+        alwaysOn: true,
+      });
+      air.daemon.core.applyRemoteOps(legacyCore.exportOpsPage({}).ops);
+    } finally {
+      legacyCore.close();
+    }
 
     // Announce Air & Studio to Hub so Air gets the full directory (including both Hub-only containers).
     await studio.daemon.hubSync.announceMesh();

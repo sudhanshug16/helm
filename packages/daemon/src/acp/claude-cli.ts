@@ -690,7 +690,7 @@ export class ClaudeCliRunner {
       // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
       if (attempt.resumeMissing && !turn.cancelled) attempt = await startOver("claude session not found");
       const refused = attemptError(attempt);
-      const nothingDone = () => turn.toolCalls.size === before && turn.messageId === messageId && !turn.text && !turn.assistantText && !turn.answer;
+      const nothingDone = () => turn.toolCalls.size === before && turn.messageId === messageId && !turn.streamed && !turn.text && !turn.assistantText && !turn.answer;
       // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
       if (refused && !turn.cancelled && nothingDone()) {
         const next = login.via === "hub"

@@ -19,6 +19,7 @@ import { errorMessage, type Logger } from "../util/log";
 import { stripHelmSecretsEnv } from "./bare-session";
 import type { AntigravityHubProxy } from "./antigravity-proxy";
 import { ACP_ERRORS, AcpProcess, AcpRpcError, acp } from "./client";
+import { LlmError } from "../llm/types";
 import { codexSignedIn } from "./codex-app-server";
 import { NATIVE_HARNESSES } from "./discover";
 import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
@@ -92,10 +93,33 @@ const REFUSED_MS = 10 * 60_000;
 /** Before a turn, the Hub's answer may be this old. */
 const TURN_MAX_AGE_MS = 10_000;
 
-const LOGIN_ERROR = /not logged in|please run \/login|run `?claude login|run `?codex login|invalid (x-)?api[- ]key|api key not valid|no api key|missing api key|api key (is )?(missing|required|not set)|providerautherror|not authenticated|login required|authentication required|invalid_grant|invalid authentication|authentication_error|failed to authenticate|oauth token|token (has )?expired|could not be refreshed|refresh token|unauthori[sz]ed|\b401\b|sign in first/i;
-/** The vendor refused this computer's login (not a limit, an outage or a bad request). */
-export const isLoginError = (error: unknown): boolean =>
-  (error instanceof AcpRpcError && (error.code === ACP_ERRORS.authRequired || error.code === 401)) || LOGIN_ERROR.test(errorMessage(error));
+/**
+ * Strict harness-reported login/auth failures. Never matches bare `401` or `unauthorized` (which commonly appear
+ * in downstream tool, webhook, or model output after a turn has already done work).
+ */
+const LOGIN_ERROR =
+  /\bnot logged in\b|please run \/login|run `?claude login|run `?codex login|run `?agy auth login|run `?opencode auth login|needs you to sign in first|\bsign in first\b|please log out and sign in again|providerautherror|\blogin required\b|\bauthentication required\b|\bauthentication_error\b|\binvalid_grant\b|\bfailed to authenticate\b|\binvalid (x-)?api[- ]key\b|\bapi key (is )?(not valid|invalid|missing|required|not set)\b|\bno api key\b|\bmissing api key\b|\boauth token (has )?(expired|invalid|revoked)\b|\b(access |oauth )?token could not be refreshed\b|\b(invalid|expired|revoked) refresh token\b|\brefresh token (has )?(expired|invalid|revoked|failed)\b/i;
+
+function hasStructuredAuthData(data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const d = data as Record<string, unknown>;
+  if (d.authRequired === true || d.auth_required === true) return true;
+  if (typeof d.code === "string" && /^(AUTH_REQUIRED|UNAUTHENTICATED|INVALID_AUTH|LOGIN_REQUIRED)$/i.test(d.code)) return true;
+  return false;
+}
+
+/**
+ * Whether `error` is a harness- or LLM-provider-reported login failure (never arbitrary tool or model text).
+ * `phase: "startup"` applies to pre-prompt `initialize` / `session/new` probes where ACP code `-32000` means `auth_required`.
+ */
+export function isLoginError(error: unknown, opts: { phase?: "startup" | "prompt" } = {}): boolean {
+  if (error instanceof LlmError && error.status === 401) return true;
+  if (error instanceof AcpRpcError) {
+    if (error.code === 401 || hasStructuredAuthData(error.data)) return true;
+    if (opts.phase === "startup" && error.code === ACP_ERRORS.authRequired) return true;
+  }
+  return LOGIN_ERROR.test(errorMessage(error));
+}
 
 /** A turn could not start because this computer has no working login for `harness` (and nothing was done yet). */
 export class HarnessLoginError extends Error {
@@ -646,7 +670,7 @@ async function acpSignedIn(opts: { command: string; args: string[]; env: Env; cl
     const res = await acp.newSession(proc, cwd, [], timeoutMs);
     return !!res?.sessionId;
   } catch (e) {
-    if (isLoginError(e)) return false;
+    if (isLoginError(e, { phase: "startup" })) return false;
     return undefined;
   } finally {
     proc.kill();
