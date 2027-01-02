@@ -4,7 +4,7 @@ import { estimateCostUsd, LlmRouter, lookupPrice } from "../llm/router";
 import { SecretStore } from "../secrets";
 import { CliRunner } from "../tools/cli-runner";
 import { McpClientManager } from "../tools/mcp-client";
-import { cleanupDirs, startDaemon, until } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
 
 afterAll(() => cleanupDirs());
 
@@ -227,8 +227,15 @@ describe("MCP client + CLI discovery", () => {
   test("registers an HTTP MCP server (another helmd), discovers and calls its tools", async () => {
     const remote = await startDaemon();
     try {
-      const mgr = new McpClientManager(new SecretStore(undefined, {}));
-      mgr.register({ id: "remote-helm", transport: "http", url: `${remote.url}/mcp` });
+      const remoteSecrets = new SecretStore(undefined, {});
+      remoteSecrets.set("remote_helm_token", OWNER_TOKEN);
+      const mgr = new McpClientManager(remoteSecrets);
+      mgr.register({
+        id: "remote-helm",
+        transport: "http",
+        url: `${remote.url}/mcp`,
+        headers: { Authorization: "Bearer ${secret:remote_helm_token}" },
+      });
       expect(() => mgr.register({ id: "bad", transport: "http", url: `${remote.url}/mcp`, headers: { Authorization: "Bearer raw" } })).toThrow("reference");
       const tools = await mgr.discoverTools("remote-helm");
       expect(tools.some((x) => x.name === "helm_task_create")).toBe(true);

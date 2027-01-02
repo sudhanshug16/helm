@@ -8,6 +8,7 @@ import {
 } from "@helm/protocol";
 import { Model } from "../../ardia-plugin/src/model";
 import { ChatSurface, describeRunStatus, Transcript } from "../components/chat";
+import { markdownCache } from "../components/ui";
 import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
@@ -197,23 +198,34 @@ describe("C2: 5,000-message chat stays smooth while a turn streams", () => {
     // Seed the live message first so we measure steady-state per-word streaming updates.
     await receive({ type: "message.delta", threadId: bigThreadId, runId: bigRunId, messageId: liveMsgId, delta: "Starting" });
 
+    // Judge by work done (zero historical Markdown re-parses while streaming), not wall-clock speed on slow CI runners.
+    let historicalMarkdownGets = 0;
+    const origGet = markdownCache.get.bind(markdownCache);
+    markdownCache.get = ((text: string) => {
+      historicalMarkdownGets += 1;
+      return origGet(text);
+    }) as typeof markdownCache.get;
+
     const words = [" the", " final", " audit", " across", " all", " fifty", " accounts", " and", " confirming", " zero", " drift", " today."];
     const timings: number[] = [];
-    for (const word of words) {
-      const t0 = performance.now();
-      await receive({ type: "message.delta", threadId: bigThreadId, runId: bigRunId, messageId: liveMsgId, delta: word });
-      timings.push(performance.now() - t0);
+    try {
+      for (const word of words) {
+        const t0 = performance.now();
+        await receive({ type: "message.delta", threadId: bigThreadId, runId: bigRunId, messageId: liveMsgId, delta: word });
+        timings.push(performance.now() - t0);
+      }
+    } finally {
+      markdownCache.get = origGet;
     }
 
     const sorted = [...timings].sort((a, b) => a - b);
     const medianMs = sorted[Math.floor(sorted.length / 2)]!;
     const p90Ms = sorted[Math.floor(sorted.length * 0.9)]!;
-    console.log(`[perf] 5,000-msg chat streamed word: median=${medianMs.toFixed(2)}ms p90=${p90Ms.toFixed(2)}ms max=${sorted.at(-1)!.toFixed(2)}ms`);
+    console.log(`[perf] 5,000-msg chat streamed word: historicalParses=${historicalMarkdownGets} median=${medianMs.toFixed(2)}ms p90=${p90Ms.toFixed(2)}ms max=${sorted.at(-1)!.toFixed(2)}ms`);
 
     expect(container.querySelector("[data-streaming]")?.textContent).toContain("confirming zero drift today.");
-    // Generous CI threshold (16ms frame budget on real machines; allow 35ms for loaded test runners).
-    expect(medianMs).toBeLessThan(35);
-  });
+    expect(historicalMarkdownGets).toBe(0);
+  }, 30_000);
 });
 
 describe("C2: unified previews, search, schedules, side size, and Ardia plugin", () => {

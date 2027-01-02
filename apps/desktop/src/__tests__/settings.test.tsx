@@ -153,7 +153,7 @@ describe("SettingsView", () => {
   test("renders every sub-page, one at a time (including Harnesses & Runs in Developer Mode)", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
     const pages: Record<string, string> = {
-      general: "Enable autocorrect", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "see and change its permissions", dictation: "Voice Dictation (System-Wide)", pods: "Add a computer", hub: "Loading company setup…", integrations: "Event connectors", automations: "New Automation", skills: "New skill", harnesses: "ACP harnesses", secrets: "Write-only · never shown again", updates: "Check now",
+      general: "Enable autocorrect", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "see and change its permissions", dictation: "Voice Dictation (System-Wide)", pods: "Add a computer", hub: "Loading company setup…", integrations: "Event connectors", automations: "Background scripts that Helm runs on schedules or events.", skills: "New skill", harnesses: "ACP harnesses", secrets: "Write-only · never shown again", updates: "Check now",
     };
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "memory", "quiet", "permissions", "dictation", "pods", "hub", "integrations", "automations", "skills", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {

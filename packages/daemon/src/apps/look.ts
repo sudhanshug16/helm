@@ -762,7 +762,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
       }
 
       case "blocks": {
-        const st = sources[c.query];
+        const st = c.query ? sources[c.query] : undefined;
         if (st?.status === "error") {
           if (st.errorKind === "not_signed_in") {
             return `

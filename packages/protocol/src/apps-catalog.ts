@@ -2,7 +2,6 @@ import {
   type DefinitionId,
   type ItemId,
   type PageId,
-  type QueryId,
   type StudioComponent,
   type StudioComponentType,
   type StudioDefinition,
@@ -52,7 +51,7 @@ const catalog = {
     type: "code", title: "Custom view", html: "<div></div>", fallback: "Custom view unavailable.",
   }),
   blocks: entry("Scripted blocks", "Custom", "Live structured blocks rendered by a read-only script source", {
-    type: "blocks", title: "Live page", query: "qry_example" as QueryId,
+    type: "blocks", title: "Live page",
   }),
   recordHistory: entry("Record history", "Data", "Audit log of changes to a record", {
     type: "recordHistory", label: "History", connection: "default", resource: "records",

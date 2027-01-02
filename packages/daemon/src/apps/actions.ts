@@ -770,7 +770,7 @@ async function runBlocksScriptAction(
   if (!comp || comp.type !== "blocks") {
     return { ok: false, status: "error", requestId: input.requestId, message: "This scripted block part was not found." };
   }
-  const q = doc.queries[comp.query];
+  const q = comp.query ? doc.queries[comp.query] : undefined;
   if (!q || q.kind !== "script") {
     return { ok: false, status: "error", requestId: input.requestId, message: "This scripted block part has no script source." };
   }

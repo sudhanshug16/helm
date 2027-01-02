@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   APP_SCHEMA_VERSION,
@@ -482,7 +483,7 @@ async function rpc(daemon: HelmDaemon, method: string, params: Record<string, un
 }
 
 async function bootDaemonWithChaosMcp(opts: { pageTimeoutMs?: number } = {}) {
-  const tmpRoot = mkdtempSync(join("/private/tmp", "helm-live-ans-"));
+  const tmpRoot = mkdtempSync(join(tmpdir(), "helm-live-ans-"));
   const mcpSrv = await startChaosMcp();
   const daemon = new HelmDaemon({
     config: {

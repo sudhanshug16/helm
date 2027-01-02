@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, parsePairCode, helmAgentTemplate } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { runJoin } from "../mesh/join-cli";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
 
@@ -97,8 +97,8 @@ describe("live mesh pairing", () => {
   test("a Helm config edit on one pod reaches the other and keeps existing chats", async () => {
     const a = await pod("config-origin");
     const b = await pod("config-peer");
-    const origin = new HelmClient(a.url);
-    const peer = new HelmClient(b.url);
+    const origin = new HelmClient(a.url, undefined, OWNER_TOKEN);
+    const peer = new HelmClient(b.url, undefined, OWNER_TOKEN);
     const { thread } = await origin.call("threads.create", { title: "Existing chat" });
     const ticket = await origin.callSystem("mesh.ticket.create", { kind: "computer" });
     await peer.callSystem("mesh.add_peer", { pairCode: ticket.code });

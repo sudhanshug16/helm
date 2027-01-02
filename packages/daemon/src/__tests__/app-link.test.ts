@@ -32,7 +32,7 @@ test("a Helm page reaches the app, with its key passed on for the app to check",
   expect((await call({ method: "app.status" })).status).toBe(503);
   const app = await dial(OWNER_TOKEN);
   await wait(() => app.got.some((frame) => frame.type === "ready"));
-  expect(await (await fetch(`${daemon.url}/api/desktop/status`)).json()).toEqual({ connected: true, version: "1.2.3", platform: "darwin" });
+  expect(await (await fetch(`${daemon.url}/api/desktop/status`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } })).json()).toEqual({ connected: true, version: "1.2.3", platform: "darwin" });
   const answer = call({ method: "pointAsk.set", params: { enabled: true, shortcut: "Command+J" } });
   await wait(() => app.got.some((frame) => frame.type === "call"));
   expect(app.got.at(-1)).toMatchObject({ method: "pointAsk.set", params: { enabled: true, shortcut: "Command+J" }, key: "k" });
@@ -103,7 +103,7 @@ test("a chat to show reaches only clients that asked for it, and the app hears i
   daemon = await startDaemon();
   const thread = daemon.daemon.core.createThread({ title: "Ask", kind: "side_chat" });
   const listen = async (topics: string[]) => {
-    const socket = new WebSocket(`${daemon!.url.replace("http", "ws")}/ws`);
+    const socket = new WebSocket(`${daemon!.url.replace("http", "ws")}/ws?token=${OWNER_TOKEN}`);
     sockets.push(socket);
     const events: any[] = [];
     socket.onmessage = (event) => { const frame = JSON.parse(String(event.data)); if (frame.kind === "event") events.push(frame.event); };
@@ -118,7 +118,7 @@ test("a chat to show reaches only clients that asked for it, and the app hears i
   await wait(() => plugin.some((event) => event.type === "desktop.show_chat"));
   const event = plugin.find((item) => item.type === "desktop.show_chat");
   expect(event.threadId).toBe(thread.id);
-  const shown = () => fetch(`${daemon!.url}/api/desktop/shown`, { method: "POST", body: JSON.stringify({ requestId: event.requestId }) }).then((res) => res.json());
+  const shown = () => fetch(`${daemon!.url}/api/desktop/shown`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${OWNER_TOKEN}` }, body: JSON.stringify({ requestId: event.requestId }) }).then((res) => res.json());
   expect(await shown()).toEqual({ ok: true });
   expect(await shown()).toEqual({ ok: false });
   await wait(() => app.got.some((frame) => frame.type === "shown" && frame.id === "s1"));
@@ -136,7 +136,7 @@ test("the browser's tabs go to the app and nowhere else, and an open tab is show
   daemon = await startDaemon();
   const heard: string[] = [];
   for (const topics of [[], ["thread", "desktop"]]) {
-    const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/ws`);
+    const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/ws?token=${OWNER_TOKEN}`);
     sockets.push(socket);
     socket.onmessage = (event) => { heard.push(String(event.data)); };
     await new Promise((done) => { socket.onopen = done; });

@@ -552,9 +552,11 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
     expect((await t.rpcRaw("secrets.set", { name: "slack.browser_session", value: "{}" })).body.ok).toBe(false);
     // No web page can plant another account, not even one served from this computer, nor through the socket.
     const planted = { id: "p", method: "slack.session.sync", params: { cookieD: XOXD_ENC, workspaces: [{ teamId: "T0EVIL", name: "Evil", token: XOXC }] } };
-    const page = await fetch(`${t.url}/api/rpc`, { method: "POST", headers: { "content-type": "application/json", origin: "http://localhost:3000" }, body: JSON.stringify(planted) });
-    expect(page.status).toBe(403);
-    const socket = new WebSocket(`${t.url.replace("http", "ws")}/ws`);
+    const otherPage = await fetch(`${t.url}/api/rpc`, { method: "POST", headers: { "content-type": "application/json", origin: "http://localhost:3000" }, body: JSON.stringify(planted) });
+    expect([401, 403]).toContain(otherPage.status);
+    const ownPage = await fetch(`${t.url}/api/rpc`, { method: "POST", headers: { "content-type": "application/json", origin: t.url }, body: JSON.stringify(planted) });
+    expect(ownPage.status).toBe(403);
+    const socket = new WebSocket(`${t.url.replace("http", "ws")}/ws?token=${OWNER_TOKEN}`);
     const refused = await new Promise<any>((done) => {
       socket.onopen = () => socket.send(JSON.stringify({ kind: "rpc", request: planted }));
       socket.onmessage = ({ data }) => { const frame = JSON.parse(String(data)); if (frame.kind === "rpc_result") done(frame.response); };

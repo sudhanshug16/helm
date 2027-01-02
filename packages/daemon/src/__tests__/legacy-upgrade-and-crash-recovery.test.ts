@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore, LATEST_SCHEMA_VERSION, MIGRATIONS, migrateLegacyStudioData } from "@helm/core";
 import { deterministicId, type AppId, type PodId, type RpcResponse, type ThreadId } from "@helm/protocol";
@@ -172,7 +173,7 @@ function seedCoreV0225(dir: string) {
 
 describe("Legacy upgrade and crash-safe migration rules", () => {
   test("upgrading from v0.2.25 migrates Studio apps, Ask turns, and workspace scripted UI pages at startup before anything is shown", async () => {
-    const dir = mkdtempSync(join("/private/tmp", "helm-rule-upg-core-"));
+    const dir = mkdtempSync(join(tmpdir(), "helm-rule-upg-core-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const { dbPath, diskAppId, meshAppId } = seedCoreV0225(dir);
 
@@ -227,7 +228,7 @@ describe("Legacy upgrade and crash-safe migration rules", () => {
   });
 
   test("interrupted Studio migration recovers every revision and the latest draft instead of skipping the partial app", () => {
-    const dir = mkdtempSync(join("/private/tmp", "helm-rule-upg-crash-"));
+    const dir = mkdtempSync(join(tmpdir(), "helm-rule-upg-crash-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const { dbPath, diskAppId } = seedCoreV0225(dir);
 
@@ -253,7 +254,7 @@ describe("Legacy upgrade and crash-safe migration rules", () => {
   });
 
   test("200 rounds of real kill -9 at random points during migration lose no data and keep old files intact", async () => {
-    const rootTmp = mkdtempSync(join("/private/tmp", "helm-rule-k9-mig-200-"));
+    const rootTmp = mkdtempSync(join(tmpdir(), "helm-rule-k9-mig-200-"));
     cleanups.push(() => rmSync(rootTmp, { recursive: true, force: true }));
 
     // One tiny migration worker script invoked repeatedly and killed with SIGKILL at random points.

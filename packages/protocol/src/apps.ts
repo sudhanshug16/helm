@@ -671,7 +671,7 @@ export type AppCodeComponent = z.infer<typeof AppCodeComponentSchema>;
 export const AppBlocksComponentSchema = z.strictObject({
   type: z.literal("blocks"),
   title: z.string().trim().max(120).optional(),
-  query: QueryIdSchema,
+  query: QueryIdSchema.optional(),
   emptyText: z.string().max(200).optional(),
   errorText: z.string().max(200).optional(),
 });

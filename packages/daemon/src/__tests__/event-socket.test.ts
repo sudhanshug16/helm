@@ -3,7 +3,7 @@ import type { ServerWebSocket } from "bun";
 import { connect, type Socket } from "node:net";
 import type { HelmStreamEvent } from "@helm/protocol";
 import { EventHub, type EventFrame } from "../stream/event-hub";
-import { cleanupDirs, openStream, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
 const MB = 1024 * 1024;
 /** Bun's send buffer (16 MB) plus what the kernel takes for a loopback socket that nobody reads. */
@@ -38,7 +38,7 @@ class RawClient {
     const socket = connect(port, "127.0.0.1");
     const client = new RawClient(socket);
     raws.push(client);
-    socket.write(`GET /ws/events${query} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+    socket.write(`GET /ws/events${query} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${OWNER_TOKEN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
     await until(() => client.texts.some((text) => text.includes('"kind":"hello"')));
     return client;
   }

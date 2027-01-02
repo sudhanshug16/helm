@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Thread } from "@helm/protocol";
 import { buildQuickSearchItems, filterQuickSearchItems } from "../lib/quick-search";
@@ -66,7 +67,7 @@ describe("Secret sync wording matches reality and offers local-only storage", ()
     }
 
     // Local-only secrets stay on this computer: never exported to mesh/Hub and never overwritten by remote sync.
-    const dir = mkdtempSync(join("/private/tmp", "helm-secret-local-only-"));
+    const dir = mkdtempSync(join(tmpdir(), "helm-secret-local-only-"));
     try {
       const file = join(dir, "secrets.json");
       const store = new SecretStore(file, {});

@@ -5,7 +5,7 @@
  */
 import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate } from "@helm/protocol";
 import { join } from "node:path";
-import { cleanupDirs, startDaemon } from "../helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon } from "../helpers";
 
 const [work, steer] = process.argv.slice(2) as [string, string | undefined];
 const t = await startDaemon({
@@ -22,7 +22,7 @@ t.daemon.core.upsertRole({
     },
   },
 });
-console.log(t.url);
+console.log(`${t.url} ${OWNER_TOKEN}`);
 process.stdin.resume();
 process.stdin.on("end", async () => {
   await t.stop();

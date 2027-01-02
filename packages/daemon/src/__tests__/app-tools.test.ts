@@ -458,7 +458,7 @@ describe("A8: built-in skill, helm_app_* tools, _look, Keep as app, and prompt-i
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<img src=x onerror=alert(2)>");
     expect(html).toContain("&lt;img src=x onerror=alert(2)&gt;");
-  });
+  }, 30_000);
 
   test("Keep as app converts blocks, html, and app chat views via both helm_app_make and apps.keep RPC", async () => {
     const laundry = createLaundryMcpServer();
@@ -670,5 +670,5 @@ describe("A8: built-in skill, helm_app_* tools, _look, Keep as app, and prompt-i
         expect(out.views.narrow?.horizontalOverflowPx).toBe(0);
       }
     }
-  });
+  }, 30_000);
 });

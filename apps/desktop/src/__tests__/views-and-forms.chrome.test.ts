@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   APP_SCHEMA_VERSION,
@@ -153,7 +154,7 @@ class CdpClient {
 }
 
 async function launchChrome(): Promise<{ proc: ReturnType<typeof Bun.spawn>; cdp: CdpClient; userDataDir: string }> {
-  const userDataDir = mkdtempSync(join("/private/tmp", "helm-chrome-views-"));
+  const userDataDir = mkdtempSync(join(tmpdir(), "helm-chrome-views-"));
   const proc = Bun.spawn([
     CHROME_BIN!,
     "--headless=new",
@@ -323,7 +324,7 @@ describe.skipIf(SKIP)("Real headless Chrome plays against throwaway helmd (deskt
   let fortyViewsThreadId: ThreadId;
 
   beforeAll(async () => {
-    tmpHome = mkdtempSync(join("/private/tmp", "helm-chrome-helmd-"));
+    tmpHome = mkdtempSync(join(tmpdir(), "helm-chrome-helmd-"));
     mcp = startLiveOrderMcp();
 
     const { HelmDaemon } = (await import(DAEMON_SERVER_MODULE)) as {

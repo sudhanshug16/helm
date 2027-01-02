@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
 import {
   canonicalAppDoc,
   createBlankApp,
@@ -69,7 +70,7 @@ describe("share preview privacy (synthetic sample data)", () => {
 
     const svc = new AppLookService({
       apps: fakeApps,
-      dataDir: "/private/tmp",
+      dataDir: tmpdir(),
       chromiumPath: null, // tests pure synthetic path without needing Chrome in CI
     });
     const res = await svc.sharePreview({ doc });

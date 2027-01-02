@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ulid } from "@helm/protocol";
 import { chromiumArgs } from "../browser/cdp-transport";
@@ -15,7 +15,7 @@ const cleanupDirs: string[] = [];
 const activeDaemons: HelmDaemon[] = [];
 
 function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join("/private/tmp", prefix));
+  const dir = mkdtempSync(join(tmpdir(), prefix));
   cleanupDirs.push(dir);
   return dir;
 }
@@ -307,5 +307,28 @@ describe("Single home directory helper and Chrome keychain flags", () => {
 
     const lookSrc = readFileSync(join(DAEMON_SRC, "apps/look.ts"), "utf8");
     expect(lookSrc).toContain("mockKeychain: true");
+  });
+
+  test("no test file hardcodes macOS-only temp path (use tmpdir() everywhere)", () => {
+    const repoRoot = resolve(DAEMON_SRC, "../../..");
+    const forbidden = ["", "private", "tmp"].join("/");
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (/\.test\.tsx?$/.test(entry.name)) {
+          const src = readFileSync(full, "utf8");
+          if (src.includes(forbidden)) {
+            offenders.push(full.slice(repoRoot.length + 1).replaceAll("\\", "/"));
+          }
+        }
+      }
+    };
+    walk(join(repoRoot, "packages"));
+    walk(join(repoRoot, "apps"));
+    expect(offenders).toEqual([]);
   });
 });

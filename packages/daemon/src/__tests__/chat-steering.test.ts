@@ -57,7 +57,7 @@ if (stdin.includes("DEAF")) {
   void nextMessage().then((message) => { more = message; });
   if (late) while (!more) await Bun.sleep(20);
   out({ type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "toolu_fg", name: "Bash", input: { command: "build app", description: "Build the app" } }] } });
-  while (!existsSync(file)) await Bun.sleep(20);
+  while (!existsSync(file) || !more) await Bun.sleep(20);
   out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_fg", content: "built" }] } });
   if (more) out({ ...more, isReplay: true });
   say(more ? "answer to: " + more.message.content[0].text : "Built.");

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   APP_SCHEMA_VERSION,
@@ -51,7 +52,7 @@ async function hubJson(baseUrl: string, method: string, path: string, key: strin
 }
 
 async function startRealHub(dataDir?: string, port = 0) {
-  const dir = dataDir ?? mkdtempSync(join("/private/tmp", "helm-ans-hub-"));
+  const dir = dataDir ?? mkdtempSync(join(tmpdir(), "helm-ans-hub-"));
   const ownDir = !dataDir;
   const hub: HubServer = createHubServer({ dataDir: dir, log: () => {} });
   const srv = hub.listen(port, "127.0.0.1");
@@ -101,7 +102,7 @@ function makeSimpleApp(name: string, bodyText: string, id?: AppId): AppDoc {
 
 describe("Unwritable cache/journal, future cache timestamps, Hub outage copy, and non-blocking update words", () => {
   test("unwritable cache is only a slower app; unwritable write journal refuses the write cleanly with no leftover .tmp files or unhandled rejections", async () => {
-    const dir = mkdtempSync(join("/private/tmp", "helm-disk-test-"));
+    const dir = mkdtempSync(join(tmpdir(), "helm-disk-test-"));
     const daemon = new HelmDaemon({
       config: {
         port: 0,
@@ -233,7 +234,7 @@ describe("Unwritable cache/journal, future cache timestamps, Hub outage copy, an
 
   test("cached answers whose timestamps lie in the future count as old immediately", async () => {
     let mockNowMs = Date.parse("2026-11-01T15:00:00.000Z");
-    const dir = mkdtempSync(join("/private/tmp", "helm-clock-test-"));
+    const dir = mkdtempSync(join(tmpdir(), "helm-clock-test-"));
     const daemon = new HelmDaemon({
       config: {
         port: 0,
@@ -275,7 +276,7 @@ describe("Unwritable cache/journal, future cache timestamps, Hub outage copy, an
   });
 
   test("Hub outage uses plain words without ECONNREFUSED, and slow update narration never delays an update", async () => {
-    const hubDir = mkdtempSync(join("/private/tmp", "helm-hub-words-"));
+    const hubDir = mkdtempSync(join(tmpdir(), "helm-hub-words-"));
     let hubInst = await startRealHub(hubDir, 0);
     const fixedPort = hubInst.port;
     const hubUrl = hubInst.url;
@@ -299,7 +300,7 @@ describe("Unwritable cache/journal, future cache timestamps, Hub outage copy, an
     expect(shared.status).toBe(201);
     const hubAppId = shared.json.hubAppId as HubAppId;
 
-    const podDir = mkdtempSync(join("/private/tmp", "helm-pod-words-"));
+    const podDir = mkdtempSync(join(tmpdir(), "helm-pod-words-"));
     const alicePod = new HelmDaemon({
       config: {
         port: 0,

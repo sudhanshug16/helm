@@ -1043,7 +1043,7 @@ function CustomPart({ host, cid, instance }: { host: MobileAppHost; cid: Compone
 
 function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: ComponentId; component: AppBlocksComponent }) {
   const s = useUi();
-  const state = host.pageData?.sources[component.query];
+  const state = component.query ? host.pageData?.sources[component.query] : undefined;
   const [overrideSpec, setOverrideSpec] = useState<AutomationUiSpec | null>(null);
 
   const parsedBase = state?.data ? AutomationUiSpecSchema.safeParse(state.data) : null;
@@ -1063,7 +1063,7 @@ function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: Compon
       if (state.errorKind === "not_signed_in" && hasPendingConn) {
         return null;
       }
-      return <PartErrorCard host={host} state={state} queryId={component.query} componentId={cid} noun={component.title ?? "live page"} />;
+      return <PartErrorCard host={host} state={state} {...(component.query ? { queryId: component.query } : {})} componentId={cid} noun={component.title ?? "live page"} />;
     }
     return <Text style={s.muted}>{component.emptyText ?? "Nothing to show yet."}</Text>;
   }

@@ -27,14 +27,14 @@ export function BlocksPart({
   componentId: ComponentId;
   component: AppBlocksComponent;
 }) {
-  const view = ctx.getSource(component.query);
+  const view = component.query ? ctx.getSource(component.query) : undefined;
   const [overrideSpec, setOverrideSpec] = useState<AutomationUiSpec | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
   const baseSpec = useMemo(() => {
-    const parsed = AutomationUiSpecSchema.safeParse(view.data);
+    const parsed = AutomationUiSpecSchema.safeParse(view?.data);
     return parsed.success ? parsed.data : null;
-  }, [view.data]);
+  }, [view?.data]);
 
   const activeSpec = overrideSpec ?? baseSpec;
   const blockParams = useMemo<Record<string, unknown>>(
@@ -89,7 +89,7 @@ export function BlocksPart({
     [blockParams, componentId, ctx],
   );
 
-  if (view.firstLoading && !activeSpec) {
+  if (view?.firstLoading && !activeSpec) {
     return (
       <section className="card p-4" data-part={componentId} data-part-type="blocks">
         <div className="h-5 w-40 animate-pulse rounded bg-hover" />
@@ -103,7 +103,7 @@ export function BlocksPart({
     );
   }
 
-  if (view.error && !activeSpec) {
+  if (view?.error && !activeSpec) {
     const pendingSlot = ctx.pageResult?.connections.find((c) => c.state !== "matched")?.slot;
     return (
       <div data-part={componentId} data-part-type="blocks">
@@ -130,7 +130,7 @@ export function BlocksPart({
 
   return (
     <div className="relative flex min-w-0 flex-col gap-2" data-part={componentId} data-part-type="blocks">
-      <RefreshHairline active={view.refreshing || actionBusy} />
+      <RefreshHairline active={Boolean(view?.refreshing) || actionBusy} />
       {overrideSpec && (
         <div>
           <button
@@ -146,8 +146,8 @@ export function BlocksPart({
       <AppUiRenderer
         spec={activeSpec}
         params={blockParams}
-        busy={view.refreshing || actionBusy}
-        error={view.error ? view.error.message : null}
+        busy={Boolean(view?.refreshing) || actionBusy}
+        error={view?.error ? view.error.message : null}
         onParamsChange={handleParamsChange}
         onAction={handleAction}
         draftKeyPrefix={`app:${ctx.doc.id}:${componentId}`}

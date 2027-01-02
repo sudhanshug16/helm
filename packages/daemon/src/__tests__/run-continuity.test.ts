@@ -10,7 +10,7 @@ import { RunRecorder } from "../continuity/recorder";
 import { CheckpointStore } from "../continuity/store";
 import type { MockScript } from "../llm/router";
 import { handleRpc } from "../rpc/daemon-rpc";
-import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 import { startHub } from "./hub-helper";
 
 /**
@@ -577,7 +577,7 @@ describe("a turn goes on on another computer", () => {
   test("a computer without a turn beats slowly, also while somebody looks at its chats", async () => {
     const [laptop] = await pair({ timing: { beatMs: 50, idleBeatMs: 500, silentMs: 60_000 } });
     (laptop.daemon.continuity as unknown as { lastNews: number }).lastNews = Number.NEGATIVE_INFINITY;
-    const socket = new WebSocket(`${laptop.url.replace("http", "ws")}/ws/events`);
+    const socket = new WebSocket(`${laptop.url.replace("http", "ws")}/ws/events?token=${OWNER_TOKEN}`);
     await new Promise((open) => socket.addEventListener("open", open, { once: true }));
     socket.send(JSON.stringify({ kind: "subscribe", topics: ["*"] }));
     let beats = 0;

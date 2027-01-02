@@ -42,7 +42,8 @@ async function downloading(steer?: "prompt") {
   const file = join(work, "model.bin");
   daemon = Bun.spawn([process.execPath, DAEMON, work, ...(steer ? [steer] : [])], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
   const { value } = await daemon.stdout.getReader().read();
-  useHelmStore.getState().connect(new TextDecoder().decode(value).trim());
+  const [url, token] = new TextDecoder().decode(value).trim().split(/\s+/);
+  useHelmStore.getState().connect(url!, token);
   await eventually(() => useHelmStore.getState().mode === "live");
   const { thread } = await useHelmStore.getState().call("threads.create", { kind: "side_chat", title: "Model" });
   const { container } = await dom.mount(<Chat threadId={thread.id} />);

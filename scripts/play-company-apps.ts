@@ -86,7 +86,7 @@ async function step(name: string, fn: () => Promise<string | void>): Promise<boo
 async function runBuild(cwd: string, cmd: string[], label: string): Promise<void> {
   const proc = Bun.spawn(cmd, {
     cwd,
-    env: { ...process.env, TMPDIR: process.env.TMPDIR ?? "/private/tmp" },
+    env: { ...process.env, TMPDIR: process.env.TMPDIR ?? tmpdir() },
     stdout: "pipe",
     stderr: "pipe",
   });

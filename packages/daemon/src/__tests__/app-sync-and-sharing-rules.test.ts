@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   APP_SCHEMA_VERSION,
@@ -19,7 +20,7 @@ import { HelmDaemon } from "../server";
 
 /**
  * End-to-end rules for syncing, sharing, going back from updates, concurrent company setup saves,
- * and employees leaving and returning. Uses throwaway HubServer + HelmDaemon instances in /private/tmp.
+ * and employees leaving and returning. Uses throwaway HubServer + HelmDaemon instances in tmpdir().
  */
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -62,7 +63,7 @@ async function hubJson(
 }
 
 async function startRealHub(dataDir?: string, port = 0) {
-  const dir = dataDir ?? mkdtempSync(join("/private/tmp", "helm-rule-hub-"));
+  const dir = dataDir ?? mkdtempSync(join(tmpdir(), "helm-rule-hub-"));
   const ownDir = !dataDir;
   const hub: HubServer = createHubServer({ dataDir: dir, log: () => {} });
   const srv = hub.listen(port, "127.0.0.1");
@@ -101,7 +102,7 @@ async function bootRealDaemon(opts: {
   clock?: () => Date;
   dataDir?: string;
 }) {
-  const dir = opts.dataDir ?? mkdtempSync(join("/private/tmp", `helm-rule-pod-${opts.name}-`));
+  const dir = opts.dataDir ?? mkdtempSync(join(tmpdir(), `helm-rule-pod-${opts.name}-`));
   const ownDir = !opts.dataDir;
   const daemon = new HelmDaemon({
     config: {
@@ -328,7 +329,7 @@ describe("App syncing, sharing, rollback, company setup merge, and return rules"
     const staff = await createHubUser(hub.url, hub.hub.adminKey, "staff-idem@laundry.test", "Staff", "person");
 
     // 1. Real kill -9 mid-share AFTER Hub commits, BEFORE daemon receives the reply
-    const dirShare = mkdtempSync(join("/private/tmp", "helm-rule-k9-share-"));
+    const dirShare = mkdtempSync(join(tmpdir(), "helm-rule-k9-share-"));
     cleanups.push(() => rmSync(dirShare, { recursive: true, force: true }));
     const { daemon: preShare } = await bootRealDaemon({ name: "pre-k9-share", hubUrl: hub.url, apiKey: bob.apiKey, dataDir: dirShare });
     const bobLocalDoc = makeSimpleApp({ name: "Bob Shift Log", bodyText: "Shift log v1" });
@@ -584,7 +585,7 @@ await daemon.stop();
     });
     expect(putSetup.status).toBe(200);
 
-    const mayaDir = mkdtempSync(join("/private/tmp", "helm-rule-maya-"));
+    const mayaDir = mkdtempSync(join(tmpdir(), "helm-rule-maya-"));
     cleanups.push(() => rmSync(mayaDir, { recursive: true, force: true }));
     const { daemon: mayaPod } = await bootRealDaemon({ name: "maya-laptop", hubUrl: hub.url, apiKey: emp.apiKey, dataDir: mayaDir });
 
