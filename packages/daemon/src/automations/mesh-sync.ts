@@ -5,9 +5,8 @@ import { z } from "zod";
 /**
  * Personal Automations mesh replication. Each personal automation (manifest +
  * code + optional UI code) is mirrored into the replicated
- * `automations.mesh.<id>` setting; deletions leave a tombstone. Shared
- * automations are not replicated here — they already sync through the Hub's
- * org Git repo. Automation tables (runs, issues) stay pod-local.
+ * `automations.mesh.<id>` setting; deletions leave a tombstone. What a team
+ * shares comes with the company setup, not from here. Automation tables (runs, issues) stay pod-local.
  */
 
 export const AUTOMATIONS_MESH_SETTING_PREFIX = "automations.mesh.";

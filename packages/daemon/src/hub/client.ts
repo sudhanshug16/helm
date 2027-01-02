@@ -60,7 +60,6 @@ import {
 } from "@helm/protocol";
 import type { z } from "zod";
 import type { HubAgentProvider, HubAgents, HubAgentType } from "../acp/access";
-import type { AutomationHubSync, AutomationSyncResult } from "../automations/store";
 import type { HubProxiedDictationProvider } from "../dictation/service";
 import type { HubLlm, HubLlmRoute, HubProxiedLlmProvider } from "../llm/router";
 import type { Desk } from "../triggers/desk";
@@ -111,10 +110,6 @@ export interface HubClientDeps {
   onEvent?: (event: HubQueuedEvent) => void;
   /** What the Hub lets this pod's agents use may have changed. */
   onProviders?: () => void;
-  /** Git sync hook (`AutomationStore.syncWithHub`). */
-  syncAutomations?: (sync: AutomationHubSync) => AutomationSyncResult | Promise<AutomationSyncResult>;
-  /** Plain-English notice from automation git sync (e.g. a local file kept alongside the Hub's copy). */
-  onSyncNotice?: (message: string) => void;
   /** Called during periodic sync while connected (e.g. company setup & app updates). */
   onPeriodicSync?: () => Promise<void>;
   /** Called when the pod disconnects or leaves its Hub (`enabled: false` or switching Hubs). */
@@ -177,7 +172,7 @@ function normalizeUrl(url: string): string {
 
 /**
  * Pod-side client for Helm Hub: identity (`/api/me`), the events of the person's webhooks, telemetry and issue upload,
- * git sync of the automation workspace, and LLM / dictation proxy overrides.
+ * and LLM / dictation proxy overrides.
  */
 
 /** Host only, never a path or query: for messages and diagnostic logs. */
@@ -229,7 +224,6 @@ export class HubClient implements HubAgents, HubLlm {
   private providers?: { at: number; list?: HubProviderList; error?: string };
   private providersLoading?: Promise<void>;
   private lastError: string | null = null;
-  private lastGitSyncError: string | null = null;
   private signedOut: string | null = null;
   private lastContact: string | null = null;
   private lastSyncAt: string | null = null;
@@ -672,7 +666,6 @@ export class HubClient implements HubAgents, HubLlm {
       await this.refreshIdentity();
       if (!this.isConnected) return;
       await this.syncUnsyncedIssues();
-      await this.syncGit();
       await this.deps.onPeriodicSync?.().catch(() => undefined);
       this.lastSyncAt = this.deps.core.clock().toISOString();
     })().finally(() => {
@@ -681,43 +674,7 @@ export class HubClient implements HubAgents, HubLlm {
     return this.syncing;
   }
 
-  private async syncGit(): Promise<void> {
-    const base = this.active();
-    if (!base || !this.identityCache || !this.deps.syncAutomations) return;
-    try {
-      const res = await this.deps.syncAutomations({ config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache });
-      if (res.notices?.length) {
-        for (const message of res.notices) {
-          this.deps.logger?.info("hub automation git sync notice", { area: "hub", message });
-          this.deps.onSyncNotice?.(message);
-        }
-      }
-      if (!res.ok) {
-        if (this.lastGitSyncError === null) {
-          this.lastGitSyncError = JSON.stringify([res.personal.error ?? null, res.shared.error ?? null]);
-          this.deps.logger?.warn("hub automation git sync incomplete", { area: "hub", personal: res.personal.error, shared: res.shared.error });
-        }
-      } else if (this.lastGitSyncError !== null) {
-        this.lastGitSyncError = null;
-        this.deps.logger?.info("hub automation git sync recovered", { area: "hub" });
-      }
-    } catch (e) {
-      const error = redactSecrets(errorMessage(e));
-      if (this.lastGitSyncError === null) {
-        this.lastGitSyncError = error;
-        this.deps.logger?.warn("hub automation git sync failed", { area: "hub", error });
-      }
-    }
-  }
-
-  /** Credentials + identity for git operations (publish), when connected. */
-  gitSync(): AutomationHubSync | undefined {
-    const base = this.active();
-    if (!base || !this.identityCache) return undefined;
-    return { config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache };
-  }
-
-  /** Identity refresh, issue upload, git sync and one event poll, right now. */
+  /** Identity refresh, issue upload and one event poll, right now. */
   async syncNow(): Promise<{ status: HubStatus; eventsProcessed: number }> {
     if (!this.active()) {
       const status = this.getStatus();

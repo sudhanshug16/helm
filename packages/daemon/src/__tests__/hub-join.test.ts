@@ -578,8 +578,6 @@ describe("joining a Hub with a link", () => {
     await pod.daemon.hubClient.pollEvents();
     expect(key()).not.toBe(first);
     expect(sent.filter((line) => line.startsWith(new URL(old.url).host) && !line.endsWith(` ${first}`))).toEqual([]);
-    // Git syncs at the address in the identity, with the key of now.
-    expect(pod.daemon.hubClient.gitSync()).toMatchObject({ apiKey: key(), identity: { gitUserRepoUrl: expect.stringContaining(next.url) } });
     expect((JSON.parse(readFileSync(join(dataDir, "hub-cli.json"), "utf8")) as { apiKey: string }).apiKey).toBe(key());
   }, 30_000);
 

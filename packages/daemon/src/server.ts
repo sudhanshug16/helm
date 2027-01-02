@@ -458,7 +458,6 @@ export class HelmDaemon {
       dataDir: this.config.dataDir,
       logger: this.logger,
       clock: () => this.core.clock(),
-      configSnapshot: () => this.configSnapshot(),
       core: this.core,
     });
     this.hubClient = new HubClient({
@@ -490,7 +489,6 @@ export class HelmDaemon {
         });
         if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
       },
-      onSyncNotice: (message) => this.hub.publish({ type: "hub.notice", message, place: "automations" }),
       onProviders: () => void this.checkHarnesses(),
     });
     this.automationRunner = new AutomationRunner({
@@ -1781,19 +1779,6 @@ export class HelmDaemon {
     });
   }
 
-  /** Non-secret config exported into the automation workspace (`config/`) on hub sync. */
-  private configSnapshot(): Record<string, unknown> {
-    const hub = this.hubClient?.getConfig();
-    return {
-      podName: this.config.podName,
-      daemonVersion: HELMD_VERSION,
-      hub: hub ? { url: hub.url, enabled: hub.enabled, proxyDictation: hub.proxyDictation } : null,
-      // URLs lose query strings / userinfo and stdio servers keep only the command (args and env may carry tokens).
-      mcpServers: this.mcpClients.list().map((s) => ({ id: s.id, name: s.name, transport: s.transport, enabled: s.enabled, ...(s.url ? { url: safeUrl(s.url) } : {}), ...(s.command ? { command: s.command } : {}) })),
-      automations: this.automationStore.list().map((m) => ({ id: m.manifest.id, scope: m.manifest.scope, enabled: m.manifest.enabled })),
-    };
-  }
-
   reloadConnectors(): void {
     this.githubPrWatcher.reload();
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
@@ -2873,15 +2858,6 @@ export class HelmDaemon {
       return c.json({ error: "internal error" }, 500);
     });
     return app;
-  }
-}
-
-function safeUrl(raw: string): string {
-  try {
-    const u = new URL(raw);
-    return `${u.protocol}//${u.host}${u.pathname}`;
-  } catch {
-    return "";
   }
 }
 

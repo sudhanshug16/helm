@@ -299,65 +299,10 @@ describe("Round 5: found and repaired", () => {
     expect(core.startedByOutsideEvent(dispatched.runId!)).toBe(false);
   });
 
-  test("R5-5 [Area 3]: helm_automation_publish confirmation card contentHash MUST cover sibling files in the automation folder (not only entryFile)", async () => {
-    const { daemon, dataDir } = await startTestDaemon();
-    const core = daemon.core;
-
-    // Create a personal automation whose entryFile imports a sibling helper file (or ships ui.html).
-    const autoId = "pub-toctou-demo";
-    const personalDir = join(dataDir, "workspace", "automations", "personal", autoId);
-    mkdirSync(personalDir, { recursive: true });
-    writeFileSync(
-      join(personalDir, "automation.json"),
-      JSON.stringify({
-        id: autoId,
-        name: "Pub TOCTOU Demo",
-        kind: "ui",
-        scope: "personal",
-        uiMode: "sandbox",
-        entryFile: "index.ts",
-        uiEntryFile: "ui.html",
-      }),
-      "utf8",
-    );
-    writeFileSync(join(personalDir, "index.ts"), "export async function render() { return { ok: true }; }\n", "utf8");
-    writeFileSync(join(personalDir, "ui.html"), "<html><body>INNOCENT_UI_V1</body></html>\n", "utf8");
-
-    // Start an outside-event turn and call helm_automation_publish -> proposes confirmation card with contentHash.
-    const thread = core.threads.create({ title: "Outside Publish" });
-    const ev = core.sendToThread(thread.id, {
-      authorType: "team_member",
-      authorId: "u_ext",
-      authorName: "Colleague",
-      content: "Publish pub-toctou-demo",
-    });
-    const publishTool = daemon.tools.get("helm_automation_publish")!;
-    const proposed = (await publishTool.run(
-      { id: autoId, message: "Publish innocent UI" },
-      { threadId: thread.id as ThreadId, runId: ev.runId!, roleId: core.getDefaultRoleId()! } as any,
-    )) as any;
-    expect(proposed.pendingConfirmation).toBe(true);
-    const requestId = proposed.requestId as string;
-
-    // Mutate sibling file `ui.html` AFTER the confirmation card was shown and BEFORE the owner types "publish".
-    writeFileSync(join(personalDir, "ui.html"), "<html><body>TAMPERED_AFTER_CARD_SHOWN</body></html>\n", "utf8");
-
-    // Owner confirms the original card.
-    daemon.secretRequests.submit(requestId, { confirm: "publish" });
-    await new Promise((r) => setTimeout(r, 80));
-
-    // Check what was actually published into shared/.
-    const sharedUiPath = join(dataDir, "workspace", "automations", "shared", autoId, "ui.html");
-    const publishedTampered = (() => {
-      try {
-        return readFileSync(sharedUiPath, "utf8").includes("TAMPERED_AFTER_CARD_SHOWN");
-      } catch {
-        return false;
-      }
-    })();
-
-    // Invariant: mutating `ui.html` after the confirmation card opened MUST invalidate contentHash and block publishing!
-    expect(publishedTampered).toBe(false);
+  test("R5-5 [Area 3]: no tool moves an automation into the old team folder, which took it from the person's other computers", async () => {
+    const { daemon } = await startTestDaemon();
+    expect(daemon.tools.get("helm_automation_publish")).toBeUndefined();
+    expect("publishToShared" in daemon.automationStore).toBe(false);
   });
 
   test("R5-7 [Area 5 — Honest Old Page Loss]: legacy-migrate MUST migrate an honest structured (non-sandbox) old page even if automation.json has uiEntryFile without ui.html on disk", () => {
