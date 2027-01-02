@@ -205,14 +205,18 @@ inBothThemes("Settings: the order of computers", () => {
 });
 
 inBothThemes("What the chat says about computers", () => {
-  test("waiting for a computer that is away, and working again when it is back", async () => {
+  test("waiting for a computer that is away shows which computer, since when, and Run it here instead; working again when back", async () => {
+    const calls = fakeTransport({ "runs.continue_here": () => ({}) });
     show({ runs: [run({ podId: desk, status: "queued" })], threads: [chat({ pinnedPodId: desk })] });
     for (const docked of [true, false]) {
       const { container } = await dom.mount(<ActiveRunBar threadId={threadId} docked={docked} />);
-      expect(text(container, "[data-run-pause=waiting]")).toBe("Waiting for desk");
-      expect(container.querySelector("[data-run-pause]")!.getAttribute("title")).toBe("This chat runs only on desk.");
-      expect(container.querySelector("[data-continue-here]")).toBeNull();
+      expect(text(container, "[data-run-pause=waiting]")).toContain("Waiting for desk");
+      expect(text(container, "[data-run-pause=waiting]")).toContain("since ");
+      expect(container.querySelector("[data-run-pause]")!.getAttribute("title")).toContain("This chat runs only on desk.");
+      expect(container.querySelector("[data-continue-here]")?.textContent).toContain("Run it here instead");
     }
+    await click(button(document.body, "Run it here instead"));
+    expect(calls).toEqual([{ method: "runs.continue_here", params: { runId } }]);
     await receive({ type: "run.computers", computers: PODS.map(({ id }) => ({ podId: id, online: true })) });
     expect(document.querySelector("[data-run-pause]")).toBeNull();
     expect(document.body.textContent).toContain("Queued…");
@@ -224,7 +228,7 @@ inBothThemes("What the chat says about computers", () => {
       runs: [run({ podId: desk, status: "queued" })],
     });
     const { container } = await dom.mount(<><ActiveRunBar threadId={threadId} docked /><RunPlacementSettings /><RunOnPicker onPick={() => {}} /></>);
-    expect(text(container, "[data-run-pause=waiting]")).toBe("Waiting for desk");
+    expect(text(container, "[data-run-pause=waiting]")).toContain("Waiting for desk");
     expect(text(container, `[data-computer="${desk}"]`)).toContain("Offline");
     await click(button(container, "Run on: Auto"));
     expect(items(container)).toContain("deskOffline");
@@ -236,7 +240,7 @@ inBothThemes("What the chat says about computers", () => {
     show({ runs: [waits], messages: { [threadId]: parts } });
     const { container } = await dom.mount(<><Transcript threadId={threadId} /><ActiveRunBar threadId={threadId} docked /></>);
     const lines = () => [...container.querySelectorAll("[data-run-moved]")].map((line) => line.textContent);
-    expect(text(container, "[data-run-pause=waiting]")).toBe("Waiting for desk");
+    expect(text(container, "[data-run-pause=waiting]")).toContain("Waiting for desk");
     expect(container.querySelector("[data-run-pause]")!.getAttribute("title")).toContain("It goes on there by itself when desk is online again.");
     expect(lines()).toEqual(["Went on on cloud-pod after desk went offline. Something may be left over on desk."]);
     await receive({ type: "run.computers", computers: PODS.map(({ id }) => ({ podId: id, online: true })) });
@@ -251,19 +255,19 @@ inBothThemes("What the chat says about computers", () => {
   test("a turn held by NOBODY says it waits for a computer that can do this", async () => {
     show({ runs: [run({ podId: NOBODY, status: "queued" })] });
     const { container } = await dom.mount(<><ActiveRunBar threadId={threadId} docked /><LiveSessionRail threadId={threadId} /></>);
-    expect(text(container, "[data-run-pause=waiting]")).toBe("Waits for a computer that can do this");
+    expect(text(container, "[data-run-pause=waiting]")).toContain("Waits for a computer that can do this");
     expect(container.querySelector("[data-run-machine]")).toBeNull();
     expect(text(container, `[data-session-run="${runId}"] [data-session-now]`)).toBe("Waits for a computer that can do this");
   });
 
-  test("waiting for the Hub after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {
+  test("waiting for the Hub after the computer woke up, with a way to run it here instead, until the pod says it is settled", async () => {
     show({ runs: [run()] });
     const calls = fakeTransport({ "runs.continue_here": () => ({}) });
     const { container } = await dom.mount(<ActiveRunBar threadId={threadId} docked />);
     expect(container.querySelector("[data-run-pause]")).toBeNull();
     await receive({ type: "run.checking", runIds: [runId] });
     expect(text(container, "[data-run-pause=checking]")).toBe("Waiting for Helm Hub…");
-    await click(button(container, "Go on here"));
+    await click(button(container, "Run it here instead"));
     expect(calls).toEqual([{ method: "runs.continue_here", params: { runId } }]);
     await receive({ type: "run.checking", runIds: [] });
     expect(container.querySelector("[data-run-pause]")).toBeNull();

@@ -309,7 +309,14 @@ export function IntegrationsSettings() {
     <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
       {visibleConnectors.length ? visibleConnectors.map((item) => {
         const Icon = connectorIcons[item.kind] ?? Cable;
-        return <Row key={item.id} icon={Icon} title={connectorLabel(item)} detail={`${placeLabel(item.kind)}${item.lastEventAt ? ` · last event ${shortTime(item.lastEventAt)}` : ""}${item.statusMessage ? ` · ${item.statusMessage}` : ""}`}>
+        const title = connectorLabel(item);
+        const kindLabel = placeLabel(item.kind);
+        const detail = [
+          title.toLowerCase() !== kindLabel.toLowerCase() && kindLabel,
+          item.lastEventAt && `last event ${shortTime(item.lastEventAt)}`,
+          item.statusMessage,
+        ].filter(Boolean).join(" · ") || undefined;
+        return <Row key={item.id} icon={Icon} title={title} detail={detail}>
           <Pill tone={connectorTone(item)}><CircleDot size={9} />{item.enabled ? textLabel(item.status) : "Disabled"}</Pill>
           <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
       }) : <EmptyState compact icon={Cable} title="No connectors" action={<button className="btn h-7" onClick={() => setEditConnector("new")}><Plus size={12} /> Add connector</button>}>

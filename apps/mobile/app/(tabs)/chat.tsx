@@ -50,7 +50,7 @@ export default function Chat() {
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
-  const { pod, pods, connection, refresh, badges, streamStore } = useHelm("agent");
+  const { pod, pods, connection, refresh, streamStore } = useHelm("agent");
   const pauseFor = useRunPause();
   const activeRuns = useActiveRuns();
   const lastRuns = useLastRuns();
@@ -271,7 +271,8 @@ export default function Chat() {
     const subtitle = [
       role?.name,
       thread.kind === "task_thread" ? "Task" : thread.kind === "role_main" ? "Main" : undefined,
-      statusText,
+      // When the amber "Needs input" pill is already shown on the right, don't repeat it in the subtitle.
+      waiting && !unsent ? undefined : statusText,
       !statusText ? preview.line : undefined,
       timeAgo(thread.updatedAt),
     ].filter(Boolean).join(" · ");
@@ -315,11 +316,19 @@ export default function Chat() {
   );
 
   const queryTokens = search.trim().split(/\s+/).filter(Boolean);
+  const liveRuns = Object.values(activeRuns);
+  const workingCount = liveRuns.filter((run) => run.status !== "waiting_input" && !pauseFor(run)).length;
+  const waitingOfflineCount = liveRuns.filter((run) => Boolean(pauseFor(run))).length;
+  const liveSubtitle = workingCount > 0
+    ? `${workingCount} agent${workingCount === 1 ? "" : "s"} working`
+    : waitingOfflineCount > 0
+      ? `${waitingOfflineCount} waiting for an offline computer`
+      : "Talk to your agents";
 
   return (
     <Screen
       title="Chat"
-      subtitle={live ? (badges.activeRuns ? `${badges.activeRuns} agent${badges.activeRuns === 1 ? "" : "s"} working` : "Talk to your agents") : "Offline — showing cached chats"}
+      subtitle={live ? liveSubtitle : "Offline — showing cached chats"}
       rightAction={header}
       refreshing={refreshing}
       onRefresh={live ? () => void onRefresh() : undefined}

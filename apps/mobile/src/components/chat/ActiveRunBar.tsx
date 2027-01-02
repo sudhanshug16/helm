@@ -49,29 +49,34 @@ export function ActiveRunBar({
     <View style={{ borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel, overflow: "hidden" }}>
       <View
         accessibilityLiveRegion="polite"
-        style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8, paddingHorizontal: 12 }}
+        style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingVertical: 8, paddingHorizontal: 12 }}
       >
         <StatusDot color={tone} pulse={!pause || pause.checking} />
-        <Text numberOfLines={2} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "600" }}>
+        <Text numberOfLines={2} style={{ flex: 1, minWidth: 140, color: c.text, fontSize: 13, fontWeight: "600" }}>
           {runStatusLabel(run, { doing: doing?.text, pause: pause?.text })}
+          {pause && !pause.checking && (run.startedAt ?? run.dueAt ?? run.createdAt) ? (
+            <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime((run.startedAt ?? run.dueAt ?? run.createdAt)!)}`}</Text>
+          ) : null}
           {run.status === "running" && !pause && doing?.since ? (
             <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text>
           ) : null}
         </Text>
-        {pause?.checking && onContinue ? (
-          <Button label={continuing ? "Starting…" : "Go on"} size="sm" disabled={continuing} onPress={onContinue} />
-        ) : null}
-        {machineLabel && !pause ? (
-          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 100 }}>{machineLabel}</Text>
-        ) : null}
-        {!pause ? (
-          <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
-            {formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}
-          </Text>
-        ) : null}
-        {onCancel ? (
-          <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />
-        ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {pause && onContinue ? (
+            <Button label={continuing ? "Starting…" : "Run it here instead"} size="sm" disabled={continuing} onPress={onContinue} />
+          ) : null}
+          {machineLabel && !pause ? (
+            <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 100 }}>{machineLabel}</Text>
+          ) : null}
+          {!pause ? (
+            <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
+              {formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}
+            </Text>
+          ) : null}
+          {onCancel ? (
+            <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />
+          ) : null}
+        </View>
       </View>
       {run.status === "running" && !pause && waits ? (
         <View

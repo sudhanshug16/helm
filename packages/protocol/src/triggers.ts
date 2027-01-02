@@ -47,3 +47,13 @@ export const TriggerView = Trigger.extend({
   lastRun: AgentRun.optional(),
 });
 export type TriggerView = z.infer<typeof TriggerView>;
+
+/** A proposed schedule parsed from natural language by Helm's agent, ready for one-press confirmation. */
+export const TriggerDraft = z.object({
+  name: z.string().min(1).max(120),
+  when: When,
+  say: z.string().max(16_000),
+  inWords: z.string(),
+  runOn: RunOn.optional(),
+});
+export type TriggerDraft = z.infer<typeof TriggerDraft>;

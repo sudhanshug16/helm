@@ -1,7 +1,7 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, ArrowDown, Check, CircleStop, Clock, Copy, GitBranch, History, Laptop, Play, Quote, RotateCcw, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronUp, CircleStop, Clock, Copy, GitBranch, History, Laptop, Pencil, Play, Quote, RotateCcw, Sparkles } from "lucide-react";
 import {
   classifyAiFailure, groupMessageParts, isTerminalRunStatus, liveParts, messageParts, plainText, runMovedText, timeline as buildTimeline, toPlainError,
   type AgentRun, type Attachment, type ChatUi, type MessageBlock, type MessagePart, type PodId, type ProjectId, type ThreadId, type ThreadMessage, type TimelineRow, type ToolCall,
@@ -59,9 +59,9 @@ function RunMovedRow({ from, to, back }: { from: string; to: string; back: boole
   );
 }
 
-/** Quiet per-message actions (Copy, Branch, time, machine label, optional trailing token usage). */
-export function MessageActions({ copyText, createdAt, machine, onFork, forking = false, align = "start", className, trailing }: {
-  copyText: string; createdAt: string; machine?: PodMachineLabel; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string; trailing?: ReactNode;
+/** Quiet per-message actions (Copy, Edit, Branch, time, machine label, optional trailing token usage). */
+export function MessageActions({ copyText, createdAt, machine, onEdit, onFork, forking = false, align = "start", className, trailing }: {
+  copyText: string; createdAt: string; machine?: PodMachineLabel; onEdit?: () => void; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string; trailing?: ReactNode;
 }) {
   const { copied, copy } = useCopy();
   const meta = (
@@ -84,6 +84,18 @@ export function MessageActions({ copyText, createdAt, machine, onFork, forking =
       )}
     >
       {align === "end" && meta}
+      {onEdit && (
+        <button
+          type="button"
+          data-edit-message
+          className={actionButton}
+          aria-label="Edit message"
+          title="Edit and send again"
+          onClick={onEdit}
+        >
+          <Pencil size={12} />
+        </button>
+      )}
       {copyText.trim() && (
         <button
           type="button"
@@ -232,6 +244,8 @@ export const MessageRow = memo(function MessageRow({
   uis,
   fallbackSlug,
   focused,
+  canEdit = false,
+  onEdit,
   onFork,
   onJumpToCitation,
   onDraftMessage,
@@ -246,6 +260,8 @@ export const MessageRow = memo(function MessageRow({
   uis?: readonly ChatUi[];
   fallbackSlug?: string;
   focused: boolean;
+  canEdit?: boolean;
+  onEdit?: (message: ThreadMessage, content: string) => Promise<unknown>;
   usage?: { run: AgentRun; toolCount: number };
   onFork?: (message: ThreadMessage) => Promise<unknown>;
   onJumpToCitation?: (citation: MessageCitation) => void;
@@ -260,10 +276,15 @@ export const MessageRow = memo(function MessageRow({
   ));
   const machine = usePodMachineLabel(message.podId ?? fallbackPodId);
   const action = useAction();
+  const editAction = useAction();
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [showPrevious, setShowPrevious] = useState(false);
   const row = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     if (row.current) restoreSelection(message.id, row.current);
   }, [message.id]);
+  useEffect(() => { if (!canEdit && editing) setEditing(false); }, [canEdit, editing]);
 
   const parts = useMemo(
     () => providedParts ?? messageParts(message, { uis }),
@@ -305,6 +326,20 @@ export const MessageRow = memo(function MessageRow({
     const toolBlocks = blocks.filter((b): b is Extract<MessageBlock, { kind: "tools" }> => b.kind === "tools");
     const uiParts = parts.filter((p): p is Extract<MessagePart, { kind: "ui" }> => p.kind === "ui");
     const hasBubble = citationParts.length > 0 || Boolean(textBody.trim());
+    const versions = message.previousVersions ?? [];
+    const startEditing = () => {
+      setEditDraft(message.content);
+      setEditing(true);
+    };
+    const saveEdit = () => {
+      const next = editDraft.trim();
+      if (!next || !onEdit) return;
+      if (next === message.content.trim()) { setEditing(false); return; }
+      void editAction.run(async () => {
+        await onEdit(message, next);
+        setEditing(false);
+      });
+    };
 
     return (
       <article
@@ -318,7 +353,30 @@ export const MessageRow = memo(function MessageRow({
         <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5">
           {message.authorType === "team_member" && <span data-citation-exclude className="px-1 text-2xs font-medium text-fg-3">{authorName}</span>}
           {tabParts.map((part, idx) => <TabRefChip key={idx} part={part} />)}
-          {hasBubble && (
+          {editing ? (
+            <div data-message-editor className="flex w-[min(520px,82vw)] max-w-full flex-col gap-2 rounded-2xl border border-info/50 bg-surface p-3 shadow-card">
+              <textarea
+                data-edit-message-input
+                aria-label="Edit message"
+                autoFocus
+                rows={3}
+                value={editDraft}
+                disabled={editAction.busy}
+                onChange={(e) => setEditDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setEditing(false); }
+                  else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveEdit(); }
+                }}
+                className="field min-h-[72px] w-full text-sm"
+              />
+              <div className="flex items-center justify-end gap-1.5">
+                <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" disabled={editAction.busy} onClick={() => setEditing(false)}>Cancel</button>
+                <button type="button" data-save-edit-message className="btn btn-primary h-7 px-2.5 text-xs" disabled={editAction.busy || !editDraft.trim()} onClick={saveEdit}>
+                  {editAction.busy && <Spinner size={11} className="text-primary-ink" />} Save & send
+                </button>
+              </div>
+            </div>
+          ) : hasBubble && (
             <div data-owner-bubble className="min-w-0 max-w-full rounded-2xl rounded-br-[5px] border border-line bg-bubble px-3.5 py-2 text-fg">
               {citationParts.map((part, idx) => (
                 <CitationResponseCard
@@ -332,12 +390,49 @@ export const MessageRow = memo(function MessageRow({
               {textBody.trim() && <Markdown content={textBody} className="markdown-chat" cached />}
             </div>
           )}
+          {versions.length > 0 && !editing && (
+            <div className="flex max-w-full flex-col items-end gap-1">
+              <button
+                type="button"
+                data-message-versions-toggle
+                aria-expanded={showPrevious}
+                onClick={() => setShowPrevious((open) => !open)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2"
+              >
+                <span>Edited</span>
+                <span>·</span>
+                <span>{showPrevious ? "Hide previous" : versions.length === 1 ? "Previous version" : `${versions.length} previous versions`}</span>
+                {showPrevious ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+              </button>
+              {showPrevious && (
+                <div data-message-versions className="flex max-w-full flex-col gap-1.5 rounded-xl border border-line bg-field px-3 py-2 text-left text-xs text-fg-2 selectable">
+                  {versions.map((ver, idx) => (
+                    <div key={`${ver.editedAt}-${idx}`} className="border-b border-line pb-1.5 last:border-0 last:pb-0">
+                      <p className="text-2xs text-fg-3">Original{versions.length > 1 ? ` #${idx + 1}` : ""} · edited {shortTime(ver.editedAt)}</p>
+                      <p className="mt-0.5 whitespace-pre-wrap text-fg-2">{ver.content}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {trailingContexts.map((part, idx) => <ContextPartChip key={idx} part={part} align="end" />)}
           {attachmentList.length > 0 && <MessageAttachments attachments={attachmentList} align="end" />}
         </div>
         {uiParts.map((part) => <UiPart key={part.ui.id} ui={part.ui} call={part.call} compact={compact} onDraftMessage={onDraftMessage} />)}
         {toolBlocks.map((b) => <ToolGroup key={b.group.key} group={b.group} threadId={message.threadId} compact />)}
-        <MessageActions align="end" className="mt-1" copyText={copyText} createdAt={message.createdAt} machine={machine} onFork={fork} forking={action.busy} />
+        {!editing && (
+          <MessageActions
+            align="end"
+            className="mt-1"
+            copyText={copyText}
+            createdAt={message.createdAt}
+            machine={machine}
+            onEdit={canEdit && onEdit && message.authorType === "owner" ? startEditing : undefined}
+            onFork={fork}
+            forking={action.busy}
+          />
+        )}
       </article>
     );
   }
@@ -899,7 +994,9 @@ const TimelineRowsList = memo(function TimelineRowsList({
   agentSlug,
   agentName,
   focusMessageId,
+  lastOwnerMessageId,
   compact,
+  onEditMessage,
   onFork,
   onJumpToCitation,
   onDraftMessage,
@@ -909,7 +1006,9 @@ const TimelineRowsList = memo(function TimelineRowsList({
   agentSlug?: string;
   agentName?: string;
   focusMessageId?: ThreadMessage["id"];
+  lastOwnerMessageId?: ThreadMessage["id"];
   compact: boolean;
+  onEditMessage?: (message: ThreadMessage, content: string) => Promise<unknown>;
   onFork?: (message: ThreadMessage) => Promise<unknown>;
   onJumpToCitation?: (citation: MessageCitation) => void;
   onDraftMessage?: (text: string) => void;
@@ -973,6 +1072,8 @@ const TimelineRowsList = memo(function TimelineRowsList({
                 blocks={row.blocks}
                 fallbackSlug={agentSlug}
                 focused={row.message.id === focusMessageId}
+                canEdit={Boolean(onEditMessage && row.message.id === lastOwnerMessageId)}
+                onEdit={onEditMessage}
                 onFork={onFork}
                 onJumpToCitation={onJumpToCitation}
                 onDraftMessage={onDraftMessage}
@@ -1017,6 +1118,7 @@ const EMPTY_MESSAGES: readonly ThreadMessage[] = [];
 export function Transcript({
   threadId,
   size = "full",
+  onEditMessage,
   onFork,
   focusMessageId,
   emptyState,
@@ -1030,6 +1132,7 @@ export function Transcript({
   threadId?: ThreadId;
   size?: "full" | "side";
   focusMessageId?: ThreadMessage["id"];
+  onEditMessage?: (message: ThreadMessage, content: string) => Promise<unknown>;
   onFork?: (message: ThreadMessage) => Promise<unknown>;
   emptyState?: ReactNode;
   docked?: boolean;
@@ -1116,6 +1219,14 @@ export function Transcript({
   }, [allProjects]);
 
   const rawMessages = messagesForThread ?? EMPTY_MESSAGES;
+  const lastOwnerMessageId = useMemo(() => {
+    let last: ThreadMessage | undefined;
+    for (const m of rawMessages) {
+      if (m.authorType !== "owner") continue;
+      if (!last || m.createdAt > last.createdAt || (m.createdAt === last.createdAt && m.id > last.id)) last = m;
+    }
+    return last?.id;
+  }, [rawMessages]);
   const moved = useMemo(() => {
     const found = allRuns.flatMap((run) => (run.threadId === threadId ? freshMove(run, rawMessages, movedRuns) ?? [] : []))[0];
     return found ? { from: found.from as PodId, to: found.to as PodId, back: found.back } : undefined;
@@ -1230,7 +1341,9 @@ export function Transcript({
         agentSlug={agentSlug}
         agentName={agentName}
         focusMessageId={focusMessageId}
+        lastOwnerMessageId={lastOwnerMessageId}
         compact={compact}
+        onEditMessage={onEditMessage}
         onFork={onFork}
         onJumpToCitation={onJumpToCitation}
         onDraftMessage={onDraftMessage}
@@ -1257,7 +1370,9 @@ export function Transcript({
             agentSlug={agentSlug}
             agentName={agentName}
             focusMessageId={focusMessageId}
+            lastOwnerMessageId={lastOwnerMessageId}
             compact={compact}
+            onEditMessage={onEditMessage}
             onFork={onFork}
             onJumpToCitation={onJumpToCitation}
             onDraftMessage={onDraftMessage}

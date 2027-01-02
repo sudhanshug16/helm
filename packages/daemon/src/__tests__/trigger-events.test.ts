@@ -362,7 +362,7 @@ describe("what happens in Helm itself", () => {
     const trigger = on(core, "helm.**"), project = core.createProject({ name: "Shop" });
     sync(made);
     for (const pod of made) lifecycle(pod);
-    const run = fail(core);
+    fail(core);
     const task = core.createTask({ title: "Pay", projectId: project.id, status: "working" });
     core.updateTask(task.id, { status: "blocked" });
     core.updateTask(task.id, { title: "Pay now" });
@@ -372,8 +372,8 @@ describe("what happens in Helm itself", () => {
     sync(made);
     for (const { core } of [first, second!]) {
       expect(said(core, trigger).sort()).toEqual([
-        `[helm run.failed] A turn in "Work" (${run.threadId}, ${run.id}) failed: no credentials`,
-        "[helm task.blocked] T-1 Pay -> blocked", "[helm task.in_review] T-1 Pay now -> in_review",
+        `A turn in "Work" failed: no credentials`,
+        "T-1 Pay is blocked", "T-1 Pay now is ready for review",
       ]);
       expect(turns(core, trigger).map((r) => r.topic).sort()).toEqual(["helm.run.failed", "helm.task.blocked", "helm.task.in_review"]);
     }
@@ -394,7 +394,7 @@ describe("what happens in Helm itself", () => {
     events.checkOverdue();
     now += 5 * 60_000;
     events.checkOverdue();
-    expect(said(core, trigger)).toEqual(["[helm task.overdue] T-1 Invoice is overdue"]);
+    expect(said(core, trigger)).toEqual(["T-1 Invoice is overdue"]);
     now += 24 * 3_600_000;
     events.checkOverdue();
     expect(said(core, trigger)).toHaveLength(2);
@@ -415,7 +415,7 @@ describe("what happens in Helm itself", () => {
     pass(11_000);
     pass(61_000);
     pass(61_000);
-    expect(said(core, trigger)).toEqual(["[helm computer.offline] studio went offline"]);
+    expect(said(core, trigger)).toEqual(["studio went offline"]);
   });
 
   test("a peer that goes offline while the Hub is silent is kept and told once the Hub answers, unless it came back", () => {
@@ -438,7 +438,7 @@ describe("what happens in Helm itself", () => {
     // Hub answers again.
     desk.leads = () => true;
     events.checkPeers();
-    expect(said(core, trigger)).toEqual(["[helm computer.offline] server went offline"]);
+    expect(said(core, trigger)).toEqual(["server went offline"]);
   });
 
   test("S20: a trigger for failed turns whose own turn fails starts no other, and two that cause each other stop", () => {

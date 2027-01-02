@@ -125,7 +125,7 @@ import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PairedDevice, PairTicketKind, PairTicketStatus, PeerSyncProgress, PodNode, PodStatus, SyncCursor } from "./mesh";
 import { QuietTimeConfig } from "./quiet-time";
 import { RunComputer, RunPlacement } from "./run-continuity";
-import { TriggerInput, TriggerView } from "./triggers";
+import { TriggerDraft, TriggerInput, TriggerView } from "./triggers";
 import { HabitId, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
@@ -162,6 +162,14 @@ const pageOut = <T extends z.ZodType>(item: T) =>
   z.object({ items: z.array(item), nextCursor: z.string().optional() });
 
 const Empty = z.object({}).default({});
+
+/** One `threads.find` match inside a single chat (including messages not yet loaded by the client). */
+export const ThreadFindHit = z.object({
+  messageId: MessageId,
+  createdAt: Timestamp,
+  snippet: z.string(),
+});
+export type ThreadFindHit = z.infer<typeof ThreadFindHit>;
 
 /** One `threads.search` hit: a thread matched by title and/or one of its messages (`messageId` + `snippet`). */
 export const ThreadSearchHit = z.object({
@@ -434,6 +442,11 @@ export const DaemonSystemMethods = {
     "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread, unless a run is already queued or running there. `agent` is legacy and ignored.",
   ),
   "triggers.list": method(Empty, z.object({ items: z.array(TriggerView) }), "Schedules, reminders and events that start Helm, by next time, then by name."),
+  "triggers.draft": method(
+    z.object({ prompt: z.string().trim().min(1).max(2000), timezone: z.string().optional() }),
+    z.object({ draft: TriggerDraft }),
+    "Turn a plain-English description into a proposed schedule using Helm's agent, without saving it yet.",
+  ),
   "triggers.save": method(TriggerInput, z.object({ item: TriggerView }), "Create a trigger, or change the named fields of one."),
   "triggers.delete": method(z.object({ id: TriggerId }), Ok, "Delete a trigger. Its chat stays."),
   "triggers.runNow": method(z.object({ id: TriggerId }), z.object({ threadId: ThreadId, runId: RunId }),
@@ -1454,6 +1467,25 @@ export const RpcMethods = {
     z.object({ items: z.array(ThreadSearchHit) }),
     "Search chats by title and message contents (every query word must match). One hit per thread, newest first, with the best matching message and a short redacted excerpt.",
   ),
+  "threads.find": method(
+    z.object({
+      threadId: ThreadId,
+      query: z.string().trim().min(1).max(200),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+    z.object({ items: z.array(ThreadFindHit), total: z.number().int().nonnegative() }),
+    "Find matching messages within a single chat (including messages not loaded yet), ordered oldest to newest.",
+  ),
+  "threads.editMessage": method(
+    z.object({
+      threadId: ThreadId,
+      messageId: MessageId,
+      content: z.string().trim().min(1).max(200_000),
+      wake: z.boolean().default(true),
+    }),
+    z.object({ message: ThreadMessage, runId: RunId.optional() }),
+    "Edit the owner's last message in a chat while keeping previous versions readable, and optionally send it again.",
+  ),
   "threads.markRead": method(z.object({ threadId: ThreadId }), Ok, "Reset unread count."),
   "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread (also clears its unread count)."),
   "threads.unarchive": method(
@@ -1692,6 +1724,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thread.created"), thread: Thread }),
   z.object({ type: z.literal("thread.updated"), thread: Thread }),
   z.object({ type: z.literal("message.created"), message: ThreadMessage }),
+  z.object({ type: z.literal("message.updated"), message: ThreadMessage }),
   /** An inline UI snapshot was created for a chat (from `helm_show` or an MCP App result). */
   z.object({ type: z.literal("message.ui"), ui: ChatUi }),
   /** Incremental assistant text while a run streams; finalized by `message.created`. */

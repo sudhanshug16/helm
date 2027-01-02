@@ -1297,6 +1297,16 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_setup_items_kind_state ON setup_items(kind, state);
     `,
   },
+  {
+    version: 25,
+    name: "message edit history (edited_at and previous_versions_json)",
+    sql: /* sql */ `
+      ALTER TABLE thread_messages ADD COLUMN edited_at TEXT;
+      ALTER TABLE thread_messages ADD COLUMN previous_versions_json TEXT;
+      ALTER TABLE task_messages ADD COLUMN edited_at TEXT;
+      ALTER TABLE task_messages ADD COLUMN previous_versions_json TEXT;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

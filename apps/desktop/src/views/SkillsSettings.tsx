@@ -3,6 +3,7 @@ import { Archive, ArchiveRestore, BookOpen, Pencil, Plus } from "lucide-react";
 import { SkillEffort, SkillSlug, slugifySkillName, type Skill, type SkillUpsertInput } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Modal, Panel, Pill, Spinner, useAction } from "../components/ui";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearDraft, getDraft, setDraft, useDraft } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
 
@@ -31,6 +32,7 @@ export function skillFormInput(fields: { slug: string; title: string; descriptio
 }
 
 function SkillForm({ skill, close }: { skill?: Skill; close: () => void }) {
+  const developerMode = useIsDeveloperMode();
   const upsertSkill = useHelmStore((state) => state.upsertSkill);
   const action = useAction();
   // Unsaved text is kept per skill (and once for a new one): Cancel discards it, closing the dialog another way doesn't.
@@ -58,29 +60,33 @@ function SkillForm({ skill, close }: { skill?: Skill; close: () => void }) {
         close();
       });
     }}>
-      <div className="grid grid-cols-2 gap-3">
+      <div className={cx("grid gap-3", developerMode ? "grid-cols-2" : "grid-cols-1")}>
         <label className="label">Title<input className="field" name="title" required autoFocus maxLength={120} value={title} placeholder="Vendor payments"
           onChange={(e) => {
             setTitle(e.target.value);
             if (!skill && !slug.manual) setSlug({ value: slugifySkillName(e.target.value), manual: false });
           }} /></label>
-        <label className="label">Slug<input className="field font-mono text-sm" name="slug" required disabled={!!skill} value={slug.value}
-          onChange={(e) => { const value = e.target.value.toLowerCase(); setSlug({ value, manual: true }); setDraft(slugKey, value); }} placeholder="vendor-payments" />
-          {slugError && <span className="text-xs text-bad">{slugError}</span>}
-          {skill && <span className="text-xs text-fg-3">Slugs never change.</span>}</label>
+        {developerMode && (
+          <label className="label">Slug<input className="field font-mono text-sm" name="slug" required disabled={!!skill} value={slug.value}
+            onChange={(e) => { const value = e.target.value.toLowerCase(); setSlug({ value, manual: true }); setDraft(slugKey, value); }} placeholder="vendor-payments" />
+            {slugError && <span className="text-xs text-bad">{slugError}</span>}
+            {skill && <span className="text-xs text-fg-3">Slugs never change.</span>}</label>
+        )}
       </div>
       <label className="label">Description<input className="field" name="description" maxLength={500} value={description} onChange={(e) => setDescription(e.target.value)}
         placeholder="One line: when Helm should use this skill" /></label>
       <label className="label">Instructions<textarea className="field min-h-[220px] font-mono text-xs" name="body" value={body} onChange={(e) => setBody(e.target.value)}
         placeholder={"# Vendor payments\n\n- Open the S2B portal…"} /></label>
-      <div className="grid grid-cols-2 gap-3">
-        <label className="label">Default effort<select className="field" name="effort" value={effort} onChange={(e) => setEffort(e.target.value)}>
-          <option value="">Agent default</option>
-          {SkillEffort.options.map((value) => <option key={value} value={value}>{value}</option>)}
-        </select></label>
-        <label className="label">Tool scope (background workers)<input className="field font-mono text-xs" name="scopeTools"
-          value={scopeTools} onChange={(e) => setScopeTools(e.target.value)} placeholder="All tools (e.g. helm_browser_*, skill_read)" /></label>
-      </div>
+      {developerMode && (
+        <div className="grid grid-cols-2 gap-3">
+          <label className="label">Default effort<select className="field" name="effort" value={effort} onChange={(e) => setEffort(e.target.value)}>
+            <option value="">Agent default</option>
+            {SkillEffort.options.map((value) => <option key={value} value={value}>{value}</option>)}
+          </select></label>
+          <label className="label">Tool scope (background workers)<input className="field font-mono text-xs" name="scopeTools"
+            value={scopeTools} onChange={(e) => setScopeTools(e.target.value)} placeholder="All tools (e.g. helm_browser_*, skill_read)" /></label>
+        </div>
+      )}
       <div className="flex justify-end gap-2">
         <button type="button" className="btn btn-ghost" onClick={() => { discard(); close(); }}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy || !!slugError || (!skill && !slug.value)}>
@@ -91,18 +97,19 @@ function SkillForm({ skill, close }: { skill?: Skill; close: () => void }) {
 }
 
 export function SkillRow({ skill, onEdit, onArchive, busy }: { skill: Skill; onEdit: () => void; onArchive: (archived: boolean) => void; busy?: boolean }) {
+  const developerMode = useIsDeveloperMode();
   return <li data-skill={skill.slug} className={cx("flex items-start gap-3 px-4 py-3", skill.archivedAt && "opacity-60")}>
     <BookOpen size={15} className="mt-0.5 shrink-0 text-fg-3" />
     <div className="min-w-0 flex-1">
       <p className="flex items-center gap-2 text-sm font-medium text-fg">
         <span className="truncate">{skill.title}</span>
-        <code className="shrink-0 text-2xs text-fg-3">{skill.slug}</code>
-        {skill.builtin && <Pill tone="info" className="h-4 px-1.5 text-2xs">Built-in</Pill>}
+        {developerMode && <code className="shrink-0 text-2xs text-fg-3">{skill.slug}</code>}
+        {skill.builtin ? <Pill tone="info" className="h-4 px-1.5 text-2xs">Built-in</Pill> : <Pill className="h-4 px-1.5 text-2xs">Custom</Pill>}
         {skill.archivedAt && <Pill className="h-4 px-1.5 text-2xs">Archived</Pill>}
-        {skill.defaultEffort && <span className="text-2xs text-fg-3">effort {skill.defaultEffort}</span>}
+        {developerMode && skill.defaultEffort && <span className="text-2xs text-fg-3">effort {skill.defaultEffort}</span>}
       </p>
       {skill.description && <p className="mt-0.5 line-clamp-2 text-xs text-fg-2">{skill.description}</p>}
-      {skill.scopeTools && <p className="mt-0.5 truncate text-2xs text-fg-3">Tools: {skill.scopeTools.join(", ")}</p>}
+      {developerMode && skill.scopeTools && <p className="mt-0.5 truncate text-2xs text-fg-3">Tools: {skill.scopeTools.join(", ")}</p>}
     </div>
     <div className="flex shrink-0 items-center gap-0.5">
       <button type="button" className="icon-btn size-7" title="Edit skill" aria-label={`Edit ${skill.title}`} onClick={onEdit}><Pencil size={13} /></button>

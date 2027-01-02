@@ -82,7 +82,7 @@ afterEach(async () => {
   globalThis.WebSocket = originalSocket;
 });
 
-const field = () => screen!.labelled("Message")[0]!;
+const field = () => screen!.labelled("Message Helm…")[0]!;
 const value = () => field().dataset.value;
 async function open() {
   screen = await openScreen(createElement(ThreadConversation, { threadId }));

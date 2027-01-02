@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity, ArrowUpRight, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitCommitHorizontal, GitPullRequest,
-  Copy, Maximize2, MessageSquare, PanelRight, PanelTop, Pencil, Plus, Replace, Rocket, ShieldCheck, Unlink, X,
+  Copy, Maximize2, MessageSquare, MoreHorizontal, PanelRight, PanelTop, Pencil, Plus, Replace, Rocket, ShieldCheck, Unlink, X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -23,7 +23,7 @@ import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
 import { TaskStatusMenu } from "./TaskStatusMenu";
 import { ThreadLinksBar } from "./ThreadLinksBar";
-import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, useCopy, type Tone } from "./ui";
+import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, useCopy, useDismiss, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
   if (kind.startsWith("pr_")) return GitPullRequest;
@@ -479,7 +479,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
               swaps in above the same composer so a reply can be typed from either pane. */}
           <div data-task-sheet-pane={pane} className="flex min-h-0 flex-1 flex-col">
             <ChatSurface size="full" threadId={threadId} taskId={id} role={role} running={running} archived={archived} docked
-              placeholder={archived ? "Chat archived" : "Reply to Helm…"}
+              placeholder={archived ? "This chat is archived" : "Message Helm…"}
               transcriptKey={`${threadId ?? "none"}:${followNonce}`} composerKey={id}
               emptyState={<ChatWelcome compact slug={role?.slug} title="Brief Helm on this task">
                 Your first reply opens the task’s chat and wakes Helm.</ChatWelcome>}
@@ -569,6 +569,9 @@ export function TaskTopPanel({
   const primaryThread = useHelmStore((state) => taskPrimaryThread(task, state.threads, id));
   const linkThreadId = linkedThread?.id ?? task?.threadId ?? primaryThread?.id;
   const [showActivity, setShowActivity] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  useDismiss(moreRef, moreOpen, setMoreOpen);
   const panelHeight = useResizablePane("task-top-panel", { defaultSize: 280, min: 120, max: 560 });
   const sideWidth = useResizablePane("task-side-panel", { defaultSize: 380, min: 280, max: 560 });
   const unlinking = useAction();
@@ -576,6 +579,7 @@ export function TaskTopPanel({
   const dockToggleLabel = placement === "right" ? "Move task panel to top" : "Move task panel to right sidebar";
   const dockToggleDisabled = placement === "top" && !canDockRight;
   const dockToggleTitle = dockToggleDisabled ? "Widen window to dock task panel on the right" : dockToggleLabel;
+  const hasMoreActions = Boolean(onTogglePlacement || onOpenBoard || sideChat);
 
   const actionControls = (
     <div className="flex shrink-0 items-center gap-0.5">
@@ -583,27 +587,75 @@ export function TaskTopPanel({
         <CopyKey taskKey={task.key} />
         <span aria-hidden className="mx-1 h-4 w-px bg-line" />
       </>}
-      {onTogglePlacement && (
-        <button
-          type="button"
-          data-task-dock-toggle={placement}
-          disabled={dockToggleDisabled}
-          className="icon-btn size-7"
-          aria-label={dockToggleLabel}
-          title={dockToggleTitle}
-          onClick={onTogglePlacement}
-        >
-          {placement === "right" ? <PanelTop size={14} /> : <PanelRight size={14} />}
-        </button>
+      {onOpenSheet && <button type="button" className="icon-btn size-7" aria-label="Expand task" title="Open full sheet" onClick={onOpenSheet}><Maximize2 size={13} /></button>}
+      {hasMoreActions && (
+        <div ref={moreRef} className="relative">
+          <button
+            type="button"
+            data-task-more-trigger
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            aria-label="More task actions"
+            title="More actions"
+            className={cx("icon-btn size-7", moreOpen && "bg-active text-fg")}
+            onClick={() => setMoreOpen((open) => !open)}
+          >
+            <MoreHorizontal size={14} />
+          </button>
+          {moreOpen && (
+            <div role="menu" aria-label="Task actions" data-task-more-menu
+              className="popover absolute top-[calc(100%+4px)] right-0 z-40 flex w-[210px] flex-col gap-0.5 p-1 text-xs animate-pop-in">
+              {onTogglePlacement && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-task-dock-toggle={placement}
+                  disabled={dockToggleDisabled}
+                  title={dockToggleTitle}
+                  onClick={() => { setMoreOpen(false); onTogglePlacement(); }}
+                  className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-45"
+                >
+                  {placement === "right" ? <PanelTop size={13} /> : <PanelRight size={13} />}
+                  <span>{placement === "right" ? "Move to top" : "Move to right sidebar"}</span>
+                </button>
+              )}
+              {onOpenBoard && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMoreOpen(false); onOpenBoard(); }}
+                  className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg"
+                >
+                  <ArrowUpRight size={13} />
+                  <span>Open in Work</span>
+                </button>
+              )}
+              {sideChat && (
+                <>
+                  <div className="my-0.5 border-t border-line" />
+                  <TaskLinkPicker threadId={sideChat.id} currentTaskId={id} label="Change task"
+                    className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-fg-2 transition-colors hover:bg-hover hover:text-fg">
+                    <Replace size={13} />
+                    <span>Change linked task</span>
+                  </TaskLinkPicker>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-unlink-task
+                    disabled={unlinking.busy}
+                    onClick={() => { setMoreOpen(false); void unlinking.run(() => useHelmStore.getState().linkThreadToTask(sideChat.id, null)); }}
+                    className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-bad transition-colors hover:bg-bad-soft disabled:opacity-45"
+                  >
+                    <Unlink size={13} />
+                    <span>Unlink task</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       )}
-      {onOpenSheet && <button type="button" className="icon-btn size-7" aria-label="Open full sheet" title="Open full sheet" onClick={onOpenSheet}><Maximize2 size={13} /></button>}
-      {onOpenBoard && <button type="button" className="icon-btn size-7" aria-label="Open in Work" title="Open in Work" onClick={onOpenBoard}><ArrowUpRight size={14} /></button>}
-      {sideChat && <>
-        <TaskLinkPicker threadId={sideChat.id} currentTaskId={id} label="Change task" className="icon-btn size-7"><Replace size={13} /></TaskLinkPicker>
-        <button type="button" className="icon-btn size-7" aria-label="Unlink task" title="Unlink task" data-unlink-task disabled={unlinking.busy}
-          onClick={() => void unlinking.run(() => useHelmStore.getState().linkThreadToTask(sideChat.id, null))}><Unlink size={13} /></button>
-      </>}
-      <button type="button" className="icon-btn size-7" aria-label="Collapse task details" title="Collapse" onClick={onCollapse}>
+      <button type="button" className="icon-btn size-7" aria-label="Collapse task details" title="Close" onClick={onCollapse}>
         {placement === "right" ? <X size={14} /> : <ChevronUp size={15} />}
       </button>
     </div>
@@ -614,7 +666,7 @@ export function TaskTopPanel({
     ? <div className={cx("grid place-items-center", isRight ? "px-5 py-10" : "px-6 py-6")}>
       {error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}
     </div>
-    : <div className={cx("flex flex-col", isRight ? "gap-5 px-5 py-4" : "mx-auto max-w-[740px] gap-4 px-6 pt-3 pb-5")}>
+    : <div className={cx("flex flex-col", isRight ? "gap-5 px-5 py-4" : "mx-auto max-w-[740px] gap-4 px-6 pt-3 pb-8")}>
       {isRight ? (
         <TaskTitle editor={editor} compact />
       ) : (
@@ -681,7 +733,7 @@ export function TaskTopPanel({
       <div
         data-task-top-scroll={!isRight ? "" : undefined}
         data-task-side-scroll={isRight ? "" : undefined}
-        style={!isRight ? { maxHeight: panelHeight.size } : undefined}
+        style={!isRight ? { maxHeight: `${panelHeight.size}px` } : undefined}
         className={cx("overflow-y-auto overscroll-contain", isRight ? "min-h-0 flex-1" : "fade-bottom")}
       >
         {content}

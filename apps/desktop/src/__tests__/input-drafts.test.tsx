@@ -6,6 +6,7 @@ import { ChatSurface, composerDraftKey } from "../components/chat";
 import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { Composer } from "../components/ui";
+import { useDeveloperMode } from "../lib/dev-mode";
 import {
   clearAllDrafts, clearDraft, clearSentDraft, DRAFT_STORAGE_PREFIX, getDraft, MAX_DRAFTS, MAX_STORED_DRAFT_LENGTH, moveDraft, setDraft, useDraft, useFormDraft,
 } from "../lib/drafts";
@@ -28,6 +29,7 @@ afterEach(async () => {
   clearAllDrafts();
   sessionStorage.clear();
   localStorage.clear();
+  useDeveloperMode.getState().resetForTests();
   useHelmStore.setState(initial, true);
 });
 afterAll(() => dom.restore());
@@ -498,6 +500,7 @@ describe("settings and app editors", () => {
 
   test("Skills: a new skill keeps its text and hand-typed slug; saving sends every field and clears them", async () => {
     let sent: unknown;
+    useDeveloperMode.getState().setDeveloperMode(true);
     useHelmStore.setState({ skills: [], loadSkills: async () => [], upsertSkill: (async (input: unknown) => { sent = input; }) as unknown as HelmState["upsertSkill"] });
     const named = (root: ParentNode, name: string) => root.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
     let view = await dom.mount(<SkillsSettings />);

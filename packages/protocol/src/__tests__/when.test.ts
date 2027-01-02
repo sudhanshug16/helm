@@ -156,9 +156,9 @@ test("in words", () => {
   expect(whenInWords(once("2027-01-02T16:00:00Z", "Europe/Berlin"))).toBe("Once, Sat 2 January 2027 at 17:00 (Berlin)");
   expect(whenInWords(once("2027-01-02T16:00:00Z", "Mars/Base"))).toBe("Once, Sat 2 January 2027 at 16:00 (UTC)");
   const event = (topic: string, ...about: string[]) => whenInWords({ kind: "event", topic, about });
-  expect(event("github.pull_request.merged", "acme/*")).toBe("When github.pull_request.merged comes from acme/*");
-  expect(event("slack.*")).toBe("When slack.* comes");
-  expect(event("slack.*", "!C1", "!C2")).toBe("When slack.* comes but not from C1 or C2");
-  expect(event("github.**", "acme/*", "!acme/secret")).toBe("When github.** comes from acme/*, but not from acme/secret");
+  expect(event("github.pull_request.merged", "acme/*")).toBe("When a pull request is merged from acme/*");
+  expect(event("slack.*")).toBe("When a Slack message arrives");
+  expect(event("slack.*", "!C1", "!C2")).toBe("When a Slack message arrives except C1 or C2");
+  expect(event("github.**", "acme/*", "!acme/secret")).toBe("When a GitHub event arrives from acme/*, except acme/secret");
   expect(momentInWords(new Date("2026-12-28T03:30:00Z"), "Asia/Kolkata")).toBe("Mon 28 December, 9:00");
 });

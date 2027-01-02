@@ -1870,12 +1870,15 @@ export class HelmDaemon {
     if (this.opts.seedMainAgent === false || this.env.HELM_SEED_MAIN_AGENT === "0") return;
     try {
       if (this.core.refreshShippedInstructions()) this.logger.info("updated Helm's instructions to the current shipped text");
-      this.core.seedSlackTrigger();
-      if (!this.core.needsDefaultMainAgent()) return;
-      const modelConfig = this.opts.mainAgentModel
-        ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);
-      const seeded = this.core.ensureDefaultMainAgent({ modelConfig });
-      if (seeded.created) this.logger.info("seeded canonical Helm agent", { roleId: seeded.role?.id, provider: modelConfig.provider, acpPreset: modelConfig.acpPreset });
+      const slackConnected = this.slack.configured.socketMode || this.slack.configured.canPost || this.slackSession.status().connected
+        || Boolean(this.config.slack.botUserId || this.config.slack.ownerUserId);
+      if (this.core.needsDefaultMainAgent()) {
+        const modelConfig = this.opts.mainAgentModel
+          ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);
+        const seeded = this.core.ensureDefaultMainAgent({ modelConfig });
+        if (seeded.created) this.logger.info("seeded canonical Helm agent", { roleId: seeded.role?.id, provider: modelConfig.provider, acpPreset: modelConfig.acpPreset });
+      }
+      this.core.seedSlackTrigger({ onlyIfConnected: !slackConnected });
     } catch (e) {
       this.logger.warn("Helm agent seeding failed", { error: errorMessage(e) });
     }

@@ -6,6 +6,7 @@ import {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
+import { selectLiveRun } from "../components/ActiveRunBar";
 import { AgentForm } from "../components/AgentForm";
 import { BrowseChat } from "../components/BrowseChat";
 import { ChatSurface, ChatWelcome, composerDraftKey, useThreadRead, type StarterPrompt } from "../components/chat";
@@ -28,7 +29,9 @@ import {
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { CHAT_SEARCH_DRAFT, clearDraft, getDraft, sendIdFor, useDraft } from "../lib/drafts";
 import { chatIdFor, postMessage } from "../lib/post-message";
-import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
+import { dateTime, latestRun, shortTime, taskStatuses } from "../lib/presentation";
+import { computerName } from "../lib/pod-config";
+import { runPause } from "../lib/run-place";
 import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel } from "../lib/t3-watches";
 import { readyToSend } from "../lib/when-live";
 import { linksForTask, linksForThread, visibleThreadLinks } from "../lib/thread-links";
@@ -253,7 +256,10 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   const hasExistingWork = useHelmStore((s) => s.tasks.length > 0 || s.threads.some((t) => t.kind !== "system_internal"));
   const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
   // Helm's own run only: the Composer steers it. T3 Code work keeps going on its own.
-  const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
+  const liveRun = useHelmStore((state) => (thread ? selectLiveRun(thread.id)(state) : undefined));
+  const livePause = useHelmStore(useShallow((state) => runPause(state, liveRun)));
+  const running = Boolean(liveRun);
+  const activelyWorking = running && !livePause;
   const t3Watch = useHelmStore((state) => draft || !developerMode ? undefined : primaryT3Watch(t3WatchesForThread(state, thread?.id)));
   const t3Live = developerMode && !!t3Watch && isT3WatchLive(t3Watch);
   const hasVisibleLinks = useHelmStore((state) => {
@@ -330,7 +336,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       linkedThread={thread}
     />
   ) : null;
-  const chatBody = role || draft ? <ChatSurface size="full" threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
+  const chatBody = role || draft ? <ChatSurface size="full" threadId={thread?.id} taskId={thread?.taskId} role={role} running={activelyWorking} archived={archived}
     autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
     docked={taskDockedTop || showProjectPanel}
     hideRoutineTools={activityFilter === "clean"}
@@ -338,7 +344,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     belowWelcome={draft ? <BrowseChat draftKey={composerDraftKey(undefined, "draft")!} /> : undefined}
     readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
       onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
-    placeholder={archived ? "This chat is archived" : project ? `Message ${project.name}…` : "Message Helm…"}
+    placeholder={archived ? "This chat is archived" : "Message Helm…"}
     composerKey={thread?.id ?? (draft ? "draft" : role?.id)}
     composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
     send={(content, opts) => {
@@ -356,7 +362,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     {!draft && <header className={cx("@container flex h-[44px] min-w-0 shrink-0 items-center gap-2 overflow-hidden px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
       {project
         ? <FolderOpen size={15} strokeWidth={1.9} className="shrink-0" style={{ color: project.color }} aria-hidden />
-        : <RoleAvatar slug={role?.slug} live={running || t3Live} />}
+        : <RoleAvatar slug={role?.slug} live={activelyWorking || t3Live} />}
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {project ? <>
           <h2 className="flex min-w-0 shrink items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
@@ -399,7 +405,14 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
           </h2>}
         {thread?.handoff && thread.parentThreadId && <button className="btn btn-ghost text-xs" onClick={() => useHelmStore.getState().openThread(thread.parentThreadId!)}>Back to conversation</button>}
       </div>
-      {running && <Pill tone="info" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
+      {livePause ? (
+        <Pill tone="warn" data-chat-status="waiting" className="rounded-full px-2" title={livePause.why}>
+          <span className={cx("size-1.5 rounded-full bg-warn", livePause.checking && "animate-pulse")} />
+          {livePause.computer ? `Waiting for ${livePause.computer}` : "Waiting"}
+        </Pill>
+      ) : activelyWorking ? (
+        <Pill tone="info" data-chat-status="working" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>
+      ) : null}
       {developerMode && t3Watch && <T3StatusPill watch={t3Watch} attrs={{ "data-chat-t3-status": t3WatchPhase(t3Watch) }}
         label={t3WatchPhase(t3Watch) === "running" ? "T3 running" : undefined} />}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
@@ -538,7 +551,7 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 export function AgentsView() {
   const { role, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
     filter, setFilter, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat, connecting,
-    listPage } = useHelmStore(useShallow((state) => ({
+    listPage, computers, pods, podNames, podConfig, origin, connectedPodId, checkingRuns } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, projects: state.projects, matters: state.matters, openProjectModal: state.openProjectModal, session: state.session,
@@ -550,6 +563,8 @@ export function AgentsView() {
     connecting: state.mode !== "live",
     /** `#history`: the All chats list is the whole page. */
     listPage: state.chatHistoryOpen,
+    computers: state.computers, pods: state.pods, podNames: state.podNames, podConfig: state.podConfig,
+    origin: state.origin, connectedPodId: state.connectedPodId, checkingRuns: state.checkingRuns,
   })));
   const developerMode = useIsDeveloperMode();
   const [projectContextOverride, setProjectContextOverride] = useState<{ threadId: ThreadId; expanded: boolean }>();
@@ -572,6 +587,9 @@ export function AgentsView() {
   const [canvasRef, canvasSize] = useElementSize<HTMLElement>();
   const [modal, setModal] = useState(false);
   const [search, setSearch] = useDraft(CHAT_SEARCH_DRAFT);
+  const [projectFilter, setProjectFilter] = useState<string>("");
+  const [computerFilter, setComputerFilter] = useState<string>("");
+  const [stateFilter, setStateFilter] = useState<"" | "working" | "waiting" | "failed" | "unread">("");
   const query = search.trim().toLowerCase();
   const [matches, setMatches] = useState<{ query: string; hits: ThreadSearchHit[]; failed?: boolean }>();
   const [limit, setLimit] = useState(60);
@@ -585,7 +603,7 @@ export function AgentsView() {
   useEffect(() => {
     setLimit(60);
     if (list.current) list.current.scrollTop = 0;
-  }, [query, filter]);
+  }, [query, filter, projectFilter, computerFilter, stateFilter]);
   // A selection belongs to one view: switching Recent / Unread / Archived starts over.
   useEffect(() => exitSelection(), [filter]);
   // Escape leaves the selection, then clears the search.
@@ -643,6 +661,7 @@ export function AgentsView() {
     current && taskOverride?.threadId === current.id ? taskOverride.expanded : null,
     canvasSize.height,
     taskPlacement,
+    canvasSize.width,
   );
   const toggleTaskPlacement = () => setTaskDockPref((prev) => {
     const next = toggleTaskPanelDock(prev, canvasSize.width, canvasSize.height);
@@ -672,11 +691,34 @@ export function AgentsView() {
   });
   const terms = query.split(/\s+/).filter(Boolean);
   const listed = threads.filter(t => !t.handoff && t.id !== main?.id);
+  const activeTotal = listed.filter(t => t.status !== "archived").length;
   const unreadTotal = listed.filter(t => t.status !== "archived" && t.unreadCount > 0).length;
   const archivedTotal = listed.filter(t => t.status === "archived").length;
+  const pauseCtx = { computers, connectedPodId, checkingRuns, threads, pods, podNames, podConfig, origin };
+  const activeProjectsList = projects.filter((p) => !p.archivedAt).sort((a, b) => a.name.localeCompare(b.name));
+  const computerOptions = computers.map((c) => ({ podId: c.podId, label: computerName(c.podId, pauseCtx) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const threadProjectId = (t: Thread) => t.projectId ?? (t.taskId ? taskById.get(t.taskId)?.projectId : undefined);
+  const threadComputerId = (t: Thread) => t.pinnedPodId ?? t.firstPodId ?? latestRun(runs, t.id)?.podId;
+  const hasFacetFilter = Boolean(projectFilter || computerFilter || stateFilter);
   const results = listed.filter(t => {
     if (filter === "archived" ? t.status !== "archived" : t.status === "archived") return false;
     if (filter === "unread" && !t.unreadCount) return false;
+    if (projectFilter) {
+      const pid = threadProjectId(t);
+      if (projectFilter === "__none__" ? Boolean(pid) : pid !== projectFilter) return false;
+    }
+    if (computerFilter && threadComputerId(t) !== computerFilter) return false;
+    if (stateFilter) {
+      const preview = previewOf(t);
+      const liveRun = runs.find((run) => run.threadId === t.id && !isTerminalRunStatus(run.status));
+      const paused = Boolean(liveRun && runPause(pauseCtx, liveRun));
+      const isBlocked = isWaiting(threadWaiting(pending, t)) || paused;
+      if (stateFilter === "working" && !(liveThreads.has(t.id) && !paused)) return false;
+      if (stateFilter === "waiting" && !isBlocked) return false;
+      if (stateFilter === "failed" && preview.status !== "failed") return false;
+      if (stateFilter === "unread" && !t.unreadCount) return false;
+    }
     if (!query || hits.has(t.id)) return true;
     const task = t.taskId && taskById.get(t.taskId);
     const text = [t.title, previewOf(t).title, task?.key, task?.title].join(" ").toLowerCase();
@@ -757,13 +799,19 @@ export function AgentsView() {
     const checked = selected.ids.has(thread.id);
     const waiting = threadWaiting(pending, thread);
     const blocked = isWaiting(waiting);
-    const { title, source } = previewOf(thread);
+    const { title, source, status: previewStatus } = previewOf(thread);
     const hitSnippet = hits.get(thread.id)?.snippet;
     const excerpt = !source && hitSnippet ? searchSnippet(hitSnippet, terms, 140) : "";
-    const secondary = excerpt || [source, threadProject && "Project", task?.key, thread.autoArchiveOnTaskLand && thread.status === "active" && "Archives on ship"].filter(Boolean).join(" · ");
+    const closeLabel = thread.autoArchiveOnTaskLand && thread.status === "active"
+      ? (task ? `Closes with ${task.key}` : "Closes when done")
+      : undefined;
+    const secondary = excerpt || [source, threadProject && threadProject.name, task?.key, closeLabel].filter(Boolean).join(" · ");
     const Icon = threadProject ? FolderOpen : thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
     const archived = thread.status === "archived";
-    const live = liveThreads.has(thread.id);
+    const rowLiveRun = runs.find((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status));
+    const rowPause = rowLiveRun ? runPause(pauseCtx, rowLiveRun) : undefined;
+    const live = liveThreads.has(thread.id) && !rowPause;
+    const failed = !live && !rowPause && previewStatus === "failed";
     const t3 = developerMode ? primaryT3Watch(t3WatchesForThread({ t3Watches }, thread.id)) : undefined;
     const t3Phase = t3 && t3WatchPhase(t3);
     // Shift+click extends a range; keep the browser from also selecting text.
@@ -779,8 +827,10 @@ export function AgentsView() {
             selecting || checked ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")} />}
         <span className="min-w-0 flex-1">
           <span className={cx("block truncate text-[13px] leading-[18px]", thread.unreadCount ? "font-semibold text-fg" : "text-fg-2")}>{title}</span>
-          {(blocked || secondary || t3) && <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-fg-3">
+          {(blocked || rowPause || failed || secondary || t3) && <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-fg-3">
             <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
+            {rowPause && <Pill tone="warn" className="h-4 px-1.5 text-2xs">{rowPause.computer ? `Waiting for ${rowPause.computer}` : "Waiting"}</Pill>}
+            {failed && <Pill tone="bad" className="h-4 px-1.5 text-2xs">Failed</Pill>}
             {developerMode && t3 && t3Phase && <span data-t3-status={t3Phase} title={`T3 Code · ${t3.title ?? t3.t3ThreadId}\n${t3WatchShortLabel(t3)}`}
               className={cx("inline-flex h-4 shrink-0 items-center gap-1 rounded-full px-1.5 text-2xs font-medium",
                 t3Phase === "running" ? "bg-info-soft text-info" : t3Phase === "waiting_input" ? "bg-warn-soft text-warn"
@@ -794,6 +844,7 @@ export function AgentsView() {
           </span>}
         </span>
         <span className={cx("flex h-[18px] shrink-0 items-center gap-1.5", !selecting && "group-hover:opacity-0 group-focus-within:opacity-0")}>
+          {failed && <span data-chat-row-failed className="size-1.5 rounded-full bg-bad" aria-label="Failed" />}
           {thread.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" aria-label="Unread" />}
           <time className="text-2xs text-fg-3 tnum" title={dateTime(thread.updatedAt)} dateTime={thread.updatedAt}>{shortTime(thread.updatedAt)}</time>
         </span>
@@ -827,7 +878,13 @@ export function AgentsView() {
     data-session-toggle
     aria-expanded={showSession}
     aria-pressed={showSession}
-    onClick={() => setShowSession((prev) => !prev)}
+    onClick={() => setShowSession((prev) => {
+      const next = !prev;
+      if (next && current && taskPlacement === "top" && canvasSize.width < 1100) {
+        setTaskOverride({ threadId: current.id, expanded: false });
+      }
+      return next;
+    })}
     title={showSession ? "Hide live session rail" : "Show live session rail"}
     className={cx("btn btn-ghost ml-0.5 h-7 gap-1.5 px-2 text-xs", showSession ? "bg-active text-fg" : "text-fg-2")}
   >
@@ -839,8 +896,15 @@ export function AgentsView() {
   if (listPage) return <div className="flex min-h-0 flex-1 flex-col">
     <div data-all-chats-page aria-label="All chats" className="mx-auto flex min-h-0 w-full max-w-[680px] flex-1 flex-col pt-6">
       <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-1">
-        <button type="button" data-new-project className="btn btn-ghost -mb-1 h-6 self-end px-1.5 text-xs text-fg-3"
-          onClick={() => openProjectModal({ mode: "create" })}><Plus size={12} /> New project</button>
+        <div className="flex items-center gap-2">
+          <h1 className="text-base font-semibold tracking-[-0.01em] text-fg">All chats</h1>
+          <div className="ml-auto flex items-center gap-1.5">
+            <button type="button" data-new-project className="btn btn-ghost h-7 px-2 text-xs text-fg-2"
+              onClick={() => openProjectModal({ mode: "create" })}><Plus size={12} /> New project</button>
+            <button type="button" data-new-chat className="btn btn-primary h-7 px-2.5 text-xs"
+              onClick={() => startNewChat()}><Plus size={12} /> New chat</button>
+          </div>
+        </div>
         <div className="relative">
           <Search size={14} className="pointer-events-none absolute left-2.5 top-2 text-fg-3" />
           <input aria-label="Search chats and messages" className="field h-[30px] w-full px-8 text-xs" placeholder="Search chats and messages" maxLength={200}
@@ -862,10 +926,33 @@ export function AgentsView() {
             </span></button>;
         })()}
         <Segmented label="Chat filter" size="sm" value={filter} onChange={setFilter} options={[
-          { value: "active", label: "Recent" },
+          { value: "active", label: "Recent", ...(activeTotal > 0 && { count: activeTotal, title: `${activeTotal} ${activeTotal === 1 ? "chat" : "chats"}` }) },
           { value: "unread", label: "Unread", ...(unreadTotal > 0 && { count: unreadTotal, title: `${unreadTotal} unread ${unreadTotal === 1 ? "chat" : "chats"}` }) },
           { value: "archived", label: "Archived", ...(archivedTotal > 0 && { count: archivedTotal, title: `${archivedTotal} archived ${archivedTotal === 1 ? "chat" : "chats"}` }) },
         ]} />
+        <div data-all-chats-filters className="flex flex-wrap items-center gap-1.5">
+          <select aria-label="Filter by project" className="field h-7 w-auto min-w-[120px] flex-1 text-xs" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
+            <option value="">All projects</option>
+            {activeProjectsList.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {activeProjectsList.length > 0 && <option value="__none__">No project</option>}
+          </select>
+          <select aria-label="Filter by computer" className="field h-7 w-auto min-w-[125px] flex-1 text-xs" value={computerFilter} onChange={(e) => setComputerFilter(e.target.value)}>
+            <option value="">All computers</option>
+            {computerOptions.map((c) => <option key={c.podId} value={c.podId}>{c.label}</option>)}
+          </select>
+          <select aria-label="Filter by state" className="field h-7 w-auto min-w-[105px] flex-1 text-xs" value={stateFilter} onChange={(e) => setStateFilter(e.target.value as typeof stateFilter)}>
+            <option value="">All states</option>
+            <option value="working">Working</option>
+            <option value="waiting">Waiting</option>
+            <option value="failed">Failed</option>
+            <option value="unread">Unread</option>
+          </select>
+          {hasFacetFilter && (
+            <button type="button" className="btn btn-ghost h-7 px-2 text-xs text-fg-3" onClick={() => { setProjectFilter(""); setComputerFilter(""); setStateFilter(""); }}>
+              <X size={11} /> Clear
+            </button>
+          )}
+        </div>
         <ChatListToolbar selecting={selecting} total={order.length} selectedCount={selected.ids.size} unread={markAllIds.length}
           busy={bulk.busy} running={running} onSelect={() => setSelecting(true)} onDone={exitSelection}
           onSelectAll={(all) => setSelection(all ? selectAllChats(order) : emptyChatSelection)} onMarkAllRead={() => runBulk(markAllIds, "mark_read")} />

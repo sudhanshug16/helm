@@ -71,15 +71,40 @@ export function nextDue(when: When, after: Date): Date | undefined {
   return undefined;
 }
 
+const EVENT_TOPIC_WORDS: Record<string, string> = {
+  "slack.*": "a Slack message arrives",
+  "slack.**": "a Slack message arrives",
+  "slack.message": "a Slack message arrives",
+  "slack.mention": "@helm is mentioned on Slack",
+  "github.pull_request.merged": "a pull request is merged",
+  "github.pull_request.opened": "a pull request is opened",
+  "github.*": "a GitHub event arrives",
+  "github.**": "a GitHub event arrives",
+  "helm.run.failed": "a turn fails",
+  "helm.task.blocked": "a task is blocked",
+  "helm.task.in_review": "a task is ready for review",
+  "helm.task.overdue": "a task is overdue",
+  "helm.computer.offline": "a computer goes offline",
+  "android.sms": "a text message arrives",
+  "android.notification": "a phone notification arrives",
+};
+
+function eventTopicInWords(topic: string): string {
+  const exact = EVENT_TOPIC_WORDS[topic.trim().toLowerCase()];
+  if (exact) return exact;
+  const cleaned = topic.trim().replace(/\.\*+$/, "").replace(/[._]+/g, " ").trim();
+  return `${cleaned || topic} arrives`;
+}
+
 /**
- * "Weekdays at 9:00 (Kolkata)", "Once, Sat 2 January 2027 at 17:00 (Berlin)", "When github.pull_request.merged comes from
+ * "Weekdays at 9:00 (Kolkata)", "Once, Sat 2 January 2027 at 17:00 (Berlin)", "When a pull request is merged from
  * acme/*". Never throws.
  */
 export function whenInWords(when: When): string {
   if (when.kind === "event") {
     const from = when.about.filter((glob) => !glob.startsWith("!"));
     const not = when.about.filter((glob) => glob.startsWith("!")).map((glob) => glob.slice(1));
-    return `When ${when.topic} comes${from.length ? ` from ${listed(from, "or")}` : ""}${not.length ? `${from.length ? "," : ""} but not from ${listed(not, "or")}` : ""}`;
+    return `When ${eventTopicInWords(when.topic)}${from.length ? ` from ${listed(from, "or")}` : ""}${not.length ? `${from.length ? "," : ""} except ${listed(not, "or")}` : ""}`;
   }
   if (when.kind === "once") {
     const { day, year, time, zone } = local(new Date(when.at), when.timezone);

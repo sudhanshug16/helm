@@ -94,12 +94,16 @@ export function toggleTaskPanelDock(
   return target === autoTaskPanelPlacement(width, height) ? "auto" : target;
 }
 
+/** Minimum canvas width to auto-expand a top-docked task panel without squeezing narrow layouts or open Session rails. */
+export const TASK_HEADER_AUTO_EXPAND_MIN_WIDTH = 960;
+
 export function shouldAutoExpandTaskHeader(
   containerHeight: number,
   placement: TaskPanelPlacement = "top",
+  containerWidth = 1280,
 ): boolean {
   if (placement === "right") return containerHeight >= TASK_SIDEBAR_AUTO_EXPAND_HEIGHT;
-  return containerHeight >= TASK_HEADER_AUTO_EXPAND_HEIGHT;
+  return containerHeight >= TASK_HEADER_AUTO_EXPAND_HEIGHT && containerWidth >= TASK_HEADER_AUTO_EXPAND_MIN_WIDTH;
 }
 
 /**
@@ -110,6 +114,7 @@ export function taskHeaderExpanded(
   override: boolean | null,
   containerHeight: number,
   placement: TaskPanelPlacement = "top",
+  containerWidth = 1280,
 ): boolean {
-  return override ?? shouldAutoExpandTaskHeader(containerHeight, placement);
+  return override ?? shouldAutoExpandTaskHeader(containerHeight, placement, containerWidth);
 }

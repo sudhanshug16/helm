@@ -430,9 +430,13 @@ describe("the Slack trigger", () => {
   const starts = (core: HelmCore, channel: string, topic = "slack.message") =>
     core.listTriggers().filter((t) => t.enabled && matchesEvent(t.when, { topic, about: channel })).map((t) => t.id);
 
-  test("every Helm has it, two that began apart have one, and what the owner changed stays", () => {
+  test("not seeded without Slack; once Slack connects, two pods converge on one and owner edits stay", () => {
     const [a, b] = [new HelmCore({ seedDefaults: true }), new HelmCore({ seedDefaults: true })];
     open.push(a, b);
+    expect(a.listTriggers()).toEqual([]);
+    expect(b.listTriggers()).toEqual([]);
+    a.seedSlackTrigger();
+    b.seedSlackTrigger();
     expect(a.listTriggers()).toEqual([expect.objectContaining({
       id: SLACK_TRIGGER_ID, name: "Slack", enabled: true, say: "", when: { kind: "event", topic: "slack.*", about: [] },
       threadId: a.ensureRoleMainThread().id, homePodId: a.podId, since: "1970-01-01T00:00:00.000Z",

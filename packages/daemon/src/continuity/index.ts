@@ -794,15 +794,25 @@ export class RunContinuity {
     end();
   }
 
-  /** The owner does not want to wait for the Hub's answer. Goes for every turn in the same harness process. */
+  /** The owner does not want to wait for the Hub's answer, or for an offline computer to come back. */
   continueHere(runId: string): boolean {
     const held = this.held.get(runId);
-    if (!held) return false;
-    this.deps.logger.info("the owner goes on with a turn here", { area: "continuity", runId });
-    const all = this.sharing(held);
-    this.freedAt = this.now;
-    for (const h of all) this.freed.add(h.run.id);
-    this.release(all, { anyway: true });
+    if (held) {
+      this.deps.logger.info("the owner goes on with a turn here", { area: "continuity", runId });
+      const all = this.sharing(held);
+      this.freedAt = this.now;
+      for (const h of all) this.freed.add(h.run.id);
+      this.release(all, { anyway: true });
+      return true;
+    }
+    const { core } = this.deps;
+    const run = core.runs.get(runId);
+    if (!run || isTerminalRunStatus(run.status) || run.podId === core.podId || run.podId === NOBODY) return false;
+    if (run.podId !== NOBODY && this.online().includes(run.podId)) return false;
+    const latest = this.checkpointOf(run);
+    this.deps.logger.info("the owner moves a waiting turn to this computer", { area: "continuity", runId, from: run.podId, epoch: run.epoch + 1 });
+    core.moveRun(run.id, { podId: core.podId, epoch: run.epoch + 1, progressed: madeProgress(latest) }, () => postEarlierPart(core, run, latest));
+    this.nudge();
     return true;
   }
 

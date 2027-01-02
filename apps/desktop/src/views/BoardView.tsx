@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowRight, Columns3, CornerDownLeft, LayoutGrid, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
-import { type Task } from "@helm/protocol";
+import { Archive, ArrowRight, Check, Columns3, CornerDownLeft, Filter, LayoutGrid, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
+import { TaskPriority, type Task, type TaskStatus } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
+import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, useDismiss, ViewHeader } from "../components/ui";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { ProjectBadge } from "../components/ProjectPicker";
 import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
@@ -11,9 +11,10 @@ import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearSendId, clearSentDraft, sendIdFor, useDraft } from "../lib/drafts";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
-import { runningTaskIds, unreadTaskIds } from "../lib/task-badges";
+import { runningRunByTask, unreadTaskIds } from "../lib/task-badges";
 import { t3PhaseByTask, type T3WatchPhase } from "../lib/t3-watches";
-import { age, isEditing, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
+import { activeProjects, age, isEditing, sortTasks, taskSearch, taskStatuses, textLabel } from "../lib/presentation";
+import { waitingComputerForRun } from "../lib/run-place";
 import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from "../store/useHelmStore";
 
 type Collection = "active" | HistoryStatus;
@@ -31,8 +32,11 @@ export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "secretReq
     .map((task) => task.id).sort().join(" ");
 }
 
-/** Calm "Working" marker shared by board cards and list rows. */
-function RunningBadge() {
+/** Calm "Working" or amber "Waiting" marker shared by board cards and list rows. */
+function RunningBadge({ waitingComputer }: { waitingComputer?: string }) {
+  if (waitingComputer) {
+    return <span data-task-waiting-computer className="flex shrink-0 items-center gap-1 text-2xs text-warn"><span className="size-1.5 rounded-full bg-warn" />Waiting for {waitingComputer}</span>;
+  }
   return <span className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</span>;
 }
 
@@ -54,14 +58,19 @@ function T3StatusBadge({ phase }: { phase?: T3WatchPhase }) {
 
 /** Runs for every card on every store write (a reply streaming in any chat too), so it only does lookups. */
 function useTaskMeta(task: Task) {
-  return useHelmStore(useShallow((state) => ({
-    role: state.roles.find((item) => item.id === task.ownerRoleId),
-    running: runningTaskIds(state.runs).has(task.id),
-    unread: unreadTaskIds(state.threads).has(task.id),
-    // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
-    waitingSecrets: taskWaiting(state, task).secrets,
-    t3Phase: t3PhaseByTask(state).get(task.id),
-  })));
+  return useHelmStore(useShallow((state) => {
+    const liveRun = runningRunByTask(state.runs).get(task.id);
+    const running = Boolean(liveRun);
+    return {
+      role: state.roles.find((item) => item.id === task.ownerRoleId),
+      running,
+      waitingComputer: liveRun ? waitingComputerForRun(state, liveRun) : undefined,
+      unread: unreadTaskIds(state.threads).has(task.id),
+      // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
+      waitingSecrets: taskWaiting(state, task).secrets,
+      t3Phase: t3PhaseByTask(state).get(task.id),
+    };
+  }));
 }
 
 function TaskChips({ task, t3Phase, developerMode }: { task: Task; t3Phase?: T3WatchPhase; developerMode: boolean }) {
@@ -87,7 +96,7 @@ interface TaskItemProps {
 }
 
 const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps) {
-  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const { role, unread, running, waitingComputer, waitingSecrets, t3Phase } = useTaskMeta(task);
   const developerMode = useIsDeveloperMode();
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
@@ -96,19 +105,19 @@ const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps
       blocked ? "border-warn/50 bg-surface hover:border-warn/70" : "border-line bg-surface hover:border-line-2")}>
     <TaskStatusMenu task={task} size={13} className="absolute top-2 left-2 z-10" />
     <button type="button" data-task-open={task.id} onClick={(event) => { event.stopPropagation(); onOpen(task.id); }}
-      className="flex w-full flex-col gap-2 rounded-lg p-3 text-left focus-visible:ring-1 focus-visible:ring-line-2 focus-visible:outline-none">
-      <span className="flex items-center gap-2 pl-5">
-        <span className="font-mono text-2xs text-fg-3 tnum">{task.key}</span>
-        {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
-        <span className="ml-auto flex items-center gap-1.5">
-          {running && <RunningBadge />}
+      className="flex w-full min-w-0 flex-col gap-1.5 rounded-lg p-2.5 text-left">
+      <span className="flex min-w-0 items-center gap-1.5 pl-5">
+        <span className="shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
+        {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
+        <span className="ml-auto flex min-w-0 items-center gap-1">
+          {running && <RunningBadge waitingComputer={waitingComputer} />}
           <T3StatusBadge phase={t3Phase} />
           <PriorityIcon priority={task.priority} size={13} />
         </span>
       </span>
-      <span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
+      <span className="line-clamp-2 break-words text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
       {blocked && <span className="flex"><WaitingPill waiting={waiting} /></span>}
-      <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} t3Phase={t3Phase} developerMode={developerMode} /></span>
+      <span className="flex min-w-0 flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} t3Phase={t3Phase} developerMode={developerMode} /></span>
       <span className="flex items-center gap-1.5 text-2xs text-fg-3">
         {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">Helm</span></> : <span className="truncate">Unassigned</span>}
         <span className="ml-auto shrink-0 tnum">{updated}</span>
@@ -118,7 +127,7 @@ const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps
 });
 
 const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) {
-  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const { role, unread, running, waitingComputer, waitingSecrets, t3Phase } = useTaskMeta(task);
   const developerMode = useIsDeveloperMode();
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
@@ -128,11 +137,11 @@ const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) 
     <PriorityIcon priority={task.priority} size={13} />
     <TaskStatusMenu task={task} size={13} />
     <button type="button" data-task-open={task.id} onClick={(event) => { event.stopPropagation(); onOpen(task.id); }}
-      className="flex h-full min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-none">
+      className="flex h-full min-w-0 flex-1 items-center gap-3 rounded-md text-left">
       <span className="w-[62px] shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
       <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
       {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
-      {running && <RunningBadge />}
+      {running && <RunningBadge waitingComputer={waitingComputer} />}
       <T3StatusBadge phase={t3Phase} />
       {/* Always visible — never folded into the lg-only chip cluster. */}
       <WaitingPill waiting={waiting} />
@@ -148,10 +157,10 @@ const QUICK_ADD_DRAFT = "board.quickAdd";
 export function BoardView({ addFocus }: { addFocus: number }) {
   const state = useHelmStore(useShallow((store) => ({
     tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
-    counts: store.counts, history: store.history, loadHistory: store.loadHistory, getCounts: store.getCounts,
-    session: store.session, quickAdd: store.quickAdd,
+    projects: store.projects, counts: store.counts, history: store.history, loadHistory: store.loadHistory,
+    getCounts: store.getCounts, session: store.session, quickAdd: store.quickAdd,
   })));
-  const { tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session } = state;
+  const { tasks, taskId, openTask, threads, roles, projects, counts, history, loadHistory, getCounts, session } = state;
   const [view, setView] = useState<"board" | "list">(() => {
     try { return localStorage.getItem("helm.board.view") === "list" ? "list" : "board"; } catch { return "board"; }
   });
@@ -162,6 +171,13 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   /** Quick add either dispatches to an agent right away or files the task in Backlog without waking anyone. */
   const [addMode, setAddMode] = useState<"dispatch" | "backlog">("dispatch");
   const [filter, setFilter] = useDraft("board.filter");
+  const [projectFilter, setProjectFilter] = useState<string>("");
+  const [priorityFilter, setPriorityFilter] = useState<TaskPriority | "">("");
+  const [labelFilter, setLabelFilter] = useState<string>("");
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const filterMenuRef = useRef<HTMLDivElement>(null);
+  useDismiss(filterMenuRef, filterMenuOpen, setFilterMenuOpen);
+  const [expandedEmpty, setExpandedEmpty] = useState<Set<TaskStatus>>(() => new Set());
   /** Quick filter: only active tasks waiting on a secret request. */
   const [waitingOnly, setWaitingOnly] = useState(false);
   const waitingIdList = useHelmStore(selectWaitingTaskIds);
@@ -218,16 +234,27 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     if (scroll.current) positions.current[scrollKey] = { x: scroll.current.scrollLeft, y: scroll.current.scrollTop };
   }, [scrollKey]);
   const switchCollection = (next: Collection) => { remember(); setCollection(next); };
+  const activeProjectOptions = useMemo(() => activeProjects(projects), [projects]);
+  const visibleSource = collection === "active" ? tasks : history[collection] ?? [];
+  const labelOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const task of visibleSource) for (const l of task.labels) set.add(l);
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [visibleSource]);
   const groups = useMemo(() => {
     const statuses = collection === "active" ? activeStatuses : [collection];
     const visible = collection === "active" ? tasks : history[collection] ?? [];
     const onlyWaiting = waitingOnly && collection === "active";
     return statuses.map((status) => ({
       status,
-      tasks: visible.filter((task) => task.status === status && (!filter.trim() || taskSearch(task, filter))
+      tasks: visible.filter((task) => task.status === status
+        && (!filter.trim() || taskSearch(task, filter))
+        && (!projectFilter || (projectFilter === "__none__" ? !task.projectId : task.projectId === projectFilter))
+        && (!priorityFilter || task.priority === priorityFilter)
+        && (!labelFilter || task.labels.includes(labelFilter))
         && (!onlyWaiting || waitingIds.has(task.id))).sort(sortTasks),
     }));
-  }, [collection, history, tasks, filter, waitingOnly, waitingIds]);
+  }, [collection, history, tasks, filter, projectFilter, priorityFilter, labelFilter, waitingOnly, waitingIds]);
   const ordered = groups.flatMap((group) => group.tasks);
   const activeTotal = tasks.length;
   const attention = threads.filter((item) => item.kind === "task_thread" && item.taskId && item.unreadCount > 0)
@@ -243,22 +270,101 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   };
   const list = view === "list" || collection !== "active";
   const waitingFilter = waitingOnly && collection === "active";
-  const filtering = !!filter.trim() || waitingFilter;
+  const facetCount = Number(Boolean(projectFilter)) + Number(Boolean(priorityFilter)) + Number(Boolean(labelFilter));
+  const filtering = !!filter.trim() || facetCount > 0 || waitingFilter;
   const collectionTotal = collection === "active" ? activeTotal : (history[collection] ?? []).length;
   const noMatches = filtering && collectionTotal > 0 && ordered.length === 0;
-  const clearFilters = () => { setFilter(""); setWaitingOnly(false); };
+  const clearFilters = () => { setFilter(""); setProjectFilter(""); setPriorityFilter(""); setLabelFilter(""); setWaitingOnly(false); };
   const loadingHistory = collection !== "active" && !history[collection];
+  const toggleCollapsedColumn = (status: TaskStatus) => setExpandedEmpty((prev) => {
+    const next = new Set(prev);
+    if (next.has(status)) next.delete(status);
+    else next.add(status);
+    return next;
+  });
 
   // `relative`: the task sheet docks inside the Board.
   return <div className="relative flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Work" icon={LayoutGrid}>
       <label className="relative block">
         <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
-        <input id="board-filter" aria-label="Filter tasks" className="field h-7 w-32 pr-7 pl-7 text-sm transition-[width] focus:w-52 md:w-52" placeholder="Filter tasks" value={filter}
+        <input id="board-filter" aria-label="Filter tasks" className="field h-7 w-32 pr-7 pl-7 text-sm transition-[width] focus:w-52 md:w-48" placeholder="Filter tasks" value={filter}
           onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { setFilter(""); event.currentTarget.blur(); } }} />
         {filter ? <button type="button" aria-label="Clear filter" onClick={() => setFilter("")} className="absolute top-1/2 right-1.5 -translate-y-1/2 text-fg-3 hover:text-fg"><X size={12} /></button>
           : <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2"><Kbd>/</Kbd></span>}
       </label>
+      <div ref={filterMenuRef} className="relative">
+        <button type="button" data-board-filter-trigger aria-haspopup="menu" aria-expanded={filterMenuOpen}
+          onClick={() => setFilterMenuOpen((open) => !open)}
+          className={cx("btn h-7 px-2.5 text-xs", facetCount > 0 && "border-info/50 bg-info-soft text-info")}>
+          <Filter size={12} /> Filter{facetCount > 0 ? <span className="tnum">· {facetCount}</span> : null}
+        </button>
+        {filterMenuOpen && (
+          <div role="menu" aria-label="Filter work" data-board-filter-menu
+            className="popover absolute top-[calc(100%+6px)] right-0 z-40 flex w-[260px] max-h-[70vh] flex-col gap-3 overflow-y-auto p-3 text-xs animate-pop-in">
+            <div className="flex flex-col gap-1">
+              <span className="section-title">Project</span>
+              <button type="button" role="menuitemradio" aria-checked={!projectFilter} onClick={() => setProjectFilter("")}
+                className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", !projectFilter ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                <span className="flex-1 truncate">All projects</span>
+                {!projectFilter && <Check size={12} />}
+              </button>
+              {activeProjectOptions.map((project) => (
+                <button key={project.id} type="button" role="menuitemradio" aria-checked={projectFilter === project.id}
+                  onClick={() => setProjectFilter(projectFilter === project.id ? "" : project.id)}
+                  className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", projectFilter === project.id ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                  <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: project.color }} />
+                  <span className="flex-1 truncate">{project.name}</span>
+                  {projectFilter === project.id && <Check size={12} />}
+                </button>
+              ))}
+              {activeProjectOptions.length > 0 && (
+                <button type="button" role="menuitemradio" aria-checked={projectFilter === "__none__"}
+                  onClick={() => setProjectFilter(projectFilter === "__none__" ? "" : "__none__")}
+                  className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", projectFilter === "__none__" ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                  <span className="flex-1 truncate">No project</span>
+                  {projectFilter === "__none__" && <Check size={12} />}
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-1 border-t border-line pt-2.5">
+              <span className="section-title">Priority</span>
+              {TaskPriority.options.map((priority) => (
+                <button key={priority} type="button" role="menuitemradio" aria-checked={priorityFilter === priority}
+                  onClick={() => setPriorityFilter(priorityFilter === priority ? "" : priority)}
+                  className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left", priorityFilter === priority ? "bg-active font-medium text-fg" : "text-fg-2 hover:bg-hover")}>
+                  <PriorityIcon priority={priority} size={12} />
+                  <span className="flex-1 truncate">{textLabel(priority)}</span>
+                  {priorityFilter === priority && <Check size={12} />}
+                </button>
+              ))}
+            </div>
+
+            {labelOptions.length > 0 && (
+              <div className="flex flex-col gap-1 border-t border-line pt-2.5">
+                <span className="section-title">Label</span>
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {labelOptions.map((label) => (
+                    <button key={label} type="button" role="menuitemradio" aria-checked={labelFilter === label}
+                      onClick={() => setLabelFilter(labelFilter === label ? "" : label)}
+                      className={cx("pill h-6 px-2 transition-colors", labelFilter === label ? "border-info/50 bg-info-soft text-info" : "hover:bg-hover")}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {facetCount > 0 && (
+              <button type="button" className="btn btn-ghost h-7 justify-center border-t border-line pt-2 text-xs text-fg-3"
+                onClick={() => { setProjectFilter(""); setPriorityFilter(""); setLabelFilter(""); setFilterMenuOpen(false); }}>
+                <X size={11} /> Clear filters
+              </button>
+            )}
+          </div>
+        )}
+      </div>
       <Segmented label="Layout" value={view} onChange={(next) => { remember(); setView(next); }} options={[
         { value: "board", label: <Columns3 size={13} />, title: "Columns" },
         { value: "list", label: <Rows3 size={13} />, title: "List" },
@@ -266,9 +372,9 @@ export function BoardView({ addFocus }: { addFocus: number }) {
       <button className="btn btn-primary" onClick={() => startAdd("dispatch")} title="New task (C)"><Plus size={13} strokeWidth={2.2} /> New task <span className="ml-0.5 rounded-[3px] bg-primary-ink/10 px-1 text-2xs opacity-70">C</span></button>
     </ViewHeader>
 
-    <div className="flex shrink-0 flex-col gap-3 px-5 pt-4 pb-3">
-      <div className="flex items-center gap-3">
-        <form ref={quickForm} className="group flex min-h-9 min-w-0 flex-1 items-start gap-2.5 rounded-lg border border-line bg-surface px-3 py-[5px] shadow-card transition-[border-color,box-shadow] focus-within:border-line-2 focus-within:shadow-[0_0_0_3px_var(--c-line)]"
+    <div className="flex shrink-0 flex-col gap-3 px-4 pt-4 pb-3 md:px-5">
+      <div className="flex items-center gap-2.5">
+        <form ref={quickForm} className="group flex min-h-9 min-w-0 flex-1 items-start gap-2 rounded-lg border border-line bg-surface px-3 py-[5px] shadow-card transition-[border-color,box-shadow] focus-within:border-info focus-within:shadow-[0_0_0_2px_color-mix(in_srgb,var(--c-info)_45%,transparent)]"
           onSubmit={(event) => {
             event.preventDefault();
             const value = title.trim();
@@ -288,11 +394,13 @@ export function BoardView({ addFocus }: { addFocus: number }) {
               if (event.key === "Escape") { event.currentTarget.blur(); return; }
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); quickForm.current?.requestSubmit(); }
             }}
-            placeholder="Describe what you want done — Helm titles it, writes the brief, and starts working…" disabled={action.busy}
-            className="max-h-40 min-h-6 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent py-[2px] text-base leading-5 text-fg outline-none placeholder:text-fg-3" />
-          <span className={cx("hidden h-6 shrink-0 items-center gap-1.5 text-2xs text-fg-3 transition-opacity sm:flex", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
-            <Kbd><CornerDownLeft size={10} /></Kbd> {addMode === "dispatch" ? `create & dispatch${!roles.length ? " (no agents yet)" : ""}` : "add to backlog"}
-          </span>
+            placeholder="Add a task — Helm will title and start it…" disabled={action.busy}
+            className={cx("max-h-40 min-h-6 min-w-0 flex-1 resize-none bg-transparent py-[2px] text-base leading-5 text-fg placeholder:text-fg-3", title ? "overflow-y-auto" : "overflow-hidden")} />
+          {title.trim() && (
+            <span className="hidden h-6 shrink-0 items-center gap-1.5 text-2xs text-fg-3 lg:flex">
+              <Kbd><CornerDownLeft size={10} /></Kbd> {addMode === "dispatch" ? `create & dispatch${!roles.length ? " (no agents yet)" : ""}` : "add to backlog"}
+            </span>
+          )}
           <div className="flex h-6 shrink-0 items-center"><Segmented label="When created" size="sm" value={addMode} onChange={(mode) => { setAddMode(mode); quick.current?.focus(); }} options={[
             { value: "dispatch", label: "Dispatch", title: "Create in Working and wake the owner agent" },
             { value: "backlog", label: "Backlog", title: "File in Backlog without waking an agent" },
@@ -309,6 +417,30 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           { value: "archived", label: "Archived", count: counts.archived },
         ]} />
       </div>
+
+      {facetCount > 0 && (
+        <div data-board-active-filters className="flex flex-wrap items-center gap-1.5 text-xs">
+          {projectFilter && (
+            <button type="button" className="pill h-6 gap-1 pr-1 hover:bg-hover" onClick={() => setProjectFilter("")}>
+              Project: {projectFilter === "__none__" ? "No project" : activeProjectOptions.find((p) => p.id === projectFilter)?.name ?? projectFilter}
+              <X size={10} />
+            </button>
+          )}
+          {priorityFilter && (
+            <button type="button" className="pill h-6 gap-1 pr-1 hover:bg-hover" onClick={() => setPriorityFilter("")}>
+              Priority: {textLabel(priorityFilter)}
+              <X size={10} />
+            </button>
+          )}
+          {labelFilter && (
+            <button type="button" className="pill h-6 gap-1 pr-1 hover:bg-hover" onClick={() => setLabelFilter("")}>
+              Label: {labelFilter}
+              <X size={10} />
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost h-6 px-1.5 text-2xs text-fg-3" onClick={clearFilters}>Clear all</button>
+        </div>
+      )}
 
       {attention.length > 0 && collection === "active" && <section aria-labelledby="attention-heading" className="flex flex-col gap-2">
         <h2 id="attention-heading" className="flex items-center gap-2 section-title">
@@ -361,19 +493,38 @@ export function BoardView({ addFocus }: { addFocus: number }) {
               </div>}
               {!visible.length && <p className="px-5 py-3 text-sm text-fg-3">{filtering ? "No matches" : collection === "active" ? "Nothing here" : `No ${taskStatuses[status].toLowerCase()} tasks`}</p>}
             </section>)}</div>
-            : <div className="flex h-full min-w-max gap-3 px-5 pb-5">
-              {groups.map(({ status, tasks: visible }) => <section key={status} aria-label={taskStatuses[status]}
-                className="flex h-full w-[288px] shrink-0 flex-col rounded-xl border border-line bg-[color-mix(in_srgb,var(--c-rail)_70%,transparent)]">
-                <header className="flex h-10 shrink-0 items-center gap-2 px-3">
-                  <StatusIcon status={status} /><h2 className="text-[13px] font-medium text-fg">{taskStatuses[status]}</h2>
-                  <span className="text-xs text-fg-3 tnum">{visible.length}</span>
-                  {status === "backlog" && <button className="icon-btn ml-auto size-6" title="Add to Backlog (no agent is woken)" aria-label="Add a task to Backlog" onClick={() => startAdd("backlog")}><Plus size={13} /></button>}
-                </header>
-                <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
-                  {visible.map((task) => <TaskCard key={task.id} task={task} updated={age(task.updatedAt)} onOpen={open} />)}
-                  {!visible.length && <div className="grid h-20 place-items-center rounded-lg border border-dashed border-line text-xs text-fg-3">{filtering ? "No matches" : "No tasks"}</div>}
-                </div>
-              </section>)}
+            : <div data-board-columns className="flex h-full min-w-0 gap-2.5 px-4 pb-4">
+              {groups.map(({ status, tasks: visible }) => {
+                const collapsed = visible.length === 0 && !expandedEmpty.has(status);
+                if (collapsed) {
+                  return <section key={status} aria-label={taskStatuses[status]} data-board-column={status} data-board-column-collapsed
+                    className="flex h-full w-[40px] shrink-0 flex-col items-center rounded-xl border border-line bg-[color-mix(in_srgb,var(--c-rail)_55%,transparent)] py-2.5">
+                    <button type="button" onClick={() => toggleCollapsedColumn(status)}
+                      aria-label={`Expand ${taskStatuses[status]} column (0 tasks)`}
+                      title={`${taskStatuses[status]} (0) — click to expand`}
+                      className="flex h-full w-full flex-col items-center gap-2 rounded-lg text-fg-3 transition-colors hover:text-fg">
+                      <StatusIcon status={status} size={13} />
+                      <span className="text-2xs tnum">0</span>
+                      <span className="mt-1 text-xs font-medium tracking-wide whitespace-nowrap [writing-mode:vertical-rl]">
+                        {taskStatuses[status]}
+                      </span>
+                    </button>
+                  </section>;
+                }
+                return <section key={status} aria-label={taskStatuses[status]} data-board-column={status}
+                  className="flex h-full min-w-[164px] flex-1 basis-0 flex-col rounded-xl border border-line bg-[color-mix(in_srgb,var(--c-rail)_70%,transparent)]">
+                  <header className="flex h-10 shrink-0 items-center gap-1.5 px-2.5">
+                    <StatusIcon status={status} /><h2 className="min-w-0 truncate text-[13px] font-medium text-fg">{taskStatuses[status]}</h2>
+                    <span className="shrink-0 text-xs text-fg-3 tnum">{visible.length}</span>
+                    {status === "backlog" && <button className="icon-btn ml-auto size-6" title="Add to Backlog (no agent is woken)" aria-label="Add a task to Backlog" onClick={() => startAdd("backlog")}><Plus size={13} /></button>}
+                    {visible.length === 0 && status !== "backlog" && <button type="button" className="icon-btn ml-auto size-6" title="Collapse empty column" aria-label={`Collapse ${taskStatuses[status]}`} onClick={() => toggleCollapsedColumn(status)}><X size={12} /></button>}
+                  </header>
+                  <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
+                    {visible.map((task) => <TaskCard key={task.id} task={task} updated={age(task.updatedAt)} onOpen={open} />)}
+                    {!visible.length && <div className="grid h-20 place-items-center rounded-lg border border-dashed border-line text-xs text-fg-3">{filtering ? "No matches" : "No tasks"}</div>}
+                  </div>
+                </section>;
+              })}
             </div>}
     </div>
 

@@ -75,6 +75,6 @@ describe("TaskDetailDrawer layout", () => {
     expect(html.slice(pane)).toContain("LATEST-REPLY");
     expect(html).toContain("data-task-description-toggle");
     expect(html).toMatch(/data-task-description-toggle[^>]*aria-expanded="true"/);
-    expect(html).toContain("Reply to Helm");
+    expect(html).toContain("Message Helm…");
   });
 });

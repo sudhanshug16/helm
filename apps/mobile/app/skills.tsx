@@ -135,9 +135,7 @@ export default function SkillsScreen() {
           </View>
           {skill.description ? <Text style={s.muted} numberOfLines={2}>{skill.description}</Text> : null}
           <View style={s.actions}>
-            <Text style={[s.mono, { color: c.muted }]}>/{skill.slug}</Text>
             <Chip label={skill.builtin ? "Built-in" : "Custom"} tone={skill.builtin ? "violet" : "accent"} selected />
-            {skill.defaultEffort ? <Chip label={`${skill.defaultEffort} effort`} /> : null}
             {skill.archivedAt ? <Chip label="Archived" tone="gold" selected /> : null}
           </View>
         </View>
