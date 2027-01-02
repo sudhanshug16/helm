@@ -607,6 +607,11 @@ describe("stand-in selection rules", () => {
     expect(isValidCloudRoot("/workspace", fakeHome)).toBeUndefined();
     expect(isValidCloudRoot("/workspace", fakeHome, { containerWorkspace: true })).toBe("/workspace");
     expect(isValidCloudRoot(localCloud, work)).toBe(localCloud);
+    // A home folder that is itself under a system folder (Fedora Atomic: /var/home) still has its Cloud folder, and nothing else there.
+    expect(isValidCloudRoot("/var/home/ann/Helm/Cloud", "/var/home/ann")).toBe("/var/home/ann/Helm/Cloud");
+    for (const bad of ["/var/home/ann", "/var/home/ann/.ssh", "/var/home/ben/Helm/Cloud", "/var/lib/x"]) {
+      expect({ bad, valid: isValidCloudRoot(bad, "/var/home/ann") }).toEqual({ bad, valid: undefined });
+    }
     expect(isValidCloudRoot(localCloud, fakeHome, { allowedRoots: [localCloud] })).toBe(localCloud);
 
     // 2. Traversal and symlinks escaping localCloud are refused; normal and in-root paths succeed.

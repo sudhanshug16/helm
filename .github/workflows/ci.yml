@@ -82,4 +82,4 @@ jobs:
         env:
           # Temp files in memory: on the runner's disk, SQLite tests stalled past their 5s limit in 4 of 20 runs.
           TMPDIR: /dev/shm
-        run: bun test --parallel=4
+        run: bun test --parallel=4 --timeout 20000
