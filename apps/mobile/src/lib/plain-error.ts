@@ -78,6 +78,11 @@ export function plainError(err: unknown, opts: PlainErrorOptions = {}): PlainErr
   const raw = rawString(err);
   const code = opts.code ?? errorCode(err);
 
+  // The phone is newer than the computer it talks to, which does not know this call yet.
+  if (/^unknown method \S+$/i.test(raw.trim())) {
+    return { message: "This computer needs the newest Helm for that. Update it in Settings › Computers.", canRetry: false };
+  }
+
   // Check AI-specific failures first (missing key, expired login, rate limit, bad model).
   const ai = raw ? classifyAiFailure(raw) : undefined;
   if (ai) {

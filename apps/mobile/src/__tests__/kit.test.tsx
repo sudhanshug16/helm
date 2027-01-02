@@ -81,6 +81,13 @@ describe("plainError", () => {
     expect(res.details).toBeDefined();
   });
 
+  test("a computer that does not know a call yet asks for its update, without technical words", () => {
+    for (const method of ["threads.markUnread", "threads.rename"]) {
+      const err = plainError(Object.assign(new Error(`unknown method ${method}`), { code: "not_found" }));
+      expect(err).toEqual({ message: "This computer needs the newest Helm for that. Update it in Settings › Computers.", canRetry: false });
+    }
+  });
+
   test("keeps calm plain English untouched", () => {
     expect(plainErrorText("Could not find that task.")).toBe("Could not find that task.");
   });
