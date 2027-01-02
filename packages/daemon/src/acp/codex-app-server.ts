@@ -1038,8 +1038,9 @@ export class CodexAppServerRunner {
       if (done.status === "failed") {
         session.interrupted = true;
         const msg = done.error?.message || turn.lastError || "turn failed";
-        const Failure = turn.toolCalls.size || turn.messages.size || turn.stored.size ? StartedWorkError : Error;
-        throw new Failure(`Codex: ${msg}${login.via === "own" && /(log ?in|sign ?in|auth|401|unauthori[sz]ed)/i.test(msg) ? " (run `codex login` in a terminal)" : ""}`);
+        const started = turn.rawText.length > 0 || turn.toolCalls.size > 0 || turn.messages.size > 0 || turn.stored.size > 0 || turn.messageId !== messageId;
+        const Failure = started ? StartedWorkError : Error;
+        throw new Failure(`Codex: ${msg}${!started && login.via === "own" && isLoginError(msg) ? " (run `codex login` in a terminal)" : ""}`);
       }
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
@@ -1050,7 +1051,8 @@ export class CodexAppServerRunner {
       if (turn.cancelled) return partial();
       session.interrupted = true;
       if (!conn.proc.alive) this.forgetConn(conn);
-      throw e;
+      const started = turn.rawText.length > 0 || turn.toolCalls.size > 0 || turn.messages.size > 0 || turn.stored.size > 0 || turn.messageId !== messageId;
+      throw started && !(e instanceof StartedWorkError) ? new StartedWorkError(errorMessage(e)) : e;
     } finally {
       turn.abort.abort();
       if (conn.turns.get(session.codexThreadId) === turn) conn.turns.delete(session.codexThreadId);

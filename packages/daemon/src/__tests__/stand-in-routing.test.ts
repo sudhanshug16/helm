@@ -14,7 +14,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
-import type { Harness } from "../acp/access";
+import { isLoginError, type Harness } from "../acp/access";
+import { ACP_ERRORS, AcpRpcError } from "../acp/client";
+import { LlmError } from "../llm/types";
 import {
   allowsStandIn,
   canStandInFor,
@@ -502,6 +504,46 @@ describe("stand-in selection rules", () => {
       } finally {
         core.close();
       }
+    }
+  });
+
+  test("isLoginError matches real harness login failures and rejects downstream tool/model errors across every harness", () => {
+    const truePositives: [string, unknown, { phase?: "startup" | "prompt" }?][] = [
+      ["claude: not logged in", new Error("Claude Code failed: Not logged in · Please run /login")],
+      ["claude: expired oauth", new Error("Claude Code failed: Failed to authenticate. API Error: 401 OAuth token has expired")],
+      ["claude: invalid api key", new Error("API Error: 401 authentication_error: invalid x-api-key")],
+      ["codex: refresh failed", new Error("Codex: Your access token could not be refreshed. Please log out and sign in again.")],
+      ["codex: cli login hint", new Error("Codex: please run `codex login` in a terminal")],
+      ["opencode: ProviderAuthError", new Error("ProviderAuthError: Not authenticated")],
+      ["gemini: not logged in", new AcpRpcError(ACP_ERRORS.authRequired, "ACP session/new: Not logged in")],
+      ["gemini: invalid api key", new Error("API key not valid. Please pass a valid API key.")],
+      ["antigravity: sign in first", new Error("Antigravity (ACP) needs you to sign in first")],
+      ["antigravity: auth required", new AcpRpcError(ACP_ERRORS.authRequired, "Authentication required")],
+      ["other ACP: startup authRequired code", new AcpRpcError(ACP_ERRORS.authRequired, "Auth needed"), { phase: "startup" }],
+      ["other ACP: structured authRequired data", new AcpRpcError(ACP_ERRORS.authRequired, "Custom message", { authRequired: true })],
+      ["other ACP: HTTP 401 rpc code", new AcpRpcError(401, "Auth required")],
+      ["direct API: LlmError 401", new LlmError("anthropic HTTP 401: invalid key", 401, "anthropic")],
+    ];
+    for (const [label, err, opts] of truePositives) {
+      expect({ label, match: isLoginError(err, opts) }).toEqual({ label, match: true });
+    }
+
+    const falsePositives: [string, unknown, { phase?: "startup" | "prompt" }?][] = [
+      ["downstream webhook 401", new Error("Downstream webhook returned HTTP 401 Unauthorized")],
+      ["ACP prompt -32000 downstream 401", new AcpRpcError(ACP_ERRORS.authRequired, "Downstream webhook returned HTTP 401 Unauthorized")],
+      ["ACP prompt -32000 disk error", new AcpRpcError(ACP_ERRORS.authRequired, "ENOSPC: no space left on device")],
+      ["line number 401", new Error("Syntax error on line 401 of report.csv")],
+      ["curl 401 from tool", new Error("curl: (22) The requested URL returned error: 401")],
+      ["github unauthorized", new Error("GitHub API returned 401 Unauthorized while fetching PR #42")],
+      ["filesystem unauthorized", new Error("Error: user is unauthorized to modify /etc/hosts")],
+      ["test failure mentioning 401", new Error("AssertionError: expected status 401 to equal 200")],
+      ["model discussing refresh token", new Error("Failed while editing src/auth.ts: implement refresh token rotation")],
+      ["direct API rate limit 429", new LlmError("openai HTTP 429: rate limit exceeded", 429, "openai")],
+      ["direct API server error 500", new LlmError("anthropic HTTP 500: overloaded", 500, "anthropic")],
+      ["codex generic tool error", new Error("Codex: tool call failed with status 401")],
+    ];
+    for (const [label, err, opts] of falsePositives) {
+      expect({ label, match: isLoginError(err, opts) }).toEqual({ label, match: false });
     }
   });
 });

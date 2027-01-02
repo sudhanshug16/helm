@@ -363,9 +363,9 @@ describe("Round 6 Area A — Failing Security Proofs (Stand-in AI)", () => {
     mkdirSync(home, { recursive: true });
     mkdirSync(dataDir, { recursive: true });
 
-    // Confirm overbroad regex directly on non-harness errors.
-    expect(isLoginError(new Error("Downstream webhook returned HTTP 401 Unauthorized"))).toBe(true);
-    expect(isLoginError(new Error("Syntax error on line 401 of report.csv"))).toBe(true);
+    // Downstream tool/webhook 401 and arbitrary text containing "401" MUST NOT be classified as harness login errors.
+    expect(isLoginError(new Error("Downstream webhook returned HTTP 401 Unauthorized"))).toBe(false);
+    expect(isLoginError(new Error("Syntax error on line 401 of report.csv"))).toBe(false);
 
     // Install a fake `agy` CLI that IS signed in, performs an irreversible side effect on prompt,
     // and then fails with a downstream tool/API error containing "401" before emitting text/toolCalls.
