@@ -191,12 +191,14 @@ rl.on("line", (line) => {
     },
   });
 
-  // 3. Local mock Helm Hub for Antigravity Proxy E2E
+  // 3. Local mock Helm Hub for Antigravity Proxy E2E (including live piece-by-piece SSE streaming!)
   let hubKeyExpected = "hub_real_secret_key_999888777";
   let hubSeenAuth = "";
   let hubSeenPath = "";
   let hubSeenQuery = "";
   let hubReturn401 = false;
+  let releaseChunk2: (() => void) | null = null;
+  let chunk2Gate = new Promise<void>((r) => { releaseChunk2 = r; });
   const mockHub = Bun.serve({
     port: 0,
     async fetch(req) {
@@ -206,6 +208,21 @@ rl.on("line", (line) => {
       hubSeenQuery = u.search;
       if (hubReturn401 || hubSeenAuth !== `Bearer ${hubKeyExpected}`) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+      if (u.searchParams.get("alt") === "sse") {
+        // Piece-by-piece SSE stream: emit chunk 1 immediately, HOLD open until client proves it received chunk 1, then emit chunk 2!
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "CHUNK_ONE_LIVE" }] } }] })}\n\n`));
+            await Promise.race([chunk2Gate, Bun.sleep(4000)]);
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "CHUNK_TWO_AFTER_GATE" }] } }] })}\n\n`));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+        });
       }
       return new Response(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "Hello from Hub Gemini" }] } }] })}\n\n`, {
         headers: { "content-type": "text/event-stream" },
@@ -337,8 +354,24 @@ rl.on("line", (line) => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ contents: [{ parts: [{ text: "hi" }] }] }),
     });
-    const agText = await agResp.text();
-    check("Antigravity proxy forwards streaming Gemini request with real Hub key & strips ?key=", agResp.status === 200 && agText.includes("Hello from Hub Gemini") && hubSeenAuth === `Bearer ${hubKeyExpected}` && hubSeenPath === "/p/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent" && hubSeenQuery === "?alt=sse", `st=${agResp.status} path=${hubSeenPath} q=${hubSeenQuery} body=${agText}`);
+    const reader = agResp.body!.getReader();
+    const dec = new TextDecoder();
+    let seenChunk1Live = false;
+    let agText = "";
+    const t0Stream = Date.now();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const piece = dec.decode(value, { stream: true });
+      agText += piece;
+      if (!seenChunk1Live && agText.includes("CHUNK_ONE_LIVE") && !agText.includes("CHUNK_TWO_AFTER_GATE")) {
+        seenChunk1Live = Date.now() - t0Stream < 2000;
+        // Prove chunk 1 arrived BEFORE upstream even emitted chunk 2!
+        releaseChunk2?.();
+      }
+    }
+    check("Antigravity proxy streams SSE chunk-by-chunk live before upstream closes", seenChunk1Live && agText.includes("CHUNK_TWO_AFTER_GATE"), `live=${seenChunk1Live} elapsed=${Date.now() - t0Stream}ms body=${agText}`);
+    check("Antigravity proxy forwards streaming Gemini request with real Hub key & strips ?key=", agResp.status === 200 && agText.includes("CHUNK_ONE_LIVE") && hubSeenAuth === `Bearer ${hubKeyExpected}` && hubSeenPath === "/p/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent" && hubSeenQuery === "?alt=sse", `st=${agResp.status} path=${hubSeenPath} q=${hubSeenQuery} body=${agText}`);
 
     // Rotating hub_api_key immediately revokes grant1!
     hubKeyExpected = "hub_real_secret_key_ROTATED";

@@ -325,30 +325,32 @@ priv fn ag_extract_query_key_only(raw_query: [u8]) -> Option<str> {
     .None
 }
 
-/// Main HTTP handler for `ALL /api/internal/antigravity-proxy/*`.
-pub fn handle_antigravity_proxy_http(
+/// Validate Antigravity proxy request and prepare an upstream `http.ClientRequest` for
+/// zero-buffer live streaming via `http.Outcome.Pipe` + `http.PipeLane.Live`.
+/// Returns `.Err(resp)` on any security/auth/validation rejection, or `.Ok(upstream_req)` to stream.
+pub fn ag_proxy_prepare_pipe(
     mut st: AloneState,
     ctx: AloneHttpCtx,
     req: http.Request,
-) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> Result<http.ClientRequest, http.Response> needs { helmd_sqlite.Sqlite, std.sys.Host } {
     ensure_ag_proxy_tables(st.eng.db)
 
     // 1. Strict loopback & anti-CSRF / anti-DNS-rebinding header checks
     if !ag_is_allowed_loopback_host(ctx.host_header.clone(), st.cfg.public_port) {
-        return ag_error_resp(403u16, "Forbidden Host header for Antigravity proxy")
+        return .Err(ag_error_resp(403u16, "Forbidden Host header for Antigravity proxy"))
     }
     if ctx.origin_header is .Some(_) {
-        return ag_error_resp(403u16, "Browser Origin header is forbidden on Antigravity proxy")
+        return .Err(ag_error_resp(403u16, "Browser Origin header is forbidden on Antigravity proxy"))
     }
     if req.header("cookie") is .Some(_) {
-        return ag_error_resp(403u16, "Cookie header is forbidden on Antigravity proxy")
+        return .Err(ag_error_resp(403u16, "Cookie header is forbidden on Antigravity proxy"))
     }
     if req.header("x-forwarded-for") is .Some(_) || req.header("forwarded") is .Some(_) {
-        return ag_error_resp(403u16, "Forwarded headers are forbidden on Antigravity proxy")
+        return .Err(ag_error_resp(403u16, "Forwarded headers are forbidden on Antigravity proxy"))
     }
     if ctx.sec_fetch_site.clone() is .Some(sfs) {
         if std.text.ascii_lower_str(sfs.trim().clone()) != "none" {
-            return ag_error_resp(403u16, "Cross-site fetch forbidden on Antigravity proxy")
+            return .Err(ag_error_resp(403u16, "Cross-site fetch forbidden on Antigravity proxy"))
         }
     }
 
@@ -356,13 +358,13 @@ pub fn handle_antigravity_proxy_http(
     let raw_q_key_opt = ag_extract_query_key_only(req.query())
     let presented_grant = match ag_extract_presented_grant(req.clone(), raw_q_key_opt) {
         .Ok(g) => g,
-        .Err((sc, msg)) => return ag_error_resp(sc, msg),
+        .Err((sc, msg)) => return .Err(ag_error_resp(sc, msg)),
     }
 
     // 3. Verify active Hub connection RIGHT NOW (grants die immediately when Hub is left or key rotated!)
     let .Some((live_hub_url, live_hub_key, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
         ag_proxy_revoke_all(st.eng.db)
-        return ag_error_resp(401u16, "Hub disconnected; Antigravity proxy grants revoked")
+        return .Err(ag_error_resp(401u16, "Hub disconnected; Antigravity proxy grants revoked"))
     }
     let live_kfp = ag_sha256_hex(live_hub_key.clone())
 
@@ -398,64 +400,104 @@ pub fn handle_antigravity_proxy_http(
     }
     if stale_hub {
         ag_proxy_revoke_all(st.eng.db)
-        return ag_error_resp(401u16, "Hub connection changed; Antigravity proxy grants revoked")
+        return .Err(ag_error_resp(401u16, "Hub connection changed; Antigravity proxy grants revoked"))
     }
     if !matched_valid {
-        return ag_error_resp(401u16, "Invalid or revoked Antigravity proxy grant")
+        return .Err(ag_error_resp(401u16, "Invalid or revoked Antigravity proxy grant"))
     }
 
     // 5. Body size cap (20 MiB -> 413)
     let body_bytes = req.body_bytes()
     if body_bytes.len() > AG_PROXY_MAX_BODY_BYTES {
-        return ag_error_resp(413u16, "Request body exceeds 20 MiB limit")
+        return .Err(ag_error_resp(413u16, "Request body exceeds 20 MiB limit"))
     }
 
     // 6. Path & method allowlist
     let upstream_rel = match ag_validate_path_and_method(req.method(), ctx.path.clone()) {
         .Ok(p) => p,
-        .Err((sc, msg)) => return ag_error_resp(sc, msg),
+        .Err((sc, msg)) => return .Err(ag_error_resp(sc, msg)),
     }
 
     // 7. Query allowlist (extract `?key=` and strip it from upstream query)
     let (_, fwd_q) = match ag_validate_query(req.method(), req.query()) {
         .Ok(pair) => pair,
-        .Err((sc, msg)) => return ag_error_resp(sc, msg),
+        .Err((sc, msg)) => return .Err(ag_error_resp(sc, msg)),
     }
 
-    // 8. Forward to Hub upstream with real Hub key injected ONLY here (never in child env!)
+    // 8. Build upstream `http.ClientRequest` with real Hub key injected ONLY here (never in child env!)
     let trimmed_hub = if live_hub_url.ends_with("/") {
         let hb = std.bytes.of_str(live_hub_url.clone())
         std.text.from_utf8_slice(hb.view_of()[0u64..(hb.len() - 1u64)]) ?? live_hub_url.clone()
     } else { live_hub_url.clone() }
     let upstream_url = "${trimmed_hub}/p/gemini/${upstream_rel}${fwd_q}"
 
-    let up_hdrs: Vec<(str, str)> = [
-        ("authorization", "Bearer ${live_hub_key.clone()}"),
-        ("x-goog-api-key", live_hub_key.clone()),
-        ("accept", req.header("accept") ?? "application/json"),
-    ]
-    if matched_thread.len() > 0u64 {
-        up_hdrs.push(("x-helm-chat", matched_thread))
+    let up_req = http.ClientRequest.new(req.method(), upstream_url)
+        .with_timeout(http.ClientTimeout { connect_ms: 15_000u64, headers_ms: 120_000u64, total_ms: 0u64, idle_ms: 120_000u64 })
+    let up_req2 = match (try up_req.with_header("authorization", "Bearer ${live_hub_key.clone()}")) {
+        .Ok(r) => move r,
+        .Err(_) => return .Err(ag_error_resp(502u16, "Invalid upstream authorization header")),
     }
-    if req.header("content-type") is .Some(ct) {
-        up_hdrs.push(("content-type", ct))
+    let up_req3 = match (try up_req2.with_header("x-goog-api-key", live_hub_key)) {
+        .Ok(r) => move r,
+        .Err(_) => return .Err(ag_error_resp(502u16, "Invalid upstream api-key header")),
     }
+    let up_req4 = match (try up_req3.with_header("accept", req.header("accept") ?? "application/json")) {
+        .Ok(r) => move r,
+        .Err(_) => return .Err(ag_error_resp(502u16, "Invalid upstream accept header")),
+    }
+    let up_req5 = if matched_thread.len() > 0u64 {
+        match (try up_req4.with_header("x-helm-chat", matched_thread)) {
+            .Ok(r) => move r,
+            .Err(_) => return .Err(ag_error_resp(502u16, "Invalid upstream thread header")),
+        }
+    } else { move up_req4 }
+    let up_req6 = if req.header("content-type") is .Some(ct) {
+        match (try up_req5.with_header("content-type", ct)) {
+            .Ok(r) => move r,
+            .Err(_) => return .Err(ag_error_resp(502u16, "Invalid upstream content-type header")),
+        }
+    } else { move up_req5 }
+    let final_req = if body_bytes.len() > 0u64 {
+        up_req6.with_bytes_body(body_bytes.to_vec())
+    } else { move up_req6 }
 
-    let body_opt: Option<str> = if body_bytes.len() > 0u64 {
-        .Some(std.text.from_utf8_slice(body_bytes) ?? "")
-    } else { .None }
+    .Ok(move final_req)
+}
 
-    match ext_mcp_http_request(req.method(), upstream_url, up_hdrs, body_opt) {
-        .Ok((up_status, up_body, up_ct, _)) => {
-            if up_status == 401u16 {
-                // Upstream signed-out -> revoke grants immediately!
-                ag_proxy_revoke_all(st.eng.db)
-                return ag_error_resp(401u16, "Hub session expired; Antigravity proxy grants revoked")
+/// Main HTTP fallback handler for `ALL /api/internal/antigravity-proxy/*` (when not dispatched via `Outcome.Pipe`).
+pub fn handle_antigravity_proxy_http(
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    match ag_proxy_prepare_pipe(mut st, ctx, req.clone()) {
+        .Err(resp) => resp,
+        .Ok(up_req) => {
+            let hdrs: Vec<(str, str)> = []
+            let up_hdrs = up_req.headers
+            if up_hdrs.get("authorization") is .Some(v) { hdrs.push(("authorization", v)) }
+            if up_hdrs.get("x-goog-api-key") is .Some(v) { hdrs.push(("x-goog-api-key", v)) }
+            if up_hdrs.get("accept") is .Some(v) { hdrs.push(("accept", v)) }
+            if up_hdrs.get("x-helm-chat") is .Some(v) { hdrs.push(("x-helm-chat", v)) }
+            if up_hdrs.get("content-type") is .Some(v) { hdrs.push(("content-type", v)) }
+            let body_opt: Option<str> = match up_req.body {
+                .Bytes { data } => .Some(std.text.from_utf8_slice(data.view_of()) ?? ""),
+                .Text { data } => .Some(data),
+                .Json { data } => .Some(data),
+                .Empty => .None,
             }
-            let safe_ct = if up_ct.len() > 0u64 { up_ct } else { "application/json" }
-            http.Response.text(up_status, up_body).with_header("content-type", safe_ct)
+            match ext_mcp_http_request(up_req.method, up_req.url, hdrs, body_opt) {
+                .Ok((up_status, up_body, up_ct, _)) => {
+                    if up_status == 401u16 {
+                        ag_proxy_revoke_all(st.eng.db)
+                        return ag_error_resp(401u16, "Hub session expired; Antigravity proxy grants revoked")
+                    }
+                    let safe_ct = if up_ct.len() > 0u64 { up_ct } else { "application/json" }
+                    http.Response.text(up_status, up_body).with_header("content-type", safe_ct)
+                },
+                .Err(_) => ag_error_resp(502u16, "Failed to reach Helm Hub upstream"),
+            }
         },
-        .Err(_) => ag_error_resp(502u16, "Failed to reach Helm Hub upstream"),
     }
 }
 

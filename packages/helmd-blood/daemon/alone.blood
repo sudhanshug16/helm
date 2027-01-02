@@ -337,6 +337,7 @@ priv struct AlonePendingWs {
 priv struct AlonePendingWsTable {
     next_fid: u64
     map: Map<u64, AlonePendingWs>
+    ag_proxy_reqs: Map<u64, bool>
 }
 
 /// Core RPC dispatcher shared by both `POST /api/rpc` and `/ws` `{ kind: "rpc" }` frames.
@@ -492,8 +493,33 @@ priv layer AloneExchange(
         b.add(.Options, "/*rest", 12u32, pol)?
     }
 
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let path = std.text.from_utf8_slice(req.path()) ?? "/"
+        // True piece-by-piece streaming Antigravity Hub local proxy via `http.Outcome.Pipe` + `PipeLane.Live`!
+        if path == "/api/internal/antigravity-proxy" || path.starts_with("/api/internal/antigravity-proxy/") {
+            let .Some(st0) = writer.acquire() else {
+                return http.Outcome.Reply(json_resp(503u16, r#"{"error":"busy"}"#))
+            }
+            let st = st0
+            let hctx = AloneHttpCtx {
+                path: path.clone(),
+                auth_header: req.header("authorization"),
+                host_header: req.header("host"),
+                origin_header: req.header("origin"),
+                sec_fetch_site: req.header("sec-fetch-site"),
+            }
+            let prep = ag_proxy_prepare_pipe(mut st, hctx, req.clone())
+            writer.put(st)
+            return match move prep {
+                .Err(resp) => http.Outcome.Reply(move resp),
+                .Ok(up_req) => {
+                    std.sync.Mutex.with(pending_ws) { mut pt =>
+                        pt.ag_proxy_reqs.insert(meta.request_id, true)
+                    }
+                    http.Outcome.Pipe { upstream: move up_req, flight: http.FlightId.new(meta.request_id) }
+                },
+            }
+        }
         // Native RFC 6455 WebSocket upgrade on `/ws/desktop` (frame-auth `hello` with owner token!)
         if req.method() is .Get && path == "/ws/desktop" {
             let orig_h = req.header("origin")
@@ -603,6 +629,25 @@ priv layer AloneExchange(
         http.Outcome.Reply(move resp)
     }
 
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let was_ag = std.sync.Mutex.with(pending_ws) { mut pt =>
+            pt.ag_proxy_reqs.remove(meta.request_id) is .Some(_)
+        }
+        if was_ag && head.status == 401u16 {
+            if writer.acquire() is .Some(st0) {
+                let st = st0
+                ag_proxy_revoke_all(st.eng.db)
+                writer.put(st)
+            }
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Mutex.with(pending_ws) { mut pt =>
+            let _ = pt.ag_proxy_reqs.remove(meta.request_id)
+        }
+    }
+
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let fid = flight.raw()
         let p_opt: Option<AlonePendingWs> = std.sync.Mutex.with(pending_ws) { mut pt =>
@@ -652,7 +697,16 @@ priv fn run_alone_bound(
         defer http.ServerHandle.release(move handle)
 
         std.sys.Stdio.eprintln("helmd-blood --alone listening on http://127.0.0.1:${port} (pod ${pod_id})")
-        provide { AloneExchange(writer, ws_hub, pending_ws, started_ns), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let pipe_cfg = http.PipeConfig {
+            client: http.ClientReactorConfig {
+                allow_http: true,
+                allow_private_ips: true,
+                read_chunk_bytes: 16_384u64,
+                max_stream_body_bytes: .None,
+            },
+            max_in_flight: 128u64,
+        }
+        provide { AloneExchange(writer, ws_hub, pending_ws, started_ns), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.Live(pipe_cfg) } {
             srv.run_on_signals(sigs)?
         }
     }
@@ -754,7 +808,7 @@ pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, he
         std.sys.Stdio.eprintln("helmd-blood --alone: failed to start AloneWsHub")
         return
     }
-    let pending_ws = std.sync.Mutex.new(AlonePendingWsTable { next_fid: 1u64, map: Map.new() })
+    let pending_ws = std.sync.Mutex.new(AlonePendingWsTable { next_fid: 1u64, map: Map.new(), ag_proxy_reqs: Map.new() })
 
     alone_start_area_services(writer, ws_hub)
     let bg_stop = std.sync.Shared.new_atomic(0u64)
