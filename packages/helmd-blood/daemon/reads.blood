@@ -357,7 +357,12 @@ priv fn format_breadcrumb_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
 
 pub const THREAD_SELECT_COLS: str = "id, role_id, task_id, project_id, title, kind, parent_thread_id, handoff_json, branch_from_message_id, pinned_pod_id, first_pod_id, status, auto_archive_on_task_land, unread_count, last_read_at, created_at, updated_at"
 
-pub fn format_thread_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+pub fn format_thread_row_extra(
+    mut out: std.bytes.Bytes,
+    cols: Vec<str>,
+    first_question: Option<str>,
+    notices_json: Option<str>,
+) {
     // 0:id 1:role_id 2:task_id 3:project_id 4:title 5:kind 6:parent_thread_id 7:handoff_json
     // 8:branch_from_message_id 9:pinned_pod_id 10:first_pod_id 11:status
     // 12:auto_archive_on_task_land 13:unread_count 14:last_read_at 15:created_at 16:updated_at
@@ -372,6 +377,12 @@ pub fn format_thread_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
     }
     json_push_kv_str(mut out, "title", col_str(cols[4u64]), false)
     json_push_kv_str(mut out, "kind", col_str(cols[5u64]), false)
+    if first_question is .Some(fq) {
+        if fq.len() > 0u64 { json_push_kv_str(mut out, "firstQuestion", fq, false) }
+    }
+    if notices_json is .Some(nj) {
+        json_push_kv_raw(mut out, "notices", nj, false)
+    }
     if col_opt_str(cols[6u64]) is .Some(ptid) {
         json_push_kv_str(mut out, "parentThreadId", ptid, false)
     }
@@ -400,9 +411,13 @@ pub fn format_thread_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
     out.push_byte(125u8)
 }
 
+pub fn format_thread_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    format_thread_row_extra(mut out, cols, .None, .None)
+}
+
 pub const MSG_SELECT_COLS: str = "id, thread_id, author_type, author_id, author_name, content, attachments_json, tool_calls_json, order_json, run_id, from_outside, pod_id, edited_at, previous_versions_json, created_at"
 
-pub fn format_message_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+pub fn format_message_row_trimmed(mut out: std.bytes.Bytes, cols: Vec<str>, mut trim: ToolTrimOpts) {
     // 0:id 1:thread_id 2:author_type 3:author_id 4:author_name 5:content
     // 6:attachments_json 7:tool_calls_json 8:order_json 9:run_id 10:from_outside
     // 11:pod_id 12:edited_at 13:previous_versions_json 14:created_at
@@ -414,7 +429,9 @@ pub fn format_message_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
     json_push_kv_str(mut out, "authorName", col_str(cols[4u64]), false)
     json_push_kv_str(mut out, "content", col_str(cols[5u64]), false)
     json_push_kv_raw(mut out, "attachments", json_or_fallback(col_opt_str(cols[6u64]), "[]"), false)
-    json_push_kv_raw(mut out, "toolCalls", json_or_fallback(col_opt_str(cols[7u64]), "[]"), false)
+    let raw_tc = json_or_fallback(col_opt_str(cols[7u64]), "[]")
+    let final_tc = if trim.is_active() { trim_tool_calls_json(raw_tc, mut trim) } else { raw_tc }
+    json_push_kv_raw(mut out, "toolCalls", final_tc, false)
     if col_opt_str(cols[8u64]) is .Some(oj) {
         if col_is_valid_json(oj) {
             json_push_kv_raw(mut out, "order", oj, false)
@@ -439,6 +456,11 @@ pub fn format_message_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
     }
     json_push_kv_str(mut out, "createdAt", col_str(cols[14u64]), false)
     out.push_byte(125u8)
+}
+
+pub fn format_message_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    let none_opts = ToolTrimOpts.none()
+    format_message_row_trimmed(mut out, cols, mut none_opts)
 }
 
 pub const RUN_SELECT_COLS: str = "id, agent_id, thread_id, task_id, pod_id, epoch, stays, stalls, status, model, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, trigger_id, due_at, topic, started_at, finished_at, summary, error, waiting_json, tried_json"
@@ -934,9 +956,24 @@ pub fn rpc_threads_list(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, 
         }
     }
 
-    let sql_b = std.bytes.Bytes.with_capacity(384u64)
+    let include_questions = match (try pc.opt_bool("includeQuestions")) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => false,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid includeQuestions")),
+    }
+    let include_notices = match (try pc.opt_bool("includeNotices")) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => false,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid includeNotices")),
+    }
+    let need_question = include_questions || include_notices
+
+    let sql_b = std.bytes.Bytes.with_capacity(512u64)
     sql_b.push_str("SELECT ")
     sql_b.push_str(THREAD_SELECT_COLS)
+    if need_question {
+        sql_b.push_str(", CASE WHEN handoff_json IS NULL AND kind != 'task_thread' AND (title LIKE 'Point & Ask · %' OR title LIKE 'Ask · %' OR title IN ('Main', '')) THEN (SELECT content FROM thread_messages WHERE thread_id = threads.id AND author_type = 'owner' ORDER BY created_at, id LIMIT 1) END")
+    }
     sql_b.push_str(" FROM threads WHERE kind <> 'system_internal'")
     let sp = SqlParams.new()
     if task_id is .Some(tk) {
@@ -959,28 +996,104 @@ pub fn rpc_threads_list(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, 
     let .Some(rows_json) = db.query_rows_json(sql_opt ?? "", sp.finish()) else {
         return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite query failed"))
     }
-    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 64u64)
-    out.push_str("{\"items\":[")
-    let rc_b = std.bytes.of_str(rows_json)
 
+    // Collect rows first so if `includeNotices` is true we can batch-load referenced tasks in one query
+    let collected: Vec<Vec<str>> = []
+    let task_ids: Vec<str> = []
+    let seen_tids: Map<str, bool> = Map.new()
+    let rc_b = std.bytes.of_str(rows_json)
     let rc = std.json.Cursor.new(rc_b.view_of())
-    let count: i64 = 0i64
     let has_more = false
     while true {
         match (try rc.next_elem()) {
             .Ok(.Some(row)) => {
-                if count >= limit {
+                if collected.len().to_i64() >= limit {
                     has_more = true
                     break
                 }
                 let cols = row_cols(row)
                 if cols.len() < 17u64 { continue }
-                if count > 0i64 { out.push_byte(44u8) }
-                format_thread_row(mut out, cols)
-                count += 1i64
+                if include_notices {
+                    if col_opt_str(cols[2u64]) is .Some(tkid) {
+                        if !((try seen_tids.get(tkid)) is .Ok(_)) {
+                            seen_tids.insert(tkid.clone(), true)
+                            task_ids.push(tkid)
+                        }
+                    }
+                }
+                collected.push(cols)
             },
             _ => break,
         }
+    }
+
+    let task_key_map: Map<str, str> = Map.new()
+    let task_title_map: Map<str, str> = Map.new()
+    let task_tid_map: Map<str, str> = Map.new()
+    if include_notices && task_ids.len() > 0u64 {
+        let ph = placeholders_sql(task_ids.len())
+        let tsp = SqlParams.new()
+        for ti in 0u64..task_ids.len() { tsp.push_str(task_ids[ti].clone()) }
+        let trj = db.query_rows_json("SELECT id, key_num, title, thread_id FROM tasks WHERE id IN (${ph})", tsp.finish()) ?? "[]"
+        let tb_v = std.bytes.of_str(trj)
+        let tc = std.json.Cursor.new(tb_v.view_of())
+        while true {
+            match (try tc.next_elem()) {
+                .Ok(.Some(trow)) => {
+                    let tcols = row_cols(trow)
+                    if tcols.len() >= 4u64 {
+                        let tid = col_str(tcols[0u64])
+                        task_key_map.insert(tid.clone(), "T-${col_i64(tcols[1u64])}")
+                        task_title_map.insert(tid.clone(), col_str(tcols[2u64]))
+                        if col_opt_str(tcols[3u64]) is .Some(tthr) {
+                            task_tid_map.insert(tid, tthr)
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(rows_json.len() + 128u64)
+    out.push_str("{\"items\":[")
+    for ci in 0u64..collected.len() {
+        if ci > 0u64 { out.push_byte(44u8) }
+        let cols = collected[ci].clone()
+        let raw_q: Option<str> = if need_question && cols.len() >= 18u64 { col_opt_str(cols[17u64]) } else { .None }
+        let fq_opt: Option<str> = if include_questions {
+            match raw_q.clone() {
+                .Some(qtxt) => {
+                    let sn = search_snippet_plain(qtxt, [], 120u64)
+                    if sn.len() > 0u64 { .Some(sn) } else { .None }
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let notices_opt: Option<str> = if include_notices {
+            let t_id = col_str(cols[0u64])
+            let t_title = col_str(cols[4u64])
+            let t_kind = col_str(cols[5u64])
+            let tk_opt = col_opt_str(cols[2u64])
+            let tk_key: Option<str> = match tk_opt.clone() {
+                .Some(k) => match (try task_key_map.get(k)) { .Ok(v) => .Some(v), .Err(_) => .None },
+                .None => .None,
+            }
+            let tk_title: Option<str> = match tk_opt.clone() {
+                .Some(k) => match (try task_title_map.get(k)) { .Ok(v) => .Some(v), .Err(_) => .None },
+                .None => .None,
+            }
+            let tk_tid: Option<str> = match tk_opt {
+                .Some(k) => match (try task_tid_map.get(k)) { .Ok(v) => .Some(v), .Err(_) => .None },
+                .None => .None,
+            }
+            .Some(format_thread_notices_json(t_id, t_title, t_kind, fq_opt.clone(), raw_q, tk_key, tk_title, tk_tid))
+        } else {
+            .None
+        }
+        format_thread_row_extra(mut out, cols, fq_opt, notices_opt)
     }
     out.push_str("]")
     if has_more {
@@ -1058,6 +1171,35 @@ pub fn rpc_threads_messages(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u
         .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor")),
     }
     let offset = decode_cursor(cursor_opt)
+    let trim = ToolTrimOpts.none()
+    match (try pc.opt_i64("toolPreviewChars")) {
+        .Ok(.Some(v)) => {
+            if v < 0i64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolPreviewChars")) }
+            trim.has_preview = true
+            trim.preview_chars = v
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolPreviewChars")),
+    }
+    match (try pc.opt_i64("toolRowBudgetChars")) {
+        .Ok(.Some(v)) => {
+            if v < 0i64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolRowBudgetChars")) }
+            trim.has_row_budget = true
+            trim.budget_left = v
+        },
+        .Ok(.None) => {
+            match (try pc.opt_i64("toolBudgetChars")) {
+                .Ok(.Some(v)) => {
+                    if v < 0i64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolBudgetChars")) }
+                    trim.has_budget = true
+                    trim.budget_left = v
+                },
+                .Ok(.None) => (),
+                .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolBudgetChars")),
+            }
+        },
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolRowBudgetChars")),
+    }
 
     let .Some(kind) = thread_kind_if_visible(db, tid.clone()) else {
         return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found"))
@@ -1089,7 +1231,7 @@ pub fn rpc_threads_messages(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u
                 let cols = row_cols(row)
                 if cols.len() < 15u64 { continue }
                 if count > 0i64 { out.push_byte(44u8) }
-                format_message_row(mut out, cols)
+                format_message_row_trimmed(mut out, cols, mut trim)
                 count += 1i64
             },
             _ => break,
@@ -1122,6 +1264,24 @@ pub fn rpc_threads_message(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u1
     let task_opt = match (try pc.opt_str("taskId")) {
         .Ok(v) => v,
         .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid taskId")),
+    }
+    let trim = ToolTrimOpts.none()
+    match (try pc.opt_i64("toolPreviewChars")) {
+        .Ok(.Some(v)) => {
+            if v < 0i64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolPreviewChars")) }
+            trim.has_preview = true
+            trim.preview_chars = v
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolPreviewChars")),
+    }
+    match (try pc.opt_str("toolCallId")) {
+        .Ok(.Some(cid)) => {
+            if cid.len() == 0u64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolCallId")) }
+            trim.only_call_id = .Some(cid)
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolCallId")),
     }
     if !(tid_opt is .Some(_)) && !(task_opt is .Some(_)) {
         return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "threadId or taskId required"))
@@ -1170,7 +1330,7 @@ pub fn rpc_threads_message(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u1
             }
             let out = std.bytes.Bytes.with_capacity(rj1.len() + 32u64)
             out.push_str("{\"message\":")
-            format_message_row(mut out, cols)
+            format_message_row_trimmed(mut out, cols, mut trim)
             out.push_byte(125u8)
             let res_opt: Option<str> = try out.to_str()
             return (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
@@ -1203,7 +1363,7 @@ pub fn rpc_threads_message(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u1
             }
             let out = std.bytes.Bytes.with_capacity(rj2.len() + 32u64)
             out.push_str("{\"message\":")
-            format_message_row(mut out, cols)
+            format_message_row_trimmed(mut out, cols, mut trim)
             out.push_byte(125u8)
             let res_opt: Option<str> = try out.to_str()
             return (200u16, helmd_protocol.rpc_ok_raw(id, res_opt ?? "{}"))
@@ -1239,6 +1399,25 @@ pub fn rpc_threads_changes(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u1
         },
         .Ok(.None) => 2000i64,
         .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+    let ch_trim = ToolTrimOpts.none()
+    match (try pc.opt_i64("toolPreviewChars")) {
+        .Ok(.Some(v)) => {
+            if v < 0i64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolPreviewChars")) }
+            ch_trim.has_preview = true
+            ch_trim.preview_chars = v
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolPreviewChars")),
+    }
+    match (try pc.opt_i64("toolBudgetChars")) {
+        .Ok(.Some(v)) => {
+            if v < 0i64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolBudgetChars")) }
+            ch_trim.has_budget = true
+            ch_trim.budget_left = v
+        },
+        .Ok(.None) => (),
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid toolBudgetChars")),
     }
 
     let req_cursor: Map<str, i64> = Map.new()
@@ -1411,7 +1590,7 @@ pub fn rpc_threads_changes(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u1
     }
 
     let thr_jsons: Vec<str> = []
-    let msg_jsons: Vec<str> = []
+    let msg_rows_acc: Vec<Vec<str>> = []
     let run_jsons: Vec<str> = []
     let more = false
 
@@ -1504,15 +1683,13 @@ pub fn rpc_threads_changes(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u1
                                 }
                                 if !is_hid {
                                     let sz = col_str(mcols[5u64]).len() + json_or_fallback(col_opt_str(mcols[7u64]), "[]").len()
-                                    if msg_jsons.len() > 0u64 && chars + sz > page_chars {
+                                    if msg_rows_acc.len() > 0u64 && chars + sz > page_chars {
                                         more = true
                                         break
                                     }
                                     chars += sz
                                     seen_m.insert(eid.clone(), true)
-                                    let mb = std.bytes.Bytes.with_capacity(sz + 256u64)
-                                    format_message_row(mut mb, mcols)
-                                    if (try mb.to_str()) is .Ok(ms) { msg_jsons.push(ms) }
+                                    msg_rows_acc.push(mcols)
                                 }
                             }
                         }
@@ -1560,11 +1737,11 @@ pub fn rpc_threads_changes(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u1
         out.push_str(thr_jsons[i].clone())
     }
     out.push_str("],\"messages\":[")
-    // Reverse messages to newest-first (matches `rpc.ts:83` `page.messages.reverse()`)
-    let mn = msg_jsons.len()
+    // Reverse messages to newest-first BEFORE applying tool budget (matches `rpc.ts:83` `trimToolCalls(page.messages.reverse(), p)`)
+    let mn = msg_rows_acc.len()
     for i in 0u64..mn {
         if i > 0u64 { out.push_byte(44u8) }
-        out.push_str(msg_jsons[mn - 1u64 - i].clone())
+        format_message_row_trimmed(mut out, msg_rows_acc[mn - 1u64 - i].clone(), mut ch_trim)
     }
     out.push_str("],\"runs\":[")
     for i in 0u64..run_jsons.len() {

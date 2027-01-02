@@ -560,3 +560,78 @@ int64_t hdb_sqlite_version(uint8_t *out_buf, size_t out_cap) {
     if (copy > 0) memcpy(out_buf, v, copy);
     return (int64_t)copy;
 }
+
+/* ============================================================================
+ * OS parent-death watchdog: ensures `--worker` exits immediately when the
+ * supervisor is killed (even via SIGKILL).
+ *   - macOS: detached pthread blocked on kqueue(EVFILT_PROC, NOTE_EXIT)
+ *   - Linux: prctl(PR_SET_PDEATHSIG, SIGKILL)
+ * ============================================================================ */
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/event.h>
+#include <sys/time.h>
+
+static void *hdb_kqueue_pdeath_thread(void *arg) {
+    pid_t ppid = (pid_t)(intptr_t)arg;
+    if (ppid <= 1 || getppid() != ppid) {
+        _exit(0);
+    }
+    int kq = kqueue();
+    if (kq < 0) return NULL;
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)ppid, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    struct kevent out;
+    if (kevent(kq, &kev, 1, NULL, 0, NULL) < 0) {
+        /* ESRCH means parent already exited between getppid() and kevent() */
+        close(kq);
+        _exit(0);
+    }
+    if (getppid() != ppid) {
+        close(kq);
+        _exit(0);
+    }
+    for (;;) {
+        int n = kevent(kq, NULL, 0, &out, 1, NULL);
+        if (n > 0) {
+            close(kq);
+            _exit(0);
+        }
+        if (getppid() != ppid) {
+            close(kq);
+            _exit(0);
+        }
+    }
+    return NULL;
+}
+#elif defined(__linux__)
+#include <sys/prctl.h>
+#include <signal.h>
+#endif
+
+int32_t hdb_getpid(void) {
+    return (int32_t)getpid();
+}
+
+int32_t hdb_watch_parent_death(int32_t expected_ppid) {
+    if (expected_ppid <= 1) return 0;
+#if defined(__APPLE__)
+    pthread_t thr;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&thr, &attr, hdb_kqueue_pdeath_thread, (void *)(intptr_t)expected_ppid);
+    pthread_attr_destroy(&attr);
+    return rc == 0 ? 1 : 0;
+#elif defined(__linux__)
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) return 0;
+    if ((int32_t)getppid() != expected_ppid) {
+        _exit(0);
+    }
+    return 1;
+#else
+    (void)expected_ppid;
+    return 0;
+#endif
+}

@@ -32,10 +32,12 @@ pub fn handle_blood_rpc(
     helm_db: helmd_sqlite.Db,
     pod_id: str,
     started_ns: i64,
+    upstream_port: u16,
     allow_fault_inject: bool,
     caller: CallerKind,
+    auth_header: Option<str>,
     raw_body: [u8],
-) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Env, std.sys.Clock } {
+) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
     let _ = caller
     let (id, method, params_is_obj, params_raw): (str, str, bool, str) = match helmd_protocol.parse_rpc_envelope_strict(raw_body) {
         .DuplicateKey(k) => {
@@ -109,7 +111,7 @@ pub fn handle_blood_rpc(
     if method == "memory.matters.list" { return rpc_matters_list(helm_db, id, params_raw) }
     if method == "memory.matters.get" { return rpc_matters_get(helm_db, id, params_raw) }
     if method == "memory.matters.search" { return rpc_matters_search(helm_db, id, params_raw) }
-    if method == "triggers.list" { return rpc_triggers_list(helm_db, id) }
+    if method == "triggers.list" { return rpc_triggers_list(helm_db, pod_id, upstream_port, auth_header, id) }
 
     (200u16, helmd_protocol.rpc_error_json(id, "not_found", "unknown blood rpc method"))
 }

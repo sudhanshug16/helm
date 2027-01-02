@@ -1,0 +1,585 @@
+namespace helmd_blood
+
+// ============================================================================
+// Pure-Blood Presentation-Budget & Thread-Notice Helpers
+//   - `threads.list`: `includeQuestions` (`firstQuestion`) & `includeNotices` (`notices`)
+//   - `threads.messages` / `threads.changes` / `threads.message`:
+//     `toolPreviewChars`, `toolBudgetChars`, `toolRowBudgetChars`, `toolCallId`
+// Exact parity with `packages/protocol/src/common.ts` & `chat-view.ts`.
+// ============================================================================
+
+/// Pretty-prints a JSON value with 2-space indentation (matches `JSON.stringify(value, null, 2)`).
+priv fn json_pretty_2(raw: str, indent: u64, mut out: std.bytes.Bytes) {
+    let bv = std.bytes.of_str(raw.clone())
+    let c = std.json.Cursor.new(bv.view_of())
+    match (try c.kind()) {
+        .Ok(.Object) => {
+            let cur = c
+            let count: u64 = 0u64
+            let fields: Vec<(str, str)> = []
+            while true {
+                match (try cur.next_field()) {
+                    .Ok(.Some(f)) => {
+                        let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+                        let v = match (try f.value.raw()) {
+                            .Ok(rb) => std.text.from_utf8_slice(rb) ?? "null",
+                            .Err(_) => "null",
+                        }
+                        fields.push((k, v))
+                        count += 1u64
+                    },
+                    _ => break,
+                }
+            }
+            if count == 0u64 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{\n")
+            for i in 0u64..count {
+                if i > 0u64 { out.push_str(",\n") }
+                for _s in 0u64..(indent + 2u64) { out.push_byte(32u8) }
+                let (k, v) = fields[i].clone()
+                out.push_byte(34u8)
+                out.push_str(k)
+                out.push_str("\": ")
+                json_pretty_2(v, indent + 2u64, mut out)
+            }
+            out.push_byte(10u8)
+            for _s in 0u64..indent { out.push_byte(32u8) }
+            out.push_byte(125u8)
+        },
+        .Ok(.Array) => {
+            let cur = c
+            let elems: Vec<str> = []
+            while true {
+                match (try cur.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        let v = match (try el.raw()) {
+                            .Ok(rb) => std.text.from_utf8_slice(rb) ?? "null",
+                            .Err(_) => "null",
+                        }
+                        elems.push(v)
+                    },
+                    _ => break,
+                }
+            }
+            if elems.len() == 0u64 {
+                out.push_str("[]")
+                return
+            }
+            out.push_str("[\n")
+            for i in 0u64..elems.len() {
+                if i > 0u64 { out.push_str(",\n") }
+                for _s in 0u64..(indent + 2u64) { out.push_byte(32u8) }
+                json_pretty_2(elems[i].clone(), indent + 2u64, mut out)
+            }
+            out.push_byte(10u8)
+            for _s in 0u64..indent { out.push_byte(32u8) }
+            out.push_byte(93u8)
+        },
+        _ => {
+            out.push_str(raw.trim().clone())
+        },
+    }
+}
+
+/// Exact port of `toolValueText(value)` in `packages/protocol/src/common.ts`.
+priv fn tool_value_text(raw_opt: Option<str>) -> Option<str> {
+    let .Some(raw) = raw_opt else { return .None }
+    let bv = std.bytes.of_str(raw.clone())
+    let c = std.json.Cursor.new(bv.view_of())
+    match (try c.kind()) {
+        .Ok(.Str) => match (try c.as_str()) { .Ok(s) => .Some(s), .Err(_) => .None },
+        .Ok(_) => {
+            let out = std.bytes.Bytes.with_capacity(raw.len() + 32u64)
+            json_pretty_2(raw, 0u64, mut out)
+            .Some(bytes_to_str(out))
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Counts UTF-16 code units of a UTF-8 string (matching JS `string.length`).
+priv fn utf16_len(s: str) -> u64 {
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    let n = b.len()
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c < 0x80u8 { i += 1u64; units += 1u64 }
+        else if (c & 0xE0u8) == 0xC0u8 { i += 2u64; units += 1u64 }
+        else if (c & 0xF0u8) == 0xE0u8 { i += 3u64; units += 1u64 }
+        else { i += 4u64; units += 2u64 } // surrogate pair in UTF-16
+    }
+    units
+}
+
+/// Slices a UTF-8 string to at most `max_utf16` UTF-16 code units, never splitting a surrogate pair.
+priv fn slice_utf16(s: str, max_utf16: u64) -> str {
+    let bv = std.bytes.of_str(s.clone())
+    let b = bv.view_of()
+    let n = b.len()
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        let (step, u): (u64, u64) = if c < 0x80u8 {
+            (1u64, 1u64)
+        } else if (c & 0xE0u8) == 0xC0u8 {
+            (2u64, 1u64)
+        } else if (c & 0xF0u8) == 0xE0u8 {
+            (3u64, 1u64)
+        } else {
+            (4u64, 2u64)
+        }
+        if units + u > max_utf16 { break }
+        if i + step > n { break }
+        i += step
+        units += u
+    }
+    match (try std.text.from_utf8_slice(b[0u64..i])) {
+        .Ok(r) => r,
+        .Err(_) => s,
+    }
+}
+
+priv fn cut_tool_value_json(raw_opt: Option<str>, max_chars: i64) -> Option<str> {
+    let .Some(raw) = raw_opt else { return .None }
+    let .Some(txt) = tool_value_text(.Some(raw.clone())) else { return .Some(raw.clone()) }
+    let lim = if max_chars < 0i64 { 0u64 } else { max_chars.to_u64() }
+    if utf16_len(txt.clone()) <= lim {
+        return .Some(raw.clone())
+    }
+    .Some(std.json.encode(slice_utf16(txt, lim)))
+}
+
+priv fn tool_input_line(input_raw: str, max_chars: u64) -> str {
+    let t = input_raw.trim().clone()
+    if t.len() == 0u64 || t == "null" { return "" }
+    let bv = std.bytes.of_str(t.clone())
+    let c = std.json.Cursor.new(bv.view_of())
+    let text = match (try c.kind()) {
+        .Ok(.Object) => {
+            let cur = c
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            let first = true
+            while true {
+                match (try cur.next_field()) {
+                    .Ok(.Some(f)) => {
+                        if !first { out.push_str(", ") }
+                        first = false
+                        let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+                        out.push_str(k)
+                        out.push_str(": ")
+                        match (try f.value.kind()) {
+                            .Ok(.Str) => {
+                                if (try f.value.as_str()) is .Ok(vs) { out.push_str(vs) }
+                            },
+                            _ => {
+                                if (try f.value.raw()) is .Ok(rb) {
+                                    out.push_str(std.text.from_utf8_slice(rb) ?? "null")
+                                }
+                            },
+                        }
+                    },
+                    _ => break,
+                }
+            }
+            bytes_to_str(out)
+        },
+        .Ok(.Str) => match (try c.as_str()) { .Ok(s) => s, .Err(_) => t },
+        _ => t,
+    }
+    let clean = collapse_ws_trim(text)
+    if utf16_len(clean.clone()) > max_chars {
+        "${slice_utf16(clean, max_chars - 1u64)}…"
+    } else {
+        clean
+    }
+}
+
+priv fn extract_layer_label(layer_raw: str) -> Option<str> {
+    let bv = std.bytes.of_str(layer_raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    if !((try c.kind()) is .Ok(.Object)) { return .None }
+    let words: Option<str> = match (try c.opt_str("toolSummary")) {
+        .Ok(.Some(s)) => .Some(s),
+        _ => {
+            let has_cmd = (try c.opt_str("command")) is .Ok(.Some(_))
+            if has_cmd {
+                match (try c.opt_str("description")) { .Ok(.Some(d)) => .Some(d), _ => .None }
+            } else {
+                .None
+            }
+        },
+    }
+    let .Some(w) = words else { return .None }
+    let clean = collapse_ws_trim(w)
+    if clean.len() == 0u64 { return .None }
+    if utf16_len(clean.clone()) > 80u64 {
+        let pre = slice_utf16(clean, 79u64).trim_end().clone()
+        return .Some("${pre}…")
+    }
+    .Some(clean)
+}
+
+priv fn tool_label_from(input_raw: str, existing_label: Option<str>) -> Option<str> {
+    if existing_label is .Some(el) {
+        if el.len() > 0u64 { return .Some(el.clone()) }
+    }
+    if extract_layer_label(input_raw.clone()) is .Some(l) { return .Some(l) }
+    let bv = std.bytes.of_str(input_raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    if (try c.opt_field("input")) is .Ok(.Some(inner)) {
+        if (try inner.raw()) is .Ok(rb) {
+            let inner_s = std.text.from_utf8_slice(rb) ?? ""
+            if extract_layer_label(inner_s) is .Some(l2) { return .Some(l2) }
+        }
+    }
+    .None
+}
+
+priv fn parse_signed_prefix(b: [u8], pos_in: u64) -> Option<i64> {
+    let pos = pos_in
+    let n = b.len()
+    if pos >= n { return .None }
+    let neg = false
+    if b[pos] == 45u8 { neg = true; pos += 1u64 }
+    let start = pos
+    let acc: i64 = 0i64
+    let digits: u64 = 0u64
+    while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 && digits < 10u64 {
+        acc = acc * 10i64 + (b[pos] - 48u8).to_i64()
+        pos += 1u64
+        digits += 1u64
+    }
+    if pos == start { return .None }
+    if pos < n && is_alnum_ascii_or_utf8(b[pos]) { return .None }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn tool_exit_code_from(output_raw: Option<str>, error_str: Option<str>, existing_code: Option<i64>) -> Option<i64> {
+    if existing_code is .Some(ec) { return .Some(ec) }
+    if error_str is .Some(err) {
+        if err.starts_with("Exit code ") {
+            let eb = std.bytes.of_str(err)
+            if parse_signed_prefix(eb.view_of(), 10u64) is .Some(v) {
+                if v >= 0i64 { return .Some(v) }
+            }
+        }
+    }
+    let .Some(oraw) = output_raw else { return .None }
+    let bv = std.bytes.of_str(oraw.clone())
+    let c = std.json.Cursor.new(bv.view_of())
+    let text_opt: Option<str> = match (try c.kind()) {
+        .Ok(.Object) => {
+            if (try c.opt_i64("exit_code")) is .Ok(.Some(v)) { return .Some(v) }
+            if (try c.opt_i64("exitCode")) is .Ok(.Some(v)) { return .Some(v) }
+            match (try c.opt_str("truncated")) {
+                .Ok(.Some(t)) => .Some(t),
+                _ => match (try c.opt_str("output")) { .Ok(.Some(o)) => .Some(o), _ => .None },
+            }
+        },
+        .Ok(.Str) => match (try c.as_str()) { .Ok(s) => .Some(s), .Err(_) => .None },
+        _ => .None,
+    }
+    let .Some(text) = text_opt else { return .None }
+    let tb = std.bytes.of_str(text.clone())
+    let tv = tb.view_of()
+    let pos: u64 = 0u64
+    if text.starts_with("{\"output\":\"") { pos = 11u64 }
+    if pos + 10u64 < tv.len() {
+        let rem = match (try std.text.from_utf8_slice(tv[pos..tv.len()])) { .Ok(s) => s, .Err(_) => "" }
+        if rem.starts_with("Duration: ") {
+            let q = pos + 10u64
+            while q < tv.len() && tv[q] != 10u8 && tv[q] != 92u8 { q += 1u64 }
+            if q < tv.len() && tv[q] == 10u8 { pos = q + 1u64 }
+            else if q + 1u64 < tv.len() && tv[q] == 92u8 && tv[q + 1u64] == 110u8 { pos = q + 2u64 }
+        }
+    }
+    let rem2 = match (try std.text.from_utf8_slice(tv[pos..tv.len()])) { .Ok(s) => s, .Err(_) => "" }
+    let p_after: Option<u64> = if rem2.starts_with("The command exited with code ") {
+        .Some(pos + 29u64)
+    } else if rem2.starts_with("The Command exited with code ") {
+        .Some(pos + 29u64)
+    } else if rem2.starts_with("Command exited with code ") || rem2.starts_with("command exited with code ") {
+        .Some(pos + 25u64)
+    } else {
+        .None
+    }
+    if p_after is .Some(pa) {
+        if parse_signed_prefix(tv, pa) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+pub struct ToolTrimOpts {
+    pub has_preview: bool
+    pub preview_chars: i64
+    pub has_budget: bool
+    pub has_row_budget: bool
+    pub budget_left: i64
+    pub only_call_id: Option<str>
+}
+
+pub fn ToolTrimOpts.none() -> ToolTrimOpts {
+    ToolTrimOpts {
+        has_preview: false,
+        preview_chars: 0i64,
+        has_budget: false,
+        has_row_budget: false,
+        budget_left: 0i64,
+        only_call_id: .None,
+    }
+}
+
+pub fn ToolTrimOpts.is_active(o: ToolTrimOpts) -> bool {
+    o.has_preview || o.has_budget || o.has_row_budget || (o.only_call_id is .Some(_))
+}
+
+priv fn transform_one_tool_call(call_raw: str, mut opts: ToolTrimOpts) -> str {
+    let bv = std.bytes.of_str(call_raw.clone())
+    let c = std.json.Cursor.new(bv.view_of())
+    let id = match (try c.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+    let tool = match (try c.opt_str("tool")) { .Ok(.Some(v)) => v, _ => "" }
+    let status = match (try c.opt_str("status")) { .Ok(.Some(v)) => v, _ => "" }
+    let started_at: Option<str> = match (try c.opt_str("startedAt")) { .Ok(v) => v, _ => .None }
+    let finished_at: Option<str> = match (try c.opt_str("finishedAt")) { .Ok(v) => v, _ => .None }
+    let background: Option<bool> = match (try c.opt_bool("background")) { .Ok(v) => v, _ => .None }
+    let existing_label: Option<str> = match (try c.opt_str("label")) { .Ok(v) => v, _ => .None }
+    let existing_code: Option<i64> = match (try c.opt_i64("exitCode")) { .Ok(v) => v, _ => .None }
+    let existing_input_line: Option<str> = match (try c.opt_str("inputLine")) { .Ok(v) => v, _ => .None }
+
+    let input_raw = match (try c.get_field("input")) {
+        .Ok(.Some(f)) => match (try f.raw()) { .Ok(rb) => std.text.from_utf8_slice(rb) ?? "null", .Err(_) => "null" },
+        _ => "null",
+    }
+    let output_raw: Option<str> = match (try c.get_field("output")) {
+        .Ok(.Some(f)) => match (try f.raw()) { .Ok(rb) => .Some(std.text.from_utf8_slice(rb) ?? "null"), .Err(_) => .None },
+        _ => .None,
+    }
+    let error_str: Option<str> = match (try c.opt_str("error")) { .Ok(v) => v, _ => .None }
+
+    let cur_input = input_raw.clone()
+    let cur_output = output_raw.clone()
+    let cur_error = error_str.clone()
+    let label_out = existing_label.clone()
+    let code_out = existing_code
+    let input_line_out = existing_input_line.clone()
+    let omitted: Vec<str> = []
+
+    // Step 1: previewToolCall(call, preview_chars)
+    if opts.has_preview {
+        label_out = tool_label_from(cur_input.clone(), label_out)
+        code_out = tool_exit_code_from(cur_output.clone(), cur_error.clone(), code_out)
+        cur_input = cut_tool_value_json(.Some(cur_input), opts.preview_chars) ?? "null"
+        if cur_output is .Some(o) {
+            let os = o.clone()
+            cur_output = cut_tool_value_json(.Some(os), opts.preview_chars)
+        }
+        if cur_error is .Some(e) {
+            let lim = if opts.preview_chars < 0i64 { 0u64 } else { opts.preview_chars.to_u64() }
+            if utf16_len(e.clone()) > lim {
+                cur_error = .Some(slice_utf16(e, lim))
+            }
+        }
+    }
+
+    // Step 2: toolRowBudget or toolValueBudget
+    if opts.has_row_budget || opts.has_budget {
+        let orig_in = cur_input.clone()
+        let orig_out = cur_output.clone()
+        let orig_err = cur_error.clone()
+
+        let in_len = match tool_value_text(.Some(cur_input.clone())) { .Some(t) => utf16_len(t).to_i64(), .None => 0i64 }
+        if in_len > opts.budget_left {
+            omitted.push("input")
+        } else {
+            opts.budget_left -= in_len
+        }
+
+        let out_len = match tool_value_text(cur_output.clone()) { .Some(t) => utf16_len(t).to_i64(), .None => 0i64 }
+        if out_len > opts.budget_left {
+            omitted.push("output")
+        } else {
+            opts.budget_left -= out_len
+        }
+
+        if !opts.has_row_budget {
+            let err_len = match cur_error.clone() { .Some(e) => utf16_len(e).to_i64(), .None => 0i64 }
+            if err_len > opts.budget_left {
+                omitted.push("error")
+            } else {
+                opts.budget_left -= err_len
+            }
+        }
+
+        if omitted.len() > 0u64 {
+            label_out = tool_label_from(orig_in.clone(), label_out)
+            let err_for_code: Option<str> = if opts.has_row_budget { .None } else { orig_err.clone() }
+            code_out = tool_exit_code_from(orig_out, err_for_code, code_out)
+            for oi in 0u64..omitted.len() {
+                let k = omitted[oi].clone()
+                if k == "input" {
+                    input_line_out = .Some(tool_input_line(orig_in.clone(), 60u64))
+                    cur_input = "null"
+                } else if k == "output" {
+                    cur_output = .None
+                } else if k == "error" {
+                    cur_error = .None
+                }
+            }
+        }
+    }
+
+    // Emit ToolCall in exact Zod schema field order (`packages/protocol/src/common.ts:36-54`)
+    let out = std.bytes.Bytes.with_capacity(call_raw.len() + 64u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", id, true)
+    json_push_kv_str(mut out, "tool", tool, false)
+    json_push_kv_raw(mut out, "input", cur_input, false)
+    if cur_output is .Some(co) { json_push_kv_raw(mut out, "output", co, false) }
+    json_push_kv_str(mut out, "status", status, false)
+    if cur_error is .Some(ce) { json_push_kv_str(mut out, "error", ce, false) }
+    if started_at is .Some(sa) { json_push_kv_str(mut out, "startedAt", sa, false) }
+    if finished_at is .Some(fa) { json_push_kv_str(mut out, "finishedAt", fa, false) }
+    if background is .Some(bg) { json_push_kv_bool(mut out, "background", bg, false) }
+    if omitted.len() > 0u64 {
+        out.push_str(",\"omitted\":[")
+        for oi in 0u64..omitted.len() {
+            if oi > 0u64 { out.push_byte(44u8) }
+            out.push_str(std.json.encode(omitted[oi].clone()))
+        }
+        out.push_byte(93u8)
+    }
+    if input_line_out is .Some(il) { json_push_kv_str(mut out, "inputLine", il, false) }
+    if label_out is .Some(lb) { json_push_kv_str(mut out, "label", lb, false) }
+    if code_out is .Some(ec) { json_push_kv_i64(mut out, "exitCode", ec, false) }
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}
+
+pub fn trim_tool_calls_json(tool_calls_json: str, mut opts: ToolTrimOpts) -> str {
+    if !opts.is_active() { return tool_calls_json.clone() }
+    let t = tool_calls_json.trim().clone()
+    if t == "[]" || t.len() < 2u64 { return "[]" }
+    let bv = std.bytes.of_str(t)
+    let c = std.json.Cursor.new(bv.view_of())
+    let out = std.bytes.Bytes.with_capacity(tool_calls_json.len())
+    out.push_byte(91u8)
+    let idx: u64 = 0u64
+    while true {
+        match (try c.next_elem()) {
+            .Ok(.Some(el)) => {
+                let raw = match (try el.raw()) {
+                    .Ok(rb) => std.text.from_utf8_slice(rb) ?? "",
+                    .Err(_) => "",
+                }
+                if raw.len() == 0u64 { continue }
+                if opts.only_call_id is .Some(want_id) {
+                    let eb = std.bytes.of_str(raw.clone())
+                    let ec = std.json.Cursor.new(eb.view_of())
+                    let cid = match (try ec.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                    if cid != want_id { continue }
+                }
+                if idx > 0u64 { out.push_byte(44u8) }
+                out.push_str(transform_one_tool_call(raw, mut opts))
+                idx += 1u64
+            },
+            _ => break,
+        }
+    }
+    out.push_byte(93u8)
+    bytes_to_str(out)
+}
+
+// ============================================================================
+// Thread notices & firstQuestion (`threads.list` `includeQuestions` / `includeNotices`)
+// ============================================================================
+
+priv fn extract_source_title(title: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(title.clone())
+    let tb = std.bytes.of_str(title)
+    let tv = tb.view_of()
+    if low.starts_with("point & ask · ") && tv.len() > 15u64 {
+        // "Point & Ask · " is 15 UTF-8 bytes ('·' is 2 bytes: C2 B7)
+        return match (try std.text.from_utf8_slice(tv[15u64..tv.len()])) { .Ok(s) => if s.len() > 0u64 { .Some(s) } else { .None }, .Err(_) => .None }
+    }
+    if low.starts_with("ask · ") && tv.len() > 7u64 {
+        return match (try std.text.from_utf8_slice(tv[7u64..tv.len()])) { .Ok(s) => if s.len() > 0u64 { .Some(s) } else { .None }, .Err(_) => .None }
+    }
+    .None
+}
+
+priv fn strip_task_key_prefix(title: str) -> str {
+    // Strip leading "Branch · " repeats and "T-<digits>: " prefix (`KEYED_TITLE_RE` in `chat-view.ts`)
+    let cur = title.clone()
+    let branch_prefix = ""
+    while cur.starts_with("Branch · ") {
+        branch_prefix = "${branch_prefix}Branch · "
+        let cb = std.bytes.of_str(cur.clone())
+        cur = match (try std.text.from_utf8_slice(cb.view_of()[10u64..cb.len()])) { .Ok(s) => s, .Err(_) => cur }
+    }
+    if cur.starts_with("T-") {
+        let cb = std.bytes.of_str(cur.clone())
+        let cv = cb.view_of()
+        let i: u64 = 2u64
+        if i < cv.len() && cv[i] >= 49u8 && cv[i] <= 57u8 {
+            while i < cv.len() && cv[i] >= 48u8 && cv[i] <= 57u8 { i += 1u64 }
+            if i + 2u64 <= cv.len() && cv[i] == 58u8 && cv[i + 1u64] == 32u8 { // ": "
+                if (try std.text.from_utf8_slice(cv[(i + 2u64)..cv.len()])) is .Ok(rest) {
+                    if rest.len() > 0u64 { return "${branch_prefix}${rest}" }
+                }
+            }
+        }
+    }
+    title.clone()
+}
+
+pub fn format_thread_notices_json(
+    thread_id: str,
+    title: str,
+    kind: str,
+    first_question: Option<str>,
+    first_owner_msg: Option<str>,
+    task_key: Option<str>,
+    task_title: Option<str>,
+    task_thread_id: Option<str>,
+) -> str {
+    let raw_source = extract_source_title(title.clone())
+    let generic = (raw_source is .Some(_)) || title.len() == 0u64 || title == "Main"
+    let full_title = if task_title is .Some(tt) {
+        let tk = task_key ?? ""
+        let is_task_main = kind == "task_thread" || (match task_thread_id { .Some(tid) => tid == thread_id, .None => false })
+        if tt.len() > 0u64 && (is_task_main || generic || title == "New chat") {
+            "${tk}: ${tt}"
+        } else {
+            let clean_first = match first_owner_msg { .Some(m) => search_snippet_plain(m, [], 120u64), .None => "" }
+            let q = if generic {
+                match first_question { .Some(fq) => search_snippet_plain(fq, [], 120u64), .None => clean_first }
+            } else { "" }
+            if q.len() > 0u64 { q } else if raw_source is .Some(rs) { rs } else if title.len() > 0u64 { title.clone() } else { "Untitled chat" }
+        }
+    } else {
+        let clean_first = match first_owner_msg { .Some(m) => search_snippet_plain(m, [], 120u64), .None => "" }
+        let q = if generic {
+            match first_question { .Some(fq) => search_snippet_plain(fq, [], 120u64), .None => clean_first }
+        } else { "" }
+        if q.len() > 0u64 { q } else if raw_source is .Some(rs) { rs } else if title.len() > 0u64 { title.clone() } else { "Untitled chat" }
+    }
+    let stripped = strip_task_key_prefix(full_title)
+    let short_title = if stripped.len() > 0u64 { stripped } else { "Chat" }
+    let reply_ready = if kind == "role_main" { "Your reply is ready in Chat" } else { "Reply ready · ${short_title}" }
+    let waiting = "Waiting for you · ${short_title}"
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "shortTitle", short_title, true)
+    json_push_kv_str(mut out, "replyReady", reply_ready, false)
+    json_push_kv_str(mut out, "waiting", waiting, false)
+    json_push_kv_str(mut out, "handoffFailed", "Background work needs attention in Chat", false)
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}

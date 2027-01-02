@@ -1,0 +1,556 @@
+namespace helmd_blood
+
+// ============================================================================
+// Pure-Blood RFC 8536 TZif (v1/v2/v3) IANA Timezone & DST Engine
+// Zero C code: reads system zoneinfo binary files (`/usr/share/zoneinfo/<tz>`
+// or `/var/db/timezone/zoneinfo/<tz>`), parses 64-bit transition tables and
+// POSIX TZ footer rules, and implements exact `offsetAt`, `dueOn`, `nextDue`,
+// `dueBetween`, and `local` matching `packages/protocol/src/when.ts`.
+// ============================================================================
+
+pub struct TzRuleDate {
+    pub kind: i64 // 0=none, 1=Mm.w.d, 2=Jn (1..365 no leap), 3=n (0..365 with leap)
+    pub month: i64
+    pub week: i64
+    pub dow: i64
+    pub day: i64
+    pub time_sec: i64 // default 7200 (02:00:00)
+}
+
+pub struct TzPosixRule {
+    pub valid: bool
+    pub std_off_sec: i64
+    pub has_dst: bool
+    pub dst_off_sec: i64
+    pub start: TzRuleDate
+    pub end: TzRuleDate
+}
+
+pub struct TzData {
+    pub valid: bool
+    pub is_utc: bool
+    pub trans: Vec<i64>     // transition Unix seconds (sorted ASC)
+    pub t_idx: Vec<u8>      // index into utoffs for each transition
+    pub utoffs: Vec<i64>    // UTC offset in seconds (positive = east of UTC)
+    pub is_dst: Vec<u8>
+    pub std_fallback_sec: i64
+    pub posix: TzPosixRule
+}
+
+priv fn empty_rule_date() -> TzRuleDate {
+    TzRuleDate { kind: 0i64, month: 0i64, week: 0i64, dow: 0i64, day: 0i64, time_sec: 7200i64 }
+}
+
+priv fn empty_posix_rule() -> TzPosixRule {
+    TzPosixRule {
+        valid: false,
+        std_off_sec: 0i64,
+        has_dst: false,
+        dst_off_sec: 0i64,
+        start: empty_rule_date(),
+        end: empty_rule_date(),
+    }
+}
+
+pub fn tz_utc() -> TzData {
+    TzData {
+        valid: true,
+        is_utc: true,
+        trans: [],
+        t_idx: [],
+        utoffs: [0i64],
+        is_dst: [0u8],
+        std_fallback_sec: 0i64,
+        posix: empty_posix_rule(),
+    }
+}
+
+priv fn is_safe_tz_name(tz: str) -> bool {
+    let n = tz.len()
+    if n == 0u64 || n > 128u64 { return false }
+    if tz.starts_with("/") || tz.starts_with(".") || tz.contains("..") { return false }
+    let bv = std.bytes.of_str(tz)
+    let b = bv.view_of()
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 47u8 || c == 95u8 || c == 45u8 || c == 43u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn read_be_u32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn read_be_i32(b: [u8], off: u64) -> i64 {
+    let u = read_be_u32(b, off).to_u64()
+    if (u & 0x8000_0000u64) != 0u64 {
+        (u.to_i64()) - 0x1_0000_0000i64
+    } else {
+        u.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn read_be_i64(b: [u8], off: u64) -> i64 {
+    let hi = read_be_u32(b, off).to_u64()
+    let lo = read_be_u32(b, off + 4u64).to_u64()
+    ((hi << 32u64) | lo).to_i64()
+}
+
+priv fn parse_posix_name(b: [u8], pos_in: u64) -> (bool, u64) {
+    let pos = pos_in
+    let n = b.len()
+    if pos >= n { return (false, pos) }
+    if b[pos] == 60u8 { // '<' quoted abbr like <-03> or <+0530>
+        pos += 1u64
+        while pos < n && b[pos] != 62u8 { pos += 1u64 }
+        if pos >= n { return (false, pos) }
+        return (true, pos + 1u64)
+    }
+    let start = pos
+    while pos < n {
+        let c = b[pos]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    (pos > start, pos)
+}
+
+priv fn parse_uint_adv(b: [u8], pos_in: u64) -> (Option<i64>, u64) {
+    let pos = pos_in
+    let n = b.len()
+    let start = pos
+    let acc: i64 = 0i64
+    while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+        acc = acc * 10i64 + (b[pos] - 48u8).to_i64()
+        pos += 1u64
+    }
+    if pos == start { (.None, pos) } else { (.Some(acc), pos) }
+}
+
+/// Parses POSIX offset `[+|-]hh[:mm[:ss]]` (note: POSIX sign is INVERTED: positive means WEST of UTC!).
+/// Returns `(Option<utoff_sec_east_positive>, next_pos)`.
+priv fn parse_posix_offset(b: [u8], pos_in: u64, invert_sign: bool) -> (Option<i64>, u64) {
+    let pos = pos_in
+    let n = b.len()
+    if pos >= n { return (.None, pos) }
+    let sign: i64 = 1i64
+    if b[pos] == 43u8 { // '+'
+        pos += 1u64
+    } else if b[pos] == 45u8 { // '-'
+        sign = -1i64
+        pos += 1u64
+    }
+    let (h_opt, p1) = parse_uint_adv(b, pos)
+    let .Some(hh) = h_opt else { return (.None, pos) }
+    pos = p1
+    let mm: i64 = 0i64
+    let ss: i64 = 0i64
+    if pos < n && b[pos] == 58u8 {
+        let (m_opt, p2) = parse_uint_adv(b, pos + 1u64)
+        if m_opt is .Some(mv) { mm = mv; pos = p2 }
+        if pos < n && b[pos] == 58u8 {
+            let (s_opt, p3) = parse_uint_adv(b, pos + 1u64)
+            if s_opt is .Some(sv) { ss = sv; pos = p3 }
+        }
+    }
+    let total = sign * (hh * 3600i64 + mm * 60i64 + ss)
+    (.Some(if invert_sign { -total } else { total }), pos)
+}
+
+priv fn parse_posix_rule_date(b: [u8], pos_in: u64) -> (TzRuleDate, u64) {
+    let pos = pos_in
+    let n = b.len()
+    let rd = empty_rule_date()
+    if pos >= n { return (rd, pos) }
+    if b[pos] == 77u8 { // 'M' -> Mm.w.d
+        pos += 1u64
+        let (m_opt, p1) = parse_uint_adv(b, pos)
+        let .Some(mo) = m_opt else { return (rd, pos) }
+        if p1 >= n || b[p1] != 46u8 { return (rd, pos) }
+        let (w_opt, p2) = parse_uint_adv(b, p1 + 1u64)
+        let .Some(wk) = w_opt else { return (rd, pos) }
+        if p2 >= n || b[p2] != 46u8 { return (rd, pos) }
+        let (d_opt, p3) = parse_uint_adv(b, p2 + 1u64)
+        let .Some(dw) = d_opt else { return (rd, pos) }
+        rd.kind = 1i64
+        rd.month = mo
+        rd.week = wk
+        rd.dow = dw
+        pos = p3
+    } else if b[pos] == 74u8 { // 'J' -> Jn (1..365)
+        let (j_opt, p1) = parse_uint_adv(b, pos + 1u64)
+        if j_opt is .Some(jv) {
+            rd.kind = 2i64
+            rd.day = jv
+            pos = p1
+        }
+    } else {
+        let (d_opt, p1) = parse_uint_adv(b, pos)
+        if d_opt is .Some(dv) {
+            rd.kind = 3i64
+            rd.day = dv
+            pos = p1
+        }
+    }
+    if pos < n && b[pos] == 47u8 { // '/' optional transition time (can be negative or >24h in TZif3)
+        let (t_opt, p2) = parse_posix_offset(b, pos + 1u64, false)
+        if t_opt is .Some(ts) {
+            rd.time_sec = ts
+            pos = p2
+        }
+    }
+    (rd, pos)
+}
+
+priv fn parse_posix_tz_footer(footer: [u8]) -> TzPosixRule {
+    let r = empty_posix_rule()
+    if footer.len() == 0u64 { return r }
+    let (ok1, p1) = parse_posix_name(footer, 0u64)
+    if !ok1 { return r }
+    let (std_opt, p2) = parse_posix_offset(footer, p1, true)
+    let .Some(std_sec) = std_opt else { return r }
+    r.valid = true
+    r.std_off_sec = std_sec
+    if p2 >= footer.len() { return r }
+
+    // Optional DST name + offset + ,start,end
+    let (ok2, p3) = parse_posix_name(footer, p2)
+    if !ok2 { return r }
+    let (dst_opt, p4) = parse_posix_offset(footer, p3, true)
+    r.dst_off_sec = match dst_opt {
+        .Some(v) => v,
+        .None => std_sec + 3600i64,
+    }
+    if p4 >= footer.len() || footer[p4] != 44u8 { return r } // ','
+    let (st_rd, p5) = parse_posix_rule_date(footer, p4 + 1u64)
+    if st_rd.kind == 0i64 || p5 >= footer.len() || footer[p5] != 44u8 { return r }
+    let (en_rd, _p6) = parse_posix_rule_date(footer, p5 + 1u64)
+    if en_rd.kind == 0i64 { return r }
+    r.has_dst = true
+    r.start = st_rd
+    r.end = en_rd
+    r
+}
+
+priv fn is_leap_year(yr: i64) -> bool {
+    (yr % 4i64 == 0i64 && yr % 100i64 != 0i64) || (yr % 400i64 == 0i64)
+}
+
+priv fn days_in_month(yr: i64, mo: i64) -> i64 {
+    if mo == 1i64 || mo == 3i64 || mo == 5i64 || mo == 7i64 || mo == 8i64 || mo == 10i64 || mo == 12i64 { return 31i64 }
+    if mo == 4i64 || mo == 6i64 || mo == 9i64 || mo == 11i64 { return 30i64 }
+    if is_leap_year(yr) { 29i64 } else { 28i64 }
+}
+
+/// Computes Unix epoch seconds of a POSIX rule transition in civil year `yr`,
+/// given the UTC offset (`off_before_sec`) active immediately before the transition.
+priv fn rule_transition_epoch_sec(yr: i64, rd: TzRuleDate, off_before_sec: i64) -> i64 {
+    let day_num: i64 = if rd.kind == 1i64 {
+        // Mm.w.d: w=1..4 is nth dow of month, w=5 is last dow of month
+        let first_days = days_from_civil(yr, rd.month, 1i64)
+        let first_dow = weekday_from_days(first_days)
+        let diff = (rd.dow - first_dow + 7i64) % 7i64
+        let dom = 1i64 + diff + (rd.week - 1i64) * 7i64
+        let dim = days_in_month(yr, rd.month)
+        while dom > dim { dom -= 7i64 }
+        days_from_civil(yr, rd.month, dom)
+    } else if rd.kind == 2i64 {
+        // Jn (1..365, Feb 29 not counted)
+        let jan1 = days_from_civil(yr, 1i64, 1i64)
+        let adj = if is_leap_year(yr) && rd.day > 59i64 { rd.day } else { rd.day - 1i64 }
+        jan1 + adj
+    } else {
+        // n (0..365, Feb 29 counted)
+        days_from_civil(yr, 1i64, 1i64) + rd.day
+    }
+    day_num * 86400i64 + rd.time_sec - off_before_sec
+}
+
+priv fn eval_posix_offset_sec(epoch_s: i64, r: TzPosixRule) -> i64 {
+    if !r.has_dst { return r.std_off_sec }
+    let days = if epoch_s >= 0i64 { epoch_s / 86400i64 } else { (epoch_s - 86399i64) / 86400i64 }
+    let (yr, _mo, _da) = civil_from_days(days)
+    let t_start = rule_transition_epoch_sec(yr, r.start, r.std_off_sec)
+    let t_end = rule_transition_epoch_sec(yr, r.end, r.dst_off_sec)
+    if t_start < t_end {
+        // Northern hemisphere: DST between start and end
+        if epoch_s >= t_start && epoch_s < t_end { r.dst_off_sec } else { r.std_off_sec }
+    } else {
+        // Southern hemisphere (e.g. Australia/Sydney, Pacific/Auckland): DST wraps across Jan 1
+        if epoch_s >= t_end && epoch_s < t_start { r.std_off_sec } else { r.dst_off_sec }
+    }
+}
+
+priv fn parse_tzif_bytes(b: [u8]) -> TzData {
+    let bad = TzData {
+        valid: false,
+        is_utc: false,
+        trans: [],
+        t_idx: [],
+        utoffs: [],
+        is_dst: [],
+        std_fallback_sec: 0i64,
+        posix: empty_posix_rule(),
+    }
+    if b.len() < 44u64 { return bad }
+    if b[0u64] != 84u8 || b[1u64] != 90u8 || b[2u64] != 105u8 || b[3u64] != 102u8 { // "TZif"
+        return bad
+    }
+    let ver = b[4u64]
+    let off: u64 = 0u64
+    let is_v2 = ver == 50u8 || ver == 51u8 // '2' or '3'
+
+    if is_v2 {
+        // Skip v1 header + data block to reach the 64-bit v2/v3 block
+        let v1_isut = read_be_u32(b, 20u64).to_u64()
+        let v1_isstd = read_be_u32(b, 24u64).to_u64()
+        let v1_leap = read_be_u32(b, 28u64).to_u64()
+        let v1_time = read_be_u32(b, 32u64).to_u64()
+        let v1_type = read_be_u32(b, 36u64).to_u64()
+        let v1_char = read_be_u32(b, 40u64).to_u64()
+        let skip = 44u64 + v1_time * 5u64 + v1_type * 6u64 + v1_char + v1_leap * 8u64 + v1_isstd + v1_isut
+        if skip + 44u64 > b.len() { return bad }
+        if b[skip] != 84u8 || b[skip + 1u64] != 90u8 || b[skip + 2u64] != 105u8 || b[skip + 3u64] != 102u8 {
+            return bad
+        }
+        off = skip
+    }
+
+    let isut = read_be_u32(b, off + 20u64).to_u64()
+    let isstd = read_be_u32(b, off + 24u64).to_u64()
+    let leap = read_be_u32(b, off + 28u64).to_u64()
+    let timecnt = read_be_u32(b, off + 32u64).to_u64()
+    let typecnt = read_be_u32(b, off + 36u64).to_u64()
+    let charcnt = read_be_u32(b, off + 40u64).to_u64()
+    if typecnt == 0u64 || timecnt > 65_536u64 || typecnt > 4096u64 { return bad }
+
+    let tsize: u64 = if is_v2 { 8u64 } else { 4u64 }
+    let lsize: u64 = if is_v2 { 12u64 } else { 8u64 }
+    let p_times = off + 44u64
+    let p_tidx = p_times + timecnt * tsize
+    let p_types = p_tidx + timecnt
+    let p_end = p_types + typecnt * 6u64 + charcnt + leap * lsize + isstd + isut
+    if p_end > b.len() { return bad }
+
+    let trans: Vec<i64> = []
+    for i in 0u64..timecnt {
+        let t = if is_v2 { read_be_i64(b, p_times + i * 8u64) } else { read_be_i32(b, p_times + i * 4u64) }
+        trans.push(t)
+    }
+    let t_idx: Vec<u8> = []
+    for i in 0u64..timecnt {
+        let idx = b[p_tidx + i]
+        if idx.to_u64() >= typecnt { return bad }
+        t_idx.push(idx)
+    }
+    let utoffs: Vec<i64> = []
+    let is_dst: Vec<u8> = []
+    let fallback_sec: i64 = 0i64
+    let found_std = false
+    for i in 0u64..typecnt {
+        let uo = read_be_i32(b, p_types + i * 6u64)
+        let dst = b[p_types + i * 6u64 + 4u64]
+        if !found_std && dst == 0u8 {
+            fallback_sec = uo
+            found_std = true
+        }
+        utoffs.push(uo)
+        is_dst.push(dst)
+    }
+    if !found_std && utoffs.len() > 0u64 { fallback_sec = utoffs[0u64] }
+
+    let posix = empty_posix_rule()
+    if is_v2 && p_end + 2u64 <= b.len() && b[p_end] == 10u8 {
+        let f_start = p_end + 1u64
+        let f_end = f_start
+        while f_end < b.len() && b[f_end] != 10u8 { f_end += 1u64 }
+        if f_end > f_start {
+            posix = parse_posix_tz_footer(b[f_start..f_end])
+        }
+    }
+
+    TzData {
+        valid: true,
+        is_utc: false,
+        trans,
+        t_idx,
+        utoffs,
+        is_dst,
+        std_fallback_sec: fallback_sec,
+        posix,
+    }
+}
+
+pub fn load_tz(tz_name: str) -> Option<TzData> needs { std.sys.Fs } {
+    if tz_name == "UTC" || tz_name == "Etc/UTC" || tz_name == "GMT" || tz_name == "Etc/GMT" {
+        return .Some(tz_utc())
+    }
+    if !is_safe_tz_name(tz_name) { return .None }
+    let p1 = "/usr/share/zoneinfo/${tz_name}"
+    let b_opt: Option<Vec<u8>> = match (try std.sys.Fs.read(p1)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            let p2 = "/var/db/timezone/zoneinfo/${tz_name}"
+            match (try std.sys.Fs.read(p2)) {
+                .Ok(v2) => .Some(v2),
+                .Err(_) => .None,
+            }
+        },
+    }
+    let .Some(bv) = b_opt else { return .None }
+    let td = parse_tzif_bytes(bv.view_of())
+    if td.valid { .Some(td) } else { .None }
+}
+
+/// Returns how far `tz` is ahead of UTC at `epoch_ms`, in milliseconds (exact match to TS `offsetAt`).
+pub fn tz_offset_ms(epoch_ms: i64, tz: TzData) -> i64 {
+    if tz.is_utc { return 0i64 }
+    let epoch_s = if epoch_ms >= 0i64 { epoch_ms / 1000i64 } else { (epoch_ms - 999i64) / 1000i64 }
+    let n = tz.trans.len()
+    if n == 0u64 {
+        return if tz.posix.valid { eval_posix_offset_sec(epoch_s, tz.posix) * 1000i64 } else { tz.std_fallback_sec * 1000i64 }
+    }
+    if epoch_s < tz.trans[0u64] {
+        return tz.std_fallback_sec * 1000i64
+    }
+    if epoch_s >= tz.trans[n - 1u64] && tz.posix.valid {
+        return eval_posix_offset_sec(epoch_s, tz.posix) * 1000i64
+    }
+    // Binary search for largest idx with trans[idx] <= epoch_s
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if tz.trans[mid] <= epoch_s {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    let ti = tz.t_idx[lo].to_u64()
+    tz.utoffs[ti] * 1000i64
+}
+
+/// When the zone changes its clock between `low` and `high` (matching `when.ts:changeBetween`).
+priv fn change_between_tz(low_in: i64, high_in: i64, tz: TzData) -> i64 {
+    let low = low_in
+    let high = high_in
+    let minute: i64 = 60_000i64
+    let before = tz_offset_ms(low, tz)
+    while high - low > minute {
+        let mid_raw = (low + high) / 2i64
+        let middle = if mid_raw >= 0i64 { (mid_raw / minute) * minute } else { ((mid_raw - minute + 1i64) / minute) * minute }
+        if tz_offset_ms(middle, tz) == before { low = middle } else { high = middle }
+    }
+    high
+}
+
+/// Exact port of `when.ts:dueOn` with DST spring-forward gap & fall-back overlap handling.
+pub fn due_on_tz(c: CronSpec, day_ms: i64, tz: TzData) -> Vec<i64> {
+    let day_len: i64 = 86_400_000i64
+    let minute: i64 = 60_000i64
+    let d = if day_ms >= 0i64 { day_ms / day_len } else { (day_ms - day_len + 1i64) / day_len }
+    let (_yr, mo, da) = civil_from_days(d)
+    let wd = weekday_from_days(d)
+    let dom_ok = vec_contains_i64(c.dom.clone(), da)
+    let dow_ok = vec_contains_i64(c.dow.clone(), wd)
+    if !vec_contains_i64(c.month.clone(), mo) || !(if c.dom_named && c.dow_named { dom_ok || dow_ok } else { dom_ok && dow_ok }) {
+        return []
+    }
+    let before = tz_offset_ms(day_ms - day_len, tz)
+    let after = tz_offset_ms(day_ms + 2i64 * day_len, tz)
+    let out: Vec<i64> = []
+    if before == after {
+        for hi in 0u64..c.hour.len() {
+            let hr = c.hour[hi]
+            for mi in 0u64..c.minute.len() {
+                let mn = c.minute[mi]
+                out.push(day_ms + (hr * 60i64 + mn) * minute - before)
+            }
+        }
+        return out
+    }
+    let every_hour = c.hour.len() == 24u64
+    let gap_at: i64 = -1i64
+    for hi in 0u64..c.hour.len() {
+        let hr = c.hour[hi]
+        for mi in 0u64..c.minute.len() {
+            let mn = c.minute[mi]
+            let wall = day_ms + (hr * 60i64 + mn) * minute
+            let cand1 = wall - before
+            let ok1 = tz_offset_ms(cand1, tz) == before
+            let cand2 = wall - after
+            let ok2 = tz_offset_ms(cand2, tz) == after
+            if every_hour {
+                if ok1 { out.push(cand1) }
+                if ok2 && (!ok1 || cand2 != cand1) { out.push(cand2) }
+            } else if ok1 {
+                out.push(cand1)
+            } else if ok2 {
+                out.push(cand2)
+            } else {
+                if gap_at < 0i64 {
+                    gap_at = change_between_tz(day_ms - day_len, day_ms + 2i64 * day_len, tz)
+                }
+                out.push(gap_at)
+            }
+        }
+    }
+    sort_dedup_i64(mut out)
+}
+
+pub fn next_due_tz(c: CronSpec, after_ms: i64, tz: TzData) -> Option<i64> {
+    let day_len: i64 = 86_400_000i64
+    let start_day = (if after_ms >= 0i64 { after_ms / day_len } else { (after_ms - day_len + 1i64) / day_len }) * day_len - day_len
+    let max_day = after_ms + 8i64 * 366i64 * day_len
+    let day = start_day
+    while day <= max_day {
+        let times = due_on_tz(c.clone(), day, tz.clone())
+        for i in 0u64..times.len() {
+            if times[i] > after_ms {
+                return .Some(times[i])
+            }
+        }
+        day += day_len
+    }
+    .None
+}
+
+pub fn has_due_between_tz(wkind: str, cron_s: str, at_s: str, tz: TzData, after_ms: i64, until_ms: i64) -> bool {
+    if until_ms <= after_ms { return false }
+    if wkind == "once" {
+        if parse_iso_ms(at_s) is .Some(at_ms) {
+            return at_ms > after_ms && at_ms <= until_ms
+        }
+        return false
+    }
+    if wkind == "repeat" {
+        let .Some(c) = parse_cron_5(cron_s) else { return false }
+        let day_len: i64 = 86_400_000i64
+        let to_day = (if until_ms >= 0i64 { until_ms / day_len } else { (until_ms - day_len + 1i64) / day_len }) * day_len + day_len
+        let from_day = (if after_ms >= 0i64 { after_ms / day_len } else { (after_ms - day_len + 1i64) / day_len }) * day_len - day_len
+        let day = to_day
+        while day >= from_day {
+            let times = due_on_tz(c.clone(), day, tz.clone())
+            for i in 0u64..times.len() {
+                if times[i] > after_ms && times[i] <= until_ms {
+                    return true
+                }
+            }
+            day -= day_len
+        }
+    }
+    false
+}

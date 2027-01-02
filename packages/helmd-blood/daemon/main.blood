@@ -2,9 +2,12 @@ namespace helmd_blood
 
 priv struct CliOpts {
     worker_mode: bool = false
+    tz_check_mode: bool = false
     host: str = "127.0.0.1"
     port: u16 = 0u16
     public_port: u16 = 0u16
+    upstream_port: u16 = 0u16
+    parent_pid: i32 = 0i32
     data_dir: str = ""
     db_path: str = ""
     upstream_cli: str = "packages/daemon/src/cli.ts"
@@ -18,6 +21,8 @@ priv fn parse_args(args: Vec<str>) -> CliOpts {
         let a = args[i].clone()
         if a == "--worker" {
             opts.worker_mode = true
+        } else if a == "--tz-check" {
+            opts.tz_check_mode = true
         } else if a == "--host" && i + 1u64 < args.len() {
             i += 1u64
             opts.host = args[i].clone()
@@ -27,6 +32,12 @@ priv fn parse_args(args: Vec<str>) -> CliOpts {
         } else if a == "--public-port" && i + 1u64 < args.len() {
             i += 1u64
             opts.public_port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--upstream-port" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.upstream_port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--parent-pid" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.parent_pid = (std.num.parse_i64(args[i]) ?? 0i64).to_i32()
         } else if a == "--data-dir" && i + 1u64 < args.len() {
             i += 1u64
             opts.data_dir = args[i].clone()
@@ -57,8 +68,9 @@ priv layer WorkerExchange(
     helm_db: helmd_sqlite.Db,
     pod_id: str,
     started_ns: i64,
+    upstream_port: u16,
     allow_fault_inject: bool,
-): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/_worker_ping", 1u32)?
         b.add(.Get, "/health", 2u32)?
@@ -93,7 +105,7 @@ priv layer WorkerExchange(
             let .Some(caller) = caller_opt else {
                 return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
             }
-            let (status, resp_json) = handle_blood_rpc(helm_db, pod_id, started_ns, allow_fault_inject, caller, req.body_bytes())
+            let (status, resp_json) = handle_blood_rpc(helm_db, pod_id, started_ns, upstream_port, allow_fault_inject, caller, auth_h, req.body_bytes())
             return http.Outcome.Reply(json_resp(status, move resp_json))
         }
         if meta.route_id == 5u32 {
@@ -152,7 +164,44 @@ priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
     let args = provide { std.sys.Host } { std.os.args() }
-    let opts = parse_args(args)
+    let opts = parse_args(args.clone())
+    if opts.tz_check_mode && args.len() >= 2u64 {
+        // Batch input lines: "<tz>\t<cron>\t<iso_after>" -> stdout "<next_iso_or_NONE>"
+        provide { std.sys.Host } {
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(args[1u64].clone())
+            let raw = raw_opt ?? ""
+            let lines = raw.split("\n")
+            let tz_cache: Map<str, TzData> = Map.new()
+            let out = std.bytes.Bytes.with_capacity(raw.len() + 128u64)
+            for i in 0u64..lines.len() {
+                let ln = lines[i].trim().clone()
+                if ln.len() == 0u64 { continue }
+                let parts = ln.split("\t")
+                if parts.len() < 3u64 { continue }
+                let tz_name = parts[0u64].clone()
+                let cron_s = parts[1u64].clone()
+                let after_s = parts[2u64].clone()
+                let tz_opt: Option<TzData> = match (try tz_cache.get(tz_name)) {
+                    .Ok(c) => .Some(c),
+                    .Err(_) => match load_tz(tz_name.clone()) {
+                        .Some(l) => { tz_cache.insert(tz_name.clone(), l.clone()); .Some(l) },
+                        .None => .None,
+                    },
+                }
+                let res_s = match (tz_opt, parse_cron_5(cron_s), parse_iso_ms(after_s)) {
+                    (.Some(tz), .Some(c), .Some(ms)) => match next_due_tz(c, ms, tz) {
+                        .Some(nx) => format_iso_ms(nx),
+                        .None => "NONE",
+                    },
+                    _ => "ERR",
+                }
+                out.push_str(res_s)
+                out.push_byte(10u8)
+            }
+            let _ = try std.sys.Stdio.write_out(out.view_of())
+        }
+        return
+    }
     if opts.port == 0u16 || opts.data_dir.len() == 0u64 || opts.db_path.len() == 0u64 {
         provide { std.sys.Host } {
             std.sys.Stdio.eprintln("usage: helmd-blood --port <N> --host <H> --data-dir <DIR> --db <DB> [--bun <BIN>] [--upstream-cli <PATH>]")
@@ -160,7 +209,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
         return
     }
     if opts.worker_mode {
-        provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+            if opts.parent_pid > 1i32 {
+                let _ = helmd_sqlite.watch_parent_death(opts.parent_pid)
+            }
             let env_owner = std.sys.Env.var("HELM_TOKEN")
             let env_mesh = std.sys.Env.var("HELM_MESH_TOKEN")
             let owner_pinned = env_owner is .Some(_)
@@ -200,14 +252,14 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
                 },
             })?
             defer http.ServerHandle.release(move handle)
-            provide { WorkerExchange(cfg, helm_db, pod_id, started_ns, allow_fault), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            provide { WorkerExchange(cfg, helm_db, pod_id, started_ns, opts.upstream_port, allow_fault), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 srv.run_on_signals(sigs)?
             }
         }
         return
     }
 
-    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
         let upstream_port = pick_free_port()
         let worker_port = pick_free_port()
         if upstream_port == 0u16 || worker_port == 0u16 || upstream_port == 4242u16 || worker_port == 4242u16 || upstream_port == worker_port {
@@ -215,10 +267,18 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
             return
         }
 
-        // 1. Start TypeScript upstream on internal loopback port
+        // Write tiny stdin-EOF parent-death preload for the Bun upstream so even `kill -9 <supervisor>`
+        // immediately terminates the TS upstream child (kernel closes the inherited stdin pipe).
+        let preload_path = "${opts.data_dir}/.helmd-parent-watch.js"
+        let preload_body = std.bytes.of_str("process.stdin.resume();process.stdin.on('end',()=>process.exit(0));process.stdin.on('close',()=>process.exit(0));\n")
+        let _ = try std.sys.Fs.write(preload_path.clone(), preload_body)
+
+        // 1. Start TypeScript upstream on internal loopback port (stdin pipe watched for supervisor death)
         let bun_path = std.sys.Env.var("HELM_BLOOD_BUN") ?? opts.bun_bin
         let cli_path = std.sys.Env.var("HELM_BLOOD_UPSTREAM_CLI") ?? opts.upstream_cli
         let cmd = std.sys.command(bun_path)
+        std.sys.arg(mut cmd, "--preload")
+        std.sys.arg(mut cmd, preload_path)
         std.sys.arg(mut cmd, cli_path)
         std.sys.arg(mut cmd, "daemon")
         std.sys.arg(mut cmd, "--port")
@@ -231,7 +291,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
         std.sys.arg(mut cmd, opts.db_path)
 
         let spawn_opts = std.sys.SpawnOptions {
-            stdin: .Null,
+            stdin: .Pipe,
             stdout: .Inherit,
             stderr: .Inherit,
             own_group: true,
@@ -246,12 +306,15 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
             return
         }
 
-        // 2. Start isolated Blood worker on internal loopback port
+        // 2. Start isolated Blood worker on internal loopback port (with OS parent-death watchdog!)
         let self_exe = std.sys.Process.self_path()?
+        let sup_pid = helmd_sqlite.getpid()
         let worker_sup = WorkerSupervisor.new(WorkerConfig {
             self_exe,
             worker_port,
             public_port: opts.port,
+            upstream_port,
+            parent_pid: sup_pid,
             data_dir: opts.data_dir.clone(),
             db_path: opts.db_path.clone(),
         })

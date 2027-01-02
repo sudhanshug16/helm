@@ -13,6 +13,8 @@ pub shareable extern service NativeDb {
     fn buf_read(buf_handle: u64, offset: u64, mut out: [u8]) -> i64 = "hdb_buf_read"
     fn buf_free(buf_handle: u64) = "hdb_buf_free"
     fn sqlite_version(mut out: [u8]) -> i64 = "hdb_sqlite_version"
+    fn getpid() -> i32 = "hdb_getpid"
+    fn watch_parent_death(expected_ppid: i32) -> i32 = "hdb_watch_parent_death"
 }
 
 /// Safe non-FFI service facade over `NativeDb` so downstream packages (like `daemon`)
@@ -27,6 +29,8 @@ pub shareable service Sqlite {
     fn lookup_device_raw(handle: u64, token_hash: str) -> Option<str>;
     fn query_rows_json_raw(handle: u64, sql: str, params_json: str) -> Option<str>;
     fn version_raw() -> str;
+    fn getpid_raw() -> i32;
+    fn watch_parent_death_raw(expected_ppid: i32) -> bool;
 }
 
 pub layer Sqlite.Live: Sqlite needs { NativeDb } {
@@ -119,6 +123,12 @@ pub layer Sqlite.Live: Sqlite needs { NativeDb } {
         if n <= 0i64 { return "" }
         std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
     }
+    fn getpid_raw() -> i32 {
+        NativeDb.getpid()
+    }
+    fn watch_parent_death_raw(expected_ppid: i32) -> bool {
+        NativeDb.watch_parent_death(expected_ppid) != 0i32
+    }
 }
 
 pub struct DbError {
@@ -179,4 +189,12 @@ pub fn Db.lookup_device(db: Db, token_hash: str) -> Option<PairedDeviceRow> need
 
 pub fn version() -> str needs { Sqlite } {
     Sqlite.version_raw()
+}
+
+pub fn getpid() -> i32 needs { Sqlite } {
+    Sqlite.getpid_raw()
+}
+
+pub fn watch_parent_death(expected_ppid: i32) -> bool needs { Sqlite } {
+    Sqlite.watch_parent_death_raw(expected_ppid)
 }
