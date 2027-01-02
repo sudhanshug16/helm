@@ -312,7 +312,7 @@ async function localComputer(name: string, helmd: string, dir: string): Promise<
   const url = `http://127.0.0.1:${port}`;
   const token = crypto.randomUUID();
   const self = localProcess(name, [helmd, "d"], `${url}/health`, cleanEnv(home, {
-    HELM_DATA_DIR: join(home, "data"), HELM_HOST: "127.0.0.1", HELM_PORT: String(port), HELM_POD_NAME: name, HELM_OWNER_TOKEN: token, HELM_TAILSCALE: "0", HELM_PLAYWRIGHT: "0",
+    HELM_DATA_DIR: join(home, "data"), HELM_HOST: "127.0.0.1", HELM_PORT: String(port), HELM_POD_NAME: name, HELM_TOKEN: token, HELM_TAILSCALE: "0", HELM_PLAYWRIGHT: "0",
     HELM_UPDATE_CHECK_MS: "0", HELM_SYNC_INTERVAL_MS: "1000", HELM_RUN_TIMING: JSON.stringify(TIMING),
     HTTP_PROXY: await network(url), NO_PROXY: "",
   }), home);
