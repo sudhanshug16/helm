@@ -15,6 +15,14 @@ import {
 import type { LiveStream } from "../../lib/stream-store";
 import type { OutboxEntry } from "../../lib/outbox";
 import type { SecretRequest } from "@helm/protocol";
+import {
+  isFenceClose,
+  matchFenceOpen,
+  matchListItemStart,
+  stripContainerIndent,
+  stripOneBlockquoteMarker,
+  type FenceOpen,
+} from "./markdown-safety";
 
 export type TranscriptItem =
   | TimelineRow
@@ -123,14 +131,10 @@ export const MAX_QUOTE_CHUNK_LINES = 10;
 export const MAX_PARAGRAPH_CHARS = 720;
 export const MAX_PARAGRAPH_LINES = 12;
 
-const FENCE_RE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`~]*)\s*$/;
-const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
-const RULE_RE = /^\s{0,3}(?:(\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/;
-const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
-const BULLET_RE = /^\s{0,3}[-*+]\s+(.+)$/;
-const ORDERED_RE = /^\s{0,3}(\d{1,4})[.)]\s+(.+)$/;
-const CONTINUATION_RE = /^(?:\s{2,}|\t)\S/;
-const STANDALONE_IMAGE_RE = /^\s*!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)\s*$/;
+const HEADING_RE = /^ {0,3}(#{1,6})(?:[ \t]+|$)/;
+const RULE_RE = /^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/;
+const QUOTE_RE = /^ {0,3}>/;
+const STANDALONE_IMAGE_RE = /^ {0,3}!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)\s*$/;
 const TABLE_SEP_CELL_RE = /^:?-{2,}:?$/;
 
 function splitTableCells(line: string): string[] {
@@ -172,25 +176,161 @@ function isTableStart(lines: readonly string[], index: number): boolean {
   return headers.length > 0 && !(headers.length === 1 && !header.trim().includes("|"));
 }
 
-function isBlockStart(lines: readonly string[], index: number): boolean {
+/**
+ * True when `lines[index]` can interrupt an open paragraph under CommonMark + GFM:
+ * fences, headings, thematic breaks, blockquotes, non-empty unordered lists,
+ * ordered lists starting at `1.`/`1)`, standalone images, or GFM tables.
+ */
+function canInterruptParagraph(lines: readonly string[], index: number): boolean {
   const line = lines[index]!;
-  return (
-    FENCE_RE.test(line) ||
-    HEADING_RE.test(line) ||
-    RULE_RE.test(line) ||
-    QUOTE_RE.test(line) ||
-    BULLET_RE.test(line) ||
-    ORDERED_RE.test(line) ||
-    STANDALONE_IMAGE_RE.test(line) ||
-    isTableStart(lines, index)
-  );
+  if (matchFenceOpen(line) !== null) return true;
+  if (HEADING_RE.test(line)) return true;
+  if (RULE_RE.test(line)) return true;
+  if (QUOTE_RE.test(line)) return true;
+  if (STANDALONE_IMAGE_RE.test(line)) return true;
+  if (isTableStart(lines, index)) return true;
+  const listItem = matchListItemStart(line);
+  if (listItem && listItem.rest.trim().length > 0) {
+    if (!listItem.ordered || listItem.start === 1) return true;
+  }
+  return false;
 }
 
-function isClosingFence(line: string, marker: string): boolean {
-  return (
-    line.trim().startsWith(marker[0]!.repeat(marker.length)) &&
-    /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)
-  );
+type InnerContainer =
+  | { readonly kind: "quote" }
+  | { readonly kind: "list_item"; readonly indent: number };
+
+interface ContainerFenceTracker {
+  readonly stack: InnerContainer[];
+  openFence: FenceOpen | null;
+}
+
+function createTrackerFromRest(rest: string): ContainerFenceTracker {
+  const tracker: ContainerFenceTracker = { stack: [], openFence: null };
+  let cur = rest;
+  while (cur.trim()) {
+    const q = stripOneBlockquoteMarker(cur);
+    if (q) {
+      tracker.stack.push({ kind: "quote" });
+      cur = q.rest;
+      continue;
+    }
+    if (RULE_RE.test(cur)) break;
+    const item = matchListItemStart(cur);
+    if (item) {
+      tracker.stack.push({ kind: "list_item", indent: item.contentIndent });
+      cur = item.rest;
+      continue;
+    }
+    break;
+  }
+  const fence = matchFenceOpen(cur);
+  if (fence) tracker.openFence = fence;
+  return tracker;
+}
+
+/** Advances a container+fence tracker by one line already stripped of the outer list item's indent. */
+function advanceTracker(tracker: ContainerFenceTracker, lineRest: string): void {
+  let rest = lineRest;
+  let matched = 0;
+  for (; matched < tracker.stack.length; matched++) {
+    const frame = tracker.stack[matched]!;
+    if (frame.kind === "quote") {
+      const q = stripOneBlockquoteMarker(rest);
+      if (!q) break;
+      rest = q.rest;
+    } else {
+      if (!rest.trim()) {
+        rest = "";
+        continue;
+      }
+      const s = stripContainerIndent(rest, frame.indent);
+      if (!s.matched) break;
+      rest = s.rest;
+    }
+  }
+  const allMatched = matched === tracker.stack.length;
+
+  if (tracker.openFence !== null) {
+    if (allMatched) {
+      if (rest.trim() && isFenceClose(rest, tracker.openFence)) {
+        tracker.openFence = null;
+      }
+      return;
+    }
+    tracker.openFence = null;
+  }
+
+  if (!allMatched) tracker.stack.length = matched;
+  if (!rest.trim()) return;
+
+  while (rest.trim()) {
+    const q = stripOneBlockquoteMarker(rest);
+    if (q) {
+      tracker.stack.push({ kind: "quote" });
+      rest = q.rest;
+      continue;
+    }
+    if (RULE_RE.test(rest)) break;
+    const item = matchListItemStart(rest);
+    if (item) {
+      tracker.stack.push({ kind: "list_item", indent: item.contentIndent });
+      rest = item.rest;
+      continue;
+    }
+    break;
+  }
+  const fence = matchFenceOpen(rest);
+  if (fence) tracker.openFence = fence;
+}
+
+/** Checks whether a future non-blank line continues a tracker's active stack (used for blank-line lookahead). */
+function lineContinuesTracker(tracker: ContainerFenceTracker, lineRest: string): boolean {
+  let rest = lineRest;
+  for (const frame of tracker.stack) {
+    if (frame.kind === "quote") {
+      const q = stripOneBlockquoteMarker(rest);
+      if (!q) return false;
+      rest = q.rest;
+    } else {
+      const s = stripContainerIndent(rest, frame.indent);
+      if (!s.matched) return false;
+      rest = s.rest;
+    }
+  }
+  return true;
+}
+
+/**
+ * Splits blockquote lines into bounded chunks (~MAX_QUOTE_CHUNK_LINES) without EVER slicing
+ * in the middle of an open fenced code block inside the blockquote.
+ */
+function splitBlockquoteSafely(quoteLines: readonly string[]): { chunks: string[]; openFenceAtEnd: boolean } {
+  // Compute whether a fenced code block is open after each line inside the blockquote.
+  const openAfterLine: boolean[] = new Array(quoteLines.length).fill(false);
+  const tracker: ContainerFenceTracker = { stack: [], openFence: null };
+  for (let i = 0; i < quoteLines.length; i++) {
+    advanceTracker(tracker, quoteLines[i]!);
+    openAfterLine[i] = tracker.openFence !== null;
+  }
+  const openFenceAtEnd = openAfterLine[quoteLines.length - 1] ?? false;
+
+  if (quoteLines.length <= MAX_QUOTE_CHUNK_LINES) {
+    return { chunks: [quoteLines.join("\n")], openFenceAtEnd };
+  }
+
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < quoteLines.length) {
+    let end = Math.min(quoteLines.length, start + MAX_QUOTE_CHUNK_LINES);
+    // Never cut while a fenced code block is still open inside the blockquote.
+    while (end < quoteLines.length && openAfterLine[end - 1]) {
+      end++;
+    }
+    chunks.push(quoteLines.slice(start, end).join("\n"));
+    start = end;
+  }
+  return { chunks, openFenceAtEnd };
 }
 
 /**
@@ -289,18 +429,17 @@ export function splitMarkdownIntoFeedBlocks(
       continue;
     }
 
-    // 1. Fenced code block (split into <= MAX_CODE_CHUNK_LINES chunks when long).
-    const fence = FENCE_RE.exec(line);
+    // 1. CommonMark fenced code block (0..3 spaces indent, backticks/tildes, info strings with spaces, longer fences).
+    const fence = matchFenceOpen(line);
     if (fence) {
-      const marker = fence[1]!;
-      const lang = fence[2] ?? "";
-      const opener = `${marker}${lang}`;
+      const openerLine = line;
+      const closingLine = `${" ".repeat(fence.indent)}${fence.marker}`;
       const bodyLines: string[] = [];
       index++;
       let closed = false;
       while (index < lines.length) {
         const candidate = lines[index]!;
-        if (isClosingFence(candidate, marker)) {
+        if (isFenceClose(candidate, fence)) {
           closed = true;
           index++;
           break;
@@ -308,19 +447,32 @@ export function splitMarkdownIntoFeedBlocks(
         bodyLines.push(candidate);
         index++;
       }
+      // For an unclosed fence whose trailing `\n` lands right after a full chunk boundary
+      // (`length % MAX_CODE_CHUNK_LINES === 1` with terminal `""`), drop that terminal `""`
+      // so we don't emit a phantom empty continuation chunk before line 23 starts, while
+      // closing the rendered fence markdown with `openFence: true` kept for streaming.
+      let closedForRender = closed;
+      if (
+        !closed &&
+        bodyLines.length > MAX_CODE_CHUNK_LINES &&
+        bodyLines.length % MAX_CODE_CHUNK_LINES === 1 &&
+        bodyLines[bodyLines.length - 1] === ""
+      ) {
+        bodyLines.pop();
+        closedForRender = true;
+      }
       if (bodyLines.length <= MAX_CODE_CHUNK_LINES) {
-        const md = closed
-          ? `${opener}\n${bodyLines.join("\n")}\n${marker}`
-          : `${opener}\n${bodyLines.join("\n")}`;
+        const body = bodyLines.length > 0 ? `\n${bodyLines.join("\n")}` : "";
+        const md = closedForRender ? `${openerLine}${body}\n${closingLine}` : `${openerLine}${body}`;
         rawChunks.push({ kind: "code", markdown: md, openFence: !closed });
       } else {
         for (let start = 0; start < bodyLines.length; start += MAX_CODE_CHUNK_LINES) {
           const slice = bodyLines.slice(start, start + MAX_CODE_CHUNK_LINES);
           const isLastSlice = start + MAX_CODE_CHUNK_LINES >= bodyLines.length;
           const isOpen = !closed && isLastSlice;
-          const md = isOpen
-            ? `${opener}\n${slice.join("\n")}`
-            : `${opener}\n${slice.join("\n")}\n${marker}`;
+          const md = !closedForRender && isLastSlice
+            ? `${openerLine}\n${slice.join("\n")}`
+            : `${openerLine}\n${slice.join("\n")}\n${closingLine}`;
           rawChunks.push({
             kind: "code",
             markdown: md,
@@ -344,7 +496,7 @@ export function splitMarkdownIntoFeedBlocks(
         if (
           !candidate.trim() ||
           !candidate.includes("|") ||
-          FENCE_RE.test(candidate) ||
+          matchFenceOpen(candidate) !== null ||
           HEADING_RE.test(candidate) ||
           QUOTE_RE.test(candidate)
         ) {
@@ -392,45 +544,87 @@ export function splitMarkdownIntoFeedBlocks(
       continue;
     }
 
-    // 6. Blockquote (split into <= MAX_QUOTE_CHUNK_LINES chunks).
+    // 6. Blockquote (container-aware: never splits mid-fence inside a blockquote).
     if (QUOTE_RE.test(line)) {
       const quoteLines: string[] = [];
       while (index < lines.length && QUOTE_RE.test(lines[index]!)) {
         quoteLines.push(lines[index]!);
         index++;
       }
-      for (let start = 0; start < quoteLines.length; start += MAX_QUOTE_CHUNK_LINES) {
-        const isLastSlice = start + MAX_QUOTE_CHUNK_LINES >= quoteLines.length;
+      const { chunks: quoteChunks, openFenceAtEnd } = splitBlockquoteSafely(quoteLines);
+      quoteChunks.forEach((chunkMd, chunkIdx) => {
+        const isLastSlice = chunkIdx === quoteChunks.length - 1;
         rawChunks.push({
           kind: "quote",
-          markdown: quoteLines.slice(start, start + MAX_QUOTE_CHUNK_LINES).join("\n"),
-          ...(start > 0 ? { continuedFromPrev: true } : {}),
+          markdown: chunkMd,
+          ...(isLastSlice && openFenceAtEnd ? { openFence: true } : {}),
+          ...(chunkIdx > 0 ? { continuedFromPrev: true } : {}),
           ...(!isLastSlice ? { continuedBelow: true } : {}),
         });
-      }
+      });
       continue;
     }
 
-    // 7. Ordered / unordered list (split every <= MAX_LIST_CHUNK_ITEMS items).
-    const isBullet = BULLET_RE.test(line);
-    const isOrdered = !isBullet && ORDERED_RE.test(line);
-    if (isBullet || isOrdered) {
-      const pattern = isOrdered ? ORDERED_RE : BULLET_RE;
-      const itemGroups: string[][] = [];
+    // 7. Ordered / unordered list (container-aware: tracks fences & blank lines inside list items).
+    const firstListItem = matchListItemStart(line);
+    if (firstListItem) {
+      const isOrdered = firstListItem.ordered;
+      const itemGroups: string[][] = [[line]];
+      let itemIndent = firstListItem.contentIndent;
+      let tracker = createTrackerFromRest(firstListItem.rest);
+      index++;
+
       while (index < lines.length) {
         const current = lines[index]!;
-        if (pattern.test(current)) {
-          itemGroups.push([current]);
+
+        if (!current.trim()) {
+          // Blank line: keep inside current item if a fence is open or next non-blank line is indented into this item.
+          let nextNonBlank = index + 1;
+          while (nextNonBlank < lines.length && !lines[nextNonBlank]!.trim()) nextNonBlank++;
+          if (nextNonBlank >= lines.length) {
+            if (tracker.openFence !== null) {
+              itemGroups[itemGroups.length - 1]!.push(current);
+              index++;
+              continue;
+            }
+            break;
+          }
+          const nextLine = lines[nextNonBlank]!;
+          const strippedNext = stripContainerIndent(nextLine, itemIndent);
+          if (strippedNext.matched) {
+            if (tracker.openFence === null || lineContinuesTracker(tracker, strippedNext.rest)) {
+              itemGroups[itemGroups.length - 1]!.push(current);
+              index++;
+              continue;
+            }
+          }
+          break;
+        }
+
+        // Check if `current` belongs to the active list item via indentation.
+        const stripped = stripContainerIndent(current, itemIndent);
+        if (stripped.matched) {
+          itemGroups[itemGroups.length - 1]!.push(current);
+          advanceTracker(tracker, stripped.rest);
           index++;
           continue;
         }
-        if (itemGroups.length > 0 && CONTINUATION_RE.test(current) && !FENCE_RE.test(current)) {
-          itemGroups[itemGroups.length - 1]!.push(current);
-          index++;
-          continue;
+
+        // Indentation dropped below `itemIndent` -> active item (and any open fence inside it) ends.
+        if (!RULE_RE.test(current)) {
+          const sibling = matchListItemStart(current);
+          if (sibling && sibling.ordered === isOrdered) {
+            itemGroups.push([current]);
+            itemIndent = sibling.contentIndent;
+            tracker = createTrackerFromRest(sibling.rest);
+            index++;
+            continue;
+          }
         }
         break;
       }
+
+      const listOpenFence = tracker.openFence !== null;
       for (let start = 0; start < itemGroups.length; start += MAX_LIST_CHUNK_ITEMS) {
         const slice = itemGroups
           .slice(start, start + MAX_LIST_CHUNK_ITEMS)
@@ -440,6 +634,7 @@ export function splitMarkdownIntoFeedBlocks(
         rawChunks.push({
           kind: "list",
           markdown: slice,
+          ...(isLastSlice && listOpenFence ? { openFence: true } : {}),
           ...(start > 0 ? { continuedFromPrev: true } : {}),
           ...(!isLastSlice ? { continuedBelow: true } : {}),
         });
@@ -449,7 +644,7 @@ export function splitMarkdownIntoFeedBlocks(
 
     // 8. Paragraph (split into prefix-stable chunks if very long).
     const paraLines: string[] = [];
-    while (index < lines.length && lines[index]!.trim() && (paraLines.length === 0 || !isBlockStart(lines, index))) {
+    while (index < lines.length && lines[index]!.trim() && (paraLines.length === 0 || !canInterruptParagraph(lines, index))) {
       paraLines.push(lines[index]!);
       index++;
     }

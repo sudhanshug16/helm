@@ -5,8 +5,8 @@ export { VoiceComposer } from "./Composer";
 export { AttachmentList, CitationCard, ContextChips } from "./ContextParts";
 export { formatDuration, formatElapsed, formatTime, formatTokenCount, runStatusLabel, runTokenUsage } from "./format";
 export {
-  MarkdownText, clearMarkdownCache, markdownParseStats, parseInline, parseMarkdownBlocks, resolveImageUri, safeImageUrl, safeLinkUrl, splitStreamingMarkdown, stabilizeStreamingTail,
-  type InlineNode, type MarkdownBlock, type MarkdownListItem, type TableAlign,
+  MarkdownText, analyzeNativeMarkdownForPod, classifyMarkdownImage, clearMarkdownCache, detectSpoofedLink, markdownParseStats, parseInline, parseMarkdownBlocks, prepareNativeMarkdown, resolveImageUri, safeImageUrl, safeLinkUrl, splitStreamingMarkdown, stabilizeStreamingTail, stripBidiControls,
+  type ExternalMarkdownImage, type InlineNode, type MarkdownBlock, type MarkdownImageDecision, type MarkdownListItem, type PreparedNativeMarkdown, type SpoofedLinkInfo, type TableAlign, type TooLargeMarkdownImage,
 } from "./MarkdownText";
 export { PinnedSecretsDock, SecretRequestCard, secretDeliveryCaption } from "./SecretRequestCard";
 export { ToolGroup } from "./ToolGroup";

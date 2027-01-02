@@ -359,14 +359,14 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
                   <CitationCard key={citation.id ?? index} citation={citation} onJumpToMessage={onJumpToMessage} />
                 ))}
                 {texts.map((text, index) => (
-                  <NativeMarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
+                  <NativeMarkdownText key={index} text={text.markdown} messageId={row.message.id} cached onOpenLink={onOpenLink} />
                 ))}
               </View>
             </CollapsibleOwnerBody>
           ) : (
             <View style={{ gap: 8 }}>
               {texts.map((text, index) => (
-                <NativeMarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
+                <NativeMarkdownText key={index} text={text.markdown} messageId={row.message.id} cached onOpenLink={onOpenLink} />
               ))}
             </View>
           )}
@@ -717,7 +717,7 @@ const EventRow = memo(function EventRow({
             borderLeftColor: c.lineStrong,
           }}
         >
-          <NativeMarkdownText text={event.detail} cached onOpenLink={onOpenLink} />
+          <NativeMarkdownText text={event.detail} messageId={row.messageId ?? row.key} cached onOpenLink={onOpenLink} />
         </View>
       ) : null}
     </View>
@@ -823,7 +823,7 @@ const UnsentRow = memo(function UnsentRow({
             opacity: failed ? 0.8 : 0.9,
           }}
         >
-          <NativeMarkdownText text={entry.content} cached onOpenLink={onOpenLink} />
+          <NativeMarkdownText text={entry.content} messageId={entry.id} cached onOpenLink={onOpenLink} />
         </View>
       ) : null}
       {attachments.length > 0 ? <AttachmentList attachments={attachments} align="end" /> : null}
@@ -1120,6 +1120,7 @@ const AssistantBlockRow = memo(
       >
         <NativeMarkdownText
           text={row.markdown}
+          messageId={row.messageId}
           cached
           onOpenLink={callbacks.onOpenLink}
           onOpenMenu={openMenu}
@@ -1165,7 +1166,13 @@ const LiveTailRow = memo(function LiveTailRow({
   return (
     <View style={{ alignSelf: "stretch", gap: 6 }}>
       {text.trim() ? (
-        <NativeMarkdownText text={text} cached={false} streaming onOpenLink={onOpenLink} />
+        <NativeMarkdownText
+          text={text}
+          messageId={row.messageId}
+          cached={false}
+          streaming
+          onOpenLink={onOpenLink}
+        />
       ) : null}
       {activeCount > 0 ? (
         <Text variant="caption" tone="muted">

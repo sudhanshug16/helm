@@ -1,10 +1,38 @@
 import { Fragment, memo, useCallback, useMemo, useState, type ReactNode } from "react";
-import { Dimensions, Image, Linking, Modal, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { Alert, Dimensions, Image, Linking, Modal, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { router, type Href } from "expo-router";
 import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
 import { pod } from "../../lib/helm";
 import { fontWeight, monoFont, radius, typeScale, useThemeColors, type ThemeColors } from "../../lib/theme";
+import {
+  analyzeNativeMarkdown,
+  classifyMarkdownImage,
+  detectSpoofedLink,
+  isFenceClose,
+  matchFenceOpen,
+  safeLinkUrl,
+  stripBidiControls,
+  stripFenceIndent,
+  type ExternalMarkdownImage,
+  type FenceOpen,
+  type MarkdownImageDecision,
+  type PreparedNativeMarkdown,
+  type SpoofedLinkInfo,
+  type TooLargeMarkdownImage,
+} from "./markdown-safety";
+
+export {
+  classifyMarkdownImage,
+  detectSpoofedLink,
+  safeLinkUrl,
+  stripBidiControls,
+  type ExternalMarkdownImage,
+  type MarkdownImageDecision,
+  type PreparedNativeMarkdown,
+  type SpoofedLinkInfo,
+  type TooLargeMarkdownImage,
+};
 
 /* ------------------------------------------------------------------------ */
 /* Pure GFM parser (tables, task lists, strikethrough, images, helm://)     */
@@ -49,7 +77,6 @@ export const markdownParseStats = {
   },
 };
 
-const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)\s*$/;
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const QUOTE = /^\s{0,3}>\s?(.*)$/;
@@ -122,7 +149,7 @@ function startsTable(lines: readonly string[], index: number): TableAlign[] | nu
 const startsBlock = (lines: readonly string[], index: number) => {
   const line = lines[index]!;
   return (
-    FENCE.test(line) ||
+    matchFenceOpen(line) !== null ||
     HEADING.test(line) ||
     RULE.test(line) ||
     QUOTE.test(line) ||
@@ -151,23 +178,22 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
     const line = lines[index]!;
     if (!line.trim()) { index++; continue; }
 
-    const fence = FENCE.exec(line);
+    const fence = matchFenceOpen(line);
     if (fence) {
-      const marker = fence[1]!;
       const body: string[] = [];
       index++;
       let closed = false;
       while (index < lines.length) {
         const candidate = lines[index]!;
-        if (candidate.trim().startsWith(marker[0]!.repeat(marker.length)) && /^\s{0,3}(`{3,}|~{3,})\s*$/.test(candidate)) {
+        if (isFenceClose(candidate, fence)) {
           closed = true;
           index++;
           break;
         }
-        body.push(candidate);
+        body.push(stripFenceIndent(candidate, fence.indent));
         index++;
       }
-      blocks.push({ type: "code", ...(fence[2] && { lang: fence[2] }), code: body.join("\n"), ...(!closed && { open: true }) });
+      blocks.push({ type: "code", ...(fence.lang && { lang: fence.lang }), code: body.join("\n"), ...(!closed && { open: true }) });
       continue;
     }
 
@@ -181,7 +207,7 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
       const rows: string[][] = [];
       while (index < lines.length) {
         const candidate = lines[index]!;
-        if (!candidate.trim() || !candidate.includes("|") || FENCE.test(candidate) || HEADING.test(candidate) || QUOTE.test(candidate)) break;
+        if (!candidate.trim() || !candidate.includes("|") || matchFenceOpen(candidate) !== null || HEADING.test(candidate) || QUOTE.test(candidate)) break;
         const cells = splitTableCells(candidate);
         rows.push(Array.from({ length: colCount }, (_, i) => cells[i] ?? ""));
         index++;
@@ -205,7 +231,7 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
 
     const img = STANDALONE_IMAGE.exec(line);
     if (img) {
-      blocks.push({ type: "image", alt: img[1]!.trim(), src: safeImageUrl(img[2]!) });
+      blocks.push({ type: "image", alt: stripBidiControls(img[1]!).trim(), src: img[2]!.trim() });
       index++;
       continue;
     }
@@ -232,7 +258,7 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
         const match = pattern.exec(current);
         if (match) {
           items.push(parseListItem(isOrdered ? match[2]! : match[1]!, isOrdered));
-        } else if (items.length && CONTINUATION.test(current) && !FENCE.test(current)) {
+        } else if (items.length && CONTINUATION.test(current) && matchFenceOpen(current) === null) {
           items[items.length - 1]!.text += ` ${current.trim()}`;
         } else {
           break;
@@ -253,37 +279,26 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
   return blocks;
 }
 
-const SAFE_WEB_LINK = /^(https?:\/\/[^\s]+|mailto:[^\s]+|tel:[+\d][\d\s().-]*)$/i;
-const SAFE_SLACK_LINK = /^slack:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/i;
-const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
-const SAFE_POD_ATTACHMENT = /^\/api\/attachments\/[A-Za-z0-9._~/%-]+$/;
-
-/**
- * Returns the URL when it uses an allowed scheme (`https:`, `http:`, `mailto:`, `tel:`, `slack://`,
- * or validated `helm://` chat/join links), else `null`.
- */
-export function safeLinkUrl(url: string): string | null {
-  const trimmed = url.trim();
-  // eslint-disable-next-line no-control-regex
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  if (SAFE_WEB_LINK.test(trimmed)) return trimmed;
-  if (SAFE_SLACK_LINK.test(trimmed)) return trimmed;
-  if (/^helm:\/\//i.test(trimmed)) {
-    if (parseChatDebugUri(trimmed) || parseHubJoinLink(trimmed)) return trimmed;
-    return null;
+/** Returns all configured pod / Hub base URLs owned by the user (for trusted attachment/file image auto-loading). */
+export function getTrustedPodUrls(): string[] {
+  const urls: string[] = [];
+  const active = pod.getSnapshot().url;
+  if (active) urls.push(active);
+  for (const saved of pod.getPods()) {
+    if (saved.url && !urls.includes(saved.url)) urls.push(saved.url);
   }
-  return null;
+  return urls;
 }
 
-/** Returns an allowed image source (`data:image/*`, pod `/api/attachments/*`, or `http(s)://`), else `null`. */
-export function safeImageUrl(url: string): string | null {
-  const trimmed = url.trim();
-  // eslint-disable-next-line no-control-regex
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  if (SAFE_DATA_IMAGE.test(trimmed)) return trimmed;
-  if (SAFE_POD_ATTACHMENT.test(trimmed) && !trimmed.includes("..")) return trimmed;
-  if (/^https?:\/\/[^\s]+$/i.test(trimmed)) return trimmed;
-  return null;
+/**
+ * Returns an auto-loadable image source ONLY when trusted:
+ * - `data:image/*` within 2 MB and 4,096 px
+ * - own pod/Hub attachments or files (`/api/attachments/*`, `/api/files/*`, or matching paired pod/Hub origin)
+ * Arbitrary remote `http(s)://` and LAN/phone addresses return `null` so they never auto-load.
+ */
+export function safeImageUrl(url: string, trustedPodUrls?: readonly string[]): string | null {
+  const decision = classifyMarkdownImage(url, trustedPodUrls ?? getTrustedPodUrls());
+  return decision.kind === "inline" ? decision.src : null;
 }
 
 const ESCAPABLE = /[\\`*_~[\]()#>!+.-]/;
@@ -309,7 +324,7 @@ function findItalicEnd(text: string, from: number, marker: string): number {
 /** Parses inline `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `![alt](src)`, `[text](url)`, and bare links (`https://`, `helm://`, `slack://`). */
 export function parseInline(text: string): InlineNode[] {
   markdownParseStats.inline += 1;
-  return parseInlineInner(text);
+  return parseInlineInner(stripBidiControls(text));
 }
 
 function parseInlineInner(text: string): InlineNode[] {
@@ -458,8 +473,30 @@ function getParsedDoc(text: string, cached: boolean): ParsedMarkdownDoc {
   return built;
 }
 
+const MAX_REVEALED_MESSAGES = 120;
+const revealedMessageImages = new Map<string, Set<string>>();
+
+export function isExternalImageRevealed(messageId: string | undefined, url: string): boolean {
+  if (!messageId) return false;
+  return revealedMessageImages.get(messageId)?.has(url) ?? false;
+}
+
+export function revealExternalImageForMessage(messageId: string, url: string): void {
+  let set = revealedMessageImages.get(messageId);
+  if (!set) {
+    if (revealedMessageImages.size >= MAX_REVEALED_MESSAGES) {
+      const oldest = revealedMessageImages.keys().next().value;
+      if (oldest !== undefined) revealedMessageImages.delete(oldest);
+    }
+    set = new Set();
+    revealedMessageImages.set(messageId, set);
+  }
+  set.add(url);
+}
+
 export function clearMarkdownCache(): void {
   docCache.clear();
+  revealedMessageImages.clear();
 }
 
 export function markdownCacheSize(): number {
@@ -488,25 +525,22 @@ export function splitStreamingMarkdown(text: string): { committed: string[]; tai
   const lines = normalized.split("\n");
   const committed: string[] = [];
   let blockStart = 0;
-  let fenceMarker: string | null = null;
+  let openFence: FenceOpen | null = null;
   let i = 0;
 
   while (i < lines.length) {
     const line = lines[i]!;
-    if (fenceMarker !== null) {
-      if (
-        line.trim().startsWith(fenceMarker[0]!.repeat(fenceMarker.length)) &&
-        /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)
-      ) {
-        fenceMarker = null;
+    if (openFence !== null) {
+      if (isFenceClose(line, openFence)) {
+        openFence = null;
       }
       i++;
       continue;
     }
 
-    const fence = FENCE.exec(line);
+    const fence = matchFenceOpen(line);
     if (fence) {
-      fenceMarker = fence[1]!;
+      openFence = fence;
       i++;
       continue;
     }
@@ -608,23 +642,16 @@ export function stabilizeStreamingTail(tail: string): string {
   const lines = tail.replace(/\r\n?/g, "\n").split("\n");
 
   // If the tail opens a fenced code block, leave the code verbatim (parser handles `open: true`).
-  let inFence = false;
-  let fenceMarker = "";
+  let openFence: FenceOpen | null = null;
   for (const line of lines) {
-    if (!inFence) {
-      const m = FENCE.exec(line);
-      if (m) {
-        inFence = true;
-        fenceMarker = m[1]!;
-      }
-    } else if (
-      line.trim().startsWith(fenceMarker[0]!.repeat(fenceMarker.length)) &&
-      /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)
-    ) {
-      inFence = false;
+    if (!openFence) {
+      const m = matchFenceOpen(line);
+      if (m) openFence = m;
+    } else if (isFenceClose(line, openFence)) {
+      openFence = null;
     }
   }
-  if (inFence) return tail;
+  if (openFence !== null) return tail;
 
   // Drop a trailing incomplete fence opener (e.g. `` `` `` before the 3rd backtick arrives).
   while (lines.length > 0 && DANGLING_FENCE_PREFIX.test(lines[lines.length - 1]!)) {
@@ -671,7 +698,7 @@ export function stabilizeStreamingTail(tail: string): string {
 
 export function resolveImageUri(src: string | null): string | null {
   if (!src) return null;
-  if (src.startsWith("/api/attachments/")) {
+  if (src.startsWith("/api/attachments/") || src.startsWith("/api/files/")) {
     const base = pod.getSnapshot().url;
     return base ? `${base}${src}` : null;
   }
@@ -690,6 +717,70 @@ function openLinkDefault(url: string) {
     return;
   }
   void Linking.openURL(url).catch(() => undefined);
+}
+
+export function openSafeLinkDirect(url: string, onOpenLink?: (url: string) => void) {
+  const safe = safeLinkUrl(url);
+  if (!safe) return;
+  if (onOpenLink) {
+    onOpenLink(safe);
+    return;
+  }
+  openLinkDefault(safe);
+}
+
+/**
+ * Opens `url` directly for normal links, or shows where it actually leads before opening
+ * when its visible text looks like a different address (`F3`).
+ */
+export function openSafeLinkWithCheck(
+  url: string,
+  spoofed: SpoofedLinkInfo | null | undefined,
+  onOpenLink?: (url: string) => void,
+) {
+  const safe = safeLinkUrl(url);
+  if (!safe) return;
+  if (!spoofed) {
+    openSafeLinkDirect(safe, onOpenLink);
+    return;
+  }
+  const body = `This link says "${spoofed.label}", but it leads to ${spoofed.targetHost}.\n\n${safe}`;
+  if (Platform.OS === "web" && typeof globalThis.confirm === "function") {
+    if (globalThis.confirm(`Open ${spoofed.targetHost}?\n\n${body}`)) {
+      openSafeLinkDirect(safe, onOpenLink);
+    }
+    return;
+  }
+  Alert.alert(
+    `Open ${spoofed.targetHost}?`,
+    body,
+    [
+      { text: "Cancel", style: "cancel" },
+      { text: `Open ${spoofed.targetHost}`, onPress: () => openSafeLinkDirect(safe, onOpenLink) },
+    ],
+  );
+}
+
+function inlinePlainText(nodes: readonly InlineNode[]): string {
+  let out = "";
+  for (const node of nodes) {
+    switch (node.type) {
+      case "text":
+      case "code":
+        out += node.text;
+        break;
+      case "bold":
+      case "italic":
+      case "strike":
+      case "link":
+        out += inlinePlainText(node.children);
+        break;
+      case "image":
+        out += node.alt;
+        break;
+    }
+  }
+  return out;
 }
 
 /** Fast check for single plain paragraphs with no Markdown or auto-link syntax (zero parser allocation). */
@@ -749,12 +840,13 @@ function Inline({
           case "link": {
             const children = <Inline nodes={node.children} c={c} onLink={onLink} />;
             const url = node.url;
+            const labelText = inlinePlainText(node.children);
             return url ? (
               <Text
                 key={position}
                 accessibilityRole="link"
                 style={{ color: c.accent, textDecorationLine: "underline" }}
-                onPress={() => onLink(url)}
+                onPress={() => openSafeLinkWithCheck(url, detectSpoofedLink(labelText, url), onLink)}
               >
                 {children}
               </Text>
@@ -804,38 +896,19 @@ const CodeBlock = memo(function CodeBlock({ code, lang, open }: { code: string; 
   );
 });
 
-function MarkdownImageBlock({ src, alt, onLink }: { src: string | null; alt: string; onLink: (url: string) => void }) {
+function RevealedImageCard({ uri, alt }: { uri: string; alt: string }) {
   const c = useThemeColors();
   const width = Dimensions.get("window").width;
   const [failed, setFailed] = useState(false);
   const [lightbox, setLightbox] = useState(false);
-  const resolved = resolveImageUri(src);
   const label = alt || "Image";
   const maxImgWidth = Math.max(180, Math.min(460, width - 48));
 
-  if (!resolved || failed) {
+  if (failed) {
     return (
-      <Pressable
-        disabled={!resolved}
-        accessibilityRole={resolved ? "link" : undefined}
-        accessibilityLabel={`Image: ${label}`}
-        onPress={() => { if (resolved) onLink(resolved); }}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          alignSelf: "flex-start",
-          paddingHorizontal: 10,
-          paddingVertical: 6,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: c.line,
-          backgroundColor: c.panelAlt,
-        }}
-      >
-        <Text style={{ color: c.muted, fontSize: 12 }}>▣</Text>
-        <Text numberOfLines={1} style={{ color: resolved ? c.accent : c.muted, fontSize: 13 }}>{label}</Text>
-      </Pressable>
+      <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18, paddingVertical: 4 }}>
+        {`Couldn't load image${alt ? ` (${alt})` : ""}`}
+      </Text>
     );
   }
 
@@ -856,7 +929,7 @@ function MarkdownImageBlock({ src, alt, onLink }: { src: string | null; alt: str
         }}
       >
         <Image
-          source={{ uri: resolved }}
+          source={{ uri }}
           accessibilityLabel={label}
           resizeMode="cover"
           onError={() => setFailed(true)}
@@ -876,7 +949,7 @@ function MarkdownImageBlock({ src, alt, onLink }: { src: string | null; alt: str
           style={{ flex: 1, backgroundColor: "#000000dd", alignItems: "center", justifyContent: "center", padding: 16, gap: 12 }}
         >
           <Image
-            source={{ uri: resolved }}
+            source={{ uri }}
             accessibilityLabel={label}
             resizeMode="contain"
             style={{ width: "100%", height: "75%" }}
@@ -886,6 +959,120 @@ function MarkdownImageBlock({ src, alt, onLink }: { src: string | null; alt: str
       </Modal>
     </>
   );
+}
+
+/**
+ * Renders calm grey lines for deferred external images (`"Image from example.com · Show"`)
+ * that load only after a tap (scoped to `messageId`), and `"Image is too large to show here"`
+ * for oversized `data:image/*` payloads (F1a / F1b).
+ */
+export const DeferredMarkdownImages = memo(function DeferredMarkdownImages({
+  messageId,
+  externalImages,
+  tooLargeImages,
+}: {
+  messageId?: string;
+  externalImages: readonly ExternalMarkdownImage[];
+  tooLargeImages: readonly TooLargeMarkdownImage[];
+}) {
+  const c = useThemeColors();
+  const [localRevealed, setLocalRevealed] = useState<ReadonlySet<string>>(() => new Set());
+
+  if (externalImages.length === 0 && tooLargeImages.length === 0) return null;
+
+  const isRevealed = (url: string) =>
+    localRevealed.has(url) || isExternalImageRevealed(messageId, url);
+
+  const handleReveal = (url: string) => {
+    if (messageId) revealExternalImageForMessage(messageId, url);
+    setLocalRevealed((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  };
+
+  return (
+    <View style={{ gap: 6, marginTop: 4 }}>
+      {externalImages.map((img, idx) =>
+        isRevealed(img.url) ? (
+          <RevealedImageCard key={`${img.url}:${idx}`} uri={img.url} alt={img.alt} />
+        ) : (
+          <Pressable
+            key={`${img.url}:${idx}`}
+            accessibilityRole="button"
+            accessibilityLabel={`Show image from ${img.host}`}
+            hitSlop={10}
+            onPress={() => handleReveal(img.url)}
+            style={({ pressed }) => ({
+              alignSelf: "flex-start",
+              paddingVertical: 4,
+              opacity: pressed ? 0.65 : 1,
+            })}
+          >
+            <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18 }}>
+              {`Image from ${img.host} · `}
+              <Text style={{ color: c.muted, fontWeight: fontWeight.medium, textDecorationLine: "underline" }}>
+                Show
+              </Text>
+            </Text>
+          </Pressable>
+        ),
+      )}
+      {tooLargeImages.map((img, idx) => (
+        <Text
+          key={`too-large:${idx}:${img.reason}`}
+          style={{ color: c.muted, fontSize: 13, lineHeight: 18, paddingVertical: 4 }}
+        >
+          Image is too large to show here
+        </Text>
+      ))}
+    </View>
+  );
+});
+
+function MarkdownImageBlock({
+  src,
+  alt,
+  messageId,
+}: {
+  src: string | null;
+  alt: string;
+  messageId?: string;
+}) {
+  const c = useThemeColors();
+  const label = alt || "Image";
+  if (!src) {
+    return <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18 }}>{`[${label}]`}</Text>;
+  }
+  const decision = classifyMarkdownImage(src, getTrustedPodUrls());
+  if (decision.kind === "external") {
+    return (
+      <DeferredMarkdownImages
+        messageId={messageId}
+        externalImages={[{ url: decision.url, host: decision.host, alt }]}
+        tooLargeImages={[]}
+      />
+    );
+  }
+  if (decision.kind === "too_large") {
+    return (
+      <DeferredMarkdownImages
+        messageId={messageId}
+        externalImages={[]}
+        tooLargeImages={[{ alt, reason: decision.reason }]}
+      />
+    );
+  }
+  if (decision.kind !== "inline") {
+    return <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18 }}>{`[${label}]`}</Text>;
+  }
+  const resolved = resolveImageUri(decision.src);
+  if (!resolved) {
+    return <Text style={{ color: c.muted, fontSize: 13, lineHeight: 18 }}>{`[${label}]`}</Text>;
+  }
+  return <RevealedImageCard uri={resolved} alt={alt} />;
 }
 
 const MarkdownTable = memo(function MarkdownTable({
@@ -972,20 +1159,38 @@ const MarkdownTable = memo(function MarkdownTable({
 const MarkdownDocView = memo(function MarkdownDocView({
   text,
   cached,
+  messageId,
   onLink,
 }: {
   text: string;
   cached: boolean;
+  messageId?: string;
   onLink: (url: string) => void;
 }) {
   const c = useThemeColors();
   const base = { color: c.text, fontSize: typeScale.row.fontSize, lineHeight: typeScale.row.lineHeight };
+  const prepared = useMemo(() => analyzeNativeMarkdownForPod(text), [text]);
+  const cleanText = prepared.markdown;
   // Fast path: plain single-paragraph text with no Markdown or URLs skips block/inline parsing entirely.
-  const isPlain = !HAS_MARKDOWN_OR_LINK.test(text);
-  const doc = useMemo(() => (isPlain ? null : getParsedDoc(text, cached)), [isPlain, text, cached]);
+  const isPlain = !HAS_MARKDOWN_OR_LINK.test(cleanText);
+  const doc = useMemo(() => (isPlain ? null : getParsedDoc(cleanText, cached)), [isPlain, cleanText, cached]);
+  const deferred =
+    prepared.externalImages.length > 0 || prepared.tooLargeImages.length > 0 ? (
+      <DeferredMarkdownImages
+        messageId={messageId}
+        externalImages={prepared.externalImages}
+        tooLargeImages={prepared.tooLargeImages}
+      />
+    ) : null;
   if (isPlain || !doc) {
-    const trimmed = text.trim();
-    return trimmed ? <Text selectable={TEXT_SELECTABLE} style={base}>{trimmed}</Text> : null;
+    const trimmed = cleanText.trim();
+    if (!trimmed && !deferred) return null;
+    return (
+      <View>
+        {trimmed ? <Text selectable={TEXT_SELECTABLE} style={base}>{trimmed}</Text> : null}
+        {deferred}
+      </View>
+    );
   }
   const renderInline = (value: string): ReactNode => (
     <Inline nodes={doc.inlines.get(value) ?? parseInline(value)} c={c} onLink={onLink} />
@@ -1027,7 +1232,7 @@ const MarkdownDocView = memo(function MarkdownDocView({
               />
             );
           case "image":
-            return <MarkdownImageBlock key={position} src={block.src} alt={block.alt} onLink={onLink} />;
+            return <MarkdownImageBlock key={position} src={block.src} alt={block.alt} messageId={messageId} />;
           case "quote":
             return (
               <View key={position} style={{ borderLeftWidth: 2, borderLeftColor: c.lineStrong, paddingLeft: 12 }}>
@@ -1085,84 +1290,34 @@ const MarkdownDocView = memo(function MarkdownDocView({
             return <Text key={position} selectable={TEXT_SELECTABLE} style={base}>{renderInline(block.text)}</Text>;
         }
       })}
+      {deferred}
     </View>
   );
 });
 
 /**
- * Sanitizes Markdown for the native C++ `md4c` renderer (`react-native-enriched-markdown`):
- * - Preserves fenced code blocks and inline code spans verbatim.
- * - Escapes raw HTML tags outside code (`<tag>` → `&lt;tag>`) so HTML/video/img tags never render.
- * - Rewrites any Markdown image whose URL fails `safeImageUrl()` to plain `[alt]` text so the
- *   native layer never attempts to request a disallowed URL.
+ * Analyzes and sanitizes Markdown for both native (`EnrichedMarkdownText`) and JS renderers:
+ * - Resolves/neutralizes reference-style & multi-line links and images (F2b).
+ * - Blocks arbitrary remote & LAN/phone images from auto-loading (F1a) and caps `data:image/*` at 2 MB / 4,096 px (F1b).
+ * - Strips Unicode BiDi direction tricks from prose & links and records spoofed link hosts (F3).
+ * - Escapes raw HTML outside CommonMark container-aware fenced code blocks (F2a).
  */
-export function prepareNativeMarkdown(source: string): string {
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
-  const out: string[] = [];
-  let fenceMarker: string | null = null;
+export function analyzeNativeMarkdownForPod(
+  source: string,
+  trustedPodUrls?: readonly string[],
+): PreparedNativeMarkdown {
+  return analyzeNativeMarkdown(source, trustedPodUrls ?? getTrustedPodUrls());
+}
 
-  const sanitizeProseSegment = (seg: string): string => {
-    // 1. Rewrite Markdown images with disallowed URLs to plain `[alt]` text.
-    const safeImgs = seg.replace(
-      /!\[([^\]\n]*)\]\(\s*<?((?:[^()\s>]|\([^()\s>]*\))+)>?((?:\s+"[^"]*")?)\s*\)/g,
-      (match, alt: string, url: string) => {
-        if (safeImageUrl(url) !== null) return match;
-        const label = alt.trim() || "Image";
-        return `[${label}]`;
-      },
-    );
-    // 2. Escape raw HTML tags/comments (`<tag`, `</tag`, `<!--`, `<!`) outside code.
-    return safeImgs.replace(/<(?=[A-Za-z/!?])/g, "&lt;");
-  };
-
-  const sanitizeLineOutsideCode = (line: string): string => {
-    if (!line.includes("<") && !line.includes("![")) return line;
-    let result = "";
-    let i = 0;
-    let segStart = 0;
-    while (i < line.length) {
-      if (line[i] === "`") {
-        let ticks = 1;
-        while (line[i + ticks] === "`") ticks++;
-        const close = line.indexOf("`".repeat(ticks), i + ticks);
-        if (close !== -1) {
-          result += sanitizeProseSegment(line.slice(segStart, i));
-          result += line.slice(i, close + ticks);
-          i = close + ticks;
-          segStart = i;
-          continue;
-        }
-      }
-      i++;
-    }
-    result += sanitizeProseSegment(line.slice(segStart));
-    return result;
-  };
-
-  for (const line of lines) {
-    if (fenceMarker !== null) {
-      out.push(line);
-      if (
-        line.trim().startsWith(fenceMarker[0]!.repeat(fenceMarker.length)) &&
-        /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)
-      ) {
-        fenceMarker = null;
-      }
-      continue;
-    }
-    const fence = FENCE.exec(line);
-    if (fence) {
-      fenceMarker = fence[1]!;
-      out.push(line);
-      continue;
-    }
-    out.push(sanitizeLineOutsideCode(line));
-  }
-  return out.join("\n");
+/** Returns the sanitized Markdown string ready for native `md4c` (`EnrichedMarkdownText`). */
+export function prepareNativeMarkdown(source: string, trustedPodUrls?: readonly string[]): string {
+  return analyzeNativeMarkdownForPod(source, trustedPodUrls).markdown;
 }
 
 export interface MarkdownTextProps {
   text: string;
+  /** Optional message id used to scope tapped external image reveals to one message. */
+  messageId?: string;
   /** Set true for settled messages so scrolling/streaming never re-parses history. */
   cached?: boolean;
   /** Set true while actively streaming so finished blocks parse once and incomplete tails never flicker. */
@@ -1174,6 +1329,7 @@ export interface MarkdownTextProps {
 
 export const MarkdownText = memo(function MarkdownText({
   text,
+  messageId,
   cached = false,
   streaming = false,
   onOpenLink,
@@ -1187,7 +1343,7 @@ export const MarkdownText = memo(function MarkdownText({
   );
 
   if (!streaming) {
-    return <MarkdownDocView text={text} cached={cached} onLink={handleLink} />;
+    return <MarkdownDocView text={text} cached={cached} messageId={messageId} onLink={handleLink} />;
   }
 
   const { committed, tail } = splitStreamingMarkdown(text);
@@ -1196,10 +1352,10 @@ export const MarkdownText = memo(function MarkdownText({
   return (
     <View style={{ gap: 10 }}>
       {committed.map((blockText, idx) => (
-        <MarkdownDocView key={idx} text={blockText} cached onLink={handleLink} />
+        <MarkdownDocView key={idx} text={blockText} cached messageId={messageId} onLink={handleLink} />
       ))}
       {stableTail ? (
-        <MarkdownDocView text={stableTail} cached={false} onLink={handleLink} />
+        <MarkdownDocView text={stableTail} cached={false} messageId={messageId} onLink={handleLink} />
       ) : null}
     </View>
   );

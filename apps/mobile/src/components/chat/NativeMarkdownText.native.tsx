@@ -1,17 +1,18 @@
 import { memo, useCallback, useMemo } from "react";
-import { Linking, PixelRatio, Platform, StyleSheet, Text } from "react-native";
-import { router, type Href } from "expo-router";
+import { PixelRatio, Platform, StyleSheet, Text, View } from "react-native";
 import {
   EnrichedMarkdownText,
   type MarkdownImageOccurrence,
   type MarkdownStyle,
   type TextContextMenuItem,
 } from "react-native-enriched-markdown";
-import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
 import { hapticSend } from "../../lib/haptics";
 import { monoFont, radius, typeScale, useTheme, type ThemeColors } from "../../lib/theme";
 import {
-  prepareNativeMarkdown,
+  analyzeNativeMarkdownForPod,
+  DeferredMarkdownImages,
+  openSafeLinkDirect,
+  openSafeLinkWithCheck,
   resolveImageUri,
   safeImageUrl,
   safeLinkUrl,
@@ -24,26 +25,6 @@ const MD4C_FLAGS = {
 } as const;
 
 const CONTAINER_STYLE = { flexShrink: 1, minWidth: 0 } as const;
-
-function openSafeLink(url: string, onOpenLink?: (url: string) => void) {
-  const safe = safeLinkUrl(url);
-  if (!safe) return;
-  if (onOpenLink) {
-    onOpenLink(safe);
-    return;
-  }
-  const debug = parseChatDebugUri(safe);
-  if (debug) {
-    if (debug.kind === "thread") router.push(`/thread/${debug.threadId}` as Href);
-    else router.push(`/app/${debug.appId}` as Href);
-    return;
-  }
-  if (/^helm:\/\/join\b/i.test(safe) && parseHubJoinLink(safe)) {
-    router.push({ pathname: "/join", params: { link: safe } } as Href);
-    return;
-  }
-  void Linking.openURL(safe).catch(() => undefined);
-}
 
 function resolveSafeNativeImageSource(image: MarkdownImageOccurrence) {
   const safe = safeImageUrl(image.url);
@@ -216,6 +197,7 @@ const HAS_MARKDOWN_OR_LINK = /[\n\r`*_~[\]\\<>]|^\s{0,3}(?:#|[-*+]|\d+[.)])|\b(?
  */
 export const NativeMarkdownText = memo(function NativeMarkdownText({
   text,
+  messageId,
   streaming = false,
   onOpenLink,
   onOpenMenu,
@@ -225,20 +207,25 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
   const dark = scheme === "dark";
 
   const markdownStyle = getCachedMarkdownStyle(c, dark, fontScale);
-  const prepared = useMemo(() => prepareNativeMarkdown(text), [text]);
+  const analyzed = useMemo(() => analyzeNativeMarkdownForPod(text), [text]);
+  const prepared = analyzed.markdown;
+  const hasDeferredImages =
+    analyzed.externalImages.length > 0 || analyzed.tooLargeImages.length > 0;
 
   const handleLinkPress = useCallback(
     ({ url }: { url: string }) => {
-      openSafeLink(url, onOpenLink);
+      const safe = safeLinkUrl(url);
+      if (!safe) return;
+      openSafeLinkWithCheck(safe, analyzed.spoofedLinks.get(safe), onOpenLink);
     },
-    [onOpenLink],
+    [analyzed.spoofedLinks, onOpenLink],
   );
 
   const handleImagePress = useCallback(
     ({ url }: { url: string }) => {
       const safe = safeImageUrl(url);
       const resolved = resolveImageUri(safe);
-      if (resolved) openSafeLink(resolved, onOpenLink);
+      if (resolved) openSafeLinkDirect(resolved, onOpenLink);
     },
     [onOpenLink],
   );
@@ -255,13 +242,26 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
     [onOpenMenu],
   );
 
-  if (!prepared.trim()) return null;
+  const hasText = prepared.trim().length > 0;
+  if (!hasText && !hasDeferredImages) return null;
+
+  const deferredImagesNode = hasDeferredImages ? (
+    <DeferredMarkdownImages
+      messageId={messageId}
+      externalImages={analyzed.externalImages}
+      tooLargeImages={analyzed.tooLargeImages}
+    />
+  ) : null;
+
+  if (!hasText) {
+    return deferredImagesNode;
+  }
 
   // Fast path for short, settled plain-text bubbles (e.g. 1-line user messages): native <Text>
   // avoids allocating a GFM container view while still allowing native selection.
   // Never taken while `streaming` so a live block never swaps view type or height when settling.
   if (!streaming && !HAS_MARKDOWN_OR_LINK.test(prepared) && !onOpenMenu) {
-    return (
+    const plainNode = (
       <Text
         selectable
         selectionColor={c.accentSoft}
@@ -274,9 +274,16 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
         {prepared.trim()}
       </Text>
     );
+    if (!deferredImagesNode) return plainNode;
+    return (
+      <View style={CONTAINER_STYLE}>
+        {plainNode}
+        {deferredImagesNode}
+      </View>
+    );
   }
 
-  return (
+  const nativeMarkdownNode = (
     <EnrichedMarkdownText
       markdown={prepared}
       markdownStyle={markdownStyle}
@@ -297,5 +304,13 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
       onCopyPress={handleCopyPress}
       contextMenuItems={contextMenuItems}
     />
+  );
+
+  if (!deferredImagesNode) return nativeMarkdownNode;
+  return (
+    <View style={CONTAINER_STYLE}>
+      {nativeMarkdownNode}
+      {deferredImagesNode}
+    </View>
   );
 });
