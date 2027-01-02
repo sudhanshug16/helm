@@ -126,7 +126,7 @@ async function main(): Promise<void> {
   check("codex runs", /\d+\.\d+/.test(await inPod("codex --version")));
   check("agy runs", /\d+\.\d+/.test(await inPod("agy --version")));
   check("claude and codex are pointed at the Hub",
-    (await inPod("cat ~/.claude/settings.json")).includes(`${hub}/p/smoke-claude`) && (await inPod("cat ~/.codex/config.toml")).includes(`${hub}/p/smoke-codex/v1`));
+    (await inPod("cat ~/.claude/settings.json")).includes(`${hub}/p/claude`) && (await inPod("cat ~/.codex/config.toml")).includes(`${hub}/p/codex/v1`));
   const dom = await inPod(`chromium --headless=new --disable-dev-shm-usage --dump-dom 'data:text/html,<p id=a></p><script>a.textContent="six times seven is "+6*7</script>' 2>&1`);
   check("Chromium opens a data: page, with its sandbox on", dom.includes("six times seven is 42"), dom.slice(-3000));
 

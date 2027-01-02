@@ -80,7 +80,7 @@ describe("Phone inline views cannot report issues by themselves", () => {
         }),
       );
     }
-    await new Promise((r) => setTimeout(r, 15));
+    for (let i = 0; i < 200 && !screen.text().includes("Tell the owner"); i++) await new Promise((r) => setTimeout(r, 15));
 
     // Nothing sent automatically.
     expect(reported).toEqual([]);

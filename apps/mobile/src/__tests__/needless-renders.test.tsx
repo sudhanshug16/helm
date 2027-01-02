@@ -145,7 +145,7 @@ test("a new pod version, going offline and coming back show at once", async () =
   reachable = false;
   await poll();
   expect(device.text()).toContain("Offline");
-  expect(device.text()).toContain("Pod is away");
+  expect(device.text()).toContain("isn't answering");
   device.renders();
   await poll();
   expect(device.renders()).toBe(0);

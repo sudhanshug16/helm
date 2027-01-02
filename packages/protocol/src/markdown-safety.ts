@@ -619,10 +619,11 @@ export function classifyMarkdownImage(
 }
 
 /**
- * Returns the normalized `http(s)://` URL only when it has no control/BiDi characters,
- * no embedded credentials, and points to a public (non-local, non-LAN, non-loopback) host.
+ * A web address a person may open with a click, without control or direction characters and without a login in it.
+ * Local addresses count: `http://localhost:3000` is what an agent often hands over. Only what loads by itself
+ * (images) is kept from them, in `classifyMarkdownImage`.
  */
-export function safePublicWebUrl(url: string): string | null {
+export function clickableWebUrl(url: string): string | null {
   const trimmed = url.trim();
   if (!trimmed || CONTROL_OR_BIDI_RE.test(trimmed)) return null;
   if (!/^https?:\/\/[^\s]+$/i.test(trimmed)) return null;
@@ -631,7 +632,6 @@ export function safePublicWebUrl(url: string): string | null {
     if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password) {
       return null;
     }
-    if (isLocalOrPrivateHost(parsed.hostname)) return null;
     return parsed.href;
   } catch {
     return null;
@@ -639,7 +639,7 @@ export function safePublicWebUrl(url: string): string | null {
 }
 
 /**
- * Returns the URL when it uses an allowed link scheme (`https:`, `http:` to public non-local hosts,
+ * Returns the URL when it uses an allowed link scheme (`https:`, `http:`,
  * `mailto:`, `tel:`, `slack://`, or validated `helm://` chat/join links) with no control or BiDi
  * characters and no embedded credentials, else `null`.
  */
@@ -648,7 +648,7 @@ export function safeLinkUrl(url: string): string | null {
   if (!trimmed || CONTROL_OR_BIDI_RE.test(trimmed)) return null;
   if (SAFE_WEB_LINK.test(trimmed)) {
     if (/^https?:\/\//i.test(trimmed)) {
-      return safePublicWebUrl(trimmed) ? trimmed : null;
+      return clickableWebUrl(trimmed) ? trimmed : null;
     }
     return trimmed;
   }

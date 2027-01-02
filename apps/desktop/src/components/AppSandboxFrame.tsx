@@ -4,7 +4,7 @@ import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MAX_PAYLOAD_BYTES,
   CHAT_UI_MIN_HEIGHT,
-  safePublicWebUrl,
+  clickableWebUrl,
   SANDBOX_CONNECTION_ALLOWLIST,
   SANDBOX_SHELL_HEADERS,
   type AutomationUiRenderResult,
@@ -487,7 +487,7 @@ export function createViewLinkGate(): ViewLinkGate {
 
   return {
     request(rawUrl: string) {
-      const href = safePublicWebUrl(rawUrl);
+      const href = clickableWebUrl(rawUrl);
       if (!href) return { kind: "invalid" };
       if (muted) return { kind: "ignored" };
       if (current !== null || awaitingClick) {

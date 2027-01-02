@@ -11,7 +11,7 @@ import {
   hasBidiControls,
   parseChatDebugUri,
   plainErrorMessage,
-  safePublicWebUrl,
+  clickableWebUrl,
   stripBidiControls,
   type Attachment,
   type SpoofedLinkInfo,
@@ -225,7 +225,7 @@ export function Modal({ title, description, children, onClose, width = 520, bare
   </dialog>;
 }
 
-/** `url` must have passed `validWebUrl`, `safePublicWebUrl`, or `externalAppUrl`. */
+/** `url` must have passed `validWebUrl`, `clickableWebUrl`, or `externalAppUrl`. */
 export function ExternalLink({ url, children, className, title }: { url: string; children: ReactNode; className?: string; title?: string }) {
   return <a href={url} target="_blank" rel="noreferrer" className={className} title={title}>{children}</a>;
 }
@@ -273,7 +273,7 @@ function markdownLinkUrl(href: string | undefined): string | undefined {
   if (!href) return undefined;
   const trimmed = href.trim();
   if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed) || hasBidiControls(trimmed)) return undefined;
-  return safePublicWebUrl(trimmed) ?? (convertSlackDeepLink(trimmed) ? trimmed : undefined) ?? externalAppUrl(trimmed)?.url;
+  return clickableWebUrl(trimmed) ?? (convertSlackDeepLink(trimmed) ? trimmed : undefined) ?? externalAppUrl(trimmed)?.url;
 }
 
 /** `language-ts` → `ts`; anything else (no class, `hljs`, …) → `code`. */

@@ -4,7 +4,7 @@ import {
   MAX_DATA_IMAGE_BYTES,
   MAX_DATA_IMAGE_PX,
   safeLinkUrl,
-  safePublicWebUrl,
+  clickableWebUrl,
   studioImageSource,
   type AppNewsBannerDto,
 } from "@helm/protocol";
@@ -57,7 +57,7 @@ describe("Desktop Markdown, link, image, and external-text safety (shared @helm/
     expect(cachedHtml).not.toMatch(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/);
 
     // BiDi inside href is rejected directly and stripped before Markdown rendering
-    expect(safePublicWebUrl("https://example.com/\u202efoo")).toBeNull();
+    expect(clickableWebUrl("https://example.com/\u202efoo")).toBeNull();
     expect(safeLinkUrl("https://example.com/\u202efoo")).toBeNull();
     const bidiHrefHtml = renderToStaticMarkup(<Markdown content={"[click](https://example.com/\u202efoo)"} />);
     expect(bidiHrefHtml).not.toContain("\u202e");
@@ -94,7 +94,7 @@ describe("Desktop Markdown, link, image, and external-text safety (shared @helm/
     expect(fileLabel).not.toContain("data-spoofed-link");
   });
 
-  test("blocks links and images to local, loopback, LAN, and CGNAT/Tailscale addresses", () => {
+  test("an image from a local address never loads, a link to one opens with a click", () => {
     const localUrls = [
       "http://127.0.0.1:4242/api/health",
       "http://localhost:3000/admin",
@@ -107,16 +107,16 @@ describe("Desktop Markdown, link, image, and external-text safety (shared @helm/
       "http://printer.local/status",
     ];
 
-    const gate = createViewLinkGate();
     for (const url of localUrls) {
-      expect(safePublicWebUrl(url)).toBeNull();
-      expect(safeLinkUrl(url)).toBeNull();
+      // `http://localhost:3000` is what an agent often hands over.
+      expect(safeLinkUrl(url)).toBe(url);
       expect(safeImageSource(url)).toBeUndefined();
       expect(studioImageSource(url.replace(/^http:/, "https:"))).toBeUndefined();
-      expect(gate.request(url)).toEqual({ kind: "invalid" });
+      expect(createViewLinkGate().request(url)).toMatchObject({ kind: "prompt" });
 
       const linkHtml = renderToStaticMarkup(<Markdown content={`[open](${url})`} />);
-      expect(linkHtml).not.toContain("<a ");
+      // Markdown writes the brackets of an IPv6 address as %5B and %5D, which no address parser takes.
+      if (!url.includes("[")) expect({ url, link: linkHtml.includes("<a ") }).toEqual({ url, link: true });
 
       const imgHtml = renderToStaticMarkup(<Markdown content={`![pic](${url})`} />);
       expect(imgHtml).not.toContain("<img");
@@ -124,7 +124,7 @@ describe("Desktop Markdown, link, image, and external-text safety (shared @helm/
     }
 
     // Public HTTPS link and image stay allowed (image as safe link chip).
-    expect(safePublicWebUrl("https://example.com/page")).toBe("https://example.com/page");
+    expect(clickableWebUrl("https://example.com/page")).toBe("https://example.com/page");
     expect(safeImageSource("https://example.com/a.png")).toEqual({
       kind: "link",
       url: "https://example.com/a.png",
