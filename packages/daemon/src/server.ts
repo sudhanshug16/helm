@@ -244,7 +244,7 @@ interface EventBacklog {
   liveChars: number;
 }
 
-const CLIP_UPLOAD_PATH = "/api/clips/upload";
+export const CLIP_UPLOAD_PATH = "/api/clips/upload";
 
 /** Most a socket may have waiting (Bun's default). Past it `ws.send` drops the message and returns 0. */
 const WS_BACKPRESSURE_LIMIT = 16 * 1024 * 1024;

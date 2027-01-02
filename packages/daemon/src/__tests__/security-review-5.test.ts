@@ -16,7 +16,11 @@ import {
   newStudioId,
   parsePhonePairInput,
 } from "@helm/protocol";
-import { HelmDaemon } from "../server";
+import { CLIP_UPLOAD_PATH, HelmDaemon } from "../server";
+import { ANTIGRAVITY_PROXY_PREFIX } from "../acp/antigravity-proxy";
+import { MESH_MCP_PROXY_PATH } from "../mesh/mcp-proxy";
+import { MESH_SECRETS_PATH } from "../mesh/secrets-sync";
+import { MCP_OAUTH_CALLBACK_PATH } from "../tools/mcp-oauth";
 import { HTTP_ROUTE_SCOPES } from "../rpc/access";
 import { ActionRequestLedger, runAppAction } from "../apps/actions";
 import { AppAnswerCache } from "../apps/answer-cache";
@@ -515,24 +519,21 @@ describe("Round 5 — Soundness Proofs", () => {
     // Static completeness check: every app.<method>("...") route in server.ts appears in HTTP_ROUTE_SCOPES.
     const serverSrc = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
     const routeRe = /app\.(get|post|put|delete|patch|all)\(\s*(["'`][^"'`]+["'`]|CLIP_UPLOAD_PATH|MCP_OAUTH_CALLBACK_PATH|MESH_SECRETS_PATH|MESH_MCP_PROXY_PATH)/g;
-    const constMap: Record<string, string> = {
-      CLIP_UPLOAD_PATH: "/api/clips/upload",
-      MCP_OAUTH_CALLBACK_PATH: "/oauth/mcp/callback",
-      MESH_SECRETS_PATH: "/api/mesh/secrets",
-      MESH_MCP_PROXY_PATH: "/api/mesh/mcp-proxy",
-    };
+    const constMap: Record<string, string> = { CLIP_UPLOAD_PATH, MCP_OAUTH_CALLBACK_PATH, MESH_SECRETS_PATH, MESH_MCP_PROXY_PATH, ANTIGRAVITY_PROXY_PREFIX };
     const foundKeys: string[] = [];
     let m: RegExpExecArray | null;
     while ((m = routeRe.exec(serverSrc))) {
       const verb = m[1]!.toUpperCase();
       const rawPath = m[2]!;
-      const path = constMap[rawPath] ?? rawPath.slice(1, -1);
+      const path = constMap[rawPath] ?? rawPath.slice(1, -1).replace(/\$\{(\w+)\}/g, (all, name: string) => constMap[name] ?? all);
       foundKeys.push(`${verb} ${path}`);
     }
     expect(foundKeys.length).toBeGreaterThan(25);
     for (const key of foundKeys) {
       expect(Object.hasOwn(HTTP_ROUTE_SCOPES, key), `Missing from HTTP_ROUTE_SCOPES: ${key}`).toBe(true);
     }
+    // And the other way round: nothing declared that no longer exists.
+    expect(Object.keys(HTTP_ROUTE_SCOPES).filter((key) => !key.startsWith("WS ") && !foundKeys.includes(key))).toEqual([]);
 
     // Live check: phone gets 403 on /clips/:id, owner gets 200 with strict nonce CSP; phone gets 200 on /api/files/list.
     const { daemon, dataDir, baseUrl } = await startTestDaemon({ allowLoopbackNoAuth: false });
