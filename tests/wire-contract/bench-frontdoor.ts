@@ -414,9 +414,14 @@ async function main(): Promise<void> {
       });
       const dt = performance.now() - t0;
       trapE2E.push(dt);
-      const body = (await r.json()) as { error?: { restartUs?: number } };
-      if (typeof body.error?.restartUs === "number") {
-        trapRestartMs.push(body.error.restartUs / 1000);
+      const hdrUs = Number(r.headers.get("x-helm-worker-restart-us") ?? "0");
+      if (hdrUs > 0) {
+        trapRestartMs.push(hdrUs / 1000);
+      } else {
+        const body = (await r.json().catch(() => ({}))) as { error?: { restartUs?: number } };
+        if (typeof body.error?.restartUs === "number") {
+          trapRestartMs.push(body.error.restartUs / 1000);
+        }
       }
       // ensure healthy before next
       const h = await fetch(`${bloodSrv.baseUrl}/health`);

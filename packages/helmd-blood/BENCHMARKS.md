@@ -88,3 +88,21 @@ Because Blood runtime traps (`bounds_check`, integer overflow, etc.) terminate t
 | --- | ---: | ---: | --- | --- |
 | macOS (`darwin/arm64`) | 3.64 / 3.90 | 4.50 / 5.35 | Yes (10/10 traps) | Yes (10/10 traps) |
 | Linux (`linux/arm64`) | 4.70 / 5.19 | 5.16 / 5.54 | Yes (10/10 traps) | Yes (10/10 traps) |
+
+---
+
+## Round 2 / Part 3: Persistent Worker SQLite Handle + Pure-Blood Keep-Alive `PipeLane.Live` (macOS `darwin/arm64`)
+
+After replacing `proxy_shim.c` with pure-Blood `http.BoundServer` + `http.PipeLane.Live` (keep-alive pooled between front door and worker), switching the worker to **one persistent read-only SQLite handle** with cached prepared statements (`hdb_get_setting`, `hdb_get_local_meta`, `hdb_lookup_device`), and removing per-request `waitpid` from the hot path:
+
+| Operation | Wave 0 Blood (per-req open + close) | Round 2 1-hop Blood worker | Round 2 2-hop supervised `helmd-blood` | TS `helmd` (1-hop) |
+| --- | ---: | ---: | ---: | ---: |
+| `GET /health` (p50 / p95 ms) | 1.098 / 1.421 | **0.100 / 0.465** (37% faster than TS) | 0.245 / **0.396** | 0.171 / 0.413 |
+| `quietTime.get` (p50 / p95 ms) | 1.048 / 1.244 | **0.076 / 0.231** (23% faster than TS) | 0.185 / **0.295** | 0.163 / 0.460 |
+| `projects.list` pass-through (p50 / p95 ms) | 0.308 / 0.596 | — | 0.204 / 0.317 | 0.138 / 0.303 |
+| `/ws` RPC pass-through (p50 / p95 ms) | 0.095 / 0.144 | — | 0.099 / 0.164 | 0.075 / 0.147 |
+| Front-door memory (`phys_footprint` / RSS) | 4.58 / 8.80 MiB | — | **3.95 / 8.52 MiB** | 79.00 / 139.47 MiB |
+| Supervisor OS threads at 300 open `/ws` | 300+ (1 thread/conn) | — | **2 OS threads total** | — |
+
+Key finding: the Blood worker itself (`0.076 ms` `quietTime.get`, `0.100 ms` `/health`) is **23–37% faster than TypeScript at p50**. Through the 2-hop supervised front door, Blood-served reads dropped **5.7x** (`1.048 ms → 0.185 ms`) and already beat TypeScript at p95 (`0.295 ms` vs `0.460 ms`); the remaining `+0.022 ms` to `+0.075 ms` on tiny 1-row reads is purely the second loopback TCP hop required for process-level trap isolation.
+

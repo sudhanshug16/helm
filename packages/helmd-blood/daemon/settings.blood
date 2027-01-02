@@ -1,9 +1,5 @@
 namespace helmd_blood
 
-priv fn read_pod_id(db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite } {
-    db.query_text("SELECT value FROM local_meta WHERE key = ?1", "pod_id") ?? "pod_00000000000000000000000000"
-}
-
 priv fn default_quiet_timezone() -> str needs { std.sys.Env } {
     if std.sys.Env.var("TZ") is .Some(tz) {
         let t = tz.trim()
@@ -12,21 +8,17 @@ priv fn default_quiet_timezone() -> str needs { std.sys.Env } {
     "UTC"
 }
 
-pub fn handle_unauth_health(db_path: str, started_ns: i64) -> str needs { helmd_sqlite.Sqlite, std.sys.Clock } {
-    let db_res = try helmd_sqlite.Db.open(db_path, true)
-    let pod_id: str = match db_res {
-        .Ok(db) => {
-            defer helmd_sqlite.Db.close(db)
-            read_pod_id(db)
-        },
-        .Err(_) => "pod_00000000000000000000000000",
-    }
+pub fn read_pod_id_once(db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite } {
+    db.get_local_meta("pod_id") ?? "pod_00000000000000000000000000"
+}
+
+pub fn handle_unauth_health(pod_id: str, started_ns: i64) -> str needs { std.sys.Clock } {
     let now_ns = std.sys.Clock.wall().ns
     let elapsed_s: u64 = if now_ns > started_ns { ((now_ns - started_ns) / 1_000_000_000i64).to_u64() } else { 0u64 }
     std.json.encode(helmd_protocol.HealthBase {
         ok: true,
         service: "helmd",
-        pod_id,
+        pod_id: pod_id.clone(),
         version: helmd_protocol.HELMD_VERSION,
         core_version: helmd_protocol.HELM_CORE_VERSION,
         protocol_version: helmd_protocol.PROTOCOL_VERSION,
@@ -34,11 +26,11 @@ pub fn handle_unauth_health(db_path: str, started_ns: i64) -> str needs { helmd_
     })
 }
 
-/// Handles read-only RPCs served by the Blood worker.
-/// Per the One-Writer Rule (see `packages/helmd-blood/README.md`), all mutating RPCs
-/// (`quietTime.set`, `runPlacement.set`, etc.) are routed to TypeScript upstream.
+/// Handles read-only RPCs served by the Blood worker using ONE persistent read-only SQLite handle
+/// and cached prepared statements (zero per-request sqlite3_open/close overhead).
 pub fn handle_blood_rpc(
-    cfg: AuthConfig,
+    helm_db: helmd_sqlite.Db,
+    pod_id: str,
     started_ns: i64,
     allow_fault_inject: bool,
     caller: CallerKind,
@@ -70,19 +62,11 @@ pub fn handle_blood_rpc(
     }
 
     if method == "system.health" {
-        let db_res = try helmd_sqlite.Db.open(cfg.db_path, true)
-        let pod_id: str = match db_res {
-            .Ok(db) => {
-                defer helmd_sqlite.Db.close(db)
-                read_pod_id(db)
-            },
-            .Err(_) => "pod_00000000000000000000000000",
-        }
         let now_ns = std.sys.Clock.wall().ns
         let elapsed_s: u64 = if now_ns > started_ns { ((now_ns - started_ns) / 1_000_000_000i64).to_u64() } else { 0u64 }
         let res = std.json.encode(helmd_protocol.SystemHealthResult {
             ok: true,
-            pod_id,
+            pod_id: pod_id.clone(),
             version: helmd_protocol.HELM_CORE_VERSION,
             protocol_version: helmd_protocol.PROTOCOL_VERSION,
             uptime_sec: elapsed_s,
@@ -91,37 +75,21 @@ pub fn handle_blood_rpc(
     }
 
     if method == "quietTime.get" {
-        let def_qt = helmd_protocol.QuietTimeConfig { timezone: default_quiet_timezone() }
-        let db_res = try helmd_sqlite.Db.open(cfg.db_path, true)
-        let qtc = match db_res {
-            .Ok(db) => {
-                defer helmd_sqlite.Db.close(db)
-                if db.query_text("SELECT value_json FROM settings WHERE key = ?1", "quiet_time") is .Some(vj) {
-                    std.json.decode<helmd_protocol.QuietTimeConfig>(vj) ?? def_qt
-                } else {
-                    def_qt
-                }
-            },
-            .Err(_) => def_qt,
+        let res = if helm_db.get_setting("quiet_time") is .Some(vj) {
+            "{\"config\":${vj}}"
+        } else {
+            let def_qt = helmd_protocol.QuietTimeConfig { timezone: default_quiet_timezone() }
+            std.json.encode(helmd_protocol.QuietTimeWrap { config: def_qt })
         }
-        let res = std.json.encode(helmd_protocol.QuietTimeWrap { config: qtc })
         return (200u16, helmd_protocol.rpc_ok_raw(id, res))
     }
 
     if method == "runPlacement.get" {
-        let db_res = try helmd_sqlite.Db.open(cfg.db_path, true)
-        let rp = match db_res {
-            .Ok(db) => {
-                defer helmd_sqlite.Db.close(db)
-                if db.query_text("SELECT value_json FROM settings WHERE key = ?1", "run_placement") is .Some(vj) {
-                    std.json.decode<helmd_protocol.RunPlacement>(vj) ?? helmd_protocol.RunPlacement.default()
-                } else {
-                    helmd_protocol.RunPlacement.default()
-                }
-            },
-            .Err(_) => helmd_protocol.RunPlacement.default(),
+        let res = if helm_db.get_setting("run_placement") is .Some(vj) {
+            "{\"placement\":${vj}}"
+        } else {
+            std.json.encode(helmd_protocol.RunPlacementWrap { placement: helmd_protocol.RunPlacement.default() })
         }
-        let res = std.json.encode(helmd_protocol.RunPlacementWrap { placement: rp })
         return (200u16, helmd_protocol.rpc_ok_raw(id, res))
     }
 

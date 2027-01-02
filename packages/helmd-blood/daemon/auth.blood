@@ -33,7 +33,7 @@ priv fn is_own_host(host: str, port: u16) -> bool {
     h == "127.0.0.1:${port}" || h == "localhost:${port}" || h == "helm.localhost:${port}" || h == "[::1]:${port}"
 }
 
-priv fn lookup_paired_device(cfg: AuthConfig, token: str) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
+priv fn lookup_paired_device(cfg: AuthConfig, helm_db: helmd_sqlite.Db, token: str) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
     if !token.starts_with("hp_") { return .None }
     let digest = std.crypto.sha256(std.bytes.of_str(token).view_of())
     let hash_hex = std.enc.hex_str(digest)
@@ -42,15 +42,11 @@ priv fn lookup_paired_device(cfg: AuthConfig, token: str) -> Option<CallerKind> 
     defer helmd_sqlite.Db.close(pdb)
     let .Some(row) = pdb.lookup_device(hash_hex) else { return .None }
     if row.revoked_at.len() > 0u64 { return .None }
-    // Also verify not revoked via replicated settings in helm.db
-    let hdb_res = try helmd_sqlite.Db.open(cfg.db_path, true)
-    if hdb_res is .Ok(hdb) {
-        defer helmd_sqlite.Db.close(hdb)
-        let rev_key = "mesh.revokedDevice.${row.id}"
-        if hdb.query_text("SELECT value_json FROM settings WHERE key = ?1", rev_key) is .Some(v) {
-            if v.trim() != "null" && v.len() > 0u64 {
-                return .None
-            }
+    // Also verify not revoked via replicated settings on the persistent read-only helm.db handle
+    let rev_key = "mesh.revokedDevice.${row.id}"
+    if helm_db.get_setting(rev_key) is .Some(v) {
+        if v.trim() != "null" && v.len() > 0u64 {
+            return .None
         }
     }
     if row.kind == "phone" {
@@ -62,12 +58,12 @@ priv fn lookup_paired_device(cfg: AuthConfig, token: str) -> Option<CallerKind> 
     }
 }
 
-pub fn authenticate(cfg: AuthConfig, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
+pub fn authenticate(cfg: AuthConfig, helm_db: helmd_sqlite.Db, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
     if auth_header is .Some(ah) {
         if extract_bearer(ah) is .Some(tok) {
             if safe_eq_str(tok, cfg.owner_token) { return .Some(.Owner) }
             if cfg.mesh_token.len() > 0u64 && safe_eq_str(tok, cfg.mesh_token) { return .Some(.Computer) }
-            return lookup_paired_device(cfg, tok)
+            return lookup_paired_device(cfg, helm_db, tok)
         }
         return .None
     }

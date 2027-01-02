@@ -5,6 +5,8 @@ pub shareable extern service NativeDb {
     fn close(handle: u64) -> i32 = "hdb_close"
     fn exec(handle: u64, sql: std.ffi.CStr) -> i32 = "hdb_exec"
     fn query_text1(handle: u64, sql: std.ffi.CStr, p1: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_query_text1"
+    fn get_setting(handle: u64, key: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_get_setting"
+    fn get_local_meta(handle: u64, key: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_get_local_meta"
     fn lookup_device(handle: u64, token_hash: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_lookup_device"
     fn sqlite_version(mut out: [u8]) -> i64 = "hdb_sqlite_version"
 }
@@ -16,6 +18,8 @@ pub shareable service Sqlite {
     fn close_raw(handle: u64) -> i32;
     fn exec_raw(handle: u64, sql: str) -> i32;
     fn query_text1_raw(handle: u64, sql: str, p1: str) -> Option<str>;
+    fn get_setting_raw(handle: u64, key: str) -> Option<str>;
+    fn get_local_meta_raw(handle: u64, key: str) -> Option<str>;
     fn lookup_device_raw(handle: u64, token_hash: str) -> Option<str>;
     fn version_raw() -> str;
 }
@@ -42,6 +46,26 @@ pub layer Sqlite.Live: Sqlite needs { NativeDb } {
             let .Ok(cp1) = try std.ffi.CStr.from_str(p1) else { return .None }
             let buf: [u8; 65536] = [0u8; 65536]
             let n = NativeDb.query_text1(handle, csql, cp1, mut buf)
+            if n < 0i64 { return .None }
+            let opt: Option<str> = try std.text.from_utf8_slice(buf[0..n.to_u64()])
+            opt
+        }
+    }
+    fn get_setting_raw(handle: u64, key: str) -> Option<str> {
+        provide { std.mem.Arena } {
+            let .Ok(ck) = try std.ffi.CStr.from_str(key) else { return .None }
+            let buf: [u8; 65536] = [0u8; 65536]
+            let n = NativeDb.get_setting(handle, ck, mut buf)
+            if n < 0i64 { return .None }
+            let opt: Option<str> = try std.text.from_utf8_slice(buf[0..n.to_u64()])
+            opt
+        }
+    }
+    fn get_local_meta_raw(handle: u64, key: str) -> Option<str> {
+        provide { std.mem.Arena } {
+            let .Ok(ck) = try std.ffi.CStr.from_str(key) else { return .None }
+            let buf: [u8; 1024] = [0u8; 1024]
+            let n = NativeDb.get_local_meta(handle, ck, mut buf)
             if n < 0i64 { return .None }
             let opt: Option<str> = try std.text.from_utf8_slice(buf[0..n.to_u64()])
             opt
@@ -90,6 +114,14 @@ pub fn Db.close(db: Db) needs { Sqlite } {
 
 pub fn Db.query_text(db: Db, sql: str, p1: str) -> Option<str> needs { Sqlite } {
     Sqlite.query_text1_raw(db.raw, sql, p1)
+}
+
+pub fn Db.get_setting(db: Db, key: str) -> Option<str> needs { Sqlite } {
+    Sqlite.get_setting_raw(db.raw, key)
+}
+
+pub fn Db.get_local_meta(db: Db, key: str) -> Option<str> needs { Sqlite } {
+    Sqlite.get_local_meta_raw(db.raw, key)
 }
 
 pub struct PairedDeviceRow {

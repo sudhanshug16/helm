@@ -57,12 +57,14 @@ pub struct WorkerConfig {
 
 pub linear struct WorkerSupervisor {
     pub cfg: WorkerConfig
+    pub alive: std.sync.Shared<std.sync.Atomic<u64>>
     pub mu: std.sync.Mutex<WorkerState>
 }
 
 pub fn WorkerSupervisor.new(move cfg: WorkerConfig) -> WorkerSupervisor {
     WorkerSupervisor {
         cfg: move cfg,
+        alive: std.sync.Shared.new_atomic(0u64),
         mu: std.sync.Mutex.new(WorkerState {}),
     }
 }
@@ -142,8 +144,16 @@ pub fn WorkerSupervisor.respawn_now(sup: view WorkerSupervisor) -> (bool, u64, u
         .Some(rc) => std.sys.IoChild.abort(move rc),
         .None => (),
     }
-    if !spawned { return (false, 0u64, 0u64) }
+    if !spawned {
+        std.sync.Shared.with(sup.alive, |a| a.store(0u64, .Release))
+        return (false, 0u64, 0u64)
+    }
     let ready = wait_http_ping(sup.cfg.worker_port, "/_worker_ping", 2000u64, 1i64)
+    if ready {
+        std.sync.Shared.with(sup.alive, |a| a.store(1u64, .Release))
+    } else {
+        std.sync.Shared.with(sup.alive, |a| a.store(0u64, .Release))
+    }
     let now_ns = std.sys.Clock.now()
     let dt_ns = if now_ns > t0 { now_ns - t0 } else { 0u64 }
     let dt_us = dt_ns / 1000u64
@@ -185,7 +195,8 @@ pub fn WorkerSupervisor.respawn_if_dead(sup: view WorkerSupervisor) -> Option<(u
 }
 
 pub fn WorkerSupervisor.shutdown(move sup: WorkerSupervisor) needs { std.sys.Process } {
-    let WorkerSupervisor { cfg: _, mu } = move sup
+    let WorkerSupervisor { cfg: _, alive, mu } = move sup
+    std.sync.Shared.release_atomic(move alive)
     let st = std.sync.Mutex.into_inner(move mu)
     let WorkerState { child, .. } = move st
     match move child {
@@ -291,6 +302,37 @@ priv fn collect_request_headers(hdr_bytes: [u8]) -> Vec<(str, str)> {
     out
 }
 
+/// Fast zero-scan request builder for Blood worker routes (only forwards auth/origin/host/content-type).
+priv fn build_worker_piped_request(
+    req: http.Request,
+    worker_port: u16,
+    with_body: bool,
+) -> http.ClientRequest {
+    let url = build_target_url(worker_port, req)
+    let cr = http.ClientRequest.new(req.method(), url)
+    if req.header("host") is .Some(h) {
+        let _ = try cr.headers.set("x-helm-orig-host", h)
+    }
+    if req.header("authorization") is .Some(a) {
+        let _ = try cr.headers.set("authorization", a)
+    }
+    if req.header("origin") is .Some(o) {
+        let _ = try cr.headers.set("origin", o)
+    }
+    if req.header("sec-fetch-site") is .Some(s) {
+        let _ = try cr.headers.set("sec-fetch-site", s)
+    }
+    if with_body {
+        if req.header("content-type") is .Some(ct) {
+            let _ = try cr.headers.set("content-type", ct)
+        }
+        let body_slice = req.body_bytes()
+        if body_slice.len() > 0u64 {
+            cr = cr.with_bytes_body(body_slice.to_vec())
+        }
+    }
+    cr
+}
 priv fn build_piped_request(
     req: http.Request,
     hdrs: Vec<(str, str)>,
@@ -509,11 +551,11 @@ pub layer FrontDoorExchange(
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let head = req.head()
-        let hdr_bytes = request_header_lines_slice(req)
-        let hdrs = collect_request_headers(hdr_bytes)
 
         // 1. WebSocket Upgrade -> handshake with TS upstream, hand off to single-thread Poller WsMux!
         if head.upgrade {
+            let hdr_bytes = request_header_lines_slice(req)
+            let hdrs = collect_request_headers(hdr_bytes)
             let up_opt = handshake_ws_upstream(req, hdrs, shared.public_port, shared.upstream_port)
             let .Some(up) = up_opt else {
                 return http.Outcome.Reply(json_resp(502u16, r#"{"error":"upstream ws handshake failed"}"#))
@@ -554,8 +596,10 @@ pub layer FrontDoorExchange(
             let has_orig = req.header("origin") is .Some(_)
             let has_sfs = req.header("sec-fetch-site") is .Some(_)
             if !has_auth && !has_orig && !has_sfs {
-                let _ = worker_sup.ensure_started()
-                let cr = build_piped_request(req, hdrs, shared.worker_port, shared.public_port, true)
+                if std.sync.Shared.with(worker_sup.alive, |a| a.load(.Acquire)) == 0u64 {
+                    let _ = worker_sup.ensure_started()
+                }
+                let cr = http.ClientRequest.get("http://127.0.0.1:${shared.worker_port}${path}")
                 return http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(WORKER_FLIGHT_TAG) }
             }
         }
@@ -569,8 +613,10 @@ pub layer FrontDoorExchange(
                 },
                 .Ok { method, .. } => {
                     if is_blood_rpc_method(method, shared.allow_fault_inject) {
-                        let _ = worker_sup.ensure_started()
-                        let cr = build_piped_request(req, hdrs, shared.worker_port, shared.public_port, true)
+                        if std.sync.Shared.with(worker_sup.alive, |a| a.load(.Acquire)) == 0u64 {
+                            let _ = worker_sup.ensure_started()
+                        }
+                        let cr = build_worker_piped_request(req, shared.worker_port, true)
                         return http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(WORKER_FLIGHT_TAG) }
                     }
                 },
@@ -579,6 +625,8 @@ pub layer FrontDoorExchange(
         }
 
         // 4. Everything else -> pass-through to TypeScript upstream via shared-poller PipeLane.Live (keep-alive pooled!)
+        let hdr_bytes = request_header_lines_slice(req)
+        let hdrs = collect_request_headers(hdr_bytes)
         let cr = build_piped_request(req, hdrs, shared.upstream_port, shared.public_port, false)
         http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(UPSTREAM_FLIGHT_TAG) }
     }
