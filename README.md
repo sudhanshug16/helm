@@ -6,7 +6,7 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 
 - **The Helm app & `helm d` (daemon):** runs your agents against a shared task graph, browser tabs, memory, and inbound events (Slack, GitHub, webhooks, Android) with zero cloud dependency; extra machines join as pods over Tailscale.
 - **Helm in Ardia:** chats, Work (the task board), Apps, Clips and settings are tabs in the [Ardia](https://ardia.dev) browser. The Helm app has no main window: it runs the daemon, adds Helm to Ardia, and keeps dictation, Ask Helm (⌘J) and clip recording behind a menu bar item. See [docs/ardia](docs/ardia/README.md).
-- **`helm` CLI & Helm Hub:** self-hosted team gateway with built-in OAuth subscription routing (Claude, Codex, Antigravity) and OpenAI-compatible API providers at explicit `/p/<slug>` URLs, per-user 5-hour and weekly USD budgets, live subscription quota stats, and one-command local CLI setup (`helm hub setup`).
+- **`helm` CLI & Helm Hub:** self-hosted team gateway with pooled OAuth subscription routing (`/p/claude`, `/p/codex`, `/p/antigravity`) and OpenAI-compatible API providers (`/p/<slug>`), per-user 5-hour and weekly USD budgets, live subscription quota stats, and one-command local CLI setup (`helm hub setup`).
 
 ## Choose your setup
 
@@ -14,7 +14,7 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 | --- | --- | --- | --- |
 | **Desktop + local daemon** | macOS (Apple Silicon, 15+), Linux (`x86_64` & `arm64` AppImage / `.deb`), Windows (`x64` installer & `.zip`, Win10 2004+ / Win11) | One native Blood desktop app with bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos-linux--windows) · [Installation guide](docs/installation.md#desktop--local-daemon) |
 | **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon), Windows ([`x64`](docs/installation.md#windows-x64)) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
-| **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<slug>` with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
+| **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<type>` (and `/p/<slug>` for OpenAI-compatible servers) with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
 | **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
 | **Self-hosting Helm Hub** | Docker (Linux / cloud VM) | Team gateway with built-in OAuth providers, 5h/weekly USD limits, quota stats & web dashboard | [Hub deployment guide](deploy/hub/README.md) |
 
@@ -58,13 +58,13 @@ See [docs/installation.md](docs/installation.md) for the complete platform matri
 # Standalone Hub client (no local daemon required)
 helm hub login 'https://hub.example.com/join#...'   # the invite link you were sent
 helm hub status                       # identity, 5h/weekly USD spend, providers, local CLIs
-helm hub providers --stats            # explicit /p/<slug> URLs & live subscription quota
+helm hub providers --stats            # pooled provider URLs & live subscription quota
 helm hub setup all                    # claude, codex, agy outside Helm (agents in Helm need no setup)
 
 # Admin provider & OAuth setup (use --no-browser on headless SSH boxes)
-helm hub provider add claude claude-team
-helm hub auth claude-team             # captures localhost OAuth callback (or --no-browser paste)
-helm hub add-key claude-team          # company API key next to the subscriptions
+helm hub provider add claude
+helm hub auth claude                  # captures localhost OAuth callback (or --no-browser paste)
+helm hub add-key claude               # company API key next to the subscriptions
 
 # Self-update & local pod daemon
 helm update                           # update helm / helmd from GitHub Releases (--check, --version)
@@ -72,7 +72,7 @@ helm d                                # start daemon on 127.0.0.1:4242 (+ Tailsc
 helm join <helm-mesh:...|url>         # pair this pod with another pod's mesh
 ```
 
-See [docs/helm-hub.md](docs/helm-hub.md) for every provider (`/p/<slug>`), coding CLI config details, live zero-cache model discovery, and rolling 5h/weekly USD budgets.
+See [docs/helm-hub.md](docs/helm-hub.md) for every provider (`/p/claude`, `/p/codex`, `/p/antigravity`, `/p/<slug>`), coding CLI config details, live zero-cache model discovery, and rolling 5h/weekly USD budgets.
 
 ## Documentation
 
@@ -81,7 +81,7 @@ See [docs/helm-hub.md](docs/helm-hub.md) for every provider (`/p/<slug>`), codin
 | [docs/ardia/README.md](docs/ardia/README.md) | Helm in the Ardia browser: what the app does, the plugin, agents in Ardia's tabs, tests |
 | [docs/one-assistant.md](docs/one-assistant.md) | Chats, Ask Helm, projects and background work |
 | [docs/installation.md](docs/installation.md) | All platforms, Desktop vs CLI-only / headless Linux (`x86_64` & `arm64`), PATH & Kubernetes `helm` safety, systemd, updates & telemetry |
-| [docs/helm-hub.md](docs/helm-hub.md) | Built-in providers (`/p/<slug>`), Claude / Codex / Antigravity (`agy`) / OpenAI-compatible (OpenCode) setup, headless OAuth, live model discovery & 5h/weekly USD budgets |
+| [docs/helm-hub.md](docs/helm-hub.md) | Pooled providers (`/p/claude`, `/p/codex`, `/p/antigravity`), Claude / Codex / Antigravity (`agy`) / OpenAI-compatible (OpenCode) setup, headless OAuth, live model discovery & 5h/weekly USD budgets |
 | [docs/mesh-and-pods.md](docs/mesh-and-pods.md) | Tailscale mesh, `helm join`, headless pods, and Android sideload APK |
 | [deploy/hub/README.md](deploy/hub/README.md) | Self-hosting Helm Hub with Docker Compose, admin dashboard, and backups |
 | [packages/daemon/README.md](packages/daemon/README.md) | Daemon internals, ACP harnesses, RPC / MCP / webhook endpoints, and environment variables |

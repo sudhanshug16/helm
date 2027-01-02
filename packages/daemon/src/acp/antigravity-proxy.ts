@@ -8,6 +8,7 @@
  * forwards to the Hub's Antigravity provider with the real Hub key — streaming both ways and
  * propagating cancellation and idle/body limits.
  */
+import { HUB_CHAT_HEADER, normalizeHubChatHeader } from "@helm/protocol";
 import { bearerOf, isLoopbackAddress, isOwnHelmdHost } from "../auth";
 import { DEFAULT_MAX_BODY_BYTES } from "../util/body-limit";
 import { randomToken, safeEqual } from "../util/crypto";
@@ -74,6 +75,7 @@ interface StoredGrant {
   token: string;
   upstreamUrl: string;
   upstreamApiKey: string;
+  chatId?: string;
   controllers: Set<AbortController>;
   streams: Set<(err: Error) => void>;
   inflight: number;
@@ -183,12 +185,14 @@ export class AntigravityHubProxy {
     }
   }
 
-  /** Mint a 32-byte in-memory token bound to one `agy` process launch. */
-  issue(upstreamUrl: string, upstreamApiKey: string): AntigravityProxyGrant {
+  /** Mint a 32-byte in-memory token bound to one `agy` process launch (and optional Helm chat id). */
+  issue(upstreamUrl: string, upstreamApiKey: string, opts: { chatId?: string } = {}): AntigravityProxyGrant {
+    const chatId = normalizeHubChatHeader(opts.chatId);
     const grant: StoredGrant = {
       token: randomToken(32),
       upstreamUrl: upstreamUrl.replace(/\/+$/, ""),
       upstreamApiKey,
+      ...(chatId ? { chatId } : {}),
       controllers: new Set(),
       streams: new Set(),
       inflight: 0,
@@ -513,6 +517,7 @@ export class AntigravityHubProxy {
 
     const headers = new Headers();
     headers.set("x-goog-api-key", grant.upstreamApiKey);
+    if (grant.chatId) headers.set(HUB_CHAT_HEADER, grant.chatId);
     for (const name of ["content-type", "accept", "user-agent"] as const) {
       const value = req.headers.get(name);
       if (value) headers.set(name, value);

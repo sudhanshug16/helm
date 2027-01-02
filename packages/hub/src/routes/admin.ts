@@ -1,4 +1,4 @@
-import { cleanDeviceName, ClientProofSchema, hashPhoneProof, HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
+import { cleanDeviceName, ClientProofSchema, hashPhoneProof, HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, isPooledProviderType, type HubDevice, type HubPooledProviderType } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -28,6 +28,7 @@ import {
 } from "../context";
 import { getCurrentSetupDoc } from "../setup-git";
 import { startCloudPod } from "../cloud-start";
+import { redactAccountDetailsForViewer } from "../providers/access";
 import { withoutContent } from "./telemetry";
 
 /** Accounts: users and their devices, invites, the audit log, the overview (admin) and `GET /api/me` (any user). */
@@ -150,12 +151,17 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       ...(company.configured ? { companyName: company.name } : {}),
       ...(company.icon ? { companyIcon: company.icon } : {}),
     });
-    return c.json({
-      ...identity,
-      appRole,
-      user: userView(user),
-      limits: budget,
-    });
+    return c.json(
+      redactAccountDetailsForViewer(
+        {
+          ...identity,
+          appRole,
+          user: userView(user),
+          limits: budget,
+        },
+        isAdmin(principal),
+      ),
+    );
   });
 
   // -- the caller's own devices and log --------------------------------------
@@ -366,6 +372,14 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.get("/api/admin/users", admin, (c) => {
     const since = monthStart();
     const keys = ctx.store.listKeys();
+    const providersById = new Map(ctx.store.listProviders().map((p) => [p.id, p]));
+    const joinedAddresses: Record<string, HubPooledProviderType> = {};
+    for (const addr of ctx.store.listProviderAddresses()) {
+      const prov = providersById.get(addr.providerId);
+      if (prov && isPooledProviderType(prov.type)) {
+        joinedAddresses[addr.slug] = prov.type;
+      }
+    }
     const labelsById = new Map(keys.map((k) => [k.id, k.label]));
     const users = ctx.store.listUsers().map((u) => {
       const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(u.id);
@@ -378,7 +392,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
         usage: ctx.store.usageTotals(since, u.id),
       };
     });
-    return c.json({ users, since });
+    return c.json({ users, since, joinedAddresses });
   });
 
   app.patch("/api/admin/users/:id", admin, async (c) => {

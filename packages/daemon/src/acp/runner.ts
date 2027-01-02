@@ -474,14 +474,14 @@ export class AcpRunner {
     core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
     const preset = this.harnessPreset(input.role);
-    let login = await this.opts.access.launch(preset);
+    let login = await this.opts.access.launch(preset, { chatId: input.thread.id });
     try {
       return await this.turnOn(input, login, messageId);
     } catch (e) {
       const next = preset && preset !== "custom" && !(e instanceof StartedWorkError)
         ? login.via === "hub"
-          ? await this.opts.access.afterHubFailure(preset, login)
-          : isLoginError(e) ? await this.opts.access.afterRefusedLogin(preset, login) : undefined
+          ? await this.opts.access.afterHubFailure(preset, login, { chatId: input.thread.id })
+          : isLoginError(e) ? await this.opts.access.afterRefusedLogin(preset, login, { chatId: input.thread.id }) : undefined
         : undefined;
       if (!next) throw await this.opts.access.explain(preset, login, e, { started: e instanceof StartedWorkError });
       login = next;
@@ -621,6 +621,7 @@ export class AcpRunner {
         launch.args,
         launch.cwd,
         login.login,
+        login.chatId ?? null,
         input.role.id,
         input.role.systemInstructions,
         input.role.allowedTools,
@@ -760,7 +761,7 @@ export class AcpRunner {
   }
 
   private connection(launch: AcpLaunch, login: HarnessLaunch, onAdopt: () => void): Promise<Conn> {
-    const key = JSON.stringify([launch.command, launch.args, launch.cwd, login.login, login.key]);
+    const key = JSON.stringify([launch.command, launch.args, launch.cwd, login.login, login.key, login.chatId ?? null]);
     const live = this.conns.get(key);
     if (live?.proc.alive) return Promise.resolve(live);
     const pending = this.connecting.get(key);

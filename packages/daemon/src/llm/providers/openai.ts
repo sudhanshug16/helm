@@ -75,7 +75,7 @@ export class OpenAIResponsesProvider implements LlmProvider {
     };
     const res = await ctx.fetch(`${base}/responses`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${ctx.apiKey}` },
+      headers: { ...ctx.extraHeaders, "content-type": "application/json", authorization: `Bearer ${ctx.apiKey}` },
       body: JSON.stringify(body),
       signal: req.signal,
     });
@@ -200,7 +200,7 @@ export class ChatCompletionsProvider implements LlmProvider {
     }
     if (this.id === "openrouter") body.usage = { include: true };
     if (req.responseFormat) body.response_format = { type: "json_schema", json_schema: { name: req.responseFormat.name, schema: req.responseFormat.schema, strict: false } };
-    const headers: Record<string, string> = { "content-type": "application/json" };
+    const headers: Record<string, string> = { ...ctx.extraHeaders, "content-type": "application/json" };
     if (ctx.apiKey) headers.authorization = `Bearer ${ctx.apiKey}`;
     const res = await ctx.fetch(`${base}/chat/completions`, {
       method: "POST",

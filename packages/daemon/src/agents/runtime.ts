@@ -1146,7 +1146,7 @@ export class AgentRuntime {
       let lastUnavailable: Error | undefined;
       for (const [i, candidate] of backends.entries()) {
         try {
-          res = await this.completeOn(candidate, input.purpose, input.system, input.user, signal, responseFormat, i === backends.length - 1);
+          res = await this.completeOn(candidate, input.purpose, input.system, input.user, signal, responseFormat, i === backends.length - 1, thread.id);
           backend = candidate;
           break;
         } catch (e) {
@@ -1165,7 +1165,7 @@ export class AgentRuntime {
         if (!parsed.ok) {
           logger.info("internal completion reply invalid; one repair attempt", { area: "internal", purpose: input.purpose, runId: run.id, error: parsed.error.slice(0, 300) });
           repaired = true;
-          const again = await this.completeOn(backend, input.purpose, input.system, repairPrompt(input.user, text, parsed.error), signal, responseFormat, true);
+          const again = await this.completeOn(backend, input.purpose, input.system, repairPrompt(input.user, text, parsed.error), signal, responseFormat, true, thread.id);
           record(again.usage);
           text = again.text.trim();
           parsed = parseStructured(text, input.schema);
@@ -1282,18 +1282,19 @@ export class AgentRuntime {
     signal: AbortSignal,
     responseFormat: { name: string; schema: Record<string, unknown> } | undefined,
     last: boolean,
+    chatId: string,
   ): Promise<InternalCompletionResult> {
     if (signal.aborted) throw abortError(signal);
     if (b.mode === "codex") {
       if (!this.acp) throw new InternalBackendUnavailableError("local harnesses are not enabled on this daemon");
-      return this.acp.completeInternalCodex({ system, user, signal, model: b.model, ...(b.effort ? { effort: b.effort } : {}), fast: b.fast });
+      return this.acp.completeInternalCodex({ system, user, signal, chatId, model: b.model, ...(b.effort ? { effort: b.effort } : {}), fast: b.fast });
     }
     if (b.mode === "acp") {
       if (!this.acp) throw new InternalBackendUnavailableError("local harnesses are not enabled on this daemon");
       return this.acp.completeInternalAcp(
         { model: b.model, ...(b.effort ? { effort: b.effort } : {}), ...(b.acpPreset ? { acpPreset: b.acpPreset } : {}), ...(b.acpCommand ? { acpCommand: b.acpCommand } : {}), ...(b.acpArgs ? { acpArgs: b.acpArgs } : {}) },
         purpose,
-        { system, user, signal },
+        { system, user, signal, chatId },
       );
     }
     const { llm } = this.deps;
@@ -1304,6 +1305,7 @@ export class AgentRuntime {
       messages: [{ role: "user", content: [{ type: "text", text: user }] }],
       tools: [],
       signal,
+      chatId,
       ...(responseFormat ? { responseFormat } : {}),
     });
     if (res.stopReason === "max_tokens") throw new Error("the reply was cut off (max tokens)");
@@ -1844,6 +1846,7 @@ export class AgentRuntime {
           system: state.system,
           messages: state.messages,
           tools: state.tools,
+          chatId: state.thread.id,
           signal: AbortSignal.any([state.abort.signal, iteration.signal]),
           onTextDelta: (delta) => {
             if (!state.abort.signal.aborted && !iteration.signal.aborted) {

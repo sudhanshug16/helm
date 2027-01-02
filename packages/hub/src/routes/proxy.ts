@@ -3,8 +3,17 @@ import { Hono, type Context } from "hono";
 import { isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
-import { accountKindAllowed, budgetMessage } from "../providers/access";
+import {
+  accountKindAllowed,
+  briefVendorError,
+  budgetMessage,
+  buildSafeVendorErrorResponse,
+  redactAccountDetailsForViewer,
+  sanitizeVendorErrorJsonPayload,
+  sanitizeVendorSseEvent,
+} from "../providers/access";
 import { askForUsage, assertMetered, dictationUse, notServed, type DictationVendor } from "../providers/paths";
+import { stripIncomingRequestHeaders } from "../providers/types";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
 
@@ -80,22 +89,6 @@ function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string)
       break;
   }
 }
-
-/** Client headers never forwarded upstream (hub credentials, hop-by-hop). */
-const STRIPPED_REQUEST_HEADERS = [
-  "authorization",
-  "x-api-key",
-  "x-goog-api-key",
-  "api-subscription-key",
-  "x-management-key",
-  "host",
-  "connection",
-  "content-length",
-  "transfer-encoding",
-  "keep-alive",
-  "cookie",
-  "accept-encoding",
-];
 
 /** Upstream response headers we drop (body is re-framed / decoded by fetch). What a page may do here, only the Hub says (`server.ts`). */
 export const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie", "content-security-policy"];
@@ -329,7 +322,14 @@ export function sseUsageTap(onData: (value: unknown) => void): { push: (text: st
 export function meteredStream(
   source: ReadableStream<Uint8Array>,
   acc: UsageAccumulator,
-  opts: { finishAnswersMs: number; hideUsage?: boolean | undefined; onFirstByte: () => void; onEnd: () => void },
+  opts: {
+    finishAnswersMs: number;
+    hideUsage?: boolean | undefined;
+    sanitizeSseEvent?: ((eventText: string) => string) | undefined;
+    onFirstByte: () => void;
+    onEnd: () => void;
+    onCancel?: () => void;
+  },
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const tap = sseUsageTap((v) => accumulateUsage(acc, v));
@@ -361,11 +361,42 @@ export function meteredStream(
     start(controller) { client = controller; },
     cancel() {
       client = null;
+      opts.onCancel?.();
       hangUp = setTimeout(() => void reader.cancel().catch(() => undefined), opts.finishAnswersMs);
     },
   });
   void pump();
-  return opts.hideUsage ? withoutUsageEvent(stream) : stream;
+  let out = opts.hideUsage ? withoutUsageEvent(stream) : stream;
+  if (opts.sanitizeSseEvent) out = transformSseEvents(out, opts.sanitizeSseEvent);
+  return out;
+}
+
+/** Apply a per-SSE-event transform (e.g. sanitizing in-stream error events) on `\r?\n\r?\n` boundaries. */
+function transformSseEvents(
+  stream: ReadableStream<Uint8Array>,
+  transformEvent: (eventText: string) => string,
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffer = "";
+  return stream.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        buffer += decoder.decode(chunk, { stream: true });
+        const events = buffer.split(/(?<=\r?\n\r?\n)/);
+        buffer = /\r?\n\r?\n$/.test(buffer) ? "" : (events.pop() ?? "");
+        const out = events.map(transformEvent).join("");
+        if (out) controller.enqueue(encoder.encode(out));
+      },
+      flush(controller) {
+        buffer += decoder.decode();
+        if (buffer) {
+          const out = transformEvent(buffer);
+          if (out) controller.enqueue(encoder.encode(out));
+        }
+      },
+    }),
+  );
 }
 
 /** Leaves out the usage event that only the Hub asked for. It has no `choices`, and many clients read `choices[0]` of each. */
@@ -516,8 +547,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const target = `${base}${rest}${qs ? `?${qs}` : ""}`;
 
     const req = c.req.raw;
-    const headers = new Headers(req.headers);
-    for (const h of STRIPPED_REQUEST_HEADERS) headers.delete(h);
+    const headers = stripIncomingRequestHeaders(new Headers(req.headers));
     setUpstreamAuth(headers, provider, upstreamKey);
 
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
@@ -553,12 +583,43 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     outHeaders.set("x-helm-hub-provider", provider);
     outHeaders.set("x-helm-hub-upstream", telemetry.upstream);
     if (budgetCheck) setBudgetHeaders(outHeaders, budgetCheck.status);
+
+    const vendorType =
+      provider === "anthropic" ? "claude" : provider === "gemini" ? "antigravity" : "openai_compatible";
+    const knownAccountTokens = ctx.store.listAllAccountIdentityTokens();
+
+    // Pass safe 400/404/413/422/request-429 JSON unchanged; redact account details and 401/402/403/429-busy/5xx.
+    if (upstream.status >= 400) {
+      const rawErr = await upstream.text().catch(() => "");
+      telemetry.ttftMs = Date.now() - telemetry.startedAt;
+      ctx.log(`direct proxy ${provider} returned HTTP ${upstream.status}: ${briefVendorError(rawErr)}`);
+      logUsage(user, kind, provider, acc, telemetry);
+      const retryHdr = upstream.headers.get("retry-after")?.trim();
+      const retrySec = retryHdr && /^\d+(?:\.\d+)?$/.test(retryHdr) ? Number(retryHdr) : undefined;
+      return buildSafeVendorErrorResponse({
+        providerType: vendorType,
+        providerLabel: provider,
+        upstreamStatus: upstream.status,
+        rawBody: rawErr,
+        knownAccountTokens,
+        retryAfterSec: retrySec,
+        headers: outHeaders,
+      });
+    }
+
     const contentType = upstream.headers.get("content-type") ?? "";
 
     if (contentType.includes("text/event-stream") && upstream.body) {
       const stream = meteredStream(upstream.body, acc, {
         finishAnswersMs: ctx.finishAnswersMs,
         hideUsage,
+        sanitizeSseEvent: (ev) =>
+          sanitizeVendorSseEvent(ev, {
+            providerType: vendorType,
+            providerLabel: provider,
+            knownAccountTokens,
+            onAccountError: (brief) => ctx.log(`direct proxy ${provider} stream error redacted: ${brief}`),
+          }),
         onFirstByte: () => { telemetry.ttftMs = Date.now() - telemetry.startedAt; },
         onEnd: () => logUsage(user, kind, provider, acc, telemetry),
       });
@@ -570,11 +631,19 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     // Non-streaming: "first byte" is when the upstream's headers arrived.
     telemetry.ttftMs = Date.now() - telemetry.startedAt;
     if (contentType.includes("json")) {
-      const text = await upstream.text();
+      let text = await upstream.text();
       try {
         accumulateUsage(acc, JSON.parse(text));
       } catch {
         // non-JSON body despite the header
+      }
+      if (text.includes('"error"')) {
+        text = sanitizeVendorErrorJsonPayload(text, {
+          providerType: vendorType,
+          providerLabel: provider,
+          knownAccountTokens,
+          onAccountError: (brief) => ctx.log(`direct proxy ${provider} json error redacted: ${brief}`),
+        });
       }
       logUsage(user, kind, provider, acc, telemetry);
       return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
@@ -625,11 +694,12 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
 
   /** Usage report: the caller's own rows, or all users for admins (`?userId=` to filter). */
   app.get("/api/usage", ctx.auth.requireAuth(), (c) => {
+    const admin = isAdmin(c.get("principal"));
     const since = isoParam(c.req.query("since")) ?? monthStart();
     const { userId } = scopedUser(c);
     const rows = ctx.store.usageSummary(since, userId);
     const totals = ctx.store.usageTotals(since, userId);
-    return c.json({ since, rows, totals, ...quotaFor(c) });
+    return c.json(redactAccountDetailsForViewer({ since, rows, totals, ...quotaFor(c) }, admin));
   });
 
   /**
@@ -639,6 +709,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
    * userId (admins only), provider, model, kind, serviceTier ("unspecified" = unknown), upstream.
    */
   app.get("/api/usage/analytics", ctx.auth.requireAuth(), (c) => {
+    const admin = isAdmin(c.get("principal"));
     const f = parseFilter(c);
     if (Date.parse(f.since) > Date.parse(f.until)) return c.json({ error: "since must be before until" }, 400);
     const bucketParam = c.req.query("bucket");
@@ -648,15 +719,16 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
       tzOffsetMinutes: normalizeTzOffset(c.req.query("tz")),
       userScope: f.scope,
     });
-    return c.json({ ...analytics, ...quotaFor(c) });
+    return c.json(redactAccountDetailsForViewer({ ...analytics, ...quotaFor(c) }, admin));
   });
 
   /** Individual proxied requests, newest first. Same filters as analytics, plus limit (≤ 200) / offset. */
   app.get("/api/usage/logs", ctx.auth.requireAuth(), (c) => {
+    const admin = isAdmin(c.get("principal"));
     const f = parseFilter(c);
     const limit = Math.max(1, intParam(c.req.query("limit"), 50, 200));
     const offset = intParam(c.req.query("offset"), 0);
-    return c.json(usageLogs(ctx.store.raw, f, limit, offset));
+    return c.json(redactAccountDetailsForViewer(usageLogs(ctx.store.raw, f, limit, offset, { includeAccountId: admin }), admin));
   });
 
   return app;

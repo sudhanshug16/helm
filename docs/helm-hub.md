@@ -2,15 +2,15 @@
 
 Helm Hub is a self-hosted team gateway for sharing AI subscriptions and API providers with per-user rolling budgets, live subscription quota visibility, and zero-config routing for local coding CLIs.
 
-## Explicit provider URLs (`/p/<slug>`)
+## Provider URLs (`/p/<type>` and `/p/<slug>`)
 
-Every provider you add in Helm Hub gets its own explicit URL so there is never ambiguity about which subscription pool or API vendor a tool is hitting:
+Claude, Codex and Antigravity each have one shared pool of accounts on the Hub at `/p/claude`, `/p/codex`, and `/p/antigravity`. The Hub balances new chats across accounts in the pool and keeps a chat on the account that answered it last (using `x-helm-chat` from Helm or the CLI's session header). OpenAI-compatible servers keep one row per server at `/p/<slug>`:
 
-| Provider type | Explicit endpoint | Wire protocol | Intended CLI / clients |
+| Provider type | Endpoint | Wire protocol | Intended CLI / clients |
 | --- | --- | --- | --- |
-| `claude` | `https://<hub>/p/<slug>` | Anthropic Messages (`/v1/messages`, `/v1/models`) | Claude Code (`claude`), Anthropic SDKs |
-| `codex` | `https://<hub>/p/<slug>/v1` | OpenAI Responses (`/v1/responses`, `/v1/models`) | Codex CLI (`codex`), OpenAI Responses SDKs |
-| `antigravity` | `https://<hub>/p/<slug>` | Gemini REST (`/v1beta/models/...`, `/v1beta/models`) | Antigravity CLI (`agy`), Gemini CLI / SDKs |
+| `claude` | `https://<hub>/p/claude` | Anthropic Messages (`/v1/messages`, `/v1/models`) | Claude Code (`claude`), Anthropic SDKs |
+| `codex` | `https://<hub>/p/codex/v1` | OpenAI Responses (`/v1/responses`, `/v1/models`) | Codex CLI (`codex`), OpenAI Responses SDKs |
+| `antigravity` | `https://<hub>/p/antigravity` | Gemini REST (`/v1beta/models/...`, `/v1beta/models`) | Antigravity CLI (`agy`), Gemini CLI / SDKs |
 | `openai_compatible` | `https://<hub>/p/<slug>/v1` | OpenAI Chat / Responses (`/v1/*`) | OpenCode (`opencode`), OpenRouter / Groq / vLLM / any OpenAI-compatible tool |
 
 > Legacy `/proxy/llm/<provider>/*` and `/proxy/dictation/<provider>/*` routes remain live for Helm's own LLM & dictation proxy and enforce the same per-user USD budgets, except for turning speech into text (see [Company API keys](#company-api-keys)).
@@ -31,7 +31,7 @@ Once a computer is connected to the Hub (**Settings → Helm Hub**), the agents 
 
 What `helm hub setup` wrote for your terminal does not count as a login of this computer, unless you chose the last one.
 
-Helm picks the provider by its type (`claude` for Claude Code and the Anthropic API, `codex` for Codex and the OpenAI API, `antigravity` for Gemini CLI and the Gemini API), the first one the person may use that is ready. When none is there, one is paused, or a budget is used up, the chat says so. On a computer without any harness Helm starts with Claude through the Anthropic API. As long as nobody has chosen another model there, and the Hub has no Claude for the person, OpenAI's or else Gemini's best model answers instead. The model button in the chat shows that one, and says which model it stands in for. Antigravity's own CLI (`agy`) and OpenCode can only be pointed at another address in their settings files, so Helm runs them with their own login only.
+Helm routes each harness and direct API call to the Hub's pool for that type (`/p/claude` for Claude Code and the Anthropic API, `/p/codex` for Codex and the OpenAI API, `/p/antigravity` for Antigravity, Gemini CLI and the Gemini API), sending `x-helm-chat: <thread id>` only to the connected Hub so follow-ups and cross-computer handovers keep the same account and prompt cache. When none is there, one is paused, every account is resting, or a budget is used up, the chat says so (with the time to try again). On a computer without any harness Helm starts with Claude through the Anthropic API. As long as nobody has chosen another model there, and the Hub has no Claude for the person, OpenAI's or else Gemini's best model answers instead. The model button in the chat shows that one, and says which model it stands in for. OpenCode runs with its own login only.
 
 Each pod tells the others which harnesses it can run, and by whose login (`capabilities.harnesses`).
 
@@ -94,10 +94,10 @@ helm hub providers --stats
 You can manage providers either from the **Hub Dashboard** (`https://<hub>/dashboard#providers`) or from the CLI:
 
 ```sh
-# Subscription OAuth providers
-helm hub provider add claude claude-team
-helm hub provider add codex codex-main
-helm hub provider add antigravity agy-main
+# Ensure the pooled subscription providers (one per type)
+helm hub provider add claude
+helm hub provider add codex
+helm hub provider add antigravity
 
 # OpenAI-compatible API provider (e.g. OpenRouter, Groq, Fireworks, vLLM)
 helm hub provider add openai_compatible openrouter \
@@ -105,16 +105,16 @@ helm hub provider add openai_compatible openrouter \
   --api-key sk-or-...
 ```
 
-Connect one or more subscription accounts to any OAuth provider (multiple accounts automatically fail over on upstream HTTP `429` with `Retry-After` cooldowns):
+Connect one or more subscription accounts to any OAuth provider (multiple accounts balance new chats and automatically fail over on upstream HTTP `429` with per-model-group cooldowns):
 
 ```sh
 # Workstation with a browser (captures localhost callback automatically)
-helm hub auth claude-team
-helm hub auth codex-main
-helm hub auth agy-main
+helm hub auth claude
+helm hub auth codex
+helm hub auth antigravity
 
 # Headless Linux / SSH session (prints URL, prompts you to paste callback URL or code#state)
-helm hub auth claude-team --no-browser
+helm hub auth claude --no-browser
 ```
 
 #### Company API keys
@@ -122,9 +122,9 @@ helm hub auth claude-team --no-browser
 A `claude` or `codex` provider holds Anthropic or OpenAI API keys next to its subscriptions, behind the same address. Add them in the Dashboard, or:
 
 ```sh
-helm hub add-key claude-team --label "Company"      # asks for the key; or pipe it in
-helm hub provider first claude-team api_key         # used first: subscription (default) or api_key
-helm hub user accounts dev@example.com api_key      # may use: any (default), subscription or api_key
+helm hub add-key claude --label "Company"      # asks for the key; or pipe it in
+helm hub provider first claude api_key         # used first: subscription (default) or api_key
+helm hub user accounts dev@example.com api_key # may use: any (default), subscription or api_key
 ```
 
 - The kind that is used first serves every request until none of its accounts is left; then the other kind takes over.
@@ -155,20 +155,20 @@ helm hub setup openai                 # writes OPENAI_BASE_URL + OPENAI_API_KEY 
 helm hub setup antigravity --no-shell # skip editing ~/.bashrc / ~/.zshrc and print export lines instead
 ```
 
-Pass `--provider <slug>` if you have multiple providers of the same type (e.g., `helm hub setup claude --provider claude-team`). When `helm hub setup` updates your shell profile (`~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`), reload your current terminal (e.g., `source ~/.bashrc`) or open a new shell before running `agy` or OpenAI-compatible tools.
+Pass `--provider <slug>` for `openai` if you have multiple OpenAI-compatible servers (e.g., `helm hub setup openai --provider openrouter`). Claude, Codex, and Antigravity each use their single pooled address (`/p/claude`, `/p/codex/v1`, `/p/antigravity`). When `helm hub setup` updates your shell profile (`~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`), reload your current terminal (e.g., `source ~/.bashrc`) or open a new shell before running `agy` or OpenAI-compatible tools.
 
 #### What `helm hub setup` changes (and backs up)
 
 | Tool | Files / env managed | How it routes |
 | --- | --- | --- |
-| **Claude Code (`claude`)** | `~/.claude/settings.json` (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY=""`) and `~/.claude.json` (`hasCompletedOnboarding: true`) | Routes directly to `https://<hub>/p/<slug>`. Run `claude /logout` if Claude warns about an existing local OAuth session. |
-| **Codex (`codex`)** | `~/.codex/config.toml` (`model_provider = "helm"` + managed `# >>> helm-hub >>>` `[model_providers.helm]` block with `wire_api = "responses"`) | Routes Responses API & live `/models` directly to `https://<hub>/p/<slug>/v1`. |
-| **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + managed `# >>> helm-hub >>>` block in your shell profile (`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`; pass `--no-shell` to print instead) | Uses `agy`'s native model catalog routed through `https://<hub>/p/<slug>` with `x-goog-api-key`. Run `source ~/.bashrc` (or `~/.zshrc`) or open a new shell right after setup so the current terminal picks up the env vars. |
+| **Claude Code (`claude`)** | `~/.claude/settings.json` (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY=""`) and `~/.claude.json` (`hasCompletedOnboarding: true`) | Routes directly to `https://<hub>/p/claude`. Run `claude /logout` if Claude warns about an existing local OAuth session. |
+| **Codex (`codex`)** | `~/.codex/config.toml` (`model_provider = "helm"` + managed `# >>> helm-hub >>>` `[model_providers.helm]` block with `wire_api = "responses"`) | Routes Responses API & live `/models` directly to `https://<hub>/p/codex/v1`. |
+| **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + managed `# >>> helm-hub >>>` block in your shell profile (`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`; pass `--no-shell` to print instead) | Uses `agy`'s native model catalog routed through `https://<hub>/p/antigravity` with `x-goog-api-key`. Run `source ~/.bashrc` (or `~/.zshrc`) or open a new shell right after setup so the current terminal picks up the env vars. |
 | **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<your-hub-api-key>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your Hub API key) and any OpenAI SDK. |
 
 When this computer joins the Hub again with a new link, the files above and `~/.helm/hub-cli.json` get its new key, where Helm wrote an old one of the same person. Nothing else in them changes. `helm hub login` names a file whose key the Hub does not know.
 
-When the provider that Claude Code, Codex or `agy` was set up with can no longer be used by you (taken away, renamed, paused or at its limit) and the Hub has another one of that type that you can use, Helm puts that one in its place, as long as the key there is the one Helm has. What is running already, and for `agy` the terminal, has to be started again. `openai` is left as it is, because those providers are not the same as each other.
+Where a file written by `helm hub setup` still holds an old `/p/<old-slug>` address of the same Hub, `helmd` updates only that address to `/p/<type>` once in place (keeping comments, formatting and permissions). Files Helm did not write are left alone; old addresses continue routing into the pool on the Hub. `openai` is left as it is, because those servers are separate.
 
 Helm itself never takes a Hub key from `OPENAI_API_KEY` or `GEMINI_API_KEY` for a key of the vendor, so it is not sent to OpenAI or Google. It knows one by its `hk_`, by being a key that Helm, `helm hub login` or `helm hub setup` has on this computer, and by a Hub's address (`…/p/<slug>`) in `OPENAI_BASE_URL` or `GOOGLE_GEMINI_BASE_URL` beside it.
 
