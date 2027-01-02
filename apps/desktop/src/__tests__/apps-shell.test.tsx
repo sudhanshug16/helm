@@ -1042,6 +1042,24 @@ describe("Interactive journey & failure recovery (happy-dom)", () => {
     expect(view.container.textContent).toContain("Today's late orders");
   });
 
+  test("the picture for sharing is made once, also when the page behind draws again", async () => {
+    const doc = makeLateOrdersDoc();
+    let made = 0;
+    const sheet = () => (
+      <ShareSheet
+        summary={makeSummary(doc)}
+        doc={doc}
+        loadPreview={async () => { made++; return null; }}
+        onShare={async () => ({ state: "live", release: 1, message: "Shared." })}
+        onClose={() => {}}
+      />
+    );
+    const view = await dom.mount(sheet());
+    await view.rerender(sheet());
+    await view.rerender(sheet());
+    expect(made).toBe(1);
+  });
+
   test("row action asks with record name + unforgeable Helm summary, and sends once with the same requestId", async () => {
     const doc = makeLateOrdersDoc();
     const summary = makeSummary(doc);

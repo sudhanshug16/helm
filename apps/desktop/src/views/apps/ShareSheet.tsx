@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Check, Eye, Globe, Info, ShieldAlert, ShieldCheck, Users } from "lucide-react";
 import { formatFrozenShareWarning, staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
@@ -56,15 +56,19 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
   const [result, setResult] = useState<{ state: "waiting" | "live"; release: number; message: string }>();
   const [previewSrc, setPreviewSrc] = useState<string | null | undefined>(loadPreview ? undefined : null);
 
+  // The page behind makes a new function each time it draws. Only what is shown may start this over, or what the person has open goes away.
+  const load = useRef(loadPreview);
+  load.current = loadPreview;
+  const hasPreview = Boolean(loadPreview);
   useEffect(() => {
-    if (!loadPreview) return;
+    if (!load.current) return;
     let active = true;
     setPreviewSrc(undefined);
-    void loadPreview()
+    void load.current()
       .then((src) => { if (active) setPreviewSrc(src ?? null); })
       .catch(() => { if (active) setPreviewSrc(null); });
     return () => { active = false; };
-  }, [doc.id, doc.revision, loadPreview]);
+  }, [doc.id, doc.revision, hasPreview]);
 
   const access = useMemo(() => summarizeAppAccess(doc), [doc]);
   const frozenWarning = useMemo(() => formatFrozenShareWarning(doc), [doc]);

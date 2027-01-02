@@ -12,9 +12,9 @@
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { openScreen } from "./helpers/screen";
 import { resetNative, routeParams } from "./helpers/native-mocks";
-import { createElement } from "react";
+import { createElement, useState } from "react";
 import {
-  type AppDoc, type AppId, type AppSummary, type AppVersionSummaryDto, type AppsPageResult,
+  type AppDoc, type AppId, type AppSummary, type AppVersionId, type AppVersionSummaryDto, type AppsPageResult,
   type CompanySetupStatus, type ComponentId, type Conflict, type HubCatalogueApp, newId,
   type PageId, type QueryId,
 } from "@helm/protocol";
@@ -27,6 +27,7 @@ const { default: AppInUseScreen } = await import("../../app/app/[id]");
 const { default: CompanySettingsScreen } = await import("../../app/company");
 const { default: DeviceScreen } = await import("../../app/(tabs)/device");
 const { UiPart } = await import("../components/chat/UiPart");
+const { HistorySheet } = await import("../components/apps/HistorySheet");
 const { ShareAppSheet } = await import("../components/apps/ShareAppSheet");
 const { AppPageRenderer } = await import("../components/apps/AppPageRenderer");
 import type { MobileAppHost } from "../components/apps/types";
@@ -1180,6 +1181,52 @@ test("Chat UiPart turns Keep as app into Open app after keeping", async () => {
   screen.labelled("Keep as app")[0]!.press!();
   await until(() => screen!.labelled("Open app").length === 1);
   expect(screen.labelled("Keep as app").length).toBe(0);
+});
+
+test("What a person has open in History and Share stays when the page behind draws again, and nothing is loaded twice", async () => {
+  const doc = makeLaundryDoc();
+  const origin = makeLaundrySummary({}).origin;
+  const earlier: AppVersionSummaryDto = { id: "ver_0003", appId: APP_ID, parentId: null, parent2Id: null, at: NOW, by: "me", words: "Added Delivery notes column", origin, docHash: "h3", isBase: false };
+  let drawAgain: () => void = () => undefined;
+  let loads = 0;
+  const behind = (sheet: () => ReturnType<typeof createElement>) => function Behind() {
+    const [, draw] = useState(0);
+    drawAgain = () => draw((n) => n + 1);
+    return sheet();
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 40));
+
+  screen = await openScreen(createElement(behind(() => createElement(HistorySheet, {
+    visible: true, appId: APP_ID, currentVersionId: "ver_0004" as AppVersionId, offline: false,
+    loadHistory: async () => { loads++; return [earlier]; },
+    loadVersion: async () => ({ version: earlier, doc }),
+    onGoBack: async () => undefined, onUndo: async () => undefined, onClose: () => undefined,
+  }))));
+  await until(() => screen!.text().includes("Added Delivery notes column"));
+  screen.labelled("Added Delivery notes column")[0]!.press!();
+  await until(() => screen!.text().includes("Go back to this"));
+  drawAgain();
+  await settle();
+  expect(screen.text()).toContain("Go back to this");
+  expect(loads).toBe(1);
+  await screen.close();
+
+  loads = 0;
+  screen = await openScreen(createElement(behind(() => createElement(ShareAppSheet, {
+    visible: true, doc, origin, offline: false,
+    loadPreview: async () => { loads++; return null; },
+    onShare: async () => ({ state: "waiting" as const, message: "Dana will look at it.", release: 1 }),
+    onClose: () => undefined,
+  }))));
+  await until(() => loads === 1);
+  const shareButton = () => screen!.labelled("Share the new version")[0] ?? screen!.labelled("Share")[0];
+  await until(() => Boolean(shareButton()));
+  shareButton()!.press!();
+  await until(() => screen!.text().includes("Dana will look at it."));
+  drawAgain();
+  await settle();
+  expect(screen.text()).toContain("Dana will look at it.");
+  expect(loads).toBe(1);
 });
 
 test("ShareAppSheet warns about frozen parts with exact wording and 3 choices (Leave them out, Make them live first, Share them as they are)", async () => {

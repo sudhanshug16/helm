@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, TextInput, View } from "react-native";
 import { formatFrozenShareWarning, summarizeAppCapabilities, type AppDoc, type AppOrigin } from "@helm/protocol";
 import { formatRemoteFieldValue, resolveAppDraftCompany, tagAppDraftsCompany, useFieldFormDraft } from "../../lib/drafts";
@@ -62,20 +62,24 @@ export function ShareAppSheet({
   const [result, setResult] = useState<{ text: string; error?: boolean }>();
   const [previewSrc, setPreviewSrc] = useState<string | null | undefined>(loadPreview ? undefined : null);
 
+  // The page behind makes a new function each time it draws. Only what is shown may start this over, or what the person has open goes away.
+  const load = useRef(loadPreview);
+  load.current = loadPreview;
+  const hasPreview = Boolean(loadPreview);
+  useEffect(() => { if (visible) setResult(undefined); }, [visible, doc.id]);
   useEffect(() => {
     if (!visible) return;
-    setResult(undefined);
-    if (!loadPreview || offline) {
+    if (!load.current || offline) {
       setPreviewSrc(null);
       return;
     }
     let active = true;
     setPreviewSrc(undefined);
-    void loadPreview()
+    void load.current()
       .then((src) => { if (active) setPreviewSrc(src ?? null); })
       .catch(() => { if (active) setPreviewSrc(null); });
     return () => { active = false; };
-  }, [visible, doc.id, doc.revision, loadPreview, offline]);
+  }, [visible, doc.id, doc.revision, hasPreview, offline]);
 
   const capabilities = useMemo(() => {
     const caps = summarizeAppCapabilities(doc);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { AppDoc, AppId, AppVersionId, AppVersionSummaryDto } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
@@ -49,18 +49,21 @@ export function HistorySheet({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
+  // The page behind makes a new function each time it draws. Only what is shown may start this over, or what the person has open goes away.
+  const load = useRef(loadHistory);
+  load.current = loadHistory;
   const refresh = useCallback(async () => {
     if (offline) return;
     setLoading(true);
     setError(undefined);
     try {
-      setItems(await loadHistory(appId));
+      setItems(await load.current(appId));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Couldn't load history.");
     } finally {
       setLoading(false);
     }
-  }, [appId, loadHistory, offline]);
+  }, [appId, offline]);
 
   useEffect(() => {
     if (visible) {
