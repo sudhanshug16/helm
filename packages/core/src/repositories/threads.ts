@@ -105,10 +105,11 @@ export interface TaskMessageRow {
   created_at: string;
 }
 
+// The start of a message is enough for one line. A secret cut off here still counts as one (`redactPemPrivateKeys`, `TRUNCATED_TAIL_RULES`).
 const LAST_MESSAGE_SUBQUERY = `, CASE WHEN kind = 'task_thread'
-  THEN (SELECT json_object('content', content, 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
+  THEN (SELECT json_object('content', substr(content, 1, 6000), 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
         FROM task_messages WHERE thread_id = threads.id ORDER BY created_at DESC, id DESC LIMIT 1)
-  ELSE (SELECT json_object('content', content, 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
+  ELSE (SELECT json_object('content', substr(content, 1, 6000), 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
         FROM thread_messages WHERE thread_id = threads.id ORDER BY created_at DESC, id DESC LIMIT 1)
 END AS last_msg`;
 
