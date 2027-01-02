@@ -251,17 +251,40 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
     expect(phoneRows[0]!.textContent).toContain("OnePlus 13");
     expect(phoneRows[0]!.textContent).toContain("through hub.acme.test · through MacBook Air");
 
-    // Old pairing shows the exact warning and Pair again action.
+    // Old pairing shows the exact warning, Pair again, and Sign out with plain confirmation.
     const legacyRow = phoneRows.find((el) => el.textContent?.includes("Phone (old pairing)"))!;
     expect(legacyRow.textContent).toContain("Old pairing: full access. Pair again.");
     expect(legacyRow.textContent).toContain("Pair again");
+    expect(legacyRow.textContent).toContain("Sign out");
+
+    // Clicking Sign out on the old pairing asks the plain confirmation question; Cancel leaves it alone.
+    await click(legacyRow.querySelector<HTMLElement>('[aria-label="Sign out Phone (old pairing)"]')!);
+    const confirmBox = container.querySelector<HTMLElement>('[data-legacy-confirm]')!;
+    expect(confirmBox).not.toBeNull();
+    expect(confirmBox.textContent).toContain(
+      "Signs out every phone that was paired the old way with MacBook Air. Phones paired with a code stay signed in.",
+    );
+    await click(button(confirmBox, "Cancel"));
+    expect(container.querySelector('[data-legacy-confirm]')).toBeNull();
+    expect(calls.filter((c) => c.method === "mesh.devices.remove" && c.params.id === "legacy_phone_air")).toEqual([]);
+
+    // Confirming Sign out on the old pairing calls mesh.devices.remove and removes the row once rotated.
+    await click(legacyRow.querySelector<HTMLElement>('[aria-label="Sign out Phone (old pairing)"]')!);
+    await click(button(container.querySelector<HTMLElement>('[data-legacy-confirm]')!, "Sign out"));
+    await settle();
+    expect(calls.filter((c) => c.method === "mesh.devices.remove" && c.params.id === "legacy_phone_air")).toEqual([
+      { method: "mesh.devices.remove", params: { id: "legacy_phone_air" } },
+    ]);
+    expect(container.textContent).not.toContain("Phone (old pairing)");
 
     // Sign out OnePlus 13 -> ends BOTH Hub key AND direct pairing!
     await click(container.querySelector<HTMLElement>('[aria-label="Sign out OnePlus 13"]')!);
     await click(button(container, "Sign out?"));
     await settle();
     expect(calls.filter((c) => c.method === "hub.devices.signOut")).toEqual([{ method: "hub.devices.signOut", params: { id: "key_hub_oneplus" } }]);
-    expect(calls.filter((c) => c.method === "mesh.devices.remove")).toEqual([{ method: "mesh.devices.remove", params: { id: "dev_air_oneplus" } }]);
+    expect(calls.filter((c) => c.method === "mesh.devices.remove" && c.params.id === "dev_air_oneplus")).toEqual([
+      { method: "mesh.devices.remove", params: { id: "dev_air_oneplus" } },
+    ]);
     expect(notifications.at(-1)).toBe("Signed out OnePlus 13");
 
     // Sign out iPhone 16 Pro (on offline Mac Studio) -> explains plainly and shows pending note!
