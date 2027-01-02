@@ -981,8 +981,41 @@ pub fn alone_hub_extra_rpc(
         return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
     }
     if m == "hub.cloud.status" {
+        if hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some((u, k, _, _, _)) {
+            if hub_http_text_req(.Get, "${u}/api/cloud/pod", .Some(k), .None) is .Ok((sc, body)) {
+                if sc >= 200u16 && sc < 300u16 {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+                }
+            }
+        }
         let res = "{\"enabled\":false,\"pod\":null,\"regions\":[]}"
         return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+    if m == "hub.cloud.ensure" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub is not configured")))
+        }
+        match hub_http_text_req(.Post, "${u}/api/cloud/pod/ensure", .Some(k), .Some(ctx.params_raw.clone())) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub returned HTTP ${sc}")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+    if m == "hub.cloud.restart" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub is not configured")))
+        }
+        match hub_http_text_req(.Post, "${u}/api/cloud/pod/restart", .Some(k), .Some("{}")) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub returned HTTP ${sc}")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
     }
 
     let _ = ws_hub

@@ -1,0 +1,715 @@
+namespace helmd_blood
+
+// ============================================================================
+// Mesh Peer Management (`mesh.add_peer`, `mesh.remove_peer`, `mesh.sync`),
+// Updates (`system.update_check`, `system.update_apply`, `POST /api/mesh/update`),
+// and Diagnostics (`system.diagnostics`, `system.diagnostics_bundle`).
+// ============================================================================
+
+pub struct MeshPeerEntry {
+    pub url: str
+    pub pod_id: str
+    pub pod_name: str
+}
+
+priv fn normalize_peer_url(raw: str) -> str {
+    let t = raw.trim().clone()
+    let out = t
+    while out.ends_with("/") && out.len() > 1u64 {
+        let b = std.bytes.of_str(out)
+        out = std.text.from_utf8_slice(b.view_of()[0u64..(b.len() - 1u64)]) ?? ""
+    }
+    out
+}
+
+pub fn load_mesh_peers(data_dir: str) -> Vec<MeshPeerEntry> needs { std.sys.Fs } {
+    let out: Vec<MeshPeerEntry> = []
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("${data_dir}/mesh-peers.json")
+    let .Some(raw) = raw_opt else { return out }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    while true {
+        match (try c.next_elem()) {
+            .Ok(.Some(el)) => {
+                let u = match (try el.opt_str("url")) { .Ok(.Some(v)) => normalize_peer_url(v), _ => continue }
+                if u.len() == 0u64 { continue }
+                let pid = match (try el.opt_str("podId")) { .Ok(.Some(v)) => v, _ => "" }
+                let pname = match (try el.opt_str("podName")) { .Ok(.Some(v)) => v, _ => "" }
+                out.push(MeshPeerEntry { url: u, pod_id: pid, pod_name: pname })
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+pub fn save_mesh_peers(data_dir: str, peers: Vec<MeshPeerEntry>) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(91u8)
+    for i in 0u64..peers.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let p = peers[i].clone()
+        b.push_str("{\"url\":${std.json.encode(p.url)},\"podId\":${std.json.encode(p.pod_id)},\"podName\":${std.json.encode(p.pod_name)}}")
+    }
+    b.push_byte(93u8)
+    write_private_atomic("${data_dir}/mesh-peers.json", helmd_oplog.bytes_to_str(b))
+}
+
+/// Parse `helm-pair:<base64url>` or `helm://pair?code=<encoded>` into `(url, ticket)`.
+priv fn parse_pair_code_input(raw_in: str) -> Option<(str, str)> {
+    let raw = raw_in.trim().clone()
+    let code = if std.text.ascii_lower_str(raw.clone()).starts_with("helm://pair") {
+        let .Ok(qi) = (try raw.find("?")) else { return .None }
+        let rb = std.bytes.of_str(raw)
+        query_param(rb.view_of()[(qi + 1u64)..rb.len()], "code") ?? ""
+    } else {
+        raw
+    }
+    let b64 = if code.starts_with("helm-pair:") {
+        let cb = std.bytes.of_str(code)
+        std.text.from_utf8_slice(cb.view_of()[10u64..cb.len()]) ?? ""
+    } else {
+        code
+    }
+    let .Some(decoded_bytes) = base64_decode_bytes(b64) else { return .None }
+    let json_opt: Option<str> = try std.text.from_utf8_slice(decoded_bytes.view_of())
+    let .Some(json_s) = json_opt else { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(json_s).view_of())
+    let url = match (try c.opt_str("url")) { .Ok(.Some(v)) => normalize_peer_url(v), _ => "" }
+    let ticket = match (try c.opt_str("ticket")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+    if ticket.len() == 0u64 { return .None }
+    .Some((url, ticket))
+}
+
+/// Send an authenticated, HMAC-signed HTTP request to a mesh peer (honors `HTTP_PROXY`).
+pub fn mesh_peer_http(
+    method: http.Method,
+    url: str,
+    mesh_token: str,
+    body_opt: Option<str>,
+) -> Result<(u16, str), str> needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let body_vec: Vec<u8> = match body_opt.clone() {
+        .Some(b) => std.bytes.of_str(b).view_of().to_vec(),
+        .None => [],
+    }
+    // Check proxy path first (supports `HTTP_PROXY` for `scripts/simulate-handover.ts`!)
+    let proxy_raw = std.sys.Env.var("HTTP_PROXY") ?? (std.sys.Env.var("http_proxy") ?? "")
+    let no_proxy = std.sys.Env.var("NO_PROXY") ?? ""
+    let bypass = no_proxy.len() > 0u64 && ((try no_proxy.find("127.0.0.1")) is .Ok(_))
+    if !bypass && proxy_raw.len() > 0u64 && std.text.ascii_lower_str(url.clone()).starts_with("http://") {
+        if parse_loopback_proxy_port(proxy_raw) is .Some(pport) {
+            return mesh_raw_signed_http(pport, method, url, mesh_token, body_vec.view_of())
+        }
+    }
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let cr = http.ClientRequest.new(method, url)
+    let _ = try cr.headers.set("accept", "application/json")
+    let _ = try cr.headers.set("x-helm-mesh-token", mesh_token.clone())
+    if body_opt is .Some(_) {
+        let mac = std.crypto.hmac_sha256(std.bytes.of_str(mesh_token).view_of(), body_vec.view_of())
+        let _ = try cr.headers.set("x-helm-signature", "sha256=${std.enc.hex_str(mac)}")
+        let _ = try cr.headers.set("content-type", "application/json")
+        cr = cr.with_bytes_body(body_vec)
+    }
+    provide { http.ClientFetch(fetch_cfg) } {
+        try {
+            let r = http.Client.execute(cr)?
+            let txt = std.text.from_utf8_slice(r.body.view_of()) ?? ""
+            .Ok((r.status, txt))
+        } catch {
+            _ => .Err("mesh peer request failed")
+        }
+    }
+}
+
+priv fn mesh_raw_signed_http(
+    proxy_port: u16,
+    method: http.Method,
+    full_url: str,
+    mesh_token: str,
+    body_bytes: [u8],
+) -> Result<(u16, str), str> needs { std.sys.Net } {
+    let .Ok(fd) = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)) else {
+        return .Err("mesh proxy connect failed")
+    }
+    let req = std.bytes.Bytes.with_capacity(body_bytes.len() + 448u64)
+    req.push_str(http_method_str(method))
+    req.push_byte(32u8)
+    req.push_str(full_url)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json\r\nConnection: close\r\nx-helm-mesh-token: ")
+    req.push_str(mesh_token.clone())
+    req.push_str("\r\n")
+    if body_bytes.len() > 0u64 {
+        let mac = std.crypto.hmac_sha256(std.bytes.of_str(mesh_token).view_of(), body_bytes)
+        req.push_str("x-helm-signature: sha256=")
+        req.push_str(std.enc.hex_str(mac))
+        req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+        req.push_str(std.text.show(body_bytes.len()))
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body_bytes.len() > 0u64 { req.push_bytes(body_bytes) }
+
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("mesh proxy send failed")
+    }
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
+    while raw.len() < 16u64 * 1024u64 * 1024u64 {
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        match (try std.sys.Net.recv_upto(fd, mut chunk, 8192u64)) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                raw.push_bytes(chunk.view_of())
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let rv = raw.view_of()
+    let n = rv.len()
+    if n < 12u64 { return .Err("mesh proxy closed") }
+    let status: u16 = 0u16
+    let sp: u64 = 0u64
+    while sp < n && rv[sp] != 32u8 { sp += 1u64 }
+    if sp + 4u64 <= n {
+        let po: Option<u64> = try std.num.parse_u64(std.text.from_utf8_slice(rv[(sp + 1u64)..(sp + 4u64)]) ?? "0")
+        if po is .Some(v) { status = v.to_u16() }
+    }
+    let hdr_end: u64 = n
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if rv[i] == 13u8 && rv[i + 1u64] == 10u8 && rv[i + 2u64] == 13u8 && rv[i + 3u64] == 10u8 {
+            hdr_end = i
+            break
+        }
+        i += 1u64
+    }
+    let bstart = if hdr_end + 4u64 <= n { hdr_end + 4u64 } else { n }
+    .Ok((status, std.text.from_utf8_slice(rv[bstart..n]) ?? ""))
+}
+
+/// Sync ops both ways + encrypted secrets with a single mesh peer.
+priv fn sync_one_mesh_peer(mut st: AloneState, peer_url: str, mesh_token: str) -> (i64, i64) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let pulled: i64 = 0i64
+    let pushed: i64 = 0i64
+
+    // 1. Pull ops from peer
+    let cur_j = helmd_oplog.encode_cursor_json(st.eng.get_cursor_pairs())
+    if mesh_peer_http(.Get, "${peer_url}/api/mesh/ops?cursor=${url_encode_component(cur_j)}&limit=500", mesh_token.clone(), .None) is .Ok((sc, body)) {
+        if sc == 200u16 {
+            let c = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+            if (try c.opt_field("ops")) is .Ok(.Some(oc)) {
+                let ob = std.bytes.Bytes.with_capacity(body.len())
+                if helmd_oplog.write_canonical_cursor(oc, mut ob) {
+                    let ops_s = helmd_oplog.bytes_to_str(ob)
+                    if ops_s != "[]" {
+                        let ar = st.eng.apply_remote_ops(ops_s, .None)
+                        pulled += ar.applied
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Heartbeat to obtain peer cursor + pod info, then push missing ops
+    let hb_body = "{\"podId\":${std.json.encode(st.pod_id.clone())},\"name\":${std.json.encode(st.pod_name.clone())},\"url\":${std.json.encode("http://127.0.0.1:${st.cfg.public_port}")}}"
+    if mesh_peer_http(.Post, "${peer_url}/api/mesh/heartbeat", mesh_token.clone(), .Some(hb_body)) is .Ok((hsc, hbody)) {
+        if hsc == 200u16 {
+            let hc = std.json.Cursor.new(std.bytes.of_str(hbody).view_of())
+            let rem_cur_s = match (try hc.opt_field("cursor")) {
+                .Ok(.Some(cc)) => {
+                    let cb = std.bytes.Bytes.with_capacity(128u64)
+                    if helmd_oplog.write_canonical_cursor(cc, mut cb) { helmd_oplog.bytes_to_str(cb) } else { "{}" }
+                },
+                _ => "{}",
+            }
+            let cmap = helmd_oplog.parse_cursor_map(rem_cur_s)
+            let page_j = st.eng.export_page_json(cmap, 500i64, .Some(1_500_000i64))
+            let pc = std.json.Cursor.new(std.bytes.of_str(page_j.clone()).view_of())
+            if (try pc.opt_field("ops")) is .Ok(.Some(oc)) {
+                let ob = std.bytes.Bytes.with_capacity(page_j.len())
+                if helmd_oplog.write_canonical_cursor(oc, mut ob) {
+                    let ops_arr = helmd_oplog.bytes_to_str(ob)
+                    if ops_arr != "[]" {
+                        let _ = mesh_peer_http(.Post, "${peer_url}/api/mesh/ops", mesh_token.clone(), .Some("{\"ops\":${ops_arr}}"))
+                        pushed += 1i64
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Encrypted secrets swap (`POST /api/mesh/secrets`)
+    let local_sec = secrets_export_sync_json(st.data_dir.clone())
+    if secrets_encrypt_envelope_json(mesh_token.clone(), local_sec) is .Some(enc) {
+        if mesh_peer_http(.Post, "${peer_url}/api/mesh/secrets", mesh_token.clone(), .Some("{\"encrypted\":${enc}}")) is .Ok((ssc, sbody)) {
+            if ssc == 200u16 {
+                let sc = std.json.Cursor.new(std.bytes.of_str(sbody.clone()).view_of())
+                if (try sc.opt_field("encrypted")) is .Ok(.Some(ec)) {
+                    let eb = std.bytes.Bytes.with_capacity(sbody.len())
+                    if helmd_oplog.write_canonical_cursor(ec, mut eb) {
+                        if secrets_decrypt_envelope_json(mesh_token, helmd_oplog.bytes_to_str(eb)) is .Some(plain) {
+                            let _ = secrets_merge_sync_json(st.data_dir.clone(), plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (pulled, pushed)
+}
+
+pub fn alone_mesh_peers_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let m = ctx.method
+    let id = ctx.id
+    let pb = std.bytes.of_str(ctx.params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    if m == "mesh.add_peer" {
+        let pair_url = ""
+        let ticket = ""
+        if (try pc.opt_str("pairCode")) is .Ok(.Some(code)) {
+            if code.trim().len() > 0u64 {
+                let .Some((u, t)) = parse_pair_code_input(code) else {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Invalid pairing code")))
+                }
+                pair_url = u
+                ticket = t
+            }
+        }
+        let raw_url = match (try pc.opt_str("url")) {
+            .Ok(.Some(u)) => if u.trim().len() > 0u64 { normalize_peer_url(u) } else { pair_url },
+            _ => pair_url,
+        }
+        if raw_url.len() == 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Provide a pairing code or computer address.")))
+        }
+        if (try pc.opt_str("ticket")) is .Ok(.Some(t)) {
+            if t.trim().len() > 0u64 { ticket = t.trim().clone() }
+        }
+        let own_url = "http://127.0.0.1:${st.cfg.public_port}"
+        if raw_url == own_url {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Cannot pair with self")))
+        }
+
+        let eff_token = match (try pc.opt_str("meshToken")) {
+            .Ok(.Some(mt)) => mt.trim().clone(),
+            _ => "",
+        }
+        let peer_pod_id = ""
+        let peer_pod_name = ""
+
+        if ticket.len() > 0u64 {
+            let ex_body = "{\"ticket\":${std.json.encode(ticket)},\"deviceName\":${std.json.encode(st.pod_name.clone())},\"kind\":\"computer\"}"
+            let .Ok((sc, resp_body)) = hub_http_text_req(.Post, "${raw_url}/api/pair/exchange", .None, .Some(ex_body)) else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Could not reach ${raw_url}")))
+            }
+            if sc < 200u16 || sc >= 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unauthorized", "Peer refused pairing code (HTTP ${sc})")))
+            }
+            let ec = std.json.Cursor.new(std.bytes.of_str(resp_body).view_of())
+            let mt_opt: Option<str> = match (try ec.opt_str("meshToken")) { .Ok(v) => v, _ => .None }
+            let .Some(mt) = mt_opt else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unauthorized", "This pairing code is for a phone, not a computer.")))
+            }
+            eff_token = mt
+            if (try ec.opt_str("podId")) is .Ok(.Some(pid)) { peer_pod_id = pid }
+            if (try ec.opt_str("podName")) is .Ok(.Some(pn)) { peer_pod_name = pn }
+        }
+
+        let token_changed = false
+        if eff_token.len() > 0u64 && eff_token != st.cfg.mesh_token {
+            token_changed = true
+            st.cfg.mesh_token = eff_token.clone()
+            if !st.cfg.mesh_token_pinned {
+                let _ = write_credentials_atomic(st.data_dir.clone(), st.cfg.owner_token.clone(), st.chrome_token.clone(), eff_token.clone())
+            }
+        }
+        let use_tok = if eff_token.len() > 0u64 { eff_token } else { st.cfg.mesh_token.clone() }
+
+        // Heartbeat + immediate sync
+        let (pulled, pushed) = sync_one_mesh_peer(mut st, raw_url.clone(), use_tok)
+
+        // Persist peer in `mesh-peers.json` and `pods` table
+        let peers = load_mesh_peers(st.data_dir.clone())
+        let found = false
+        for i in 0u64..peers.len() {
+            if peers[i].url == raw_url {
+                peers[i] = MeshPeerEntry { url: raw_url.clone(), pod_id: peer_pod_id.clone(), pod_name: peer_pod_name.clone() }
+                found = true
+                break
+            }
+        }
+        if !found {
+            peers.push(MeshPeerEntry { url: raw_url.clone(), pod_id: peer_pod_id.clone(), pod_name: peer_pod_name.clone() })
+        }
+        let _ = save_mesh_peers(st.data_dir.clone(), peers)
+        if peer_pod_id.len() > 0u64 {
+            let now = alone_now_iso()
+            let _ = st.eng.db.exec_params(
+                "INSERT OR REPLACE INTO pods (id, name, url, status, capabilities_json, last_seen_at, created_at, updated_at) VALUES (?, ?, ?, 'online', '{}', ?, ?, ?)",
+                "[${std.json.encode(peer_pod_id.clone())},${std.json.encode(if peer_pod_name.len() > 0u64 { peer_pod_name.clone() } else { raw_url.clone() })},${std.json.encode(raw_url.clone())},${std.json.encode(now.clone())},${std.json.encode(now.clone())},${std.json.encode(now)}]",
+            )
+        }
+        let out = "{\"ok\":true,\"peerUrl\":${std.json.encode(raw_url)},\"podId\":${std.json.encode(peer_pod_id)},\"podName\":${std.json.encode(peer_pod_name)},\"meshTokenChanged\":${if token_changed { "true" } else { "false" }},\"syncedOps\":{\"pulled\":${std.text.show(pulled)},\"pushed\":${std.text.show(pushed)}},\"syncing\":false,\"pods\":[]}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, out)))
+    }
+
+    if m == "mesh.remove_peer" {
+        let raw_url = match (try pc.opt_str("url")) {
+            .Ok(.Some(u)) => normalize_peer_url(u),
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "url is required"))),
+        }
+        let peers = load_mesh_peers(st.data_dir.clone())
+        let kept: Vec<MeshPeerEntry> = []
+        let removed = false
+        for i in 0u64..peers.len() {
+            if peers[i].url == raw_url { removed = true } else { kept.push(peers[i].clone()) }
+        }
+        if removed { let _ = save_mesh_peers(st.data_dir.clone(), kept) }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"removed\":${if removed { "true" } else { "false" }}}")))
+    }
+
+    if m == "mesh.status" || m == "mesh.sync_status" {
+        let peers = load_mesh_peers(st.data_dir.clone())
+        let pb_out = std.bytes.Bytes.with_capacity(256u64)
+        pb_out.push_byte(91u8)
+        for i in 0u64..peers.len() {
+            if i > 0u64 { pb_out.push_byte(44u8) }
+            let p = peers[i].clone()
+            pb_out.push_str("{\"url\":${std.json.encode(p.url)},\"podId\":${std.json.encode(p.pod_id)},\"podName\":${std.json.encode(p.pod_name)},\"connected\":true}")
+        }
+        pb_out.push_byte(93u8)
+        let peers_j = helmd_oplog.bytes_to_str(pb_out)
+        let cur = helmd_oplog.encode_cursor_json(st.eng.get_cursor_pairs())
+        if m == "mesh.status" {
+            let res = "{\"podId\":${std.json.encode(st.pod_id.clone())},\"name\":${std.json.encode(st.pod_name.clone())},\"mode\":\"standalone\",\"url\":${std.json.encode("http://127.0.0.1:${st.cfg.public_port}")},\"peers\":${peers_j},\"cursor\":${cur}}"
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"pulled\":0,\"pushed\":0,\"peers\":${peers_j},\"cursor\":${cur}}")))
+    }
+
+    if m == "mesh.sync" {
+        let peers = load_mesh_peers(st.data_dir.clone())
+        let total_pulled: i64 = 0i64
+        let total_pushed: i64 = 0i64
+        let pb_out = std.bytes.Bytes.with_capacity(256u64)
+        pb_out.push_byte(91u8)
+        for i in 0u64..peers.len() {
+            let (pu, ps) = sync_one_mesh_peer(mut st, peers[i].url.clone(), st.cfg.mesh_token.clone())
+            total_pulled += pu
+            total_pushed += ps
+            if i > 0u64 { pb_out.push_byte(44u8) }
+            pb_out.push_str("{\"url\":${std.json.encode(peers[i].url.clone())},\"pulled\":${std.text.show(pu)},\"pushed\":${std.text.show(ps)}}")
+        }
+        pb_out.push_byte(93u8)
+        let cur = helmd_oplog.encode_cursor_json(st.eng.get_cursor_pairs())
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"pulled\":${std.text.show(total_pulled)},\"pushed\":${std.text.show(total_pushed)},\"peers\":${helmd_oplog.bytes_to_str(pb_out)},\"cursor\":${cur}}")))
+    }
+
+    AloneRpcDispatch.Unhandled
+}
+
+// ============================================================================
+// Updates (`system.update_check`, `system.update_apply`, `POST /api/mesh/update`)
+// ============================================================================
+
+priv fn parse_semver_tuple(raw: str) -> (i64, i64, i64) {
+    let s = raw.trim().clone()
+    if s.starts_with("v") || s.starts_with("V") {
+        let sb = std.bytes.of_str(s)
+        s = std.text.from_utf8_slice(sb.view_of()[1u64..sb.len()]) ?? ""
+    }
+    let parts: Vec<i64> = [0i64, 0i64, 0i64]
+    let cur = s
+    for idx in 0u64..3u64 {
+        let (piece, rest) = match (try cur.find(".")) {
+            .Ok(di) => {
+                let cb = std.bytes.of_str(cur)
+                (
+                    std.text.from_utf8_slice(cb.view_of()[0u64..di]) ?? "0",
+                    std.text.from_utf8_slice(cb.view_of()[(di + 1u64)..cb.len()]) ?? "",
+                )
+            },
+            .Err(_) => (cur.clone(), ""),
+        }
+        // Strip `-rc` / `+build` suffix
+        let clean = match (try piece.find("-")) {
+            .Ok(hi) => {
+                let pb = std.bytes.of_str(piece)
+                std.text.from_utf8_slice(pb.view_of()[0u64..hi]) ?? "0"
+            },
+            .Err(_) => piece,
+        }
+        let po: Option<i64> = try std.text.parse_i64(clean)
+        parts[idx] = po ?? 0i64
+        cur = rest
+    }
+    (parts[0u64], parts[1u64], parts[2u64])
+}
+
+priv fn is_newer_semver(candidate: str, current: str) -> bool {
+    let (a0, a1, a2) = parse_semver_tuple(candidate)
+    let (b0, b1, b2) = parse_semver_tuple(current)
+    if a0 != b0 { return a0 > b0 }
+    if a1 != b1 { return a1 > b1 }
+    a2 > b2
+}
+
+priv fn read_update_repo_and_auto(db: helmd_sqlite.Db) -> (str, bool) needs { helmd_sqlite.Sqlite } {
+    let auto_u = match db.get_setting("updates.autoUpdate") {
+        .Some(v) => v.trim() == "true",
+        .None => false,
+    }
+    let repo = match db.get_setting("updates.repo") {
+        .Some(v) => {
+            let c = std.json.Cursor.new(std.bytes.of_str(v).view_of())
+            match (try c.as_str()) { .Ok(s) => if s.len() > 0u64 { s } else { "sudhanshug16/helm" }, .Err(_) => "sudhanshug16/helm" }
+        },
+        .None => "sudhanshug16/helm",
+    }
+    (repo, auto_u)
+}
+
+pub fn alone_updates_full_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let m = ctx.method
+    let id = ctx.id
+    let pb = std.bytes.of_str(ctx.params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    if m == "system.update_check" {
+        let (repo, auto_u) = read_update_repo_and_auto(st.eng.db)
+        let api_base = std.sys.Env.var("HELM_UPDATE_API_BASE") ?? "https://api.github.com"
+        let rel_url = "${api_base}/repos/${repo}/releases/latest"
+        let now = alone_now_iso()
+        let latest_ver = ""
+        let avail = false
+        let asset_url = ""
+        let checksums_url = ""
+        let err_opt: Option<str> = .None
+
+        match hub_http_text_req(.Get, rel_url, .None, .None) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    let rc = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+                    if (try rc.opt_str("tag_name")) is .Ok(.Some(tag)) {
+                        latest_ver = if tag.starts_with("v") {
+                            let tb = std.bytes.of_str(tag)
+                            std.text.from_utf8_slice(tb.view_of()[1u64..tb.len()]) ?? ""
+                        } else { tag }
+                        avail = is_newer_semver(latest_ver.clone(), helmd_protocol.HELMD_VERSION)
+                    }
+                    if (try rc.opt_field("assets")) is .Ok(.Some(ac)) {
+                        let acur = ac
+                        while true {
+                            match (try acur.next_elem()) {
+                                .Ok(.Some(el)) => {
+                                    let aname = match (try el.opt_str("name")) { .Ok(.Some(v)) => v, _ => "" }
+                                    let aurl = match (try el.opt_str("browser_download_url")) { .Ok(.Some(v)) => v, _ => "" }
+                                    if aname == "SHA256SUMS.txt" || aname == "checksums.txt" { checksums_url = aurl.clone() }
+                                    if (try aname.find("helmd")) is .Ok(_) && asset_url.len() == 0u64 { asset_url = aurl }
+                                },
+                                _ => break,
+                            }
+                        }
+                    }
+                } else {
+                    err_opt = .Some("release check returned HTTP ${sc}")
+                }
+            },
+            .Err(e) => { err_opt = .Some(e) },
+        }
+
+        // Persist release check metadata in `local_meta` for `system.update_apply`
+        let meta_j = "{\"latestVersion\":${std.json.encode(latest_ver.clone())},\"checkedAt\":${std.json.encode(now.clone())},\"assetUrl\":${std.json.encode(asset_url)},\"checksumsUrl\":${std.json.encode(checksums_url)}}"
+        let _ = st.eng.db.exec_params("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('updates.latest', ?)", "[${std.json.encode(meta_j)}]")
+
+        let base_url = "http://127.0.0.1:${st.cfg.public_port}"
+        let phase = if avail { "available" } else if latest_ver.len() > 0u64 { "up_to_date" } else { "idle" }
+        let pod_j = "{\"availableComponents\":${if avail { "[\"daemon\"]" } else { "[]" }},\"baseUrl\":${std.json.encode(base_url)},\"daemonVersion\":${std.json.encode(helmd_protocol.HELMD_VERSION)},\"desktopInstalled\":false,\"phase\":${std.json.encode(phase)},\"podId\":${std.json.encode(st.pod_id.clone())},\"podName\":${std.json.encode(st.pod_name.clone())},\"updateAvailable\":${if avail { "true" } else { "false" }}}"
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"autoUpdate\":${if auto_u { "true" } else { "false" }},\"checkedAt\":${std.json.encode(now)},\"clients\":[],")
+        if latest_ver.len() > 0u64 { out.push_str("\"latestVersion\":${std.json.encode(latest_ver)},") }
+        if err_opt is .Some(em) { out.push_str("\"error\":${std.json.encode(em)},") }
+        out.push_str("\"pods\":[${pod_j}],\"repo\":${std.json.encode(repo)}}")
+        let res_s = helmd_oplog.bytes_to_str(out)
+        let _ = ws_hub.publish("system", "system.update.status", "{\"type\":\"system.update.status\",\"status\":${res_s.clone()}}")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res_s)))
+    }
+
+    if m == "system.update_apply" {
+        let req_ver = match (try pc.opt_str("version")) { .Ok(.Some(v)) => v, _ => "" }
+        let cached = st.eng.db.get_local_meta("updates.latest") ?? "{}"
+        let cc = std.json.Cursor.new(std.bytes.of_str(cached).view_of())
+        let target_ver = if req_ver.len() > 0u64 { req_ver } else {
+            match (try cc.opt_str("latestVersion")) { .Ok(.Some(v)) => v, _ => "" }
+        }
+        let asset_url = match (try cc.opt_str("assetUrl")) { .Ok(.Some(v)) => v, _ => "" }
+        let checksums_url = match (try cc.opt_str("checksumsUrl")) { .Ok(.Some(v)) => v, _ => "" }
+
+        if target_ver.len() == 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"applied\":false,\"reason\":\"no_update_available\",\"targets\":[]}")))
+        }
+
+        // Download asset + verify SHA-256 against `SHA256SUMS.txt` when URLs are available
+        let staged_path = ""
+        let verified = false
+        if asset_url.len() > 0u64 {
+            let .Ok((asc, abytes)) = hub_http_bytes_req(.Get, asset_url.clone(), .None, .None, []) else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Failed to download update asset")))
+            }
+            if asc != 200u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Update download returned HTTP ${asc}")))
+            }
+            let got_sha = std.enc.hex_str(std.crypto.sha256(abytes.view_of()))
+            if checksums_url.len() > 0u64 {
+                let .Ok((csc, ctxt)) = hub_http_text_req(.Get, checksums_url, .None, .None) else {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Failed to download SHA256SUMS.txt")))
+                }
+                if csc != 200u16 || !((try ctxt.find(got_sha.clone())) is .Ok(_)) {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Update checksum verification failed")))
+                }
+                verified = true
+            }
+            let stage_dir = "${st.data_dir}/updates/${target_ver}"
+            let _ = try std.sys.Fs.make_dir_all(stage_dir.clone())
+            staged_path = "${stage_dir}/helmd.bin"
+            let tmp_p = "${staged_path}.tmp"
+            if !((try std.sys.Fs.write(tmp_p.clone(), abytes)) is .Ok(_)) {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "Failed to stage update binary")))
+            }
+            let _ = try std.sys.Fs.rename(tmp_p, staged_path.clone())
+        }
+
+        // Relay update request to any paired mesh peers
+        let peers = load_mesh_peers(st.data_dir.clone())
+        for i in 0u64..peers.len() {
+            let pbody = "{\"version\":${std.json.encode(target_ver.clone())},\"components\":[\"daemon\"]}"
+            let _ = mesh_peer_http(.Post, "${peers[i].url}/api/mesh/update", st.cfg.mesh_token.clone(), .Some(pbody))
+        }
+
+        let res = "{\"ok\":true,\"applied\":${if staged_path.len() > 0u64 { "true" } else { "false" }},\"version\":${std.json.encode(target_ver)},\"verified\":${if verified { "true" } else { "false" }},\"stagedPath\":${std.json.encode(staged_path)},\"targets\":[{\"podId\":${std.json.encode(st.pod_id.clone())},\"phase\":\"staged\"}]}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    AloneRpcDispatch.Unhandled
+}
+
+pub fn alone_mesh_update_http(st: view AloneState, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let c = std.json.Cursor.new(req.body_bytes())
+    let ver = match (try c.opt_str("version")) { .Ok(.Some(v)) => v, _ => "" }
+    let body = "{\"accepted\":true,\"podId\":${std.json.encode(st.pod_id.clone())},\"version\":${std.json.encode(ver)},\"phase\":\"staged\"}"
+    alone_mesh_signed_json(st.cfg.clone(), 200u16, body)
+}
+
+// ============================================================================
+// Diagnostics (`system.diagnostics`, `system.diagnostics_bundle`)
+// ============================================================================
+
+priv fn count_table_rows(db: helmd_sqlite.Db, table: str) -> i64 needs { helmd_sqlite.Sqlite } {
+    if db.query_rows_bin("SELECT COUNT(*) FROM ${table}", "[]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (cnt, _) = helmd_oplog.bin_i64(rv, 8u64)
+            return cnt
+        }
+    }
+    0i64
+}
+
+pub fn alone_diagnostics_rpc(
+    st: view AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let m = ctx.method
+    let id = ctx.id
+    if m != "system.diagnostics" && m != "system.diagnostics_bundle" {
+        return AloneRpcDispatch.Unhandled
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let up_s = if now_ns > st.started_ns { (now_ns - st.started_ns) / 1_000_000_000i64 } else { 0i64 }
+    let ops_n = count_table_rows(st.eng.db, "op_log")
+    let prj_n = count_table_rows(st.eng.db, "projects")
+    let tsk_n = count_table_rows(st.eng.db, "tasks")
+    let thr_n = count_table_rows(st.eng.db, "threads")
+    let msg_n = count_table_rows(st.eng.db, "thread_messages")
+    let mtr_n = count_table_rows(st.eng.db, "matters")
+    let trg_n = count_table_rows(st.eng.db, "triggers")
+    let peers = load_mesh_peers(st.data_dir.clone())
+    let secs = secrets_load_map(st.data_dir.clone())
+    let hub_cfg = hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some(_)
+
+    let diag = "{\"ok\":true,\"podId\":${std.json.encode(st.pod_id.clone())},\"podName\":${std.json.encode(st.pod_name.clone())},\"version\":${std.json.encode(helmd_protocol.HELMD_VERSION)},\"mode\":\"standalone\",\"uptimeSec\":${std.text.show(up_s)},\"db\":{\"userVersion\":27,\"opCount\":${std.text.show(ops_n)},\"projects\":${std.text.show(prj_n)},\"tasks\":${std.text.show(tsk_n)},\"threads\":${std.text.show(thr_n)},\"messages\":${std.text.show(msg_n)},\"matters\":${std.text.show(mtr_n)},\"triggers\":${std.text.show(trg_n)}},\"stream\":{\"lastSeq\":${std.text.show(ws_hub.last_seq())}},\"hub\":{\"configured\":${if hub_cfg { "true" } else { "false" }}},\"peersCount\":${std.text.show(peers.len())},\"secretsCount\":${std.text.show(secs.len())}}"
+
+    if m == "system.diagnostics" {
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, diag)))
+    }
+    let now = alone_now_iso()
+    let bundle = "{\"generatedAt\":${std.json.encode(now)},\"podId\":${std.json.encode(st.pod_id.clone())},\"version\":${std.json.encode(helmd_protocol.HELMD_VERSION)},\"diagnostics\":${diag},\"recentLogs\":[]}"
+    rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, bundle)))
+}
+
+// ============================================================================
+// Integration Settings (`integrations.github.get/set`, `integrations.t3_code.get/set`)
+// ============================================================================
+
+pub fn alone_integrations_settings_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let m = ctx.method
+    let id = ctx.id
+    let pb = std.bytes.of_str(ctx.params_raw.clone())
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    if m == "integrations.github.get" {
+        let raw = st.eng.db.get_setting("integrations.github") ?? "{\"enabled\":false,\"pollIntervalSec\":120}"
+        let has_pat = secrets_get_raw(st.data_dir.clone(), "github_pat") is .Some(_)
+        let out = "{\"config\":${raw},\"status\":{\"connected\":${if has_pat { "true" } else { "false" }},\"hasPat\":${if has_pat { "true" } else { "false" }}}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, out)))
+    }
+    if m == "integrations.github.set" {
+        let cfg_raw = match (try pc.opt_field("config")) {
+            .Ok(.Some(fc)) => {
+                let fb = std.bytes.Bytes.with_capacity(256u64)
+                if helmd_oplog.write_canonical_cursor(fc, mut fb) { helmd_oplog.bytes_to_str(fb) } else { "{}" }
+            },
+            _ => "{}",
+        }
+        if (try pc.opt_str("pat")) is .Ok(.Some(pat)) {
+            if pat.trim().len() > 0u64 {
+                let _ = secrets_set_value(st.data_dir.clone(), "github_pat", pat.trim(), .Some(false))
+            }
+        }
+        let _ = commit_setting_json(mut st, "integrations.github", cfg_raw.clone())
+        let has_pat = secrets_get_raw(st.data_dir.clone(), "github_pat") is .Some(_)
+        let out = "{\"config\":${cfg_raw},\"status\":{\"connected\":${if has_pat { "true" } else { "false" }},\"hasPat\":${if has_pat { "true" } else { "false" }}}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, out)))
+    }
+    if m == "integrations.t3_code.get" {
+        let raw = st.eng.db.get_setting("integrations.t3_code") ?? "{\"enabled\":false,\"url\":\"\"}"
+        let out = "{\"config\":${raw},\"status\":{\"connected\":false}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, out)))
+    }
+    if m == "integrations.t3_code.set" {
+        let cfg_raw = match (try pc.opt_field("config")) {
+            .Ok(.Some(fc)) => {
+                let fb = std.bytes.Bytes.with_capacity(256u64)
+                if helmd_oplog.write_canonical_cursor(fc, mut fb) { helmd_oplog.bytes_to_str(fb) } else { "{}" }
+            },
+            _ => "{}",
+        }
+        let _ = commit_setting_json(mut st, "integrations.t3_code", cfg_raw.clone())
+        let out = "{\"config\":${cfg_raw},\"status\":{\"connected\":false}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, out)))
+    }
+    AloneRpcDispatch.Unhandled
+}

@@ -1,0 +1,185 @@
+namespace helmd_blood
+
+// ============================================================================
+// Desktop AppLink Routes (`/api/desktop/status`, `/api/desktop/call`, `/api/desktop/shown`),
+// Android Event & Command Routes (`POST /api/events/android`, `GET /api/events/android/commands`),
+// and Static Web Bundle (`/app`, `/app/*`) for `helmd-blood --alone`.
+// ============================================================================
+
+priv fn resolve_web_bundle_dir(data_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HELM_WEB_DIR") is .Some(d) {
+        let t = d.trim().clone()
+        if t.len() > 0u64 && ((try std.sys.Fs.stat(t.clone())) is .Ok(_)) {
+            return .Some(t)
+        }
+    }
+    let local_web = "${data_dir}/web"
+    if (try std.sys.Fs.stat(local_web.clone())) is .Ok(_) {
+        return .Some(local_web)
+    }
+    .None
+}
+
+priv fn web_mime_for_path(p: str) -> str {
+    let low = std.text.ascii_lower_str(p)
+    if low.ends_with(".html") || low.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if low.ends_with(".js") || low.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if low.ends_with(".css") { return "text/css; charset=utf-8" }
+    if low.ends_with(".json") { return "application/json; charset=utf-8" }
+    if low.ends_with(".svg") { return "image/svg+xml" }
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".webp") { return "image/webp" }
+    if low.ends_with(".ico") { return "image/x-icon" }
+    if low.ends_with(".woff2") { return "font/woff2" }
+    if low.ends_with(".woff") { return "font/woff" }
+    if low.ends_with(".wasm") { return "application/wasm" }
+    "application/octet-stream"
+}
+
+priv fn serve_app_static_http(data_dir: str, path: str) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let .Some(web_dir) = resolve_web_bundle_dir(data_dir) else {
+        return http.Response.text(404u16, "Not found")
+    }
+    if path == "/app" {
+        return http.Response.text(302u16, "").with_header("location", "/app/")
+    }
+    let pb = std.bytes.of_str(path)
+    let rel_raw = if pb.len() >= 5u64 {
+        std.text.from_utf8_slice(pb.view_of()[5u64..pb.len()]) ?? ""
+    } else {
+        ""
+    }
+    if (try rel_raw.find("..")) is .Ok(_) || (try rel_raw.find("\\")) is .Ok(_) {
+        return http.Response.text(400u16, "Invalid path")
+    }
+    let rel = if rel_raw.len() == 0u64 { "index.html" } else { rel_raw }
+    let full = "${web_dir}/${rel}"
+
+    // Try exact file first; SPA fallback to `index.html` if no file extension
+    let (chosen_path, data_opt): (str, Option<Vec<u8>>) = match (try std.sys.Fs.read(full.clone())) {
+        .Ok(b) => (full, .Some(b)),
+        .Err(_) => {
+            let has_ext = (try rel.find(".")) is .Ok(_)
+            if !has_ext {
+                let idx_p = "${web_dir}/index.html"
+                match (try std.sys.Fs.read(idx_p.clone())) {
+                    .Ok(b2) => (idx_p, .Some(b2)),
+                    .Err(_) => (idx_p, .None),
+                }
+            } else {
+                (full, .None)
+            }
+        },
+    }
+    let .Some(bytes) = data_opt else {
+        return http.Response.text(404u16, "Not found")
+    }
+    http.Response.bytes(200u16, move bytes)
+        .with_content_type(web_mime_for_path(chosen_path))
+        .with_header("x-content-type-options", "nosniff")
+}
+
+/// Handle `/app`, `/app/*`, `/api/desktop/*`, and `/api/events/android*`.
+pub fn alone_desktop_android_app_http(
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+    ws_hub: view AloneWsHub,
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host } {
+    let path = ctx.path
+    let auth_h = ctx.auth_header
+    let host_h = ctx.host_header
+    let orig_h = ctx.origin_header
+    let sfs_h = ctx.sec_fetch_site
+
+    // 1. `/app` and `/app/*` static web bundle (public, matches TS `server.ts:3131-3132`)
+    if req.method() is .Get && (path == "/app" || path.starts_with("/app/")) {
+        return .Reply(serve_app_static_http(st.data_dir.clone(), path))
+    }
+
+    // 2. Desktop AppLink routes (`/api/desktop/status`, `/api/desktop/call`, `/api/desktop/shown`)
+    if path.starts_with("/api/desktop/") {
+        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h.clone(), orig_h.clone(), sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        if !(caller is .Owner) {
+            return .Reply(json_resp(403u16, r#"{"error":"forbidden"}"#))
+        }
+        if req.method() is .Get && path == "/api/desktop/status" {
+            return .Reply(json_resp(200u16, r#"{"connected":false,"capabilities":[],"appVersion":null}"#))
+        }
+        if req.method() is .Post && path == "/api/desktop/call" {
+            let ok_orig = match (orig_h, host_h) {
+                (.Some(o), .Some(h)) => std.text.ascii_lower_str(o.trim()) == "http://${std.text.ascii_lower_str(h.trim())}",
+                _ => false,
+            }
+            if !ok_orig {
+                return .Reply(json_resp(403u16, r#"{"error":"Only a Helm page can do this."}"#))
+            }
+            // No desktop WS session attached yet -> 503 (matches `AppLinkError(503)` when disconnected)
+            return .Reply(json_resp(503u16, r#"{"error":"Desktop app is not connected."}"#))
+        }
+        if req.method() is .Post && path == "/api/desktop/shown" {
+            let c = std.json.Cursor.new(req.body_bytes())
+            let rid = match (try c.opt_str("requestId")) { .Ok(.Some(v)) => v, _ => "" }
+            if rid.len() > 0u64 {
+                let _ = ws_hub.publish("desktop", "desktop.shown", "{\"type\":\"desktop.shown\",\"requestId\":${std.json.encode(rid)}}")
+            }
+            return .Reply(json_resp(200u16, r#"{"ok":true}"#))
+        }
+    }
+
+    // 3. Android event intake & command pickup (`/api/events/android`, `/api/events/android/commands`)
+    if req.method() is .Post && path == "/api/events/android" {
+        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        let c = std.json.Cursor.new(req.body_bytes())
+        let ev_type = match (try c.opt_str("type")) {
+            .Ok(.Some(v)) => v,
+            _ => return .Reply(json_resp(400u16, r#"{"error":"invalid AndroidControlEvent: missing type"}"#)),
+        }
+        if ev_type == "command_result" || ev_type == "accessibility_snapshot" {
+            return .Reply(json_resp(409u16, r#"{"ok":false,"error":"unknown or expired command"}"#))
+        }
+        if ev_type != "notification_received" && ev_type != "sms_received" {
+            return .Reply(json_resp(400u16, r#"{"error":"invalid AndroidControlEvent: unsupported type"}"#))
+        }
+        // Check enabled `android` connector (matches TS `server.ts:3294-3295`)
+        let enabled = false
+        if st.eng.db.query_rows_bin("SELECT enabled FROM connectors WHERE kind = 'android' LIMIT 1", "[]") is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                let (en, _) = helmd_oplog.bin_i64(rv, 8u64)
+                enabled = en != 0i64
+            }
+        }
+        if !enabled {
+            return .Reply(json_resp(403u16, r#"{"ok":false,"error":"Android event connector is disabled"}"#))
+        }
+        let topic = if ev_type == "notification_received" { "android.notification" } else { "android.sms" }
+        let ev_key = match req.header("idempotency-key") {
+            .Some(ik) => "android:${ik}",
+            .None => "android:${alone_new_id("aev")}",
+        }
+        let _ = ws_hub.publish("events", "android.event", "{\"type\":\"android.event\",\"topic\":${std.json.encode(topic.clone())},\"key\":${std.json.encode(ev_key)}}")
+        return .Reply(json_resp(202u16, r#"{"ok":true,"runIds":[]}"#))
+    }
+
+    if req.method() is .Get && path == "/api/events/android/commands" {
+        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        // Return queued command from `local_meta` if any, else `204 No Content`
+        if st.eng.db.get_local_meta("android.pending_command") is .Some(cmd_json) {
+            if cmd_json.trim().len() > 2u64 {
+                let _ = st.eng.db.exec("DELETE FROM local_meta WHERE key = 'android.pending_command'")
+                return .Reply(json_resp(200u16, cmd_json))
+            }
+        }
+        return .Reply(http.Response.text(204u16, ""))
+    }
+
+    AloneHttpDispatch.Unhandled
+}

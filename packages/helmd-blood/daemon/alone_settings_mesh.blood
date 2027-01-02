@@ -349,9 +349,9 @@ pub fn alone_extra_core_rpc(mut st: AloneState, id: str, method: str, params_raw
         let kind = match (try pc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "webhook" }
         let cid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { alone_new_id("con") }, _ => alone_new_id("con") }
         let en = match (try pc.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => true }
-        let f = "{\"id\":${std.json.encode(cid.clone())},\"kind\":${std.json.encode(kind.clone())},\"name\":${std.json.encode(name.clone())},\"enabled\":${if en { "1" } else { "0" }},\"config_json\":\"{}\",\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}"
+        let f = "{\"id\":${std.json.encode(cid.clone())},\"kind\":${std.json.encode(kind.clone())},\"name\":${std.json.encode(name.clone())},\"enabled\":${if en { "1" } else { "0" }},\"config_json\":\"{}\",\"status\":\"connected\"}"
         match st.eng.commit("connectors", cid.clone(), "upsert", f, false, .None, .None) {
-            .Ok(_) => return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"connector\":{\"id\":${std.json.encode(cid)},\"kind\":${std.json.encode(kind)},\"name\":${std.json.encode(name)},\"enabled\":${if en { "true" } else { "false" }},\"config\":{},\"createdAt\":${std.json.encode(now.clone())},\"updatedAt\":${std.json.encode(now)}}}")),
+            .Ok(_) => return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"connector\":{\"id\":${std.json.encode(cid)},\"kind\":${std.json.encode(kind)},\"name\":${std.json.encode(name)},\"enabled\":${if en { "true" } else { "false" }},\"config\":{},\"status\":\"connected\"}}")),
             .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "internal", e)),
         }
     }

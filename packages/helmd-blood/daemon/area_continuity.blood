@@ -64,8 +64,25 @@ pub fn area_continuity_rpc(
     if ctx.method == "hub.configure" || ctx.method == "hub.account" || ctx.method.starts_with("hub.webhooks.")
         || ctx.method == "hub.files.status" || ctx.method == "hub.files.syncNow"
         || ctx.method == "hub.sync.fleetStatus" || ctx.method == "hub.cloud.status"
+        || ctx.method == "hub.cloud.ensure" || ctx.method == "hub.cloud.restart"
     {
         return alone_hub_extra_rpc(mut st, ctx, ws_hub)
+    }
+    if ctx.method == "integrations.github.get" || ctx.method == "integrations.github.set"
+        || ctx.method == "integrations.t3_code.get" || ctx.method == "integrations.t3_code.set"
+    {
+        return alone_integrations_settings_rpc(mut st, ctx)
+    }
+    if ctx.method == "mesh.add_peer" || ctx.method == "mesh.remove_peer" || ctx.method == "mesh.sync"
+        || ctx.method == "mesh.status" || ctx.method == "mesh.sync_status"
+    {
+        return alone_mesh_peers_rpc(mut st, ctx)
+    }
+    if ctx.method == "system.update_check" || ctx.method == "system.update_apply" {
+        return alone_updates_full_rpc(mut st, ctx, ws_hub)
+    }
+    if ctx.method == "system.diagnostics" || ctx.method == "system.diagnostics_bundle" {
+        return alone_diagnostics_rpc(st, ctx, ws_hub)
     }
     AloneRpcDispatch.Unhandled
 }
@@ -74,7 +91,7 @@ pub fn area_continuity_http(
     mut st: AloneState,
     ctx: AloneHttpCtx,
     req: http.Request,
-    _ws_hub: view AloneWsHub,
+    ws_hub: view AloneWsHub,
 ) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
     if req.method() is .Post && ctx.path == "/api/mesh/secrets" {
         if !auth_mesh_route(st.cfg.clone(), req.clone()) {
@@ -84,6 +101,19 @@ pub fn area_continuity_http(
             return .Reply(json_resp(401u16, r#"{"error":"invalid mesh signature"}"#))
         }
         return .Reply(alone_mesh_secrets_http(st, req))
+    }
+    if req.method() is .Post && ctx.path == "/api/mesh/update" {
+        if !auth_mesh_route(st.cfg.clone(), req.clone()) {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        if !alone_verify_mesh_sig(st.cfg.clone(), req.header("x-helm-signature"), req.body_bytes()) {
+            return .Reply(json_resp(401u16, r#"{"error":"invalid mesh signature"}"#))
+        }
+        return .Reply(alone_mesh_update_http(st, req))
+    }
+    let da = alone_desktop_android_app_http(mut st, ctx, req, ws_hub)
+    if !(da is .Unhandled) {
+        return da
     }
     AloneHttpDispatch.Unhandled
 }
