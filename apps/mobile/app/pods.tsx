@@ -236,6 +236,13 @@ export default function PodsScreen() {
               onRetry={() => void refresh()}
               retrying={refreshing}
             />
+            <Row
+              title="Saved chats"
+              value="Read offline"
+              chevron
+              inset={false}
+              onPress={() => router.push("/chat")}
+            />
           </View>
         ) : null}
 
