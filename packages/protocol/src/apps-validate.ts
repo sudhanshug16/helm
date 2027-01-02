@@ -767,6 +767,10 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
         }
         break;
       }
+      case "blocks": {
+        ownQuery(component.query, ["script"], `${base}.query`, "script query");
+        break;
+      }
       case "form": {
         connectionMeta(component.connection, base, ids);
         if (STUDIO_RESERVED_TOOLS.includes(component.tool)) {

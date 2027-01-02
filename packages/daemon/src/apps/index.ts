@@ -8,7 +8,14 @@ import { AppSyncService, type AppSyncDeps } from "./sync-service";
 export { AppStoreService, toAppSummary, toVersionSummary } from "./store-service";
 export { AppRuntimeService, type AppRuntimeServiceDeps, type FlaggedAppIssue } from "./runtime-service";
 export { AppSyncService, hubLocalAppId, type AppSyncDeps } from "./sync-service";
-export { migrateAllLegacyAppData, readAppsMigrationReport, APPS_MIGRATION_REPORT_META, type AppsMigrationReport } from "./legacy-migrate";
+export {
+  migrateAllLegacyAppData,
+  reconcileLocalSharedScriptedPages,
+  readAppsMigrationReport,
+  APPS_MIGRATION_REPORT_META,
+  SCRIPTED_MIGRATED_META,
+  type AppsMigrationReport,
+} from "./legacy-migrate";
 export { ActionRequestLedger, type ActionLedgerEntry } from "./actions";
 export { AppAnswerCache, hashSourceArgs } from "./answer-cache";
 export { AppSchemaWatch, type ToolSchemaChange } from "./schema-watch";

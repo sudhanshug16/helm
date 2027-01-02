@@ -73,6 +73,7 @@ export function partLabel(component: StudioComponent): string {
     case "columns": return `Columns (${component.columns.length})`;
     case "dialog": return component.title || "Dialog";
     case "code": return component.title || "Custom view";
+    case "blocks": return component.title || "Live page";
     case "recordHistory": return component.label || "Activity";
     case "recordComments": return component.label || "Comments";
     case "media": return component.label || (component.kind === "photo" ? "Photo" : "File");
@@ -93,6 +94,7 @@ export function partKindLabel(component: StudioComponent): string {
     case "columns": return "Columns";
     case "dialog": return "Popup";
     case "code": return "Custom view";
+    case "blocks": return "Live page";
     case "recordHistory": return "History";
     case "recordComments": return "Comments";
     case "media": return component.kind === "photo" ? "Photo" : "File";
@@ -197,6 +199,12 @@ export function suggestionsForPart(doc: AppDoc, pageId: PageId, componentId?: Co
         "Make this easier to scan on a phone",
         "Match the rest of the page",
         "Add a button for the main action",
+      ];
+    case "blocks":
+      return [
+        "Add another filter at the top",
+        "Change which columns appear in the table",
+        "Add a summary metric card",
       ];
     case "widget":
       if (comp.kind === "button") {

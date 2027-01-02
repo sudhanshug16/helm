@@ -1,5 +1,5 @@
 import { type AppAction, type AppDoc, AppDocSchema } from "./apps";
-import { canonicalJson } from "./canonical";
+import { canonicalJson, sha256Hex } from "./canonical";
 
 /**
  * Single canonical capability summary for an `AppDoc`, computed after filling in
@@ -182,7 +182,13 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
       readKeys.add(`script:${q.automationId}`);
       scriptQueries.set(qid, {
         automationId: q.automationId,
-        sig: canonicalJson({ automationId: q.automationId, args: q.args ?? {}, resultPath: q.resultPath ?? null }),
+        sig: canonicalJson({
+          automationId: q.automationId,
+          args: q.args ?? {},
+          resultPath: q.resultPath ?? null,
+          entryFile: q.entryFile ?? null,
+          codeHash: q.code !== undefined ? sha256Hex(q.code) : null,
+        }),
       });
     } else if (q.kind === "tool") {
       ensureSlot(q.connection);

@@ -44,6 +44,7 @@ import {
   type AppPagingMap,
   type CrossAppTarget,
 } from "./auto-nav";
+import { BlocksPart } from "./parts/BlocksPart";
 import { CodePart } from "./parts/CodePart";
 import { ConfirmActionSheet, type PendingConfirmation } from "./parts/ConfirmActionSheet";
 import { ColumnsPart, DialogPart, SectionPart, TabsPart } from "./parts/ContainerParts";
@@ -600,6 +601,29 @@ export function AppPageView(props: AppPageViewProps) {
     [fetchPage, paging],
   );
 
+  const setFilterValues = useCallback(
+    (componentId: ComponentId, values: Record<string, unknown>) => {
+      if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
+      setFilters((prev) => {
+        const cleaned: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(values)) {
+          if (v === undefined || v === "" || v === null || (Array.isArray(v) && v.length === 0)) continue;
+          cleaned[k] = v;
+        }
+        const next = { ...prev };
+        if (Object.keys(cleaned).length === 0) delete next[componentId];
+        else next[componentId] = cleaned;
+        const resetPaging: AppPagingMap = {};
+        for (const [qid, p] of Object.entries(paging)) {
+          resetPaging[qid] = { page: 1, ...(p.sort ? { sort: p.sort } : {}) };
+        }
+        void fetchPage({ overrideFilters: next, overridePaging: resetPaging });
+        return next;
+      });
+    },
+    [fetchPage, paging],
+  );
+
   const clearFilters = useCallback(
     (componentId?: ComponentId) => {
       if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
@@ -987,6 +1011,9 @@ export function AppPageView(props: AppPageViewProps) {
         case "code":
           body = <CodePart ctx={ctx} componentId={componentId} component={component} />;
           break;
+        case "blocks":
+          body = <BlocksPart ctx={ctx} componentId={componentId} component={component} />;
+          break;
         case "recordHistory":
           body = <RecordHistoryPart ctx={ctx} componentId={componentId} component={component} />;
           break;
@@ -1058,6 +1085,7 @@ export function AppPageView(props: AppPageViewProps) {
     ...(siteNames ? { siteNames } : {}),
     getSource,
     setFilterValue,
+    setFilterValues,
     clearFilters,
     hasActiveFilters,
     setTablePage,

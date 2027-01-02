@@ -9,6 +9,7 @@ import {
   type AutomationUiActionDef,
   type AutomationUiBlock,
   type AutomationUiField,
+  type AutomationUiSpec,
   type AutomationUiTone,
   type ChatUi,
   type DaemonSystemOutput,
@@ -339,9 +340,11 @@ function formatCell(value: unknown, kind?: string): string {
 
 interface NativeBlockCtx {
   busy: boolean;
+  params?: Payload;
   draftKeyPrefix?: string;
   draftOwner?: DraftOwner;
   onAction: (action: string, payload?: Payload) => void;
+  onParamsChange?: (params: Payload) => void;
 }
 
 function NativeActionRow({ actions, ctx, payload }: { actions?: AutomationUiActionDef[]; ctx: NativeBlockCtx; payload?: (d: AutomationUiActionDef) => Payload | undefined }) {
@@ -544,6 +547,115 @@ function NativeFormBlock({ block, ctx, blockIndex }: { block: Extract<Automation
   );
 }
 
+function NativeFiltersBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type: "filters" }>; ctx: NativeBlockCtx }) {
+  const s = useUi();
+  const { colors: c } = useTheme();
+  const defaults = useMemo(() => {
+    const out: Payload = {};
+    for (const f of block.fields) {
+      if (f.defaultValue !== undefined) out[f.name] = f.defaultValue;
+      else if (f.type === "boolean") out[f.name] = false;
+      else out[f.name] = "";
+    }
+    return out;
+  }, [block.fields]);
+  const [values, setValues] = useState<Payload>(() => ({
+    ...defaults,
+    ...(block.values ?? {}),
+    ...(ctx.params ?? {}),
+  }));
+
+  if (!block.fields.length || !ctx.onParamsChange) return null;
+
+  const apply = (next: Payload) => {
+    const out: Payload = { ...(ctx.params ?? {}) };
+    for (const f of block.fields) {
+      const v = next[f.name];
+      if (v === undefined || v === null || v === "") delete out[f.name];
+      else if (f.type === "number") {
+        const n = Number(v);
+        if (Number.isFinite(n)) out[f.name] = n;
+        else delete out[f.name];
+      } else {
+        out[f.name] = v;
+      }
+    }
+    ctx.onParamsChange?.(out);
+  };
+
+  return (
+    <View style={[s.panel, { padding: 12, gap: 10 }]}>
+      {block.fields.map((field) => {
+        const cur = values[field.name];
+        if (field.type === "boolean") {
+          return (
+            <View key={field.name} style={[s.row, { justifyContent: "space-between" }]}>
+              <Text style={s.label}>{field.label}</Text>
+              <Switch value={Boolean(cur)} onValueChange={(v) => setValues((prev) => ({ ...prev, [field.name]: v }))} />
+            </View>
+          );
+        }
+        if (field.type === "select" && field.options?.length) {
+          return (
+            <View key={field.name} style={{ gap: 6 }}>
+              <Text style={s.label}>{field.label}</Text>
+              <View style={s.actions}>
+                {!field.required ? (
+                  <Chip
+                    label={field.placeholder ?? "Any"}
+                    selected={!cur}
+                    onPress={() => setValues((prev) => ({ ...prev, [field.name]: "" }))}
+                  />
+                ) : null}
+                {field.options.map((opt) => (
+                  <Chip
+                    key={opt.value}
+                    label={opt.label}
+                    selected={String(cur ?? "") === opt.value}
+                    onPress={() => setValues((prev) => ({ ...prev, [field.name]: opt.value }))}
+                  />
+                ))}
+              </View>
+            </View>
+          );
+        }
+        return (
+          <View key={field.name} style={{ gap: 4 }}>
+            <Text style={s.label}>{field.label}</Text>
+            <TextInput
+              value={cur === undefined || cur === null ? "" : String(cur)}
+              onChangeText={(text) => setValues((prev) => ({ ...prev, [field.name]: text }))}
+              placeholder={field.placeholder}
+              placeholderTextColor={c.muted}
+              keyboardType={field.type === "number" ? "decimal-pad" : "default"}
+              accessibilityLabel={field.label}
+              style={s.input}
+            />
+          </View>
+        );
+      })}
+      <View style={s.actions}>
+        <Button
+          size="sm"
+          label="Reset"
+          disabled={ctx.busy}
+          onPress={() => {
+            setValues(defaults);
+            apply(defaults);
+          }}
+        />
+        <Button
+          size="sm"
+          tone="primary"
+          label="Apply"
+          disabled={ctx.busy}
+          onPress={() => apply(values)}
+        />
+      </View>
+    </View>
+  );
+}
+
 function NativeBlock({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx: NativeBlockCtx; blockIndex: number }) {
   const s = useUi();
   const { colors: c } = useTheme();
@@ -595,9 +707,44 @@ function NativeBlock({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx
       );
     case "markdown": return <MarkdownText text={block.content} />;
     case "alert": return <Banner tone={uiTone(block.tone) === "neutral" ? "accent" : uiTone(block.tone)} title={block.title ?? "Note"} body={block.message} />;
-    case "filters": return null;
+    case "filters": return <NativeFiltersBlock block={block} ctx={ctx} />;
     default: return null;
   }
+}
+
+/** Shared native structured-blocks renderer used by both chat views and migrated `blocks` app parts. */
+export function NativeBlocksView({
+  spec,
+  params,
+  busy = false,
+  onAction,
+  onParamsChange,
+  draftKeyPrefix,
+  draftOwner,
+}: {
+  spec: AutomationUiSpec;
+  params?: Payload;
+  busy?: boolean;
+  onAction: (action: string, payload?: Payload) => void;
+  onParamsChange?: (params: Payload) => void;
+  draftKeyPrefix?: string;
+  draftOwner?: DraftOwner;
+}) {
+  const ctx: NativeBlockCtx = {
+    busy,
+    ...(params ? { params } : {}),
+    ...(draftKeyPrefix ? { draftKeyPrefix } : {}),
+    ...(draftOwner ? { draftOwner } : {}),
+    onAction,
+    ...(onParamsChange ? { onParamsChange } : {}),
+  };
+  return (
+    <View style={{ gap: 10 }}>
+      {spec.blocks.map((block, index) => (
+        <NativeBlock key={`${block.type}-${index}`} block={block} ctx={ctx} blockIndex={index} />
+      ))}
+    </View>
+  );
 }
 
 /* ------------------------------ Mobile UiPart ------------------------------ */

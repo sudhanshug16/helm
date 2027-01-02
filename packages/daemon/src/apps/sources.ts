@@ -11,6 +11,7 @@ import {
   type AppsPageResult,
   type AppToolSource,
   type AppScriptSource,
+  AutomationUiSpecSchema,
   buildQueryCall,
   extractCurrencyFromText,
   hashAppDoc,
@@ -81,6 +82,39 @@ const DEFAULT_SCRIPT_TIMEOUT_MS = 10_000;
 // ---------------------------------------------------------------------------
 // Connection matching (company auto-match vs personal ask-once consent)
 // ---------------------------------------------------------------------------
+
+export function normalizeConnectionSlotId(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+/, "").slice(0, 48);
+}
+
+/**
+ * Resolve a script's `serverId` strictly against the app's declared connection slots.
+ * Never allows reaching an undeclared MCP server; handles slot id, normalized id, bound id, or display name.
+ */
+export function resolveDeclaredSlotMatch(
+  matches: readonly AppConnectionMatch[],
+  slotOrId: string,
+): AppConnectionMatch | undefined {
+  const direct = matches.find((m) => m.slot === slotOrId);
+  if (direct) return direct;
+  const norm = normalizeConnectionSlotId(slotOrId);
+  const byNorm = matches.find((m) => m.slot === norm);
+  if (byNorm) return byNorm;
+  const byBound = matches.find((m) => m.boundConnectionId === slotOrId);
+  if (byBound) return byBound;
+  const lower = slotOrId.trim().toLowerCase();
+  return matches.find((m) => m.name.trim().toLowerCase() === lower);
+}
+
+/** True when a query on `pageId` feeds a `type: "blocks"` component. */
+export function isQueryBoundToBlocks(doc: AppDoc, pageId: PageId, qid: QueryId): boolean {
+  const page = doc.pages[pageId];
+  if (!page) return false;
+  for (const c of Object.values(doc.components)) {
+    if (c.type === "blocks" && c.query === qid) return true;
+  }
+  return false;
+}
 
 /** Normalize an HTTP(S) URL for matching a connection slot to a registered MCP server. */
 export function normalizeServerUrl(url: string | undefined): string | null {
@@ -508,7 +542,7 @@ stdin.on("data", (chunk) => {
     if (msg.type === "init") {
       payload = msg;
       startVm(msg);
-    } else if (msg.type === "mcp_reply") {
+    } else if (msg.type === "mcp_reply" || msg.type === "kv_reply") {
       const str = JSON.stringify(msg);
       if (vmDeliver) {
         try { vmDeliver(str); } catch {}
@@ -544,37 +578,104 @@ function startVm(init) {
       const entry = __pending.get(msg.id);
       if (!entry) return;
       __pending.delete(msg.id);
-      if (msg.ok) entry.resolve(msg.value);
-      else entry.reject(new Error(String(msg.error || "MCP call failed")));
+      if (msg.ok) {
+        if (entry.kvGet) entry.resolve(msg.found ? msg.value : entry.fallback);
+        else entry.resolve(msg.value);
+      } else {
+        entry.reject(new Error(String(msg.error || "Call failed")));
+      }
     }
 
     const __logs = [];
+    const __pushLog = (...a) => { if (__logs.length < 100) __logs.push(a.map(String).join(" ").slice(0, 500)); };
     const console = Object.freeze({
-      log: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
-      info: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
-      warn: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
-      error: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
+      debug: __pushLog,
+      log: __pushLog,
+      info: __pushLog,
+      warn: __pushLog,
+      error: __pushLog,
     });
 
-    function __makeCtx(inputJson) {
-      const input = JSON.parse(inputJson);
+    function __makeCtx(metaJson, readOnlyPhase) {
+      const meta = JSON.parse(metaJson);
+      const input = Object.freeze(meta.input && typeof meta.input === "object" ? meta.input : {});
+      const allowKvWrite = !readOnlyPhase && meta.allowKvWrite === true;
+      const logFn = Object.assign((...a) => __pushLog(...a), {
+        debug: __pushLog,
+        info: __pushLog,
+        warn: __pushLog,
+        error: __pushLog,
+      });
+      Object.freeze(logFn);
+      const sendMcp = (serverId, tool, args, raw) => new Promise((resolve, reject) => {
+        if (typeof serverId !== "string" || typeof tool !== "string") {
+          reject(new TypeError("ctx.mcp.call(connection, tool, args) requires strings"));
+          return;
+        }
+        const id = ++__seq;
+        __pending.set(id, { resolve, reject });
+        __outbox.push({
+          type: "mcp_call",
+          id,
+          serverId,
+          tool,
+          args: args && typeof args === "object" ? args : {},
+          raw: Boolean(raw),
+          readOnlyPhase: Boolean(readOnlyPhase),
+        });
+      });
       return Object.freeze({
-        input: Object.freeze(input),
-        params: Object.freeze(input),
+        automation: Object.freeze(meta.automation || { id: "", name: "", version: 1, scope: "personal" }),
+        user: Object.freeze(meta.user || {}),
+        budget: Object.freeze(meta.budget || {}),
+        input,
+        params: input,
+        now: () => new Date(meta.nowIso || Date.now()),
         mcp: Object.freeze({
-          call(serverId, tool, args) {
+          call(serverId, tool, args) { return sendMcp(serverId, tool, args, false); },
+          callRaw(serverId, tool, args) { return sendMcp(serverId, tool, args, true); },
+        }),
+        kv: Object.freeze({
+          get(key, fallback) {
             return new Promise((resolve, reject) => {
-              if (typeof serverId !== "string" || typeof tool !== "string") {
-                reject(new TypeError("ctx.mcp.call(connection, tool, args) requires strings"));
-                return;
-              }
+              if (typeof key !== "string" || !key) { reject(new TypeError("ctx.kv.get(key) requires a string key")); return; }
+              const id = ++__seq;
+              __pending.set(id, { resolve, reject, kvGet: true, fallback });
+              __outbox.push({ type: "kv_op", id, op: "get", key });
+            });
+          },
+          list(prefix) {
+            return new Promise((resolve, reject) => {
               const id = ++__seq;
               __pending.set(id, { resolve, reject });
-              __outbox.push({ type: "mcp_call", id, serverId, tool, args: args && typeof args === "object" ? args : {} });
+              __outbox.push({ type: "kv_op", id, op: "list", prefix: typeof prefix === "string" ? prefix : undefined });
+            });
+          },
+          set(key, value) {
+            return new Promise((resolve, reject) => {
+              if (!allowKvWrite) { reject(new Error("ctx.kv.set is only allowed inside onAction.")); return; }
+              if (typeof key !== "string" || !key) { reject(new TypeError("ctx.kv.set(key, value) requires a string key")); return; }
+              const id = ++__seq;
+              __pending.set(id, { resolve, reject });
+              __outbox.push({ type: "kv_op", id, op: "set", key, value });
+            });
+          },
+          delete(key) {
+            return new Promise((resolve, reject) => {
+              if (!allowKvWrite) { reject(new Error("ctx.kv.delete is only allowed inside onAction.")); return; }
+              if (typeof key !== "string" || !key) { reject(new TypeError("ctx.kv.delete(key) requires a string key")); return; }
+              const id = ++__seq;
+              __pending.set(id, { resolve, reject });
+              __outbox.push({ type: "kv_op", id, op: "delete", key });
             });
           },
         }),
-        log: console.log,
+        notify(msg) {
+          const title = typeof msg === "string" ? msg : (msg && typeof msg.title === "string" ? msg.title : "");
+          if (title) __pushLog("notify:", title);
+          return Promise.resolve();
+        },
+        log: logFn,
       });
     }
 
@@ -628,20 +729,55 @@ function startVm(init) {
     }
   }, 2);
 
+  const metaJson = JSON.stringify({
+    input: init.input ?? {},
+    automation: init.automation ?? { id: "", name: "", version: 1, scope: "personal" },
+    user: init.user ?? {},
+    budget: init.budget ?? {},
+    nowIso: init.nowIso ?? new Date().toISOString(),
+    allowKvWrite: init.allowKvWrite === true,
+  });
+
   const wrappedUserCode = \`
     (async () => {
       const __helm_exports = {};
       const module = { exports: {} };
       const exports = module.exports;
       \${init.js}
-      const fn =
+      const __renderFn =
+        typeof __helm_exports.render === "function" ? __helm_exports.render :
+        typeof module.exports.render === "function" ? module.exports.render :
+        typeof render === "function" ? render : null;
+      const __runFn =
         typeof __helm_exports.run === "function" ? __helm_exports.run :
         typeof __helm_exports.default === "function" ? __helm_exports.default :
         typeof module.exports === "function" ? module.exports :
         typeof module.exports.run === "function" ? module.exports.run :
         typeof run === "function" ? run : null;
-      if (!fn) throw new Error("Script source must export a run(ctx) function.");
-      const ctx = __makeCtx(\${JSON.stringify(JSON.stringify(init.input ?? {}))});
+      const __onActionFn =
+        typeof __helm_exports.onAction === "function" ? __helm_exports.onAction :
+        typeof module.exports.onAction === "function" ? module.exports.onAction :
+        typeof onAction === "function" ? onAction : null;
+
+      const __mode = \${JSON.stringify(init.mode || "run")};
+      if (__mode === "action") {
+        if (!__onActionFn) throw new Error("This scripted page has no onAction(action, payload, ctx) handler.");
+        const ctx = __makeCtx(\${JSON.stringify(metaJson)}, false);
+        const actionResult = await __onActionFn(\${JSON.stringify(init.actionName || "")}, JSON.parse(\${JSON.stringify(JSON.stringify(init.payload ?? {}))}), ctx);
+        const v = actionResult && typeof actionResult === "object" ? actionResult : null;
+        const needsRender = !(v && (Array.isArray(v.blocks) || v.spec !== undefined || typeof v.html === "string"));
+        let rendered = null;
+        if (needsRender && __renderFn) {
+          const renderCtx = __makeCtx(\${JSON.stringify(metaJson)}, true);
+          rendered = await __renderFn(renderCtx);
+        }
+        __finishOk({ actionResult: actionResult === undefined ? null : actionResult, rendered: rendered === undefined ? null : rendered });
+        return;
+      }
+
+      const fn = __mode === "render" ? (__renderFn || __runFn) : (__runFn || __renderFn);
+      if (!fn) throw new Error(__mode === "render" ? "Script source must export a render(ctx) or run(ctx) function." : "Script source must export a run(ctx) function.");
+      const ctx = __makeCtx(\${JSON.stringify(metaJson)}, true);
       const res = await fn(ctx);
       __finishOk(res);
     })().catch(__finishErr);
@@ -691,20 +827,43 @@ function transpileScriptSource(code: string, entryFile = "index.ts"): string {
   return `${js}\n${tail.join("\n")}`;
 }
 
+/** Thrown inside a script action callback to abort execution immediately and return a structured result (e.g. needs_confirm / dry_run / uncertain). */
+export class ScriptActionInterruptError extends Error {
+  override readonly name = "ScriptActionInterruptError";
+  constructor(readonly payload: unknown) {
+    super("Script action interrupted");
+  }
+}
+
 export interface IsolatedScriptOptions {
   code: string;
   entryFile?: string;
+  mode?: "run" | "render" | "action";
+  actionName?: string;
+  payload?: Record<string, unknown>;
   input: Record<string, unknown>;
+  automation?: { id: string; name: string; version?: number; scope?: string };
+  user?: { id?: string; deviceId?: string };
+  nowIso?: string;
+  allowKvWrite?: boolean;
   timeoutMs?: number;
   maxMcpCalls?: number;
   maxCallsPerTool?: number;
   maxRowsReturned?: number;
-  /** Resolves a read-only MCP call on behalf of the script; throws if forbidden/write/budget exceeded. */
+  /** Resolves an MCP call on behalf of the script; throws if forbidden/write/budget exceeded. */
   callReadOnlyMcp: (serverId: string, tool: string, args: Record<string, unknown>, budget: {
     remainingCalls: number;
     remainingRows: number;
     timeoutMs: number;
+    raw?: boolean;
+    readOnlyPhase?: boolean;
   }) => Promise<{ value: unknown; rows: number; nPlusOne?: string }>;
+  kv?: {
+    get: (key: string) => Promise<{ found: boolean; value: unknown }> | { found: boolean; value: unknown };
+    list: (prefix?: string) => Promise<Record<string, unknown>> | Record<string, unknown>;
+    set?: (key: string, value: unknown) => Promise<void> | void;
+    delete?: (key: string) => Promise<boolean> | boolean;
+  };
   signal?: AbortSignal;
 }
 
@@ -721,6 +880,7 @@ export interface IsolatedScriptError {
   error: string;
   budgetExceeded?: boolean;
   timedOut?: boolean;
+  interrupted?: unknown;
   warnings: string[];
 }
 
@@ -812,7 +972,20 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
     };
 
     // Send init payload to child
-    writeToChild({ type: "init", js, input: opts.input, timeoutMs });
+    writeToChild({
+      type: "init",
+      js,
+      mode: opts.mode ?? "run",
+      ...(opts.actionName !== undefined ? { actionName: opts.actionName } : {}),
+      ...(opts.payload !== undefined ? { payload: opts.payload } : {}),
+      input: opts.input,
+      automation: opts.automation ?? { id: "", name: "", version: 1, scope: "personal" },
+      user: opts.user ?? {},
+      budget: { maxMcpCalls, maxCallsPerTool, maxRowsReturned, maxDurationMs: timeoutMs },
+      nowIso: opts.nowIso ?? new Date().toISOString(),
+      allowKvWrite: opts.allowKvWrite === true,
+      timeoutMs,
+    });
 
     // Read child stdout lines
     (async () => {
@@ -843,11 +1016,49 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
               }
               return;
             }
+            if (msg.type === "kv_op") {
+              const id = msg.id;
+              const op = String(msg.op ?? "");
+              if (!opts.kv) {
+                writeToChild({ type: "kv_reply", id, ok: false, error: "Key-value storage is not available in this context." });
+                continue;
+              }
+              try {
+                if (op === "get") {
+                  const res = await opts.kv.get(String(msg.key ?? ""));
+                  writeToChild({ type: "kv_reply", id, ok: true, found: res.found, value: res.value });
+                } else if (op === "list") {
+                  const res = await opts.kv.list(typeof msg.prefix === "string" ? msg.prefix : undefined);
+                  writeToChild({ type: "kv_reply", id, ok: true, value: res });
+                } else if (op === "set") {
+                  if (!opts.allowKvWrite || !opts.kv.set) {
+                    writeToChild({ type: "kv_reply", id, ok: false, error: "ctx.kv.set is only allowed inside onAction." });
+                  } else {
+                    await opts.kv.set(String(msg.key ?? ""), msg.value);
+                    writeToChild({ type: "kv_reply", id, ok: true, value: null });
+                  }
+                } else if (op === "delete") {
+                  if (!opts.allowKvWrite || !opts.kv.delete) {
+                    writeToChild({ type: "kv_reply", id, ok: false, error: "ctx.kv.delete is only allowed inside onAction." });
+                  } else {
+                    const deleted = await opts.kv.delete(String(msg.key ?? ""));
+                    writeToChild({ type: "kv_reply", id, ok: true, value: deleted });
+                  }
+                } else {
+                  writeToChild({ type: "kv_reply", id, ok: false, error: `Unknown kv op: ${op}` });
+                }
+              } catch (e) {
+                writeToChild({ type: "kv_reply", id, ok: false, error: e instanceof Error ? e.message : String(e) });
+              }
+              continue;
+            }
             if (msg.type === "mcp_call") {
               const id = msg.id;
               const serverId = String(msg.serverId ?? "");
               const tool = String(msg.tool ?? "");
               const args = (msg.args && typeof msg.args === "object" ? msg.args : {}) as Record<string, unknown>;
+              const rawMode = msg.raw === true;
+              const readOnlyPhase = msg.readOnlyPhase !== false;
 
               const remainingMs = deadline - Date.now();
               if (remainingMs <= 0) {
@@ -883,6 +1094,8 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
                   remainingCalls,
                   remainingRows,
                   timeoutMs: Math.max(1, Math.floor(remainingMs)),
+                  raw: rawMode,
+                  readOnlyPhase,
                 });
                 rowsReturned += res.rows;
                 if (res.nPlusOne) {
@@ -896,6 +1109,10 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
                 }
                 writeToChild({ type: "mcp_reply", id, ok: true, value: res.value });
               } catch (e) {
+                if (e instanceof ScriptActionInterruptError) {
+                  finish({ ok: false, error: e.message, interrupted: e.payload, warnings });
+                  return;
+                }
                 writeToChild({
                   type: "mcp_reply",
                   id,
@@ -1820,26 +2037,35 @@ export async function runAppPage(
     cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
   ): Promise<AppSourceState> => {
     totalAttempted++;
+    const isBlocksQuery = isQueryBoundToBlocks(doc, input.pageId, qid);
 
     const loaded =
-      deps.loadScript?.(q.automationId) ??
-      (() => {
-        const src = deps.automationStore?.get(q.automationId);
-        if (!src) return null;
-        const isShared = src.manifest.scope === "shared";
-        // A shared script runs only if it is the person's own (`scope !== "shared"`)
-        // or came approved from the Hub (tracked in company setup_items with state === "on").
-        const approved = isShared
-          ? deps.core.setupItems.get("automation", q.automationId)?.state === "on"
-          : true;
-        return {
-          code: src.code,
-          entryFile: src.manifest.entryFile,
-          scope: src.manifest.scope,
-          approved,
-          budget: src.manifest.budget,
-        };
-      })();
+      typeof q.code === "string" && q.code.trim().length > 0
+        ? {
+            code: q.code,
+            entryFile: q.entryFile ?? "index.ts",
+            scope: "personal" as const,
+            approved: true,
+            budget: undefined,
+          }
+        : (deps.loadScript?.(q.automationId) ??
+          (() => {
+            const src = deps.automationStore?.get(q.automationId);
+            if (!src) return null;
+            const isShared = src.manifest.scope === "shared";
+            // A shared script runs only if it is the person's own (`scope !== "shared"`)
+            // or came approved from the Hub (tracked in company setup_items with state === "on").
+            const approved = isShared
+              ? deps.core.setupItems.get("automation", q.automationId)?.state === "on"
+              : true;
+            return {
+              code: src.code,
+              entryFile: src.manifest.entryFile,
+              scope: src.manifest.scope,
+              approved,
+              budget: src.manifest.budget,
+            };
+          })());
 
     if (!loaded) {
       return {
@@ -1875,22 +2101,57 @@ export async function runAppPage(
     }
 
     const planned = buildQueryCall(doc, qid, { params, state: pageState });
-    const scriptInput = planned.kind === "call" ? planned.call.args : {};
+    const flatFilters: Record<string, unknown> = {};
+    if (input.filters) {
+      for (const [k, v] of Object.entries(input.filters)) {
+        if (k.startsWith("cursor:") || k.startsWith("search:")) continue;
+        if (k.startsWith("cmp_")) {
+          const comp = doc.components[k as keyof typeof doc.components];
+          if (comp?.type === "blocks" && v && typeof v === "object" && !Array.isArray(v)) {
+            Object.assign(flatFilters, v as Record<string, unknown>);
+          }
+          continue;
+        }
+        flatFilters[k] = v;
+      }
+    }
+    const scriptInput: Record<string, unknown> = {
+      ...params,
+      ...flatFilters,
+      ...(planned.kind === "call" ? planned.call.args : {}),
+    };
     const remainingMs = Math.max(100, deadline - Date.now());
     let scriptAccessRefused: "not_allowed" | "not_signed_in" | null = null;
 
     const result = await runIsolatedScriptSource({
       code: loaded.code,
       entryFile: loaded.entryFile,
+      mode: isBlocksQuery ? "render" : "run",
       input: scriptInput,
+      automation: {
+        id: q.automationId,
+        name: doc.name,
+        version: doc.revision,
+        scope: opts.isCompanyApp ? "shared" : "personal",
+      },
+      user: { ...(userId !== "local" ? { id: userId } : {}), ...(deviceId ? { deviceId } : {}) },
+      nowIso,
+      allowKvWrite: false,
       timeoutMs: Math.min(remainingMs, loaded.budget?.maxDurationMs ?? DEFAULT_SCRIPT_TIMEOUT_MS),
       maxMcpCalls: loaded.budget?.maxMcpCalls ?? DEFAULT_SCRIPT_MAX_CALLS,
       maxCallsPerTool: loaded.budget?.maxCallsPerTool ?? DEFAULT_SCRIPT_MAX_CALLS_PER_TOOL,
       maxRowsReturned: loaded.budget?.maxRowsReturned ?? DEFAULT_SCRIPT_MAX_ROWS,
       signal: opts.signal,
+      kv: {
+        get: (key) => {
+          const val = deps.core.automationKv.get(q.automationId, key);
+          return val === undefined ? { found: false, value: undefined } : { found: true, value: val };
+        },
+        list: (prefix) => deps.core.automationKv.list(q.automationId, prefix),
+      },
       callReadOnlyMcp: async (slotOrId, toolName, args, budget) => {
         // Scripts may ONLY reach connections declared by the app that are matched and consented.
-        const match = connBySlot.get(slotOrId);
+        const match = resolveDeclaredSlotMatch(connections, slotOrId);
         if (!match) {
           scriptAccessRefused = "not_allowed";
           throw new Error(`Connection "${slotOrId}" is not declared by this app.`);
@@ -1922,7 +2183,7 @@ export async function runAppPage(
               ...(opts.signal ? { signal: opts.signal } : {}),
             }),
             deadline,
-            slotOrId,
+            match.name,
             opts.signal,
           );
           cachedAccess = { ok: true, tools: discovered };
@@ -1930,7 +2191,7 @@ export async function runAppPage(
         }
         if (!cachedAccess.ok) throw new Error(cachedAccess.error.message);
         const toolDef = cachedAccess.tools.find((t) => t.name === toolName);
-        if (!toolDef) throw new Error(`Tool "${toolName}" is not available on "${slotOrId}".`);
+        if (!toolDef) throw new Error(`Tool "${toolName}" is not available on "${match.name}".`);
         if (toolDef.annotations?.readOnlyHint !== true) {
           scriptAccessRefused = "not_allowed";
           throw new Error(`Refused: script sources may only call read-only tools ("${toolName}" can change data).`);
@@ -1940,7 +2201,7 @@ export async function runAppPage(
         try {
           raw = await callAppMcpTool(
             {
-              target: { kind: "app", doc, slotBindings, slot: slotOrId },
+              target: { kind: "app", doc, slotBindings, slot: match.slot },
               tool: toolName,
               args,
               mode: "read",
@@ -1970,9 +2231,11 @@ export async function runAppPage(
         const rmeta = parseResponseMeta(raw._meta ?? raw.meta);
         const rows = rmeta.rowsReturned ?? inferRows(decoded);
         return {
-          value: decoded,
+          value: budget.raw
+            ? { value: decoded, content: raw.content, isError: !!raw.isError, meta: raw._meta ?? raw.meta ?? null }
+            : decoded,
           rows,
-          ...(rmeta.nPlusOne ? { nPlusOne: `${slotOrId} (${toolName}): ${rmeta.nPlusOne.message}` } : {}),
+          ...(rmeta.nPlusOne ? { nPlusOne: `${match.slot} (${toolName}): ${rmeta.nPlusOne.message}` } : {}),
         };
       },
     });
@@ -2003,6 +2266,29 @@ export async function runAppPage(
         cacheKey,
         classifyMcpFailure("this script", new Error(`Unexpected shape: missing "${q.resultPath}" in script result`)),
       );
+    }
+
+    if (isBlocksQuery) {
+      const parsedSpec = AutomationUiSpecSchema.safeParse(picked);
+      if (!parsedSpec.success) {
+        const issue = parsedSpec.error.issues[0];
+        return fallbackWithCache(qid, cacheKey, {
+          kind: "broken",
+          message: `This scripted page returned invalid blocks (${issue?.message ?? "expected version: 1 and blocks array"}). Ask Helm to fix it.`,
+          canRetry: false,
+          canFixWithHelm: true,
+        });
+      }
+      const state: AppSourceState = {
+        queryId: qid,
+        status: "ok",
+        data: parsedSpec.data,
+        fetchedAt: deps.clock().toISOString(),
+        cached: false,
+        stale: false,
+      };
+      deps.answerCache.set(cacheKey, state);
+      return state;
     }
 
     const reqPaging = input.paging?.[qid];

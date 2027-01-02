@@ -1,14 +1,14 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Switch, Text, TextInput, View, useWindowDimensions } from "react-native";
 import {
-  appActionId, isStudioRecordWidget, readField, resolveStudioProps, studioWidgetOptions,
-  type AppColumnsComponent, type AppDialogComponent, type AppDoc, type AppSectionComponent, type AppTabsComponent,
-  type ComponentId, type QueryId, type StudioCustomComponent, type StudioFormat, type StudioInputValue,
+  appActionId, AutomationUiSpecSchema, isStudioRecordWidget, readField, resolveStudioProps, studioWidgetOptions,
+  type AppBlocksComponent, type AppColumnsComponent, type AppDialogComponent, type AppDoc, type AppSectionComponent, type AppTabsComponent,
+  type AutomationUiSpec, type ComponentId, type QueryId, type StudioCustomComponent, type StudioFormat, type StudioInputValue,
   type StudioLink, type StudioRecordWidget, type StudioRow, type StudioWidgetComponent,
 } from "@helm/protocol";
 import { parseDate } from "../../lib/dates";
 import { useThemeColors } from "../../lib/theme";
-import { MarkdownText } from "../chat";
+import { MarkdownText, NativeBlocksView } from "../chat";
 import { Banner, Button, Chip, EmptyState, ModalSheet, StatusDot, monoFont, useUi } from "../ui";
 import { ChevronRightIcon } from "../Icons";
 import { RecordCommentsPart, RecordHistoryPart } from "./ActivityParts";
@@ -1041,6 +1041,80 @@ function CustomPart({ host, cid, instance }: { host: MobileAppHost; cid: Compone
 /* Recursive part dispatcher                                                */
 /* ------------------------------------------------------------------------ */
 
+function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: ComponentId; component: AppBlocksComponent }) {
+  const s = useUi();
+  const state = host.pageData?.sources[component.query];
+  const [overrideSpec, setOverrideSpec] = useState<AutomationUiSpec | null>(null);
+
+  const parsedBase = state?.data ? AutomationUiSpecSchema.safeParse(state.data) : null;
+  const baseSpec = parsedBase?.success ? parsedBase.data : null;
+  const activeSpec = overrideSpec ?? baseSpec;
+
+  if (!activeSpec) {
+    if (!state) {
+      return host.loading ? (
+        <View style={[s.panel, { padding: 16, alignItems: "center" }]}><ActivityIndicator /></View>
+      ) : (
+        <Text style={s.muted}>{component.emptyText ?? "Nothing to show yet."}</Text>
+      );
+    }
+    if (state.status !== "ok") {
+      return <PartErrorCard host={host} state={state} queryId={component.query} componentId={cid} noun={component.title ?? "live page"} />;
+    }
+    return <Text style={s.muted}>{component.emptyText ?? "Nothing to show yet."}</Text>;
+  }
+
+  const blockParams: Record<string, unknown> = { ...host.params, ...(host.inputs(cid) ?? {}) };
+
+  return (
+    <View style={{ gap: 10 }}>
+      {overrideSpec ? (
+        <View style={{ alignItems: "flex-start" }}>
+          <Button size="sm" label="← Back" onPress={() => setOverrideSpec(null)} />
+        </View>
+      ) : null}
+      <NativeBlocksView
+        spec={activeSpec}
+        params={blockParams}
+        busy={host.loading}
+        draftKeyPrefix={`app:${host.appId}:${cid}`}
+        draftOwner={{ appId: host.appId, ...(host.company ? { company: host.company } : {}) }}
+        onParamsChange={(next) => {
+          setOverrideSpec(null);
+          const cleaned: InputValues = {};
+          for (const [k, v] of Object.entries(next)) {
+            if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") cleaned[k] = v;
+          }
+          host.setInputs(cid, Object.keys(cleaned).length ? cleaned : undefined);
+        }}
+        onAction={(actionName, payload) => {
+          host.runAction({
+            actionKey: actionName,
+            label: actionName,
+            componentId: cid,
+            args: { __blocksAction: true, payload: payload ?? {}, input: blockParams },
+            onDone: (res) => {
+              const resultObj =
+                res.result && typeof res.result === "object" && !Array.isArray(res.result)
+                  ? (res.result as { spec?: unknown })
+                  : undefined;
+              if (resultObj?.spec) {
+                const parsed = AutomationUiSpecSchema.safeParse(resultObj.spec);
+                if (parsed.success) {
+                  if (res.refresh) setOverrideSpec(null);
+                  else setOverrideSpec(parsed.data);
+                }
+              } else if (res.refresh) {
+                setOverrideSpec(null);
+              }
+            },
+          });
+        }}
+      />
+    </View>
+  );
+}
+
 export function PartNode({ host, cid, depth = 0 }: { host: MobileAppHost; cid: ComponentId; depth?: number }) {
   if (depth > 8) return null;
   const component = host.doc.components[cid];
@@ -1056,6 +1130,7 @@ export function PartNode({ host, cid, depth = 0 }: { host: MobileAppHost; cid: C
     case "columns": return <ColumnsContainer host={host} component={component} depth={depth} />;
     case "dialog": return <DialogContainer host={host} component={component} depth={depth} />;
     case "code": return <CodePartSlot host={host} cid={cid} component={component} />;
+    case "blocks": return <BlocksPart host={host} cid={cid} component={component} />;
     case "recordHistory": return <RecordHistoryPart host={host} component={component} />;
     case "recordComments": return <RecordCommentsPart host={host} cid={cid} component={component} />;
     case "media": return <MediaPart host={host} cid={cid} component={component} />;

@@ -417,6 +417,7 @@ function componentLabel(doc: AppDoc | undefined, cid: ComponentId): string {
     case "columns": return "columns";
     case "dialog": return c.title;
     case "code": return c.title || "custom view";
+    case "blocks": return c.title || "live page";
     case "recordHistory": return c.label || "history";
     case "recordComments": return c.label || "comments";
     case "media": return c.label;
@@ -1424,6 +1425,9 @@ function mergeAppDoc(baseRaw: AppDoc, mineRaw: AppDoc, theirsRaw: AppDoc, opts: 
     if (bq && mq && tq) {
       if (mq.kind !== tq.kind) {
         ctx.conflicts.push(buildConflict({ itemKind: "app", itemId: ctx.itemId, kind: "same_field", field: `queries.${qid}`, label: "data connection", base: bq, mine: mq, theirs: tq }));
+        mergedQueries[qid] = structuredClone(mq);
+      } else if (bq.kind === "script" && mq.kind === "script" && tq.kind === "script" && mq.code !== bq.code && tq.code !== bq.code && mq.code !== tq.code) {
+        ctx.conflicts.push(buildConflict({ itemKind: "app", itemId: ctx.itemId, kind: "code_both", field: `queries.${qid}`, label: mq.automationId || "script source", base: bq, mine: mq, theirs: tq }));
         mergedQueries[qid] = structuredClone(mq);
       } else {
         mergedQueries[qid] = mergeGenericValue(bq, mq, tq, `queries.${qid}`, "data connection", ctx) as StudioQuery;

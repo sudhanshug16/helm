@@ -292,11 +292,15 @@ export const AppToolSourceSchema = z.strictObject({
   search: z.strictObject({ arg: StudioNameSchema }).optional(),
   sort: z.strictObject({ fieldArg: StudioNameSchema, dirArg: StudioNameSchema.optional() }).optional(),
 });
-/** Answer of a read-only automation (for data shaping that needs code). */
+/** Answer of a read-only automation (for data shaping or live scripted blocks). */
 export const AppScriptSourceSchema = z.strictObject({
   kind: z.literal("script"),
   pageId: PageIdSchema,
   automationId: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/, "invalid automation id"),
+  /** Optional inline TypeScript/JavaScript source (carries migrated scripted pages across devices & Hub). */
+  code: z.string().max(STUDIO_LIMITS.maxCodeChars).optional(),
+  /** Optional original entry filename (e.g. "index.ts") for inline script transpilation. */
+  entryFile: z.string().trim().min(1).max(120).optional(),
   args: z.record(StudioNameSchema, StudioQueryValueSchema).optional(),
   resultPath: AppResultPathSchema.optional(),
 });
@@ -663,6 +667,16 @@ export const AppCodeComponentSchema = z.strictObject({
 });
 export type AppCodeComponent = z.infer<typeof AppCodeComponentSchema>;
 
+/** Live structured UI blocks produced by a `kind: "script"` source (`render(ctx)` / `onAction(ctx, action, payload)`). */
+export const AppBlocksComponentSchema = z.strictObject({
+  type: z.literal("blocks"),
+  title: z.string().trim().max(120).optional(),
+  query: QueryIdSchema,
+  emptyText: z.string().max(200).optional(),
+  errorText: z.string().max(200).optional(),
+});
+export type AppBlocksComponent = z.infer<typeof AppBlocksComponentSchema>;
+
 export const AppRecordHistoryComponentSchema = z.strictObject({
   type: z.literal("recordHistory"),
   label: label.optional(),
@@ -854,6 +868,7 @@ export const StudioComponentSchema = z.discriminatedUnion("type", [
   AppColumnsComponentSchema,
   AppDialogComponentSchema,
   AppCodeComponentSchema,
+  AppBlocksComponentSchema,
   AppRecordHistoryComponentSchema,
   AppRecordCommentsComponentSchema,
   AppMediaComponentSchema,

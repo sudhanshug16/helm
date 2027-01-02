@@ -11,4 +11,4 @@ export {
 export { PinnedSecretsDock, SecretRequestCard, secretDeliveryCaption } from "./SecretRequestCard";
 export { ToolGroup } from "./ToolGroup";
 export { MessageNote, TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
-export { UiPart, type UiPartProps } from "./UiPart";
+export { NativeBlocksView, UiPart, type UiPartProps } from "./UiPart";
