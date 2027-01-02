@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AppState, ScrollView, StyleSheet, Switch, View } from "react-native";
+import { AppState, Platform, ScrollView, StyleSheet, Switch, View } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import type { PermissionKind } from "@helm/android-control";
@@ -202,7 +202,7 @@ export default function SettingsScreen() {
       <ScrollView
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: space.xxl + insets.bottom },
+          { paddingBottom: space.xxl + Math.max(insets.bottom, Platform.OS === "android" ? 56 : 0) },
         ]}
         showsVerticalScrollIndicator={false}
       >

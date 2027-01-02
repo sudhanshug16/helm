@@ -91,17 +91,18 @@ function getFeedItemType(row: FeedRow): string {
  * `LegendList`, and all finished block rows do 0 re-renders per token.
  */
 function useStreamingCommittedLayout(
-  threadId: ThreadId,
+  threadId: ThreadId | undefined,
   uis?: readonly ChatUi[],
 ): LiveCommittedLayout | undefined {
   const prevRef = useRef<LiveCommittedLayout | undefined>(undefined);
   const uisRef = useRef(uis);
   uisRef.current = uis;
   const subscribe = useCallback(
-    (listener: () => void) => streamStore.subscribeThreadStream(threadId, listener),
+    (listener: () => void) => (threadId ? streamStore.subscribeThreadStream(threadId, listener) : () => undefined),
     [threadId],
   );
   const read = useCallback(() => {
+    if (!threadId) return undefined;
     const live = streamStore.getStreamingMessage(threadId);
     if (!live) {
       prevRef.current = undefined;
@@ -144,14 +145,21 @@ export function ThreadConversation({
   roleName,
   topContent,
   readOnly = false,
+  autoFocus = false,
+  onCreateThread,
 }: {
-  threadId: ThreadId;
+  threadId?: ThreadId;
   roleName?: string;
   /** Rendered above the oldest message (scrolls with the history). */
   topContent?: ReactNode;
   /** Archived threads can be read but not posted to. */
   readOnly?: boolean;
+  /** Focus the composer on mount (used by New chat so the keyboard comes up immediately). */
+  autoFocus?: boolean;
+  /** Creates a new thread on the first send when `threadId` is not set yet. */
+  onCreateThread?: (runOn?: RunOn | null) => Promise<ThreadId>;
 }) {
+  const threadKey = threadId ?? "__new__";
   const router = useRouter();
   const c = useThemeColors();
   const reducedMotion = useReducedMotion();
@@ -207,7 +215,7 @@ export function ThreadConversation({
 
   const [showSpinner, setShowSpinner] = useState(false);
   const [actionError, setActionError] = useState<unknown>();
-  const [draft, setDraft, clearComposerDraft] = useDraft(`composer:thread:${threadId}`, "");
+  const [draft, setDraft, clearComposerDraft] = useDraft(threadId ? `composer:thread:${threadId}` : "composer:new-chat", "");
   const [draftNote, setDraftNote] = useState<string>();
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [choice, setChoice] = useState<RunOn | null>();
@@ -249,9 +257,15 @@ export function ThreadConversation({
 
   const listRef = useRef<LegendListRef | null>(null);
   const { freeze, scrollMessageToEnd } = useKeyboardScrollToEnd({ listRef });
-  const threadIdRef = useRef<string>(threadId);
-  threadIdRef.current = threadId;
+  const threadIdRef = useRef<string>(threadKey);
+  threadIdRef.current = threadKey;
+  const creatingThreadRef = useRef(false);
   const composerInputRef = useRef<TextInput>(null);
+  useEffect(() => {
+    if (!autoFocus) return;
+    const timer = setTimeout(() => composerInputRef.current?.focus(), 60);
+    return () => clearTimeout(timer);
+  }, [autoFocus]);
   const latest = useRef({ draft, files });
   latest.current = { draft, files };
   const activeRunRef = useRef<AgentRun | undefined>(undefined);
@@ -259,7 +273,7 @@ export function ThreadConversation({
   const landingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDraggingRef = useRef(false);
   const historyAutoLoadRef = useRef<HistoryAutoLoadState>(INITIAL_HISTORY_AUTO_LOAD_STATE);
-  const autoLoadThreadRef = useRef<string>(threadId);
+  const autoLoadThreadRef = useRef<string>(threadKey);
   const autoLoadSettleFrameRef = useRef<number | null>(null);
   const reflowAnchorRef = useRef<(ChatReflowAnchor & { readonly rowTopOffset: number }) | null>(null);
   const reflowFrameRef = useRef<number | null>(null);
@@ -270,11 +284,11 @@ export function ThreadConversation({
 
   // Capture saved scroll position once per threadId for initial mount/switch restoration.
   const [savedScrollForThread, setSavedScrollForThread] = useState(() => ({
-    threadId,
-    saved: getThreadScrollPosition(threadId),
+    threadId: threadKey,
+    saved: threadId ? getThreadScrollPosition(threadId) : undefined,
   }));
-  if (savedScrollForThread.threadId !== threadId) {
-    setSavedScrollForThread({ threadId, saved: getThreadScrollPosition(threadId) });
+  if (savedScrollForThread.threadId !== threadKey) {
+    setSavedScrollForThread({ threadId: threadKey, saved: threadId ? getThreadScrollPosition(threadId) : undefined });
   }
 
   const persistScrollPosition = useCallback((forThreadId: string) => {
@@ -313,7 +327,7 @@ export function ThreadConversation({
       landingFallbackRef.current = null;
     }
     return () => {
-      persistScrollPosition(threadId);
+      if (threadId) persistScrollPosition(threadId);
     };
   }, [persistScrollPosition, threadId]);
 
@@ -328,13 +342,13 @@ export function ThreadConversation({
   );
 
   useEffect(() => {
-    if (loaded || !online || messages.length > 0) {
+    if (!threadId || loaded || !online || messages.length > 0) {
       setShowSpinner(false);
       return;
     }
     const timer = setTimeout(() => setShowSpinner(true), SPINNER_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [loaded, messages.length, online]);
+  }, [loaded, messages.length, online, threadId]);
 
   const refreshThread = threadData.refresh;
   useEffect(() => {
@@ -353,38 +367,55 @@ export function ThreadConversation({
 
   const newestId = messages[0]?.id;
   useEffect(() => {
-    if (!online) return;
+    if (!online || !threadId) return;
     const timer = setTimeout(() => void pod.rpc("threads.markRead", { threadId }).catch(() => undefined), 400);
     return () => clearTimeout(timer);
   }, [online, newestId, threadId]);
 
   // Haptics on run done / failed while this chat is open (never on initial mount or thread switch).
-  const observedRunRef = useRef<{ threadId: string; activeRunId?: string }>({ threadId });
+  const observedRunRef = useRef<{ threadId: string; activeRunId?: string }>({ threadId: threadKey });
   useEffect(() => {
     const prev = observedRunRef.current;
-    if (prev.threadId !== threadId) {
-      observedRunRef.current = { threadId, activeRunId: activeRun?.id };
+    if (prev.threadId !== threadKey) {
+      observedRunRef.current = { threadId: threadKey, activeRunId: activeRun?.id };
       return;
     }
     if (prev.activeRunId && !activeRun && lastRun?.id === prev.activeRunId) {
       if (lastRun.status === "completed") hapticSuccess();
       else if (lastRun.status === "failed") hapticWarning();
     }
-    observedRunRef.current = { threadId, activeRunId: activeRun?.id };
-  }, [activeRun, lastRun, threadId]);
+    observedRunRef.current = { threadId: threadKey, activeRunId: activeRun?.id };
+  }, [activeRun, lastRun, threadKey]);
 
-  function send(deliveryMode?: MessageDelivery) {
+  async function send(deliveryMode?: MessageDelivery) {
     const { draft: text, files: attached } = latest.current;
     const content = text.trim();
-    if ((!content && !attached.length) || readOnly) return;
-    const targetThreadId = threadId;
+    if ((!content && !attached.length) || readOnly || creatingThreadRef.current) return;
+    let targetThreadId = threadId;
+    if (!targetThreadId) {
+      if (!onCreateThread) return;
+      if (!online) {
+        setActionError("You're offline. Connect to start a new chat.");
+        return;
+      }
+      creatingThreadRef.current = true;
+      try {
+        targetThreadId = await onCreateThread(choice);
+        threadIdRef.current = targetThreadId;
+      } catch (failure) {
+        setActionError(failure);
+        return;
+      } finally {
+        creatingThreadRef.current = false;
+      }
+    }
     const hasUserMessage =
       messages.some((message) => message.authorType === "owner") || threadOutbox.length > 0;
     const hasStartedTurn = runs.length > 0 || Boolean(activeRun || lastRun);
     const keyboardVisible = KeyboardController.isVisible();
     try {
       const submitted = outbox.send({
-        threadId,
+        threadId: targetThreadId,
         content,
         files: attached,
         ...(choice !== undefined && { runOn: choice }),
@@ -477,14 +508,14 @@ export function ThreadConversation({
   }
 
   const retry = useCallback(async () => {
-    if (retrying) return;
+    if (retrying || !threadId) return;
     setRetrying(true);
     setActionError(undefined);
     try { await streamStore.retryThread(threadId); } catch (failure) { setActionError(failure); } finally { setRetrying(false); }
   }, [retrying, threadId]);
 
   const runMissed = useCallback(async (run: AgentRun) => {
-    if (retrying) return;
+    if (retrying || !threadId) return;
     setRetrying(true);
     setActionError(undefined);
     try {
@@ -502,7 +533,7 @@ export function ThreadConversation({
 
   const commandsRunning = runningCommands(liveToolCalls).length > 0;
   const waits = useMemo(() => {
-    if (activeRun?.status !== "running" || !queuedRuns?.length) return undefined;
+    if (!threadId || activeRun?.status !== "running" || !queuedRuns?.length) return undefined;
     const live = streamStore.getStreamingMessage(threadId);
     if (!live || live.runId !== activeRun.id) return undefined;
     const who = whoWaits(queuedRuns, threadId, messages);
@@ -520,7 +551,7 @@ export function ThreadConversation({
     [activeRunsMap, knownRuns],
   );
   const liveList = useMemo<LiveMessage[] | undefined>(() => {
-    if (!streamingMessageId || messages.some((message) => message.id === streamingMessageId)) return undefined;
+    if (!threadId || !streamingMessageId || messages.some((message) => message.id === streamingMessageId)) return undefined;
     const snap = streamStore.getStreamingMessage(threadId);
     if (!snap || snap.messageId !== streamingMessageId) return undefined;
     // Keep text empty here: `LiveMessageRow` subscribes directly to `useStreamingMessage(threadId)` so
@@ -536,7 +567,7 @@ export function ThreadConversation({
   }, [liveToolCalls, messages, streamingMessageId, threadId]);
 
   const timelineRows = useMemo(
-    () => timeline({
+    () => threadId ? timeline({
       threadId,
       messages,
       runs: allRunsForHandoffs,
@@ -546,7 +577,7 @@ export function ThreadConversation({
       secretRequests: allPendingSecrets,
       moved,
       hasOlder: Boolean(cursor),
-    }),
+    }) : [],
     [allPendingSecrets, allRunsForHandoffs, childHandoffs, cursor, liveList, moved, messages, storedUis, threadId],
   );
 
@@ -593,7 +624,7 @@ export function ThreadConversation({
 
   // Distinguish empty vs populated dataset so opening an uncached chat still triggers initialScrollAtEnd
   // once its first page arrives.
-  const feedDataKey = rows.length > 0 ? threadId : `${threadId}:empty`;
+  const feedDataKey = rows.length > 0 ? threadKey : `${threadKey}:empty`;
   const settling = rows.length > 0 && landedListKey !== feedDataKey;
   const initialScroll = useMemo(
     () => resolveThreadInitialScroll(rows, savedScrollForThread.saved),
@@ -605,7 +636,7 @@ export function ThreadConversation({
   // On native route transitions opening at the end, mount only the newest first-screen window on frame 1
   // so the slide transition stays smooth; prepend remaining cached rows right after the transition settles.
   const canStageHistory = Platform.OS !== "web" && typeof InteractionManager?.runAfterInteractions === "function";
-  const fullHistoryReady = !canStageHistory || fullHistoryReadyKey === threadId || !initialScroll.initialScrollAtEnd;
+  const fullHistoryReady = !canStageHistory || fullHistoryReadyKey === threadKey || !initialScroll.initialScrollAtEnd;
   const visibleRows = useMemo(
     () => sliceInitialFeedRows(rows, fullHistoryReady, initialScroll.initialScrollAtEnd),
     [fullHistoryReady, initialScroll.initialScrollAtEnd, rows],
@@ -618,7 +649,7 @@ export function ThreadConversation({
     const finish = () => {
       if (done) return;
       done = true;
-      setFullHistoryReadyKey(threadId);
+      setFullHistoryReadyKey(threadKey);
     };
     const handle = InteractionManager.runAfterInteractions(finish);
     const timer = setTimeout(finish, 360);
@@ -627,7 +658,7 @@ export function ThreadConversation({
       handle.cancel();
       clearTimeout(timer);
     };
-  }, [fullHistoryReady, rows.length, threadId]);
+  }, [fullHistoryReady, rows.length, threadKey]);
 
   const reportMetrics = useCallback((ready: boolean) => {
     const state = listRef.current?.getState();
@@ -812,8 +843,8 @@ export function ThreadConversation({
 
   // Sync history auto-loader with thread switches, cursor changes, load completion, and layout settle.
   useEffect(() => {
-    if (autoLoadThreadRef.current !== threadId) {
-      autoLoadThreadRef.current = threadId;
+    if (autoLoadThreadRef.current !== threadKey) {
+      autoLoadThreadRef.current = threadKey;
       isDraggingRef.current = false;
       reflowScrollPendingRef.current = false;
       if (autoLoadSettleFrameRef.current !== null) {
@@ -1039,22 +1070,20 @@ export function ThreadConversation({
   const keyExtractor = useCallback((row: FeedRow) => row.key, []);
 
   // Fixed-height history header so toggling the loading indicator never shifts content below.
-  const topOfHistory = (
+  const topOfHistory = topContent || cursor || olderError || loadingOlder ? (
     <View style={{ gap: 12, paddingBottom: 8 }}>
       {topContent}
-      {cursor || (loaded && messages.length > 0) ? (
+      {cursor || olderError || loadingOlder ? (
         <View style={{ minHeight: HISTORY_HEADER_HEIGHT, alignItems: "center", justifyContent: "center" }}>
           {olderError ? (
             <ErrorLine error={olderError} onRetry={() => void loadOlder()} retrying={loadingOlder} />
           ) : loadingOlder ? (
             <ActivityIndicator size="small" color={c.muted} />
-          ) : !cursor && loaded && messages.length > 0 ? (
-            <Text variant="caption" tone="subtle" align="center">Beginning of conversation</Text>
           ) : null}
         </View>
       ) : null}
     </View>
-  );
+  ) : null;
 
   // Quiet running state & active background work live at the end of the feed (never as cards above the composer).
   const feedFooter = activeRun || childHandoffs.length > 0 ? (
@@ -1072,7 +1101,7 @@ export function ThreadConversation({
           onContinue={activeRun.podId !== NOBODY ? () => void continueRun() : undefined}
         />
       ) : null}
-      {childHandoffs.length > 0 ? (
+      {threadId && childHandoffs.length > 0 ? (
         <BackgroundWork
           parentThreadId={threadId}
           threads={childHandoffs}
@@ -1189,13 +1218,13 @@ export function ThreadConversation({
             isDraggingRef.current = false;
             if (!settling) {
               reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
-              persistScrollPosition(threadId);
+              if (threadId) persistScrollPosition(threadId);
             }
           }}
           onMomentumScrollEnd={() => {
             if (!settling) {
               reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
-              persistScrollPosition(threadId);
+              if (threadId) persistScrollPosition(threadId);
             }
           }}
         />
@@ -1208,9 +1237,9 @@ export function ThreadConversation({
               { justifyContent: "center", paddingHorizontal: 16, paddingBottom: composerOverlayHeight },
             ]}
           >
-            {loaded || !online ? (
+            {!threadId || loaded || !online ? (
               <EmptyState
-                title={online ? "No messages yet" : "Offline"}
+                title={!threadId ? (online ? "New chat" : "Offline") : online ? "No messages yet" : "Offline"}
                 body={
                   online
                     ? `Say hello${roleName ? ` to ${roleName}` : ""} — replies stream in live.`

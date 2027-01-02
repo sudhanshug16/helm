@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { Pressable, StyleSheet, TextInput, View } from "react-native";
+import { Linking, Pressable, StyleSheet, TextInput, View } from "react-native";
 import type { MessageDelivery } from "@helm/protocol";
 import { joinDictatedText } from "../../lib/dictation";
 import { hapticSelection, hapticSend } from "../../lib/haptics";
@@ -214,34 +214,64 @@ export function VoiceComposer({
           </View>
         ) : null}
 
-        {/* Inline voice error strip */}
+        {/* Inline voice error / permission strip */}
         {failed ? (
-          <View style={[styles.inlineStrip, { borderBottomColor: c.line, backgroundColor: c.dangerSoft }]}>
-            <Icon name="alert-circle" size={15} color={c.danger} />
-            <Text variant="caption" style={{ flex: 1 }} numberOfLines={2}>
-              {dictation.lastError || "Voice input failed"}
-            </Text>
-            {dictation.retryable ? (
+          dictation.permissionDenied ? (
+            <View style={[styles.inlineStrip, { borderBottomColor: c.line }]}>
+              <Text variant="caption" tone="muted" style={{ flex: 1 }} numberOfLines={2}>
+                Helm needs the microphone to hear you.
+              </Text>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Retry"
+                accessibilityLabel="Allow in Settings"
                 hitSlop={8}
-                onPress={() => void controller.retryLast().then(handleDictation)}
+                onPress={() => {
+                  controller.clearError();
+                  setOwns(false);
+                  void Linking.openSettings();
+                }}
               >
                 <Text variant="caption" weight="medium" tone="accent">
-                  Retry
+                  Allow in Settings
                 </Text>
               </Pressable>
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Dismiss voice error"
-              hitSlop={8}
-              onPress={() => { controller.clearError(); setOwns(false); }}
-            >
-              <Icon name="close" size={15} color={c.muted} />
-            </Pressable>
-          </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss microphone prompt"
+                hitSlop={8}
+                onPress={() => { controller.clearError(); setOwns(false); }}
+              >
+                <Icon name="close" size={15} color={c.muted} />
+              </Pressable>
+            </View>
+          ) : (
+            <View style={[styles.inlineStrip, { borderBottomColor: c.line, backgroundColor: c.dangerSoft }]}>
+              <Icon name="alert-circle" size={15} color={c.danger} />
+              <Text variant="caption" style={{ flex: 1 }} numberOfLines={2}>
+                {dictation.lastError || "Voice input failed"}
+              </Text>
+              {dictation.retryable ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry"
+                  hitSlop={8}
+                  onPress={() => void controller.retryLast().then(handleDictation)}
+                >
+                  <Text variant="caption" weight="medium" tone="accent">
+                    Retry
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss voice error"
+                hitSlop={8}
+                onPress={() => { controller.clearError(); setOwns(false); }}
+              >
+                <Icon name="close" size={15} color={c.muted} />
+              </Pressable>
+            </View>
+          )
         ) : null}
 
         {/* Attached file pills inside the composer surface */}

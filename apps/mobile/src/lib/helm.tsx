@@ -614,10 +614,14 @@ export function useThreadLive(threadId: string | undefined): ThreadLive {
 }
 
 /** Where this chat runs (only on one computer, or on that one first), if the owner chose one. */
-export function useThreadRunOn(threadId: ThreadId): RunOn | undefined {
+export function useThreadRunOn(threadId: ThreadId | undefined): RunOn | undefined {
   // The lists are not loaded when a chat is opened from a notification, say.
-  const [opened, setOpened] = useState(() => chats.thread(threadId));
+  const [opened, setOpened] = useState(() => (threadId ? chats.thread(threadId) : undefined));
   useEffect(() => {
+    if (!threadId) {
+      setOpened(undefined);
+      return;
+    }
     const initial = chats.thread(threadId);
     setOpened((prev) => (sameValue(prev, initial) ? prev : initial));
     return chatSync.onEvent((event) => {
@@ -626,8 +630,12 @@ export function useThreadRunOn(threadId: ThreadId): RunOn | undefined {
       }
     });
   }, [threadId]);
-  const subscribe = useCallback((listener: () => void) => streamStore.subscribeThreadMeta(threadId, listener), [threadId]);
+  const subscribe = useCallback(
+    (listener: () => void) => (threadId ? streamStore.subscribeThreadMeta(threadId, listener) : () => undefined),
+    [threadId],
+  );
   const read = useCallback(() => {
+    if (!threadId) return undefined;
     const listed = streamStore.getThread(threadId);
     if (!listed) return undefined;
     const runOn = runOnOf(listed);
