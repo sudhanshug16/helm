@@ -111,6 +111,9 @@ mock.module("react-native-svg", () => {
     Line: host("Line"),
     Polyline: host("Polyline"),
     Polygon: host("Polygon"),
+  Defs: host("Defs"),
+  LinearGradient: host("LinearGradient"),
+  Stop: host("Stop"),
     G: host("G"),
   };
 });

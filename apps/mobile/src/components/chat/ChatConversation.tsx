@@ -857,11 +857,21 @@ export function ThreadConversation({
     requestAnimationFrame(() => composerInputRef.current?.focus());
   }, [readOnly, setDraft]);
 
+  const lastAssistantKey = useMemo(() => {
+    if (activeRun) return undefined;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!;
+      if (row.kind === "message" && row.message.authorType === "agent") return row.key;
+    }
+    return undefined;
+  }, [activeRun, rows]);
+
   const callbacks = useMemo<TranscriptRowCallbacks>(() => ({
     roleName,
     commandsRunning,
     retrying,
     dismissedRunId,
+    lastAssistantKey,
     uis: mergedUis,
     machineLabelFor,
     retryLabelFor,
@@ -876,7 +886,7 @@ export function ThreadConversation({
     onJumpToMessage: jumpToMessage,
     onDraftMessage: draftFromView,
   }), [
-    commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, loadDetails,
+    commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, lastAssistantKey, loadDetails,
     machineLabelFor, mergedUis, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
   ]);
 

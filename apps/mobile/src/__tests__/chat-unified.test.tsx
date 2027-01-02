@@ -226,7 +226,7 @@ test("renders rich conversation via chat-view: chips, citations, GFM, folded ste
   expect(rendered).not.toContain("| --- |");
   expect(rendered).not.toContain("tool call");
 
-  // Context chips, citation, table, tasks, UiPart stub, moved note, handoff event, usage pill.
+  // Context chips, citation, table, tasks, UiPart stub, moved note, handoff event.
   expect(rendered).toContain("Billing Dashboard");
   expect(rendered).toContain("Pointed at");
   expect(rendered).toContain("Three invoices show a $420 fee delta");
@@ -237,7 +237,13 @@ test("renders rich conversation via chat-view: chips, citations, GFM, folded ste
   expect(rendered).toContain("Total drift:");
   expect(rendered).toContain("Went on on cloud-pod after desk-mac went offline");
   expect(rendered).toContain("Stripe payout verification finished");
-  expect(rendered).toContain("14.2k tok");
+  // Token count lives in the long-press menu rather than cluttering every message row.
+  expect(rendered).not.toContain("14.2k tok");
+  const lastAssistant = screen.labelled("Assistant message:", "")[1] ?? [...document.querySelectorAll<HTMLElement & { longPress?: () => void }>("[aria-label]")].find((el) => el.getAttribute("aria-label")?.includes("Continued on backup machine"));
+  expect(lastAssistant?.longPress).toBeDefined();
+  lastAssistant!.longPress!();
+  await until(() => screen!.text().includes("14.2k tokens"), "token usage in long-press menu");
+  expect(screen.text()).toContain("cloud-pod");
 
   // Folded steps summary (5 non-UI steps: read + 2x search + shell exit 2 + blocked refund).
   expect(rendered).toContain("5 steps · 1 not allowed · 1 exited with an error");

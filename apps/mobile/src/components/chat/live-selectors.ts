@@ -85,7 +85,18 @@ function sameRunsList(a: readonly AgentRun[] | undefined, b: readonly AgentRun[]
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i] && (a[i]!.id !== b[i]!.id || a[i]!.status !== b[i]!.status)) return false;
+    const ra = a[i]!;
+    const rb = b[i]!;
+    if (ra === rb) continue;
+    if (
+      ra.id !== rb.id ||
+      ra.status !== rb.status ||
+      ra.podId !== rb.podId ||
+      ra.summary !== rb.summary ||
+      (ra.waiting?.join(",") ?? "") !== (rb.waiting?.join(",") ?? "")
+    ) {
+      return false;
+    }
   }
   return true;
 }

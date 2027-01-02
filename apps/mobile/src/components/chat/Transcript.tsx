@@ -1,13 +1,15 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Linking, Pressable, Text, View } from "react-native";
+import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Animated, Linking, Pressable, StyleSheet, View, type LayoutChangeEvent } from "react-native";
+import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import {
   groupMessageParts, isTerminalRunStatus, liveParts, plainText, runningCommands, runMovedText,
   type AgentRun, type ChatUi, type MessageBlock, type MessageId, type MessagePart, type ThreadId, type TimelineRow,
 } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
+import { hapticSelection } from "../../lib/haptics";
 import type { OutboxEntry } from "../../lib/outbox";
-import { useReducedMotion, useThemeColors } from "../../lib/theme";
-import { Button, StatusDot } from "../ui";
+import { radius, space, typeScale, useReducedMotion, useThemeColors } from "../../lib/theme";
+import { Button, Icon, Menu, StatusDot, Text, type MenuItem } from "../kit";
 import { RunFailedBanner, RunMissedBanner } from "./ActiveRunBar";
 import { AttachmentList, CitationCard, ContextChips } from "./ContextParts";
 import { formatTime, formatTokenCount, runTokenUsage } from "./format";
@@ -17,6 +19,10 @@ import { ToolGroup } from "./ToolGroup";
 import { UiPart } from "./UiPart";
 
 export type TranscriptItem = TimelineRow | { kind: "unsent"; key: string; entry: OutboxEntry };
+
+/* ------------------------------------------------------------------------ */
+/* Native-driver typing dots (zero setInterval)                             */
+/* ------------------------------------------------------------------------ */
 
 function TypingDots() {
   const c = useThemeColors();
@@ -51,35 +57,90 @@ function TypingDots() {
   );
 }
 
-function AgentHeader({ name, live = false }: { name: string; live?: boolean }) {
-  const c = useThemeColors();
+/* ------------------------------------------------------------------------ */
+/* Collapsible own message body (folds at 8 lines, adapted from T3 Code)    */
+/* ------------------------------------------------------------------------ */
+
+const FOLDED_OWNER_HEIGHT = typeScale.row.lineHeight * 8; // 8 lines @ 23px = 184px
+const MAX_FOLD_CACHE = 500;
+const ownerFoldCache = new Map<string, boolean>();
+
+function CollapsibleOwnerBody({
+  foldKey,
+  expanded,
+  onToggle,
+  bubbleColor,
+  children,
+}: {
+  foldKey: string;
+  expanded: boolean;
+  onToggle: () => void;
+  bubbleColor: string;
+  children: ReactNode;
+}) {
+  const gradientId = `owner-fold-${useId().replaceAll(":", "")}`;
+  const [measuredTall, setMeasuredTall] = useState<boolean | undefined>(() => ownerFoldCache.get(foldKey));
+
+  const canCollapse = measuredTall === true;
+  const collapsed = canCollapse && !expanded;
+  // Clip while unmeasured or folded with overflow: "scroll" so Yoga measures the inner content cleanly
+  // without ever flashing an unfolded frame before collapsing.
+  const clipped = !expanded && measuredTall !== false;
+
+  const handleLayout = (event: LayoutChangeEvent) => {
+    const height = event.nativeEvent.layout.height;
+    if (!Number.isFinite(height) || height <= 0) return;
+    // Fold only when taller than 8 lines + ~2 lines slack so near-threshold messages don't awkwardly fold 1 line.
+    const nextTall = height > FOLDED_OWNER_HEIGHT + typeScale.row.lineHeight * 1.5;
+    if (!ownerFoldCache.has(foldKey) && ownerFoldCache.size >= MAX_FOLD_CACHE) {
+      const oldest = ownerFoldCache.keys().next().value;
+      if (oldest !== undefined) ownerFoldCache.delete(oldest);
+    }
+    ownerFoldCache.set(foldKey, nextTall);
+    setMeasuredTall((prev) => (prev === nextTall ? prev : nextTall));
+  };
+
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 7, marginBottom: 4 }}>
+    <View>
+      {/* collapsable={false} prevents RN Android crash when toggling clipping (#60018). */}
       <View
-        style={{
-          width: 20,
-          height: 20,
-          borderRadius: 10,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: c.violetSoft,
-          borderWidth: 1,
-          borderColor: c.violet + "55",
-        }}
+        collapsable={false}
+        style={clipped ? { maxHeight: FOLDED_OWNER_HEIGHT, overflow: "scroll" } : undefined}
       >
-        <Text style={{ color: c.violet, fontSize: 10.5, fontWeight: "800" }}>
-          {(name.trim()[0] ?? "H").toUpperCase()}
-        </Text>
+        <View onLayout={handleLayout}>{children}</View>
+        {collapsed ? (
+          <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: 28 }}>
+            <Svg width="100%" height="100%">
+              <Defs>
+                <LinearGradient id={gradientId} x1="0%" x2="0%" y1="0%" y2="100%">
+                  <Stop offset={0} stopColor={bubbleColor} stopOpacity={0} />
+                  <Stop offset={1} stopColor={bubbleColor} stopOpacity={1} />
+                </LinearGradient>
+              </Defs>
+              <Rect width="100%" height="100%" fill={`url(#${gradientId})`} />
+            </Svg>
+          </View>
+        ) : null}
       </View>
-      <Text style={{ color: c.muted, fontSize: 12.5, fontWeight: "700" }}>{name}</Text>
-      {live ? <StatusDot color={c.accent} size={6} pulse /> : null}
+      {canCollapse ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          onPress={onToggle}
+          hitSlop={6}
+          style={{ marginTop: 6, alignSelf: "flex-end" }}
+        >
+          <Text variant="caption" weight="medium" tone="muted">
+            {expanded ? "Show less" : "Show full message"}
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
 
 /** Quiet note under a message or tool group (cut short, or waiting for the active turn). */
 export function MessageNote({ text, mine = false }: { text: string; mine?: boolean }) {
-  const c = useThemeColors();
   return (
     <View
       style={{
@@ -89,42 +150,12 @@ export function MessageNote({ text, mine = false }: { text: string; mine?: boole
         justifyContent: mine ? "flex-end" : "flex-start",
         gap: 6,
         marginTop: 4,
-        paddingHorizontal: 2,
       }}
     >
-      <Text selectable style={{ color: mine ? c.muted : c.gold, fontSize: 12, lineHeight: 17, flexShrink: 1 }}>
+      <Text selectable variant="caption" tone={mine ? "muted" : "warn"} style={{ flexShrink: 1 }}>
         {text}
       </Text>
     </View>
-  );
-}
-
-function RunUsagePill({ run, toolCount }: { run: AgentRun; toolCount: number }) {
-  const c = useThemeColors();
-  const [open, setOpen] = useState(false);
-  if (!isTerminalRunStatus(run.status)) return null;
-  const usage = runTokenUsage(run);
-  if (!usage.total) return null;
-  const breakdown = [
-    `Input ${formatTokenCount(usage.input)}`,
-    ...(usage.cached ? [`cached ${formatTokenCount(usage.cached)}`] : []),
-    `output ${formatTokenCount(usage.output)}`,
-    ...(toolCount ? [`${toolCount} ${toolCount === 1 ? "step" : "steps"}`] : []),
-  ].join(" · ");
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ expanded: open }}
-      accessibilityLabel={`${formatTokenCount(usage.total)} tokens: ${breakdown}`}
-      hitSlop={8}
-      onPress={() => setOpen((v) => !v)}
-      style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
-    >
-      <Text style={{ color: c.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-        {open ? breakdown : `· ${formatTokenCount(usage.total)} tok`}
-      </Text>
-    </Pressable>
   );
 }
 
@@ -150,7 +181,7 @@ function RenderMessageBlocks({
   onDraftMessage?: (text: string) => void;
 }) {
   const attachments: Extract<MessagePart, { kind: "attachment" }>["attachment"][] = [];
-  const elements: React.ReactNode[] = [];
+  const elements: ReactNode[] = [];
 
   const flushAttachments = (key: string) => {
     if (!attachments.length) return;
@@ -190,7 +221,15 @@ function RenderMessageBlocks({
         );
         break;
       case "ui":
-        elements.push(<UiPart key={`ui-${part.ui.id}`} ui={part.ui} call={part.call} onOpenLink={onOpenLink} onDraftMessage={onDraftMessage} />);
+        elements.push(
+          <UiPart
+            key={`ui-${part.ui.id}`}
+            ui={part.ui}
+            call={part.call}
+            onOpenLink={onOpenLink}
+            onDraftMessage={onDraftMessage}
+          />,
+        );
         break;
       case "context":
         elements.push(<ContextChips key={`ctx-${index}`} parts={[part]} align="start" />);
@@ -200,7 +239,7 @@ function RenderMessageBlocks({
         break;
       case "event":
         elements.push(
-          <Text key={`ev-${index}`} style={{ fontSize: 12.5 }}>
+          <Text key={`ev-${index}`} variant="meta" tone="muted">
             {part.summary}
           </Text>,
         );
@@ -216,17 +255,20 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
   row,
   machineLabel,
   commandsRunning,
+  onPreservePosition,
   onOpenLink,
   onJumpToMessage,
 }: {
   row: Extract<TimelineRow, { kind: "message" }>;
   machineLabel?: string;
   commandsRunning: boolean;
+  onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
 }) {
   const c = useThemeColors();
-  const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const tabContexts = row.parts.filter(
     (part): part is Extract<MessagePart, { kind: "context" }> => part.kind === "context" && part.source === "tab",
@@ -242,15 +284,20 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
 
   const copyBody = plainText(row.parts, { mode: "copy" });
   const hasBubbleContent = citations.length > 0 || texts.length > 0;
+  const metaTitle = [formatTime(row.message.createdAt), machineLabel].filter(Boolean).join(" · ");
 
-  const copy = () => {
-    if (!copyBody) return;
-    void copyText(copyBody).then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
-  };
+  const menuItems = useMemo<MenuItem[]>(() => {
+    const items: MenuItem[] = [];
+    if (copyBody) {
+      items.push({
+        key: "copy",
+        label: "Copy",
+        icon: "copy",
+        onPress: () => { void copyText(copyBody); },
+      });
+    }
+    return items;
+  }, [copyBody]);
 
   return (
     <View style={{ alignItems: "flex-end", gap: 6 }}>
@@ -258,75 +305,89 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
 
       {hasBubbleContent ? (
         <Pressable
-          onLongPress={copy}
-          accessibilityHint="Long press to copy"
-          style={{
-            maxWidth: "88%",
-            alignSelf: "flex-end",
-            gap: 8,
-            backgroundColor: c.accentSoft,
-            borderColor: c.accent + "44",
-            borderWidth: 1,
-            borderRadius: 18,
-            borderBottomRightRadius: 6,
-            paddingHorizontal: 13,
-            paddingVertical: 10,
+          accessibilityLabel={`Your message: ${copyBody.slice(0, 80)}`}
+          accessibilityHint="Long press for message details and actions"
+          onLongPress={() => {
+            if (!menuItems.length && !metaTitle) return;
+            hapticSelection();
+            onPreservePosition?.(row.key, true);
+            setMenuOpen(true);
           }}
+          style={({ pressed }) => ({
+            maxWidth: "85%",
+            alignSelf: "flex-end",
+            backgroundColor: pressed ? c.press : c.bubble,
+            borderRadius: radius.md,
+            borderBottomRightRadius: radius.sm,
+            paddingHorizontal: 13,
+            paddingVertical: 9,
+          })}
         >
-          {citations.map((citation, index) => (
-            <CitationCard key={citation.id ?? index} citation={citation} onJumpToMessage={onJumpToMessage} />
-          ))}
-          {texts.map((text, index) => (
-            <MarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
-          ))}
+          <CollapsibleOwnerBody
+            foldKey={row.key}
+            expanded={expanded}
+            bubbleColor={c.bubble}
+            onToggle={() => {
+              onPreservePosition?.(row.key, true);
+              setExpanded((prev) => !prev);
+            }}
+          >
+            <View style={{ gap: 8 }}>
+              {citations.map((citation, index) => (
+                <CitationCard key={citation.id ?? index} citation={citation} onJumpToMessage={onJumpToMessage} />
+              ))}
+              {texts.map((text, index) => (
+                <MarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
+              ))}
+            </View>
+          </CollapsibleOwnerBody>
         </Pressable>
       ) : null}
 
       {belowContexts.length > 0 ? <ContextChips parts={belowContexts} align="end" /> : null}
       {attachments.length > 0 ? <AttachmentList attachments={attachments} align="end" /> : null}
 
-      <View style={{ flexDirection: "row", gap: 6, paddingHorizontal: 4, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
-        <Text style={{ color: c.muted, fontSize: 11 }}>{formatTime(row.message.createdAt)}</Text>
-        {machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 140 }}>· {machineLabel}</Text> : null}
-        {copyBody ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Copy message"
-            onPress={copy}
-            style={{ minWidth: 44, minHeight: 44, marginVertical: -14, alignItems: "center", justifyContent: "center" }}
-          >
-            <Text style={{ color: copied ? c.green : c.muted, fontSize: 11, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
-          </Pressable>
-        ) : null}
-      </View>
-
       {row.waiting ? <MessageNote text={commandsRunning ? "Waits while commands run" : "Waits until Helm is done"} mine /> : null}
       {row.cutShort ? <MessageNote text={row.cutShort} mine /> : null}
+
+      {menuOpen ? (
+        <Menu
+          open={menuOpen}
+          onClose={() => setMenuOpen(false)}
+          title={metaTitle || "Message"}
+          items={menuItems}
+        />
+      ) : null}
     </View>
   );
 });
 
 const AgentMessageRow = memo(function AgentMessageRow({
   row,
-  roleName,
   machineLabel,
+  isLastAssistant,
+  retrying,
   onLoadDetails,
   onPreservePosition,
+  onRetryRun,
   onOpenLink,
   onJumpToMessage,
   onDraftMessage,
 }: {
   row: Extract<TimelineRow, { kind: "message" }>;
-  roleName?: string;
   machineLabel?: string;
+  isLastAssistant: boolean;
+  retrying: boolean;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
+  onRetryRun?: () => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
 }) {
   const c = useThemeColors();
   const [copied, setCopied] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const copyBody = plainText(row.parts, { mode: "copy" });
 
   const copy = () => {
@@ -338,11 +399,64 @@ const AgentMessageRow = memo(function AgentMessageRow({
     });
   };
 
+  const metaTitle = [formatTime(row.message.createdAt), machineLabel].filter(Boolean).join(" · ");
+
+  const tokenSummary = useMemo(() => {
+    if (!row.usage || !isTerminalRunStatus(row.usage.run.status)) return undefined;
+    const usage = runTokenUsage(row.usage.run);
+    if (!usage.total) return undefined;
+    const breakdown = [
+      `Input ${formatTokenCount(usage.input)}`,
+      ...(usage.cached ? [`cached ${formatTokenCount(usage.cached)}`] : []),
+      `output ${formatTokenCount(usage.output)}`,
+      ...(row.usage.toolCount ? [`${row.usage.toolCount} ${row.usage.toolCount === 1 ? "step" : "steps"}`] : []),
+    ].join(" · ");
+    return { total: `${formatTokenCount(usage.total)} tokens`, breakdown };
+  }, [row.usage]);
+
+  const menuItems = useMemo<MenuItem[]>(() => {
+    const items: MenuItem[] = [];
+    if (copyBody) {
+      items.push({
+        key: "copy",
+        label: "Copy",
+        icon: "copy",
+        onPress: copy,
+      });
+    }
+    if (onRetryRun) {
+      items.push({
+        key: "retry",
+        label: "Try again",
+        icon: "retry",
+        disabled: retrying,
+        onPress: onRetryRun,
+      });
+    }
+    if (tokenSummary) {
+      items.push({
+        key: "tokens",
+        label: tokenSummary.total,
+        subtitle: tokenSummary.breakdown,
+        icon: "info",
+        disabled: true,
+        onPress: () => undefined,
+      });
+    }
+    return items;
+  }, [copyBody, onRetryRun, retrying, tokenSummary]);
+
   return (
     <View style={{ alignSelf: "stretch", gap: 6 }}>
-      {!row.continued ? <AgentHeader name={roleName ?? row.message.authorName} /> : null}
-
-      <Pressable onLongPress={copy} accessibilityHint="Long press to copy">
+      <Pressable
+        accessibilityHint="Long press for message details and actions"
+        accessibilityLabel={`Assistant message: ${copyBody.slice(0, 80)}`}
+        onLongPress={() => {
+          hapticSelection();
+          onPreservePosition?.(row.key, true);
+          setMenuOpen(true);
+        }}
+      >
         <RenderMessageBlocks
           blocks={row.blocks}
           cached
@@ -355,30 +469,63 @@ const AgentMessageRow = memo(function AgentMessageRow({
         />
       </Pressable>
 
-      <View style={{ flexDirection: "row", gap: 6, alignItems: "center", flexWrap: "wrap", paddingTop: 2 }}>
-        <Text style={{ color: c.muted, fontSize: 11 }}>{formatTime(row.message.createdAt)}</Text>
-        {machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 160 }}>· {machineLabel}</Text> : null}
-        {copyBody ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Copy message"
-            onPress={copy}
-            style={{ minWidth: 44, minHeight: 44, marginVertical: -14, alignItems: "center", justifyContent: "center" }}
-          >
-            <Text style={{ color: copied ? c.green : c.muted, fontSize: 11, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
-          </Pressable>
-        ) : null}
-        {row.usage ? <RunUsagePill run={row.usage.run} toolCount={row.usage.toolCount} /> : null}
-      </View>
+      {isLastAssistant && (copyBody || onRetryRun) ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginLeft: -8, marginTop: -2 }}>
+          {copyBody ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copied ? "Copied message" : "Copy message"}
+              onPress={copy}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? c.press : "transparent",
+              })}
+            >
+              <Icon name={copied ? "check" : "copy"} size={15} color={copied ? c.ok : c.subtle} />
+            </Pressable>
+          ) : null}
+          {onRetryRun ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Try again"
+              disabled={retrying}
+              onPress={onRetryRun}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? c.press : "transparent",
+                opacity: retrying ? 0.45 : 1,
+              })}
+            >
+              <Icon name="retry" size={15} color={c.subtle} />
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
 
       {row.cutShort ? <MessageNote text={row.cutShort} /> : null}
+
+      {menuOpen ? (
+        <Menu
+          open={menuOpen}
+          onClose={() => setMenuOpen(false)}
+          title={metaTitle || "Reply"}
+          items={menuItems}
+        />
+      ) : null}
     </View>
   );
 });
 
 const LiveMessageRow = memo(function LiveMessageRow({
   row,
-  roleName,
   uis,
   onPreservePosition,
   onOpenLink,
@@ -386,14 +533,12 @@ const LiveMessageRow = memo(function LiveMessageRow({
   onDraftMessage,
 }: {
   row: Extract<TimelineRow, { kind: "live" }>;
-  roleName?: string;
   uis?: readonly ChatUi[];
   onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
 }) {
-  const c = useThemeColors();
   // Subscribe ONLY inside this leaf row (~50 ms throttle) so streaming text deltas
   // never re-render ChatConversation, LegendList, Composer, or settled message rows.
   const live = useThrottledLiveStream(row.stream.threadId, row.stream.messageId);
@@ -424,7 +569,6 @@ const LiveMessageRow = memo(function LiveMessageRow({
 
   return (
     <View style={{ alignSelf: "stretch", gap: 8 }}>
-      {!row.continued ? <AgentHeader name={roleName ?? "Helm"} live /> : null}
       {hasBlocks ? (
         <RenderMessageBlocks
           blocks={blocks}
@@ -440,7 +584,7 @@ const LiveMessageRow = memo(function LiveMessageRow({
         <TypingDots />
       )}
       {activeCommands.length > 0 && hasText ? (
-        <Text style={{ color: c.muted, fontSize: 12 }}>
+        <Text variant="caption" tone="muted">
           {activeCommands.length === 1 ? "1 command running" : `${activeCommands.length} commands running`}
         </Text>
       ) : null}
@@ -462,27 +606,13 @@ const EventRow = memo(function EventRow({
   const c = useThemeColors();
   const [expanded, setExpanded] = useState(false);
   const { event } = row;
-  const dotColor = event.tone === "ok" ? c.green : event.tone === "warn" ? c.gold : event.tone === "bad" ? c.red : c.muted;
+  const dotColor = event.tone === "ok" ? c.ok : event.tone === "warn" ? c.warn : event.tone === "bad" ? c.danger : c.muted;
   const safeExternal = event.url ? safeLinkUrl(event.url) : null;
   const hasDetail = Boolean(event.detail && event.detail.trim() !== event.summary.trim());
 
   return (
     <View style={{ alignSelf: "stretch", gap: 6 }}>
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 7,
-          alignSelf: "flex-start",
-          maxWidth: "100%",
-          paddingHorizontal: 10,
-          paddingVertical: 6,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: c.line,
-          backgroundColor: c.panel,
-        }}
-      >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 2 }}>
         <Pressable
           disabled={!hasDetail}
           accessibilityRole={hasDetail ? "button" : undefined}
@@ -492,13 +622,23 @@ const EventRow = memo(function EventRow({
             onPreservePosition?.(row.key, true);
             setExpanded((v) => !v);
           }}
-          style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 1 }}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 7,
+            flexShrink: 1,
+            paddingVertical: 3,
+            paddingHorizontal: 4,
+            marginHorizontal: -4,
+            borderRadius: radius.sm,
+            backgroundColor: pressed && hasDetail ? c.press : "transparent",
+          })}
         >
           <StatusDot color={dotColor} size={6} />
-          <Text numberOfLines={2} style={{ color: c.text, fontSize: 12.5, fontWeight: "600", flexShrink: 1 }}>
+          <Text numberOfLines={2} variant="meta" tone="muted" style={{ flexShrink: 1 }}>
             {event.summary}
           </Text>
-          {hasDetail ? <Text style={{ color: c.muted, fontSize: 11 }}>{expanded ? "▾" : "▸"}</Text> : null}
+          {hasDetail ? <Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} color={c.subtle} /> : null}
         </Pressable>
 
         {event.threadId && onOpenThread ? (
@@ -508,7 +648,7 @@ const EventRow = memo(function EventRow({
             hitSlop={6}
             onPress={() => onOpenThread(event.threadId!)}
           >
-            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Open ↗</Text>
+            <Text variant="caption" weight="medium" tone="accent">Open</Text>
           </Pressable>
         ) : null}
 
@@ -519,22 +659,18 @@ const EventRow = memo(function EventRow({
             hitSlop={6}
             onPress={() => void Linking.openURL(safeExternal).catch(() => undefined)}
           >
-            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Open ↗</Text>
+            <Text variant="caption" weight="medium" tone="accent">Open</Text>
           </Pressable>
         ) : null}
-
-        <Text style={{ color: c.muted, fontSize: 11 }}>{formatTime(row.createdAt)}</Text>
       </View>
 
       {expanded && event.detail ? (
         <View
           style={{
-            marginLeft: 8,
-            padding: 10,
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: c.line,
-            backgroundColor: c.panel,
+            marginLeft: 6,
+            paddingLeft: 12,
+            borderLeftWidth: StyleSheet.hairlineWidth,
+            borderLeftColor: c.lineStrong,
           }}
         >
           <MarkdownText text={event.detail} cached onOpenLink={onOpenLink} />
@@ -562,26 +698,21 @@ const SettledHandoffRow = memo(function SettledHandoffRow({
         flexDirection: "row",
         alignItems: "center",
         gap: 7,
-        alignSelf: "flex-start",
-        maxWidth: "100%",
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: c.line,
-        backgroundColor: c.panel,
-        opacity: pressed ? 0.72 : 1,
+        paddingVertical: 4,
+        paddingHorizontal: 4,
+        marginHorizontal: -4,
+        borderRadius: radius.sm,
+        backgroundColor: pressed ? c.press : "transparent",
       })}
     >
-      <StatusDot color={row.failed ? c.red : c.green} size={6} />
-      <Text numberOfLines={1} style={{ color: c.text, fontSize: 12.5, fontWeight: "600", flexShrink: 1 }}>
+      <StatusDot color={row.failed ? c.danger : c.ok} size={6} />
+      <Text numberOfLines={1} variant="meta" style={{ flexShrink: 1 }}>
         {label}
       </Text>
-      <Text style={{ color: row.failed ? c.red : c.muted, fontSize: 11.5 }}>
+      <Text variant="caption" tone={row.failed ? "danger" : "muted"}>
         {row.failed ? "failed" : "done"}
       </Text>
-      <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Open ↗</Text>
-      <Text style={{ color: c.muted, fontSize: 11 }}>{formatTime(row.createdAt)}</Text>
+      <Icon name="chevron-right" size={14} color={c.subtle} />
     </Pressable>
   );
 });
@@ -595,7 +726,6 @@ const RunMovedRow = memo(function RunMovedRow({
   toLabel?: string;
   back: boolean;
 }) {
-  const c = useThemeColors();
   const text = runMovedText({ from: fromLabel, to: toLabel, back });
   return (
     <View
@@ -603,8 +733,9 @@ const RunMovedRow = memo(function RunMovedRow({
       accessibilityLabel={text}
       style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, paddingVertical: 2 }}
     >
-      <Text style={{ color: c.muted, fontSize: 12 }}>⇄</Text>
-      <Text style={{ flex: 1, color: c.muted, fontSize: 12, lineHeight: 17 }}>{text}</Text>
+      <Text variant="caption" tone="subtle" style={{ flex: 1 }}>
+        {text}
+      </Text>
     </View>
   );
 });
@@ -638,27 +769,25 @@ const UnsentRow = memo(function UnsentRow({
       {entry.content ? (
         <View
           style={{
-            maxWidth: "88%",
+            maxWidth: "85%",
             alignSelf: "flex-end",
-            backgroundColor: c.accentSoft,
-            borderColor: c.accent + "44",
-            borderWidth: 1,
-            borderRadius: 18,
-            borderBottomRightRadius: 6,
+            backgroundColor: c.bubble,
+            borderRadius: radius.md,
+            borderBottomRightRadius: radius.sm,
             paddingHorizontal: 13,
-            paddingVertical: 10,
-            opacity: failed ? 0.85 : 0.92,
+            paddingVertical: 9,
+            opacity: failed ? 0.8 : 0.9,
           }}
         >
           <MarkdownText text={entry.content} cached onOpenLink={onOpenLink} />
         </View>
       ) : null}
       {attachments.length > 0 ? <AttachmentList attachments={attachments} align="end" /> : null}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
-        <Text accessibilityLiveRegion="polite" style={{ color: failed ? c.red : c.muted, fontSize: 12, flexShrink: 1 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: space.sm }}>
+        <Text accessibilityLiveRegion="polite" variant="caption" tone={failed ? "danger" : "muted"} style={{ flexShrink: 1 }}>
           {status}{entry.note ? ` · ${entry.note}` : ""}
         </Text>
-        {retryLabel ? <Button label={retryLabel} size="sm" onPress={onRetry} /> : null}
+        {retryLabel ? <Button label={retryLabel} size="sm" tone="ghost" onPress={onRetry} /> : null}
         {entry.state !== "sending" ? <Button label="Discard" size="sm" tone="ghost" onPress={onDiscard} /> : null}
       </View>
     </View>
@@ -670,6 +799,7 @@ export interface TranscriptRowCallbacks {
   commandsRunning: boolean;
   retrying: boolean;
   dismissedRunId?: string;
+  lastAssistantKey?: string;
   uis?: readonly ChatUi[];
   machineLabelFor: (podId?: string) => string | undefined;
   retryLabelFor: (entry: OutboxEntry) => string | undefined;
@@ -694,7 +824,6 @@ export const TranscriptRowView = memo(function TranscriptRowView({
   item: TranscriptItem;
   callbacks: TranscriptRowCallbacks;
 }) {
-  const c = useThemeColors();
   switch (item.kind) {
     case "unsent":
       return (
@@ -710,7 +839,6 @@ export const TranscriptRowView = memo(function TranscriptRowView({
       return (
         <LiveMessageRow
           row={item}
-          roleName={callbacks.roleName}
           uis={callbacks.uis}
           onPreservePosition={callbacks.onPreservePosition}
           onOpenLink={callbacks.onOpenLink}
@@ -721,7 +849,6 @@ export const TranscriptRowView = memo(function TranscriptRowView({
     case "tools":
       return (
         <View style={{ alignSelf: "stretch", gap: 4 }}>
-          {item.opensTurn ? <AgentHeader name={callbacks.roleName ?? "Helm"} /> : null}
           <ToolGroup
             group={item.group}
             onLoadDetails={callbacks.onLoadDetails}
@@ -738,6 +865,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
             row={item}
             machineLabel={callbacks.machineLabelFor(item.message.podId)}
             commandsRunning={callbacks.commandsRunning}
+            onPreservePosition={callbacks.onPreservePosition}
             onOpenLink={callbacks.onOpenLink}
             onJumpToMessage={callbacks.onJumpToMessage}
           />
@@ -745,8 +873,8 @@ export const TranscriptRowView = memo(function TranscriptRowView({
       }
       if (item.message.authorType === "system") {
         return (
-          <View style={{ alignItems: "center", paddingVertical: 4, paddingHorizontal: 16 }}>
-            <Text style={{ color: c.muted, fontSize: 12, textAlign: "center", lineHeight: 17 }}>
+          <View style={{ alignItems: "center", paddingVertical: 4, paddingHorizontal: space.gutter }}>
+            <Text variant="caption" tone="muted" align="center">
               {item.message.content.trim()}
             </Text>
           </View>
@@ -755,10 +883,12 @@ export const TranscriptRowView = memo(function TranscriptRowView({
       return (
         <AgentMessageRow
           row={item}
-          roleName={callbacks.roleName}
           machineLabel={callbacks.machineLabelFor(item.message.podId)}
+          isLastAssistant={callbacks.lastAssistantKey === item.key}
+          retrying={callbacks.retrying}
           onLoadDetails={callbacks.onLoadDetails}
           onPreservePosition={callbacks.onPreservePosition}
+          onRetryRun={callbacks.onRetryRun}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
           onDraftMessage={callbacks.onDraftMessage}
@@ -767,7 +897,6 @@ export const TranscriptRowView = memo(function TranscriptRowView({
     case "ui":
       return (
         <View style={{ alignSelf: "stretch", gap: 6 }}>
-          {!item.continued ? <AgentHeader name={callbacks.roleName ?? "Helm"} /> : null}
           <UiPart ui={item.ui} onOpenLink={callbacks.onOpenLink} onDraftMessage={callbacks.onDraftMessage} />
           {item.cutShort ? <MessageNote text={item.cutShort} /> : null}
         </View>
@@ -786,26 +915,13 @@ export const TranscriptRowView = memo(function TranscriptRowView({
     case "settled_t3": {
       const safe = item.watch.link ? safeLinkUrl(item.watch.link) : null;
       return (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            alignSelf: "flex-start",
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: c.line,
-            backgroundColor: c.panel,
-          }}
-        >
-          <Text numberOfLines={1} style={{ color: c.text, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 2 }}>
+          <Text numberOfLines={1} variant="meta" tone="muted" style={{ flexShrink: 1 }}>
             {item.watch.title ?? "T3 Code"}
           </Text>
           {safe ? (
             <Pressable accessibilityRole="link" onPress={() => void Linking.openURL(safe).catch(() => undefined)}>
-              <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Open ↗</Text>
+              <Text variant="caption" weight="medium" tone="accent">Open</Text>
             </Pressable>
           ) : null}
         </View>
