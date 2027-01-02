@@ -438,10 +438,20 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     await desktopReady;
     const desktopClosed = waitClose(desktopWs);
 
-    // 6. Running agent MCP session initializes on loopback with oldToken and gets `mcp-session-id`.
+    // 6. Start a real active agent run on `runningThread` before rotation (plus a separate idle `otherThread`).
+    const role = pod.daemon.core.listRoles()[0]!;
+    const runningThread = pod.daemon.core.createThread({ kind: "side_chat", roleId: role.id, title: "Active turn" });
+    const otherThread = pod.daemon.core.createThread({ kind: "side_chat", roleId: role.id, title: "Other thread" });
+    const activeRun = pod.daemon.core.startRun({
+      agentId: role.id,
+      threadId: runningThread.id,
+      targetPodId: pod.daemon.core.podId,
+      status: "running",
+    });
+
     const mcpInit = await fetch(`${pod.url}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}`, "x-helm-thread": runningThread.id },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
     });
     expect(mcpInit.status).toBe(200);
@@ -551,15 +561,53 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     const cliRpc = await pod.rpcRaw("system.health", {}, { authorization: `Bearer ${stored.ownerToken}` });
     expect(cliRpc.status).toBe(200);
 
-    // Running agent's existing loopback MCP session keeps working across rotation without breaking the turn!
+    // Running agent's pre-rotation turn keeps working on /mcp strictly scoped to `runningThread` (never as owner, never for another thread)!
     const mcpTools = await fetch(`${pod.url}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}`, "mcp-session-id": mcpSessionId },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${oldToken}`,
+        "mcp-session-id": mcpSessionId,
+        "x-helm-thread": runningThread.id,
+      },
       body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
     });
     expect(mcpTools.status).toBe(200);
     const mcpToolsJson = (await mcpTools.json()) as { result?: { tools?: unknown[] } };
     expect(Array.isArray(mcpToolsJson.result?.tools)).toBe(true);
+
+    // Without X-Helm-Thread (owner) or on another thread, oldToken is rejected (401)!
+    const mcpNoThread = await fetch(`${pod.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}`, "mcp-session-id": mcpSessionId },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
+    });
+    expect(mcpNoThread.status).toBe(401);
+    const mcpOtherThread = await fetch(`${pod.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${oldToken}`,
+        "mcp-session-id": mcpSessionId,
+        "x-helm-thread": otherThread.id,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list", params: {} }),
+    });
+    expect(mcpOtherThread.status).toBe(401);
+
+    // The moment the pre-rotation run ends, oldToken is rejected on `runningThread` too!
+    pod.daemon.core.updateRunStatus(activeRun.id, "completed");
+    const mcpAfterRun = await fetch(`${pod.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${oldToken}`,
+        "mcp-session-id": mcpSessionId,
+        "x-helm-thread": runningThread.id,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/list", params: {} }),
+    });
+    expect(mcpAfterRun.status).toBe(401);
 
     // And live `acp` options now expose the rotated ownerToken for future turns!
     expect((pod.daemon.runtime.acp as unknown as { opts: { ownerToken: string } }).opts.ownerToken).toBe(newToken);

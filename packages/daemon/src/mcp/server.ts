@@ -1,9 +1,7 @@
-import { createHash } from "node:crypto";
 import type { HelmCore } from "@helm/core";
 import type { AgentRole } from "@helm/protocol";
 import { toolJsonSchema, type ToolContext, type ToolRegistry } from "../agents/tool-registry";
 import { HELMD_VERSION } from "../config";
-import { safeEqual } from "../util/crypto";
 
 const SUPPORTED_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST = "2025-06-18";
@@ -29,23 +27,12 @@ const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) 
  * tool scope applied) when the client sends `X-Helm-Thread: <thread id>`.
  */
 export class McpServer {
-  /** Loopback `mcp-session-id` → SHA-256 of the bearer token that initialized it, so running agent sessions survive owner-token rotation. */
-  private readonly loopbackSessions = new Map<string, string>();
-
   constructor(
     private readonly core: HelmCore,
     private readonly tools: ToolRegistry,
     /** Context for calls tagged `X-Helm-Thread` (ACP agents acting inside a Helm run). */
     private readonly threadContext?: (threadId: string) => Partial<ToolContext> | undefined,
   ) {}
-
-  /** True when `sessionId` was initialized from loopback using `token`. */
-  hasLoopbackSession(sessionId: string, token: string): boolean {
-    const expected = this.loopbackSessions.get(sessionId);
-    if (!expected) return false;
-    const actual = createHash("sha256").update(token).digest("hex");
-    return safeEqual(expected, actual);
-  }
 
   /**
    * The agent a call acts as: a call tagged with `X-Helm-Thread` acts as Helm (the one agent) inside
@@ -57,14 +44,15 @@ export class McpServer {
     return helm ? this.core.getRole(helm) : undefined;
   }
 
-  async handle(req: Request, allowSecretWait?: () => void, opts: { loopbackBearer?: string } = {}): Promise<Response> {
+  async handle(req: Request, allowSecretWait?: () => void, opts: { forcedThreadId?: string } = {}): Promise<Response> {
     if (req.method === "GET") return new Response("SSE stream not offered; use POST", { status: 405, headers: { allow: "POST, DELETE" } });
-    if (req.method === "DELETE") {
-      const sid = req.headers.get("mcp-session-id")?.trim();
-      if (sid) this.loopbackSessions.delete(sid);
-      return new Response(null, { status: 204 });
-    }
+    if (req.method === "DELETE") return new Response(null, { status: 204 });
     if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+
+    // Retired-token grace calls MUST act strictly as the Helm agent in the specified thread, never as owner.
+    if (opts.forcedThreadId && !this.actingRole(opts.forcedThreadId)) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } });
+    }
 
     let body: unknown;
     try {
@@ -72,14 +60,14 @@ export class McpServer {
     } catch {
       return Response.json(rpcError(null, -32700, "Parse error"), { status: 400 });
     }
-    const threadRef = req.headers.get("x-helm-thread") ?? undefined;
+    const threadRef = opts.forcedThreadId ?? (req.headers.get("x-helm-thread") ?? undefined);
     const batch = Array.isArray(body);
     const messages = (batch ? body : [body]) as JsonRpcMessage[];
     const headers = new Headers({ "content-type": "application/json" });
     const responses: unknown[] = [];
     for (const msg of messages) {
       if (msg?.method === "tools/call" && msg.params?.name === "helm_request_secret") allowSecretWait?.();
-      const out = await this.dispatch(msg, headers, threadRef, req.signal, opts.loopbackBearer);
+      const out = await this.dispatch(msg, headers, threadRef, req.signal);
       if (out !== undefined) responses.push(out);
     }
     if (!responses.length) return new Response(null, { status: 202, headers });
@@ -91,7 +79,6 @@ export class McpServer {
     headers: Headers,
     threadRef: string | undefined,
     signal: AbortSignal,
-    loopbackBearer?: string,
   ): Promise<unknown> {
     if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
       return msg && "id" in msg ? rpcError(msg.id ?? null, -32600, "Invalid request") : undefined;
@@ -103,15 +90,7 @@ export class McpServer {
         case "initialize": {
           const requested = String(msg.params?.protocolVersion ?? LATEST);
           const protocolVersion = SUPPORTED_VERSIONS.includes(requested) ? requested : LATEST;
-          const sessionId = crypto.randomUUID();
-          headers.set("mcp-session-id", sessionId);
-          if (loopbackBearer) {
-            if (this.loopbackSessions.size >= 256) {
-              const oldest = this.loopbackSessions.keys().next().value;
-              if (oldest) this.loopbackSessions.delete(oldest);
-            }
-            this.loopbackSessions.set(sessionId, createHash("sha256").update(loopbackBearer).digest("hex"));
-          }
+          headers.set("mcp-session-id", crypto.randomUUID());
           return {
             jsonrpc: "2.0",
             id,

@@ -92,7 +92,7 @@ import { registerCoreTools } from "./agents/tools";
 import { OldMemoryKeeper } from "./memory/old-memory";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
-import { authenticateMesh, authenticateOwnerInfo, bearerOf, isAllowedOrigin, isLoopbackAddress, isLoopbackHost, type AuthSource, type CallerKind, type OwnerAuthResult } from "./auth";
+import { authenticateMesh, authenticateOwnerInfo, bearerOf, isAllowedOrigin, isLoopbackAddress, isLoopbackHost, isOwnHelmdHost, type AuthSource, type CallerKind, type OwnerAuthResult } from "./auth";
 import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
@@ -336,8 +336,12 @@ export class HelmDaemon {
   private readonly ownerTokenSockets = new Set<ServerWebSocket<WsData>>();
   /** Active HTTP requests authenticated with `ownerToken` (aborted immediately on main-key rotation, excluding the rotation request itself). */
   private readonly ownerTokenControllers = new Set<AbortController>();
-  /** Retired `ownerToken`s accepted ONLY on loopback `/mcp` without `Origin` for already-running local agent turns/sessions. */
-  private readonly retiredAgentMcpTokens = new Set<string>();
+  /**
+   * Per-rotation grace entries for agent turns that were ALREADY running on THIS pod when the main key rotated.
+   * Each entry tracks only those pre-rotation run IDs by threadId, is pruned as each run finishes, never grants
+   * owner access, and is cleared on restart.
+   */
+  private readonly retiredMcpGraces: { oldToken: string; runsByThread: Map<string, Set<string>> }[] = [];
   /** Every computer returned by Hub's `/api/mesh/announce` (including Hub-only cloud containers without `advertiseUrl`). */
   private readonly hubMeshPeers = new Map<string, HubMeshPeer>();
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
@@ -1096,6 +1100,9 @@ export class HelmDaemon {
     this.memoryWriter.start();
     this.chatTitler = new ChatTitler({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger });
 
+    this.unsubs.push(this.hub.subscribe((frame) => {
+      if (frame.event.type === "run.finished") this.pruneRetiredMcpGraces();
+    }));
     this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
     this.rpcHandlers = this.withChatTitles(createRpcHandlers(this.core));
     this.mcpServer = new McpServer(this.core, this.tools, (threadId) => this.runtime.acp?.toolContextFor(threadId));
@@ -1632,6 +1639,23 @@ export class HelmDaemon {
     };
   }
 
+  /** Drop finished runs from `retiredMcpGraces` and remove any grace entry whose pre-rotation turns have all ended. */
+  private pruneRetiredMcpGraces(): void {
+    for (let i = this.retiredMcpGraces.length - 1; i >= 0; i--) {
+      const grace = this.retiredMcpGraces[i]!;
+      for (const [threadId, runIds] of grace.runsByThread) {
+        for (const runId of [...runIds]) {
+          const run = this.core.runs.get(runId);
+          if (!run || run.status === "completed" || run.status === "failed" || run.status === "cancelled" || run.status === "skipped") {
+            runIds.delete(runId);
+          }
+        }
+        if (runIds.size === 0) grace.runsByThread.delete(threadId);
+      }
+      if (grace.runsByThread.size === 0) this.retiredMcpGraces.splice(i, 1);
+    }
+  }
+
   /**
    * Rotate this computer's main key (`ownerToken`) so every phone paired the old way is signed out immediately.
    *
@@ -1653,7 +1677,19 @@ export class HelmDaemon {
       meshToken: this.config.meshToken,
     });
 
-    this.retiredAgentMcpTokens.add(oldToken);
+    const activeRuns = this.core.listActiveRuns().filter((r) => r.podId === this.core.podId);
+    if (activeRuns.length > 0) {
+      const runsByThread = new Map<string, Set<string>>();
+      for (const run of activeRuns) {
+        let set = runsByThread.get(run.threadId);
+        if (!set) {
+          set = new Set();
+          runsByThread.set(run.threadId, set);
+        }
+        set.add(run.id);
+      }
+      this.retiredMcpGraces.push({ oldToken, runsByThread });
+    }
     this.config.ownerToken = newToken;
 
     // Cut off every open WebSocket and in-flight HTTP request authenticated with the old ownerToken.
@@ -3060,30 +3096,26 @@ export class HelmDaemon {
 
     /* --------------------------------- MCP -------------------------------- */
     app.all("/mcp", async (c) => {
-      const loopback = isLoopbackAddress(c.env?.ip);
-      const bearer = bearerOf(c.req.raw);
       const gate = requireRoute(c, "ALL /mcp");
       if (gate.ok) {
-        return this.mcpServer.handle(
-          c.req.raw,
-          c.env?.allowSecretWait,
-          loopback && bearer ? { loopbackBearer: bearer } : {},
-        );
+        return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait);
       }
-      // Keep running local agent turns and already-open loopback MCP sessions alive across an owner-token rotation.
-      if (
-        gate.res.status === 401 &&
-        loopback &&
-        !c.req.header("origin") &&
-        bearer &&
-        [...this.retiredAgentMcpTokens].some((retired) => safeEqual(retired, bearer))
-      ) {
+      // After a main-key rotation, the old key works ONLY for agent turns that were ALREADY running on this
+      // computer at the moment of rotation, strictly scoped to that thread (never as owner), until those runs end.
+      if (gate.res.status === 401) {
+        this.pruneRetiredMcpGraces();
+        const bearer = bearerOf(c.req.raw);
         const threadId = c.req.header("x-helm-thread")?.trim();
-        const activeTurn = Boolean(threadId && this.runtime.acp?.toolContextFor(threadId)?.runId);
-        const sessionId = c.req.header("mcp-session-id")?.trim();
-        const activeSession = Boolean(sessionId && this.mcpServer.hasLoopbackSession(sessionId, bearer));
-        if (activeTurn || activeSession) {
-          return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait, { loopbackBearer: bearer });
+        const loopback = isLoopbackAddress(c.env?.ip);
+        const ownHost = isOwnHelmdHost(c.req.header("host") ?? null, this.ownPorts());
+        const hasOrigin = Boolean(c.req.header("origin"));
+        const hasFetchSite = Boolean(c.req.header("sec-fetch-site"));
+        if (loopback && ownHost && !hasOrigin && !hasFetchSite && bearer && threadId) {
+          const grace = this.retiredMcpGraces.find((g) => safeEqual(g.oldToken, bearer));
+          const runIds = grace?.runsByThread.get(threadId);
+          if (runIds && runIds.size > 0) {
+            return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait, { forcedThreadId: threadId });
+          }
         }
       }
       return gate.res;
