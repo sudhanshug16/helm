@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Image, Linking, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Image, Linking, Pressable, StyleSheet, View } from "react-native";
 import {
   appActionId, isActionVisibleForRow, readField, studioImageSource,
   type ComponentId, type StudioDetailComponent, type StudioDetailField, type StudioFormat, type StudioLink, type StudioRow,
 } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Button, Chip, EmptyState, monoFont, useUi } from "../ui";
-import { ChevronDownIcon, ChevronRightIcon } from "../Icons";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, Icon, Text } from "../kit";
+import { AppBadge } from "./AppPrimitives";
 import { PartErrorCard } from "./PartErrorCard";
 import {
   badgeToneFor, connectionForSlot, displayValue, present, sourceRows,
@@ -39,22 +39,22 @@ function MobileImageOrLink({ url, label }: { url: string; label: string }) {
       <Pressable
         accessibilityRole="link"
         onPress={() => void Linking.openURL(url)}
-        style={{ minHeight: 44, justifyContent: "center" }}
+        style={styles.linkHit}
       >
-        <Text style={{ color: c.accent, fontSize: 14, fontWeight: "700", textDecorationLine: "underline" }}>
+        <Text variant="body" weight="medium" tone="accent" style={styles.underline}>
           Open {label.toLowerCase()} ↗
         </Text>
       </Pressable>
     );
   }
   return (
-    <Pressable accessibilityRole="link" onPress={() => void Linking.openURL(url)} style={{ width: "100%" }}>
+    <Pressable accessibilityRole="link" onPress={() => void Linking.openURL(url)} style={styles.fullWidth}>
       <Image
         accessibilityLabel={label}
         source={{ uri: url }}
         resizeMode="cover"
         onError={() => setFailed(true)}
-        style={{ width: "100%", height: 150, borderRadius: 10, backgroundColor: c.panelAlt }}
+        style={[styles.photo, { borderRadius: radius.sm, backgroundColor: c.canvas }]}
       />
     </Pressable>
   );
@@ -75,7 +75,6 @@ function DetailValue({
   link?: StudioLink;
   row?: StudioRow;
 }) {
-  const c = useThemeColors();
   const imgUrl = !link ? safeImageUrl(value, fieldHint?.field) : undefined;
   if (imgUrl) {
     return <MobileImageOrLink url={imgUrl} label={(fieldHint?.label || "Photo").replace(/\s+url$/i, "")} />;
@@ -86,7 +85,7 @@ function DetailValue({
     if (resolved.kind === "page" || resolved.kind === "url" || resolved.kind === "record") {
       return (
         <Pressable accessibilityRole="link" hitSlop={6} onPress={() => host.follow(link, row, value)}>
-          <Text style={{ color: c.accent, fontSize: 14, fontWeight: "700", textDecorationLine: "underline" }}>
+          <Text variant="body" weight="medium" tone="accent" style={styles.underline}>
             {text}
           </Text>
         </Pressable>
@@ -94,17 +93,15 @@ function DetailValue({
     }
   }
   if (format === "badge" && text !== "—") {
-    return <Chip label={text} tone={badgeToneFor(value)} selected />;
+    return <AppBadge label={text} tone={badgeToneFor(value)} />;
   }
   return (
     <Text
       selectable
-      style={{
-        color: text === "—" ? c.muted : c.text,
-        fontSize: 14,
-        lineHeight: 20,
-        fontFamily: format === "mono" ? monoFont : undefined,
-      }}
+      variant="body"
+      tone={text === "—" ? "muted" : "default"}
+      mono={format === "mono"}
+      tabular={format === "number" || format === "date" || format === "datetime"}
     >
       {text}
     </Text>
@@ -112,9 +109,9 @@ function DetailValue({
 }
 
 /**
- * Record detail card:
- * - Shows a clean title (never leaks raw DB primary keys when `titleField` is shown).
- * - Pins the record's actions to the foot of the phone screen for easy thumb reach!
+ * Flat record detail view:
+ * - Single clean `c.surface` container with hairline dividers between fields.
+ * - Pins the record's actions to the foot of the phone screen for easy thumb reach.
  */
 export function DetailPart({
   host,
@@ -125,7 +122,6 @@ export function DetailPart({
   cid: ComponentId;
   component: StudioDetailComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const query = component.query;
   const state = query ? host.pageData?.sources[query] : undefined;
@@ -135,7 +131,6 @@ export function DetailPart({
   const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
   const titleVal = row && component.titleField ? readField(row, component.titleField) : undefined;
   const titleText = present(titleVal) ? displayValue(titleVal) : undefined;
-  // Promote the status badge next to the title and omit it from the field list so status never stands twice.
   const statusField = useMemo(
     () =>
       component.fields.find((f) => f.format === "badge" && /status|state/i.test(`${f.field} ${f.label}`))
@@ -164,7 +159,6 @@ export function DetailPart({
     [component.actions, row],
   );
 
-  // Register this record's actions for the sticky bottom bar on the phone screen.
   const registerFoot = host.registerFootActions;
   useEffect(() => {
     if (!registerFoot) return;
@@ -198,7 +192,7 @@ export function DetailPart({
   }, [cid, component.actions, host, registerFoot, row, titleText, visibleActions]);
 
   return (
-    <View style={{ gap: 10 }}>
+    <View style={styles.root}>
       {!(connMatch && connMatch.state !== "matched") && state && state.status !== "ok" ? (
         <PartErrorCard
           host={host}
@@ -213,9 +207,9 @@ export function DetailPart({
 
       {!row ? (
         host.loading ? (
-          <View style={[s.panel, { alignItems: "center", paddingVertical: 20, gap: 8 }]}>
-            <ActivityIndicator color={c.accent} />
-            <Text style={s.muted}>Loading details…</Text>
+          <View style={styles.loadingBlock}>
+            <ActivityIndicator color={c.subtle} />
+            <Text variant="meta" tone="muted">Loading details…</Text>
           </View>
         ) : state?.status === "error" || (connMatch && connMatch.state !== "matched") ? null : (
           (() => {
@@ -223,52 +217,56 @@ export function DetailPart({
               queryDef && queryDef.kind === "get" && "param" in queryDef.id && !present(host.params[queryDef.id.param]),
             );
             return (
-              <View style={s.panel}>
-                <EmptyState
-                  title={missingParam ? "No record open" : host.offline ? "You're offline" : "Record not found"}
-                  body={
-                    missingParam
-                      ? "Open a record to see its details."
-                      : host.offline
-                        ? "Reconnect to load this record."
-                        : (component.emptyText ?? "We couldn't find this record.")
-                  }
-                />
+              <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+                <Text variant="body" weight="semibold">
+                  {missingParam ? "No record open" : host.offline ? "You're offline" : "Record not found"}
+                </Text>
+                <Text variant="meta" tone="muted">
+                  {missingParam
+                    ? "Open a record to see its details."
+                    : host.offline
+                      ? "Reconnect to load this record."
+                      : (component.emptyText ?? "We couldn't find this record.")}
+                </Text>
               </View>
             );
           })()
         )
       ) : (
-        <View style={[s.panel, { padding: 16, gap: 12, opacity: host.loading ? 0.65 : 1 }]}>
+        <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md, opacity: host.loading ? 0.65 : 1 }]}>
           {titleText ? (
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <Text accessibilityRole="header" style={[s.subheading, { flex: 1, minWidth: 0 }]}>
+            <View style={styles.titleRow}>
+              <Text accessibilityRole="header" variant="title" weight="semibold" style={styles.flex1}>
                 {titleText}
               </Text>
-              {hasHeaderStatus ? (
-                <Chip label={displayValue(statusVal, "badge")} tone={badgeToneFor(statusVal)} selected />
-              ) : null}
+              {hasHeaderStatus ? <AppBadge label={displayValue(statusVal, "badge")} tone={badgeToneFor(statusVal)} /> : null}
             </View>
           ) : null}
 
-          <View style={{ gap: 10 }}>
+          <View style={styles.fieldList}>
             {primaryFields.map((field, index) => (
               <View
                 key={field.id ?? `${field.field}-${index}`}
                 style={[
-                  { flexDirection: "row", alignItems: "flex-start", gap: 12 },
-                  index > 0 ? { borderTopWidth: 1, borderTopColor: c.line + "55", paddingTop: 10 } : null,
+                  styles.fieldRow,
+                  index > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line, paddingTop: space.sm } : null,
                 ]}
               >
-                <Text style={{ color: c.muted, fontSize: 13, width: "36%", maxWidth: 120, flexShrink: 0 }} numberOfLines={2}>
+                <Text variant="meta" tone="muted" numberOfLines={2} style={styles.fieldLabel}>
                   {field.label.replace(/\s+(url|cents|paise|paisa|pence|fils)$/i, "")}
                 </Text>
-                <View style={{ flex: 1, alignItems: "flex-start", minWidth: 0 }}>
+                <View style={styles.fieldValue}>
                   <DetailValue
                     host={host}
                     value={readField(row, field.field)}
                     format={field.format}
-                    fieldHint={{ field: field.field, label: field.label, ...(field.currency ? { columnCurrency: field.currency } : {}), ...(state?.currency ? { currency: state.currency } : {}), row }}
+                    fieldHint={{
+                      field: field.field,
+                      label: field.label,
+                      ...(field.currency ? { columnCurrency: field.currency } : {}),
+                      ...(state?.currency ? { currency: state.currency } : {}),
+                      row,
+                    }}
                     link={field.link}
                     row={row}
                   />
@@ -278,37 +276,43 @@ export function DetailPart({
           </View>
 
           {technicalFields.length > 0 ? (
-            <View style={{ borderTopWidth: 1, borderTopColor: c.line, paddingTop: 4 }}>
+            <View style={[styles.moreWrap, { borderTopColor: c.line }]}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ expanded: moreOpen }}
                 onPress={() => setMoreOpen((v) => !v)}
-                style={{ minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                style={styles.moreButton}
               >
-                <Text style={{ color: c.muted, fontSize: 12, fontWeight: "700", textTransform: "uppercase", letterSpacing: 0.6 }}>
+                <Text variant="meta" weight="medium" tone="muted">
                   More details ({technicalFields.length})
                 </Text>
-                {moreOpen ? <ChevronDownIcon size={14} color={c.muted} /> : <ChevronRightIcon size={14} color={c.muted} />}
+                <Icon name={moreOpen ? "chevron-down" : "chevron-right"} size={15} color={c.subtle} />
               </Pressable>
               {moreOpen ? (
-                <View style={{ gap: 10, paddingTop: 6 }}>
+                <View style={styles.moreList}>
                   {technicalFields.map((field, index) => (
                     <View
                       key={field.id ?? `tech-${field.field}-${index}`}
                       style={[
-                        { flexDirection: "row", alignItems: "flex-start", gap: 12 },
-                        index > 0 ? { borderTopWidth: 1, borderTopColor: c.line + "55", paddingTop: 10 } : null,
+                        styles.fieldRow,
+                        index > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line, paddingTop: space.sm } : null,
                       ]}
                     >
-                      <Text style={{ color: c.muted, fontSize: 13, width: "36%", maxWidth: 120, flexShrink: 0 }} numberOfLines={2}>
+                      <Text variant="meta" tone="muted" numberOfLines={2} style={styles.fieldLabel}>
                         {field.label}
                       </Text>
-                      <View style={{ flex: 1, alignItems: "flex-start", minWidth: 0 }}>
+                      <View style={styles.fieldValue}>
                         <DetailValue
                           host={host}
                           value={readField(row, field.field)}
                           format={field.format}
-                          fieldHint={{ field: field.field, label: field.label, ...(field.currency ? { columnCurrency: field.currency } : {}), ...(state?.currency ? { currency: state.currency } : {}), row }}
+                          fieldHint={{
+                            field: field.field,
+                            label: field.label,
+                            ...(field.currency ? { columnCurrency: field.currency } : {}),
+                            ...(state?.currency ? { currency: state.currency } : {}),
+                            row,
+                          }}
                           link={field.link}
                           row={row}
                         />
@@ -320,15 +324,14 @@ export function DetailPart({
             </View>
           ) : null}
 
-          {/* Fallback inline actions if no screen-level foot bar is mounted (e.g., inside a dialog) */}
           {!registerFoot && visibleActions.length > 0 ? (
-            <View style={[s.actions, s.divider]}>
+            <View style={[styles.inlineActions, { borderTopColor: c.line }]}>
               {visibleActions.map((act, idx) => {
                 const actionKey = appActionId({ kind: "detailAction", action: act });
                 return (
                   <Button
                     key={act.id ?? idx}
-                    tone={act.tone === "danger" ? "danger" : act.tone === "accent" ? "primary" : "normal"}
+                    tone={act.tone === "danger" ? "danger" : act.tone === "accent" ? "primary" : "secondary"}
                     label={act.label}
                     disabled={host.offline || !actionKey}
                     onPress={() => {
@@ -353,3 +356,82 @@ export function DetailPart({
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  root: {
+    gap: space.sm,
+  },
+  loadingBlock: {
+    alignItems: "center",
+    paddingVertical: space.xl,
+    gap: space.sm,
+  },
+  surface: {
+    padding: space.gutter,
+    gap: space.md,
+  },
+  titleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  fieldList: {
+    gap: space.sm,
+  },
+  fieldRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: space.md,
+  },
+  fieldLabel: {
+    width: "36%",
+    maxWidth: 120,
+    flexShrink: 0,
+  },
+  fieldValue: {
+    flex: 1,
+    alignItems: "flex-start",
+    minWidth: 0,
+  },
+  moreWrap: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: space.xxs,
+  },
+  moreButton: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  moreList: {
+    gap: space.sm,
+    paddingTop: space.xs,
+  },
+  inlineActions: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: space.md,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.sm,
+  },
+  linkHit: {
+    minHeight: 44,
+    justifyContent: "center",
+  },
+  underline: {
+    textDecorationLine: "underline",
+  },
+  fullWidth: {
+    width: "100%",
+  },
+  photo: {
+    width: "100%",
+    height: 150,
+  },
+});

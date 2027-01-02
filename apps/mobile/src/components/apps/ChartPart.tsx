@@ -1,7 +1,7 @@
-import { Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import { readField, type ComponentId, type StudioWidgetComponent } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { EmptyState, useUi } from "../ui";
+import { radius, space, useTheme, useThemeColors } from "../../lib/theme";
+import { Text } from "../kit";
 import { PartErrorCard } from "./PartErrorCard";
 import { connectionForSlot, displayValue, formatNumber, sourceRows, toNumber, toneColor, type MobileAppHost } from "./types";
 
@@ -10,12 +10,12 @@ type ChartWidget = Extract<
   { kind: "barChart" | "lineChart" | "areaChart" | "pieChart" | "donutChart" }
 >;
 
-const SERIES_PALETTE_DARK = ["#60a5fa", "#34d399", "#fbbf24", "#a78bfa", "#fb7185", "#38bdf8", "#f97316"];
-const SERIES_PALETTE_LIGHT = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#e11d48", "#0284c7", "#ea580c"];
+const SERIES_PALETTE_DARK = ["#38bdf8", "#34d399", "#fbbf24", "#a78bfa", "#ff8598", "#60a5fa", "#f97316"];
+const SERIES_PALETTE_LIGHT = ["#025e91", "#047857", "#92400e", "#6d28d9", "#be123c", "#0369a1", "#c2410c"];
 
 /**
- * Clean mobile chart renderer supporting bar, line, area, pie, and donut charts
- * without native SVG/canvas dependencies so it renders identically on iOS, Android, and Web export.
+ * Flat mobile chart renderer supporting bar, line, area, pie, and donut charts
+ * without native SVG/canvas dependencies so it renders identically on iOS, Android, and Web.
  */
 export function ChartPart({
   host,
@@ -26,7 +26,7 @@ export function ChartPart({
   cid: ComponentId;
   widget: ChartWidget;
 }) {
-  const s = useUi();
+  const { scheme } = useTheme();
   const c = useThemeColors();
   const state = widget.query ? host.pageData?.sources[widget.query] : undefined;
   const rows = sourceRows(state);
@@ -34,7 +34,7 @@ export function ChartPart({
   const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
   const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
   const waitingForConn = Boolean(connMatch && connMatch.state !== "matched");
-  const palette = c.bg === "#f6f7f9" ? SERIES_PALETTE_LIGHT : SERIES_PALETTE_DARK;
+  const palette = scheme === "light" ? SERIES_PALETTE_LIGHT : SERIES_PALETTE_DARK;
   const ink = toneColor(c, widget.tone ?? "accent");
 
   if (!rows) {
@@ -43,9 +43,9 @@ export function ChartPart({
       return <PartErrorCard host={host} state={state} queryId={widget.query} componentId={cid} noun={widget.label} />;
     }
     return (
-      <View style={s.panel}>
-        <Text style={s.label}>{widget.label}</Text>
-        <Text style={s.muted}>
+      <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+        <Text variant="row" weight="semibold">{widget.label}</Text>
+        <Text variant="meta" tone="muted">
           {host.loading
             ? `Loading ${widget.label.toLowerCase()}…`
             : host.offline
@@ -69,9 +69,9 @@ export function ChartPart({
 
   if (points.length === 0) {
     return (
-      <View style={s.panel}>
-        <Text style={s.label}>{widget.label}</Text>
-        <EmptyState title="No chart data" body="Nothing to plot for the current selection." />
+      <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+        <Text variant="row" weight="semibold">{widget.label}</Text>
+        <Text variant="meta" tone="muted">Nothing to show for the current selection.</Text>
       </View>
     );
   }
@@ -82,19 +82,33 @@ export function ChartPart({
   const max = Math.max(1, ...points.map((p) => Math.abs(p.value)));
 
   return (
-    <View style={[s.panel, { padding: 14, gap: 10 }]}>
-      <View style={s.spread}>
-        <Text style={[s.label, { fontSize: 15, flex: 1 }]} numberOfLines={2}>{widget.label}</Text>
-        {isShare && total > 0 ? <Text style={s.muted}>Total {formatNumber(total)}</Text> : null}
+    <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+      <View style={styles.spread}>
+        <Text variant="row" weight="semibold" style={styles.flex1} numberOfLines={2}>
+          {widget.label}
+        </Text>
+        {isShare && total > 0 ? (
+          <Text variant="meta" tone="muted" tabular>
+            Total {formatNumber(total)}
+          </Text>
+        ) : null}
       </View>
 
       {state && state.status !== "ok" ? (
         <PartErrorCard host={host} state={state} queryId={widget.query} componentId={cid} noun={widget.label} hasLastGood />
       ) : null}
 
-      {/* Stacked proportion strip for pie / donut charts */}
       {isShare && total > 0 ? (
-        <View style={{ height: widget.kind === "donutChart" ? 14 : 18, borderRadius: 9, flexDirection: "row", overflow: "hidden", backgroundColor: c.panelAlt, gap: 2 }}>
+        <View
+          style={[
+            styles.shareStrip,
+            {
+              height: widget.kind === "donutChart" ? 12 : 16,
+              backgroundColor: c.canvas,
+              borderRadius: radius.full,
+            },
+          ]}
+        >
           {points.map((pt, idx) => {
             const pct = (Math.max(0, pt.value) / total) * 100;
             if (pct <= 0) return null;
@@ -108,21 +122,20 @@ export function ChartPart({
         </View>
       ) : null}
 
-      {/* Vertical column trend preview for line / area charts */}
       {isTrend ? (
-        <View style={{ gap: 6 }}>
-          <View style={{ height: 112, flexDirection: "row", alignItems: "flex-end", gap: 6, paddingTop: 8, paddingHorizontal: 2 }}>
+        <View style={styles.trendWrap}>
+          <View style={styles.trendPlot}>
             {points.map((pt, idx) => {
               const heightPct = Math.max(6, (Math.abs(pt.value) / max) * 100);
               return (
-                <View key={`${pt.label}-${idx}`} style={{ flex: 1, height: "100%", justifyContent: "flex-end", alignItems: "center", gap: 3 }}>
-                  <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: ink }} />
+                <View key={`${pt.label}-${idx}`} style={styles.trendCol}>
+                  <View style={[styles.trendDot, { backgroundColor: ink }]} />
                   <View
                     style={{
                       width: widget.kind === "areaChart" ? "100%" : 3,
                       height: `${Math.min(86, heightPct)}%`,
                       borderRadius: 4,
-                      backgroundColor: widget.kind === "areaChart" ? ink + "44" : ink + "88",
+                      backgroundColor: widget.kind === "areaChart" ? `${ink}44` : `${ink}88`,
                       borderTopWidth: widget.kind === "areaChart" ? 2 : 0,
                       borderTopColor: ink,
                     }}
@@ -131,33 +144,41 @@ export function ChartPart({
               );
             })}
           </View>
-          <View style={s.spread}>
-            <Text style={[s.muted, { fontSize: 11 }]} numberOfLines={1}>{points[0]?.label}</Text>
-            <Text style={[s.muted, { fontSize: 11 }]} numberOfLines={1}>{points[points.length - 1]?.label}</Text>
+          <View style={styles.spread}>
+            <Text variant="caption" tone="subtle" numberOfLines={1}>{points[0]?.label}</Text>
+            <Text variant="caption" tone="subtle" numberOfLines={1}>{points[points.length - 1]?.label}</Text>
           </View>
         </View>
       ) : null}
 
-      {/* Clean breakdown rows with labels, values, percentages, and bars */}
-      <View style={{ gap: 8 }}>
+      <View style={styles.rows}>
         {points.map((pt, idx) => {
           const ratio = isShare ? (total ? Math.max(0, pt.value) / total : 0) : Math.abs(pt.value) / max;
           const barColor = isShare ? palette[idx % palette.length]! : ink;
           return (
-            <View key={`${pt.label}-${idx}`} style={{ gap: 4 }}>
-              <View style={s.spread}>
-                <View style={[s.row, { flex: 1, gap: 6 }]}>
-                  {isShare ? <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: barColor }} /> : null}
-                  <Text style={[s.body, { fontSize: 13, flex: 1 }]} numberOfLines={1}>{pt.label}</Text>
+            <View key={`${pt.label}-${idx}`} style={styles.rowItem}>
+              <View style={styles.spread}>
+                <View style={styles.labelRow}>
+                  {isShare ? <View style={[styles.dot, { backgroundColor: barColor }]} /> : null}
+                  <Text variant="meta" style={styles.flex1} numberOfLines={1}>
+                    {pt.label}
+                  </Text>
                 </View>
-                <Text style={[s.label, { fontSize: 13 }]}>
+                <Text variant="meta" weight="medium" tabular>
                   {formatNumber(pt.value)}
                   {isShare ? ` · ${Math.round(ratio * 100)}%` : ""}
                 </Text>
               </View>
               {!isShare ? (
-                <View style={{ height: 8, borderRadius: 4, backgroundColor: c.panelAlt, overflow: "hidden" }}>
-                  <View style={{ width: `${Math.max(2, ratio * 100)}%`, height: "100%", borderRadius: 4, backgroundColor: barColor }} />
+                <View style={[styles.track, { backgroundColor: c.canvas, borderRadius: radius.full }]}>
+                  <View
+                    style={{
+                      width: `${Math.max(2, ratio * 100)}%`,
+                      height: "100%",
+                      borderRadius: radius.full,
+                      backgroundColor: barColor,
+                    }}
+                  />
                 </View>
               ) : null}
             </View>
@@ -167,3 +188,70 @@ export function ChartPart({
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  surface: {
+    padding: space.gutter,
+    gap: space.md,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  shareStrip: {
+    flexDirection: "row",
+    overflow: "hidden",
+    gap: 2,
+  },
+  trendWrap: {
+    gap: space.xs,
+  },
+  trendPlot: {
+    height: 112,
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: space.xs,
+    paddingTop: space.sm,
+    paddingHorizontal: 2,
+  },
+  trendCol: {
+    flex: 1,
+    height: "100%",
+    justifyContent: "flex-end",
+    alignItems: "center",
+    gap: 3,
+  },
+  trendDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  rows: {
+    gap: space.sm,
+  },
+  rowItem: {
+    gap: space.xxs,
+  },
+  labelRow: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  dot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  track: {
+    height: 7,
+    overflow: "hidden",
+  },
+});

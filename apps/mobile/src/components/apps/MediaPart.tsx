@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Image, Linking, Text, View } from "react-native";
+import { Image, Linking, StyleSheet, View } from "react-native";
 import { readField, studioImageSource, type AppMediaComponent, type ComponentId } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Button, useUi } from "../ui";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, Text } from "../kit";
 import { PartErrorCard } from "./PartErrorCard";
 import { displayValue, present, sourceRows, type MobileAppHost } from "./types";
 
@@ -16,7 +16,6 @@ export function MediaPart({
   cid: ComponentId;
   component: AppMediaComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const state = component.query ? host.pageData?.sources[component.query] : undefined;
   const row = sourceRows(state)?.[0];
@@ -33,32 +32,30 @@ export function MediaPart({
 
   if (component.kind === "file") {
     return (
-      <View style={[s.panel, { padding: 14, gap: 8 }]}>
-        <View style={s.spread}>
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={s.label}>{component.label}</Text>
-            <Text style={s.muted} numberOfLines={1}>
-              {url ? alt : (component.emptyText ?? "No file attached.")}
-            </Text>
-          </View>
-          {url ? (
-            <Button
-              size="sm"
-              tone="primary"
-              label={component.downloadable ? "Open file ↗" : "View ↗"}
-              onPress={() => void Linking.openURL(url)}
-            />
-          ) : null}
+      <View style={[styles.surface, styles.spread, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+        <View style={styles.flex1}>
+          <Text variant="body" weight="medium">{component.label}</Text>
+          <Text variant="meta" tone="muted" numberOfLines={1}>
+            {url ? alt : (component.emptyText ?? "No file attached.")}
+          </Text>
         </View>
+        {url ? (
+          <Button
+            size="sm"
+            tone="primary"
+            label={component.downloadable ? "Open file ↗" : "View ↗"}
+            onPress={() => void Linking.openURL(url)}
+          />
+        ) : null}
       </View>
     );
   }
 
   if (!url || imgFailed) {
     return (
-      <View style={[s.panel, { paddingHorizontal: 14, paddingVertical: 10, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }]}>
-        <Text style={s.label}>{component.label}</Text>
-        <Text style={s.muted} numberOfLines={1}>
+      <View style={[styles.emptyRow, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+        <Text variant="body" weight="medium">{component.label}</Text>
+        <Text variant="meta" tone="muted" numberOfLines={1}>
           {imgFailed ? "Photo unavailable" : (component.emptyText ?? "No photo yet")}
         </Text>
       </View>
@@ -66,20 +63,51 @@ export function MediaPart({
   }
 
   return (
-    <View style={[s.panel, { padding: 12, gap: 8 }]}>
-      <Text style={s.label}>{component.label}</Text>
+    <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+      <Text variant="body" weight="medium">{component.label}</Text>
       <Image
         accessibilityLabel={alt}
         source={{ uri: url }}
         resizeMode="cover"
         onError={() => setImgFailed(true)}
-        style={{
-          width: "100%",
-          height: component.height ?? 200,
-          borderRadius: 12,
-          backgroundColor: c.panelAlt,
-        }}
+        style={[
+          styles.photo,
+          {
+            height: component.height ?? 200,
+            borderRadius: radius.sm,
+            backgroundColor: c.canvas,
+          },
+        ]}
       />
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  surface: {
+    padding: space.gutter,
+    gap: space.sm,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  emptyRow: {
+    paddingHorizontal: space.gutter,
+    paddingVertical: space.md,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  photo: {
+    width: "100%",
+  },
+});
