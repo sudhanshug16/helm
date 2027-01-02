@@ -7,7 +7,7 @@ import { FakeSocket, healthFixture, installRpc, messageFixture, runFixture, secr
 
 const { pod, streamStore, useHelm, useThreadLive, useToday } = await import("../lib/helm");
 const screen = async (path: string) => (await import(`../../app/${path}.tsx`)).default as ComponentType;
-const [Chat, Device, Pods, Apps] = await Promise.all(["(tabs)/chat", "(tabs)/device", "pods", "(tabs)/apps"].map(screen)) as [ComponentType, ComponentType, ComponentType, ComponentType];
+const [Chat, Device, Pods, Apps] = await Promise.all(["(tabs)/chat", "settings", "pods", "(tabs)/apps"].map(screen)) as [ComponentType, ComponentType, ComponentType, ComponentType];
 
 const START = Date.parse("2026-12-07T12:00:00.000Z");
 const originalSocket = globalThis.WebSocket;
