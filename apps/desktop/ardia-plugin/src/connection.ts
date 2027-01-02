@@ -37,25 +37,27 @@ export class Connection {
   private changed() { for (const listener of this.listeners) listener(); }
 
   async start() {
-    // Helm's address is the person's choice. Without one the plugin stays quiet instead of guessing a port.
-    let fileToken: string | null = null;
-    try {
-      const { url, key, token } = JSON.parse(await readText(`${paths().configDir}/helm.json`));
-      if (typeof url === "string" && /^https?:\/\//.test(url)) {
-        this.appKey = typeof key === "string" ? key : "";
-        fileToken = typeof token === "string" && token.trim() ? token.trim() : null;
-        this.base = url.replace(/\/+$/, "");
-        this.api = this.base.replace(/\/\/helm\.localhost(?=:|$)/, "//127.0.0.1");
-      }
-    } catch { /* not set up yet */ }
+    await this.readSetup();
     if (!this.base) { console.log("[helm] no address in helm.json"); this.changed(); return; }
-    this.token = fileToken ?? (await secret("token").catch(() => null));
     message.on((event: { id: number; data: string }) => {
       if (event.id === this.socket) this.hear(event.data);
       else if (!this.socket) this.early.push(event);
     });
     closed.on((event: { id: number }) => { if (event.id === this.socket) this.lost(); });
     void this.connect();
+  }
+
+  /** The Helm app writes its address and keys, and may write new ones while Ardia runs: so this is read before every try. */
+  private async readSetup() {
+    // Helm's address is the person's choice. Without one the plugin stays quiet instead of guessing a port.
+    try {
+      const { url, key, token } = JSON.parse(await readText(`${paths().configDir}/helm.json`));
+      if (typeof url !== "string" || !/^https?:\/\//.test(url)) return;
+      this.appKey = typeof key === "string" ? key : "";
+      this.base = url.replace(/\/+$/, "");
+      this.api = this.base.replace(/\/\/helm\.localhost(?=:|$)/, "//127.0.0.1");
+      this.token = typeof token === "string" && token.trim() ? token.trim() : await secret("token").catch(() => null);
+    } catch { /* not set up yet, or just being written */ }
   }
 
   private headers(): Record<string, string> {
@@ -89,6 +91,7 @@ export class Connection {
   private async connect() {
     this.early = [];
     this.socket = 0;
+    await this.readSetup();
     try {
       const { id } = await websocket(`${this.api.replace(/^http/, "ws")}/ws`, { headers: this.token ? { authorization: `Bearer ${this.token}` } : {} });
       this.socket = id;

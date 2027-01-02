@@ -1,7 +1,7 @@
 /// Bringing things up in the Ardia browser, where Helm's interface is.
 namespace helm.ardia
 
-pub const BUNDLE: str = "dev.ardia.browser"
+pub const BUNDLE: str = "com.ardia.browser"
 
 /// What the app keeps in `ardia.json` about Ardia, for this person's eyes only: the key is what Helm's pages send along.
 @derive(std.Json)

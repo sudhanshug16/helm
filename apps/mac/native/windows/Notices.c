@@ -85,7 +85,7 @@ static bool is_front_app(const char *unless_front) {
     char path[4096];
     if (HelmWinWideToUtf8(wpath, path, sizeof(path)) == 0) return false;
     const char *fg_base = base_name(path);
-    if (ascii_ieq(unless_front, "dev.ardia.browser")) {
+    if (ascii_ieq(unless_front, "com.ardia.browser")) {
         return ascii_ieq(fg_base, "ardia.exe") || ascii_ieq(fg_base, "ardia");
     }
     const char *want_base = base_name(unless_front);

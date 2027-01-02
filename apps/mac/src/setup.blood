@@ -301,16 +301,15 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
     let token = helm.helmd.token(config) ?? ""
     match job.kind {
         "kept" => {
-            let what = helm.plugin.keep_current(p, mut saved) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
             helm.plugin.sync_token(p, saved, token)
+            let what = helm.plugin.keep_current(p, mut saved) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
             std.json.encode(Put { saved, what: "$what" })
         }
         "added" => {
             // 256 bits, a new one each time.
             let bytes: [u8; 32] = [0; 32]
             helm.setup.Native.random(mut bytes)
-            let next = helm.plugin.add(p, saved, std.enc.base64_str(bytes, .UrlNoPad)) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
-            helm.plugin.sync_token(p, next, token)
+            let next = helm.plugin.add(p, saved, std.enc.base64_str(bytes, .UrlNoPad), token) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
             std.json.encode(Put { saved: next })
         }
         _ => {

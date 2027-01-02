@@ -33,18 +33,20 @@ test "adding writes the plugin and a private address with its key" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let room = dir.path().clone()
         let p = places(room)?
-        let saved = add(p, helm.ardia.Saved { permissions_seen: true, login_set: true, turned_on: true }, "k1")?
+        let saved = add(p, helm.ardia.Saved { permissions_seen: true, login_set: true, turned_on: true }, "k1", "tok")?
         assert text("${p.dir()}/src/main.ts") == "one"
         assert in_place(p, saved)
         assert !taken(p)
         assert text(p.address()).contains("\"key\":\"k1\"")
+        // All there before Ardia starts the plugin.
+        assert text(p.address()).contains("\"token\":\"tok\"")
         sync_token(p, saved, "tok_owner_1")
         assert text(p.address()).contains("\"token\":\"tok_owner_1\"")
         if !(std.os.target() is .Windows) { assert mode(p.address())? == 384 }
         // The person switches it on again; the rest they chose stays.
         assert !saved.turned_on && saved.permissions_seen && saved.login_set
         assert !std.sys.Fs.exists("${p.config}/.helm-plugin-new")?
-        let again = add(p, saved, "k2")?
+        let again = add(p, saved, "k2", "tok")?
         assert again.key == "k2" && in_place(p, again) && !in_place(p, saved)
         // Ours was replaced, not kept.
         assert !std.sys.Fs.exists("${p.config}/helm-plugin-kept")?
@@ -57,7 +59,7 @@ test "an update replaces our copy, and leaves one that was edited or taken out" 
         defer std.r#test.TempDir.close_quiet(move dir)
         let room = dir.path().clone()
         let p = places(room)?
-        let saved = add(p, helm.ardia.Saved {}, "k")?
+        let saved = add(p, helm.ardia.Saved {}, "k", "tok")?
         assert keep_current(p, mut saved)? == .Current
         put("${p.source}/src/main.ts", "two")?
         put("${p.source}/src/new.ts", "n")?
@@ -84,10 +86,10 @@ test "a changed copy or a developer's link is kept beside the plugins, never del
             put("$room/work/keep", "x")?
             std.sys.Fs.make_dir_all("${p.config}/plugins")?
             std.sys.Fs.symlink("$room/work", p.dir())?
-            let saved = add(p, helm.ardia.Saved {}, "k")?
+            let saved = add(p, helm.ardia.Saved {}, "k", "tok")?
             assert std.sys.Fs.stat("${p.config}/helm-plugin-kept")?.kind == .Symlink
             put("${p.dir()}/src/main.ts", "mine")?
-            let _ = add(p, saved, "k")?
+            let _ = add(p, saved, "k", "tok")?
             assert text("${p.config}/helm-plugin-kept-2/src/main.ts") == "mine"
             assert text("$room/work/keep") == "x"
         }
@@ -101,10 +103,10 @@ test "a changed copy or a developer's link is kept beside the plugins, never del
         put("$room/work/keep", "x")?
         std.sys.Fs.make_dir_all("${p.config}/plugins")?
         std.sys.Fs.symlink("$room/work", p.dir())?
-        let saved = add(p, helm.ardia.Saved {}, "k")?
+        let saved = add(p, helm.ardia.Saved {}, "k", "tok")?
         assert std.sys.Fs.stat("${p.config}/helm-plugin-kept")?.kind == .Symlink
         put("${p.dir()}/src/main.ts", "mine")?
-        let _ = add(p, saved, "k")?
+        let _ = add(p, saved, "k", "tok")?
         assert text("${p.config}/helm-plugin-kept-2/src/main.ts") == "mine"
         assert text("$room/work/keep") == "x"
     }
@@ -116,7 +118,7 @@ test "another Helm's address, or none, means this one is not in Ardia" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let room = dir.path().clone()
         let p = places(room)?
-        let saved = add(p, helm.ardia.Saved {}, "k")?
+        let saved = add(p, helm.ardia.Saved {}, "k", "tok")?
         put(p.address(), "{\"url\":\"http://helm.localhost:9\",\"key\":\"theirs\"}")?
         assert !in_place(p, saved) && taken(p)
         std.sys.Fs.remove_tree(p.address())?
@@ -131,7 +133,7 @@ test "an app without the plugin in it says so, and touches nothing" {
         let room = dir.path().clone()
         let p = Places { source: "$room/none", config: "$room/config", page: "http://helm.localhost:4242" }
         let said = ""
-        let _ = add(p, helm.ardia.Saved {}, "k") catch {
+        let _ = add(p, helm.ardia.Saved {}, "k", "tok") catch {
             Wrong { why } => { said = why; helm.ardia.Saved {} }
         }
         assert said.contains("no Ardia plugin")

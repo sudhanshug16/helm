@@ -98,12 +98,14 @@ pub fn taken(p: Places) -> bool needs { std.sys.Fs } {
 pub struct Wrong { pub why: str }
 priv fn wrong(e: std.sys.IoError) -> Wrong { Wrong { why: "Helm couldn’t write to Ardia’s folder (${e.kind})." } }
 
-/// Puts Helm into Ardia, or back, under a new `key`. A copy that is not ours is kept beside Ardia's plugins, never deleted.
-pub fn add(p: Places, saved: helm.ardia.Saved, key: str) -> helm.ardia.Saved needs { std.sys.Fs } fails { Wrong } {
+/// Puts Helm into Ardia, or back, under a new `key`. Ardia starts the plugin as soon as its files are there, so the address and keys go first. A copy that is not ours is kept beside Ardia's plugins, never deleted.
+pub fn add(p: Places, saved: helm.ardia.Saved, key: str, token: str) -> helm.ardia.Saved needs { std.sys.Fs } fails { Wrong } {
     try {
+        let _ = shipped(p)?
         if copy(p, saved) == .Changed { set_aside(p)? }
+        std.sys.Fs.make_dir_all(p.config)?
+        helm.ardia.write_private(p.address(), std.json.encode(Address { url: p.page.clone(), key: key.clone(), token: token.clone() }))?
         let files = place(p)?
-        helm.ardia.write_private(p.address(), std.json.encode(Address { url: p.page.clone(), key: key.clone() }))?
         // The person has to switch the new one on again.
         helm.ardia.Saved { added: true, key: key.clone(), files, turned_on: false, permissions_seen: saved.permissions_seen, login_set: saved.login_set }
     } catch {
@@ -132,11 +134,17 @@ pub fn keep_current(p: Places, mut saved: helm.ardia.Saved) -> Kept needs { std.
     .Updated
 }
 
-/// Written beside the plugins folder and moved in whole: Ardia reloads a plugin as soon as its files change.
-priv fn place(p: Places) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+/// The files of the plugin this app ships.
+priv fn shipped(p: Places) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
     let none = "This copy of Helm has no Ardia plugin in it. Install Helm again."
     let .Some(files) = fingerprint(p.source)? else { fail Wrong { why: none } }
     if !files.contains("plugin.json") { fail Wrong { why: none } }
+    files
+}
+
+/// Written beside the plugins folder and moved in whole: Ardia reloads a plugin as soon as its files change.
+priv fn place(p: Places) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    let files = shipped(p)?
     let next = "${p.config}/.helm-plugin-new"
     std.sys.Fs.remove_tree(next)?
     std.sys.Fs.make_dir_all("${p.config}/plugins")?

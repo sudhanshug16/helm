@@ -665,7 +665,7 @@ void helm_open_in(const uint8_t *app, size_t app_len, const uint8_t *url, size_t
     char exe[PATH_MAX] = "";
     if (name[0] == '/' && access(name, X_OK) == 0) {
         snprintf(exe, sizeof(exe), "%s", name);
-    } else if (strcmp(name, "dev.ardia.browser") == 0 || strcmp(name, "ardia") == 0) {
+    } else if (strcmp(name, "com.ardia.browser") == 0 || strcmp(name, "ardia") == 0) {
         HelmLinuxFindExecutable("ardia", exe, sizeof(exe));
     } else if (name[0]) {
         HelmLinuxFindExecutable(name, exe, sizeof(exe));

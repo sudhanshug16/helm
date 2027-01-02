@@ -75,7 +75,7 @@ static bool find_ardia_wide(const char *app_utf8, wchar_t *out, size_t wcap) {
     out[0] = L'\0';
 
     // Explicit path/program override (e.g., HELM_ARDIA_APP in non-released test builds).
-    if (!HelmWinIsReleased() && app_utf8 && app_utf8[0] && _stricmp(app_utf8, "dev.ardia.browser") != 0) {
+    if (!HelmWinIsReleased() && app_utf8 && app_utf8[0] && _stricmp(app_utf8, "com.ardia.browser") != 0) {
         wchar_t wapp[4096];
         HelmWinUtf8ToWide(app_utf8, strlen(app_utf8), wapp, 4096);
         for (size_t i = 0; wapp[i]; i++) if (wapp[i] == L'/') wapp[i] = L'\\';

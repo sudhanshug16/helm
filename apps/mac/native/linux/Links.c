@@ -262,7 +262,7 @@ int32_t helm_setup_find(const uint8_t *app, size_t len) {
         found = access(name, X_OK) == 0;
         const char *slash = strrchr(name, '/');
         if (slash && slash[1]) base = slash + 1;
-    } else if (strcmp(name, "dev.ardia.browser") == 0 || strcmp(name, "ardia") == 0) {
+    } else if (strcmp(name, "com.ardia.browser") == 0 || strcmp(name, "ardia") == 0) {
         found = HelmLinuxFindExecutable("ardia", exe, sizeof(exe));
     } else if (name[0]) {
         found = HelmLinuxFindExecutable(name, exe, sizeof(exe));
