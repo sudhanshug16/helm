@@ -492,7 +492,7 @@ priv fn pop_warm_session(move pool: Vec<WarmSession>, tid: str) -> (Option<WarmS
     (move found, move rest)
 }
 
-priv linear struct RunWorkerArgs {
+priv linear struct AgentRunWorkerArgs {
     run_id: str
     agent_id: str
     thread_id: str
@@ -626,8 +626,8 @@ priv fn resolve_direct_api_key(
     ""
 }
 
-priv fn execute_run_worker(move args: RunWorkerArgs) -> Option<WarmSession> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
-    let RunWorkerArgs { run_id, agent_id, thread_id, epoch, owner_token, base_env, tmp_dir, warm_in, writer, events, flusher_tx, done_tx, cancel_flag, steer_rx } = move args
+priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
+    let AgentRunWorkerArgs { run_id, agent_id, thread_id, epoch, owner_token, base_env, tmp_dir, warm_in, writer, events, flusher_tx, done_tx, cancel_flag, steer_rx } = move args
     let pod_id = writer.pod_id.clone()
     let mcp_url = "http://127.0.0.1:${writer.public_port}/mcp"
 
@@ -1265,7 +1265,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
             let st_ch = std.sync.Channel.unbounded<str>()
             let st_tx = st_ch.sink()
             let st_rx = std.sync.Channel.with_receiver(st_ch) { r => r.share() }
-            let wargs = RunWorkerArgs {
+            let wargs = AgentRunWorkerArgs {
                 run_id: rid.clone(),
                 agent_id: aid,
                 thread_id: tid.clone(),
@@ -1295,7 +1295,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                     })
                 },
                 .Err(se) => {
-                    let RunWorkerArgs { warm_in: ows, writer: ow, events: oe, flusher_tx: oft, done_tx: odt, cancel_flag: ocf, steer_rx: osrx, .. } = move se.arg
+                    let AgentRunWorkerArgs { warm_in: ows, writer: ow, events: oe, flusher_tx: oft, done_tx: odt, cancel_flag: ocf, steer_rx: osrx, .. } = move se.arg
                     close_warm_opt(move ows)
                     std.sync.Receiver.release(move osrx)
                     std.sync.Shared.release_atomic(move ocf)

@@ -1,0 +1,563 @@
+namespace helmd_blood
+
+// ============================================================================
+// TriggerClock, Missed-Schedule Handling (up to `lateMs` / 2h runs once),
+// Event Trigger Matching (Hub webhooks + Android), `triggers.save` (with
+// auto-thread & `runOn`), `triggers.runNow`, and `triggers.draft`.
+// ============================================================================
+
+/// Compute all due timestamps (UTC epoch ms) in `(after_ms, until_ms]` for a `when_json` spec.
+pub fn continuity_due_between_ms(when_json: str, after_ms: i64, until_ms: i64) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    if until_ms <= after_ms { return out }
+    let c = std.json.Cursor.new(std.bytes.of_str(when_json).view_of())
+    let kind = match (try c.opt_str("kind")) { .Ok(.Some(v)) => v, _ => return out }
+    if kind == "once" {
+        let at_s = match (try c.opt_str("at")) { .Ok(.Some(v)) => v, _ => return out }
+        if parse_iso_ms_pub(at_s) is .Some(ams) {
+            if ams > after_ms && ams <= until_ms {
+                out.push(ams)
+            }
+        }
+        return out
+    }
+    if kind == "repeat" {
+        let cron_s = match (try c.opt_str("cron")) { .Ok(.Some(v)) => v, _ => return out }
+        let tz_s = match (try c.opt_str("timezone")) { .Ok(.Some(v)) => v, _ => "UTC" }
+        let .Some(spec) = parse_cron_5(cron_s) else { return out }
+        let tz = load_tz(tz_s) ?? tz_utc()
+        let cur = after_ms
+        let guard: i64 = 0i64
+        while guard < 1000i64 {
+            guard += 1i64
+            let .Some(nxt) = next_due_tz(spec.clone(), cur, tz.clone()) else { break }
+            if nxt > until_ms { break }
+            out.push(nxt)
+            cur = nxt
+        }
+    }
+    out
+}
+
+/// Topic glob matching matching `@helm/protocol` `matchesEvent`:
+/// Supports exact match, trailing `.*` / `.**`, and `*` / `**`.
+pub fn continuity_topic_matches(pattern: str, topic: str) -> bool {
+    if pattern == "*" || pattern == "**" || pattern == topic { return true }
+    if pattern.ends_with(".**") {
+        let pb = std.bytes.of_str(pattern)
+        let prefix = std.text.from_utf8_slice(pb.view_of()[0u64..(pb.len() - 2u64)]) ?? ""
+        return topic.starts_with(prefix)
+    }
+    if pattern.ends_with(".*") {
+        let pb = std.bytes.of_str(pattern)
+        let prefix = std.text.from_utf8_slice(pb.view_of()[0u64..(pb.len() - 1u64)]) ?? ""
+        if !topic.starts_with(prefix.clone()) { return false }
+        let tb = std.bytes.of_str(topic)
+        let rest = std.text.from_utf8_slice(tb.view_of()[prefix.len()..tb.len()]) ?? ""
+        return !((try rest.find(".")) is .Ok(_))
+    }
+    false
+}
+
+/// Deterministic `startOnce`: creates message + queued `agent_runs` row using `sourceId("msg", key)` and
+/// `sourceId("run", key)`. Idempotent across all pods; returns `.Some(run_id)` if created, `.None` if already present.
+pub fn continuity_start_once(
+    mut st: AloneState,
+    thread_id: str,
+    key: str,
+    content: str,
+    author_type: str,
+    author_id: str,
+    author_name: str,
+    pod_id: str,
+    trigger_id_opt: Option<str>,
+    due_at_opt: Option<str>,
+    topic_opt: Option<str>,
+) -> Option<str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let run_id = continuity_source_id("run", key.clone())
+    let msg_id = continuity_source_id("msg", key)
+    if helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(run_id.clone())}]") {
+        return .None
+    }
+    // Verify thread exists and resolve its role_id/task_id
+    let .Some(trb) = st.eng.db.query_rows_bin("SELECT role_id, task_id, kind FROM threads WHERE id = ? LIMIT 1", "[${std.json.encode(thread_id.clone())}]") else {
+        return .None
+    }
+    let trv = trb.view_of()
+    if trv.len() < 8u64 || helmd_oplog.bin_u32(trv, 0u64) == 0u32 { return .None }
+    let (role_id, p1) = helmd_oplog.bin_str(trv, 8u64)
+    let (task_id_opt, p2) = helmd_oplog.bin_opt_str(trv, p1)
+    let (tkind, _) = helmd_oplog.bin_str(trv, p2)
+    let now = alone_now_iso()
+
+    // 1. Commit message (idempotent if already present)
+    let is_task_msg = tkind == "task_thread" && (task_id_opt is .Some(_))
+    let tbl = if is_task_msg { "task_messages" } else { "thread_messages" }
+    if !helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM ${tbl} WHERE id = ? LIMIT 1", "[${std.json.encode(msg_id.clone())}]") {
+        let mf = std.bytes.Bytes.with_capacity(content.len() + 256u64)
+        mf.push_byte(123u8)
+        json_push_kv_str(mut mf, "id", msg_id.clone(), true)
+        if is_task_msg {
+            if task_id_opt.clone() is .Some(tk) { json_push_kv_str(mut mf, "task_id", tk, false) }
+        }
+        json_push_kv_str(mut mf, "thread_id", thread_id.clone(), false)
+        json_push_kv_str(mut mf, "author_type", author_type, false)
+        json_push_kv_str(mut mf, "author_id", author_id, false)
+        json_push_kv_str(mut mf, "author_name", author_name, false)
+        json_push_kv_str(mut mf, "content", content, false)
+        json_push_kv_str(mut mf, "attachments_json", "[]", false)
+        json_push_kv_str(mut mf, "tool_calls_json", "[]", false)
+        json_push_kv_str(mut mf, "created_at", now.clone(), false)
+        mf.push_byte(125u8)
+        let _ = st.eng.commit(tbl, msg_id.clone(), "upsert", helmd_oplog.bytes_to_str(mf), false, .None, .None)
+        let _ = st.eng.commit("threads", thread_id.clone(), "patch", "{\"updated_at\":${std.json.encode(now.clone())},\"status\":\"active\"}", false, .None, .None)
+    }
+
+    // 2. Commit queued `agent_runs` row
+    let rf = std.bytes.Bytes.with_capacity(384u64)
+    rf.push_byte(123u8)
+    json_push_kv_str(mut rf, "id", run_id.clone(), true)
+    json_push_kv_str(mut rf, "agent_id", if role_id.len() > 0u64 { role_id } else { helmd_oplog.DEFAULT_MAIN_AGENT_ID }, false)
+    json_push_kv_str(mut rf, "thread_id", thread_id, false)
+    if task_id_opt is .Some(tk) { json_push_kv_str(mut rf, "task_id", tk, false) }
+    json_push_kv_str(mut rf, "pod_id", pod_id, false)
+    json_push_kv_i64(mut rf, "epoch", 1i64, false)
+    json_push_kv_str(mut rf, "status", "queued", false)
+    json_push_kv_str(mut rf, "model", "default", false)
+    json_push_kv_str(mut rf, "waiting_json", "[${std.json.encode(msg_id)}]", false)
+    if trigger_id_opt is .Some(tid) { json_push_kv_str(mut rf, "trigger_id", tid, false) }
+    if due_at_opt is .Some(da) { json_push_kv_str(mut rf, "due_at", da, false) }
+    if topic_opt is .Some(tp) { json_push_kv_str(mut rf, "topic", tp, false) }
+    json_push_kv_str(mut rf, "created_at", now, false)
+    rf.push_byte(125u8)
+    if st.eng.commit("agent_runs", run_id.clone(), "upsert", helmd_oplog.bytes_to_str(rf), false, .None, .None) is .Ok(_) {
+        return .Some(run_id)
+    }
+    .None
+}
+
+/// Deterministic `missRun`: records a `status = 'skipped'` run for a missed schedule due time
+/// without creating a message or running an agent.
+pub fn continuity_miss_run(
+    mut st: AloneState,
+    trigger_id: str,
+    thread_id: str,
+    due_at_iso: str,
+    error_text: str,
+) -> bool needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let run_id = continuity_source_id("run", continuity_due_key(trigger_id.clone(), due_at_iso.clone()))
+    if helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(run_id.clone())}]") {
+        return false
+    }
+    let role_id = helmd_oplog.DEFAULT_MAIN_AGENT_ID
+    let task_id_opt: Option<str> = .None
+    if st.eng.db.query_rows_bin("SELECT role_id, task_id FROM threads WHERE id = ? LIMIT 1", "[${std.json.encode(thread_id.clone())}]") is .Some(trb) {
+        let trv = trb.view_of()
+        if trv.len() >= 8u64 && helmd_oplog.bin_u32(trv, 0u64) > 0u32 {
+            let (r, p1) = helmd_oplog.bin_str(trv, 8u64)
+            let (tk, _) = helmd_oplog.bin_opt_str(trv, p1)
+            if r.len() > 0u64 { role_id = r }
+            task_id_opt = tk
+        }
+    }
+    let now = alone_now_iso()
+    let rf = std.bytes.Bytes.with_capacity(384u64)
+    rf.push_byte(123u8)
+    json_push_kv_str(mut rf, "id", run_id.clone(), true)
+    json_push_kv_str(mut rf, "agent_id", role_id, false)
+    json_push_kv_str(mut rf, "thread_id", thread_id, false)
+    if task_id_opt is .Some(tk) { json_push_kv_str(mut rf, "task_id", tk, false) }
+    json_push_kv_str(mut rf, "pod_id", NOBODY_POD_ID, false)
+    json_push_kv_i64(mut rf, "epoch", 1i64, false)
+    json_push_kv_str(mut rf, "status", "skipped", false)
+    json_push_kv_str(mut rf, "model", "default", false)
+    json_push_kv_str(mut rf, "error", error_text, false)
+    json_push_kv_str(mut rf, "trigger_id", trigger_id, false)
+    json_push_kv_str(mut rf, "due_at", due_at_iso, false)
+    json_push_kv_str(mut rf, "created_at", now.clone(), false)
+    json_push_kv_str(mut rf, "finished_at", now, false)
+    rf.push_byte(125u8)
+    st.eng.commit("agent_runs", run_id, "upsert", helmd_oplog.bytes_to_str(rf), false, .None, .None) is .Ok(_)
+}
+
+/// One TriggerClock round (mirrors `packages/daemon/src/triggers/clock.ts`):
+/// - When Hub is configured, ONLY fires when Hub answered recently (`hub_online == true`) so cut-off pods never race (S5).
+/// - Skips queued `NOBODY` runs whose `due_at` exceeded `late_ms + late_ms/12`.
+/// - For each enabled `once`/`repeat` trigger:
+///   - Computes `due_between(when, max(since, lastDue), now)`.
+///   - If newest due time is within `late_ms`: runs ONCE (`start_once`) and records a single missed line for any older skipped due times.
+///   - If newest due time is older than `late_ms`: records `miss_run` (`status = "skipped"`, 0 executions).
+pub fn continuity_trigger_clock_round(
+    writer: view AloneWriter,
+    events: view AloneEventPublisher,
+    hub_configured: bool,
+    hub_online: bool,
+    late_ms: i64,
+) -> i64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if hub_configured && !hub_online { return 0i64 }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let created: i64 = 0i64
+
+    let .Some(st) = writer.acquire() else { return 0i64 }
+    let now_iso = helmd_oplog.format_iso_utc_ms(now_ms)
+    let expire_cutoff = late_ms + (late_ms / 12i64)
+
+    // 1. Expire queued `NOBODY` trigger runs past `late_ms + late_ms/12`
+    if st.eng.db.query_rows_bin(
+        "SELECT id, due_at FROM agent_runs WHERE pod_id = ? AND status = 'queued' AND started_at IS NULL AND due_at IS NOT NULL",
+        "[${std.json.encode(NOBODY_POD_ID)}]",
+    ) is .Some(wrb) {
+        let wrv = wrb.view_of()
+        if wrv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(wrv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (rid, p1) = helmd_oplog.bin_str(wrv, pos)
+                let (da, p2) = helmd_oplog.bin_str(wrv, p1)
+                pos = p2
+                if parse_iso_ms_pub(da) is .Some(dms) {
+                    if now_ms - dms > expire_cutoff {
+                        let patch = "{\"status\":\"skipped\",\"error\":\"Missed: no computer could do it in time.\",\"finished_at\":${std.json.encode(now_iso.clone())}}"
+                        if st.eng.commit("agent_runs", rid.clone(), "patch", patch, false, .None, .None) is .Ok(_) {
+                            created += 1i64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan enabled triggers
+    if st.eng.db.query_rows_bin(
+        "SELECT id, name, when_json, say, thread_id, home_pod_id, since FROM triggers WHERE deleted_at IS NULL AND enabled = 1",
+        "[]",
+    ) is .Some(trb) {
+        let trv = trb.view_of()
+        if trv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(trv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (tid, p1) = helmd_oplog.bin_str(trv, pos)
+                let (tname, p2) = helmd_oplog.bin_str(trv, p1)
+                let (wjson, p3) = helmd_oplog.bin_str(trv, p2)
+                let (say, p4) = helmd_oplog.bin_str(trv, p3)
+                let (thr_id, p5) = helmd_oplog.bin_str(trv, p4)
+                let (home_pod, p6) = helmd_oplog.bin_str(trv, p5)
+                let (since_iso, p7) = helmd_oplog.bin_str(trv, p6)
+                pos = p7
+
+                if thr_id.len() == 0u64 { continue }
+                if !hub_configured {
+                    let eff_home = home_pod.clone()
+                    if st.eng.db.query_rows_bin("SELECT pinned_pod_id FROM threads WHERE id = ? LIMIT 1", "[${std.json.encode(thr_id.clone())}]") is .Some(prb) {
+                        let prv = prb.view_of()
+                        if prv.len() >= 8u64 && helmd_oplog.bin_u32(prv, 0u64) > 0u32 {
+                            let (pp, _) = helmd_oplog.bin_opt_str(prv, 8u64)
+                            if pp is .Some(p) { if p.len() > 0u64 { eff_home = p } }
+                        }
+                    }
+                    if eff_home != st.pod_id { continue }
+                }
+
+                let after_ms = parse_iso_ms_pub(since_iso) ?? 0i64
+                if st.eng.db.query_rows_bin(
+                    "SELECT MAX(due_at) FROM agent_runs WHERE trigger_id = ? AND due_at IS NOT NULL",
+                    "[${std.json.encode(tid.clone())}]",
+                ) is .Some(lrb) {
+                    let lrv = lrb.view_of()
+                    if lrv.len() >= 8u64 && helmd_oplog.bin_u32(lrv, 0u64) > 0u32 {
+                        let (ld_opt, _) = helmd_oplog.bin_opt_str(lrv, 8u64)
+                        if ld_opt is .Some(ld) {
+                            if parse_iso_ms_pub(ld) is .Some(ldms) {
+                                if ldms > after_ms { after_ms = ldms }
+                            }
+                        }
+                    }
+                }
+
+                let dues = continuity_due_between_ms(wjson, after_ms, now_ms)
+                if dues.len() == 0u64 { continue }
+
+                let newest_ms = dues[dues.len() - 1u64]
+                let in_time = (now_ms - newest_ms) <= late_ms
+                if in_time {
+                    if dues.len() > 1u64 {
+                        let prev_missed_iso = helmd_oplog.format_iso_utc_ms(dues[dues.len() - 2u64])
+                        let miss_msg = "Missed ${std.text.show(dues.len() - 1u64)} times: no computer was there."
+                        let _ = continuity_miss_run(mut st, tid.clone(), thr_id.clone(), prev_missed_iso, miss_msg)
+                    }
+                    let newest_iso = helmd_oplog.format_iso_utc_ms(newest_ms)
+                    let target_pod = if hub_configured { NOBODY_POD_ID } else { st.pod_id.clone() }
+                    if continuity_start_once(
+                        mut st,
+                        thr_id.clone(),
+                        continuity_due_key(tid.clone(), newest_iso.clone()),
+                        say,
+                        "system",
+                        tid.clone(),
+                        tname,
+                        target_pod,
+                        .Some(tid),
+                        .Some(newest_iso),
+                        .None,
+                    ) is .Some(rid) {
+                        created += 1i64
+                        let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"runId\":${std.json.encode(rid)},\"status\":\"queued\"}")
+                    }
+                } else {
+                    let newest_iso = helmd_oplog.format_iso_utc_ms(newest_ms)
+                    let miss_msg = if dues.len() > 1u64 {
+                        "Missed ${std.text.show(dues.len())} times since ${helmd_oplog.format_iso_utc_ms(dues[0u64])}: no computer was there."
+                    } else {
+                        "Missed ${newest_iso}: no computer was there."
+                    }
+                    if continuity_miss_run(mut st, tid, thr_id, newest_iso, miss_msg) {
+                        created += 1i64
+                    }
+                }
+            }
+        }
+    }
+    writer.put(st)
+    created
+}
+
+/// Fire matching enabled `event` triggers for an incoming webhook or Android event.
+pub fn continuity_fire_event_triggers_impl(
+    writer: view AloneWriter,
+    events: view AloneEventPublisher,
+    topic: str,
+    event_id: str,
+) -> i64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fired: i64 = 0i64
+    let .Some(st) = writer.acquire() else { return 0i64 }
+    let hub_cfg = hub_load_bg_config(st.eng.db, st.data_dir.clone(), 0i64) is .Some(_)
+    if st.eng.db.query_rows_bin(
+        "SELECT id, name, when_json, say, thread_id FROM triggers WHERE deleted_at IS NULL AND enabled = 1",
+        "[]",
+    ) is .Some(trb) {
+        let trv = trb.view_of()
+        if trv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(trv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (tid, p1) = helmd_oplog.bin_str(trv, pos)
+                let (tname, p2) = helmd_oplog.bin_str(trv, p1)
+                let (wjson, p3) = helmd_oplog.bin_str(trv, p2)
+                let (say, p4) = helmd_oplog.bin_str(trv, p3)
+                let (thr_id, p5) = helmd_oplog.bin_str(trv, p4)
+                pos = p5
+                if thr_id.len() == 0u64 { continue }
+                let wc = std.json.Cursor.new(std.bytes.of_str(wjson).view_of())
+                let wkind = match (try wc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => continue }
+                if wkind != "event" { continue }
+                let wtopic = match (try wc.opt_str("topic")) { .Ok(.Some(v)) => v, _ => continue }
+                if !continuity_topic_matches(wtopic, topic.clone()) { continue }
+
+                let target_pod = if hub_cfg { NOBODY_POD_ID } else { st.pod_id.clone() }
+                let ev_content = if say.len() > 0u64 { say } else { "[event ${topic}] ${event_id}" }
+                if continuity_start_once(
+                    mut st,
+                    thr_id,
+                    continuity_event_key(tid.clone(), event_id.clone()),
+                    ev_content,
+                    "system",
+                    tid.clone(),
+                    tname,
+                    target_pod,
+                    .Some(tid),
+                    .None,
+                    .Some(topic.clone()),
+                ) is .Some(rid) {
+                    fired += 1i64
+                    let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"runId\":${std.json.encode(rid)},\"status\":\"queued\"}")
+                }
+            }
+        }
+    }
+    writer.put(st)
+    fired
+}
+
+/// Upgraded `triggers.save`: auto-creates a thread when `threadId` is omitted, honors
+/// `runOn: { podId, only }` (sets `pinned_pod_id` on thread when `only == true`, and `home_pod_id`).
+pub fn continuity_triggers_save_rpc(
+    mut st: AloneState,
+    id: str,
+    params_raw: str,
+) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let name = match (try pc.opt_str("name")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name is required"), .None),
+    }
+    if name.len() == 0u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name is required"), .None)
+    }
+    let say = match (try pc.opt_str("say")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "say is required"), .None),
+    }
+    let .Ok(.Some(wc)) = (try pc.opt_field("when")) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "when is required"), .None)
+    }
+    let wb = std.bytes.Bytes.with_capacity(128u64)
+    if !helmd_oplog.write_canonical_cursor(wc, mut wb) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid when"), .None)
+    }
+    let when_json = helmd_oplog.bytes_to_str(wb)
+    let enabled = match (try pc.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => true }
+
+    // Parse optional `runOn: { podId, only }`
+    let run_on_pod: Option<str> = .None
+    let run_on_only = false
+    if (try pc.opt_field("runOn")) is .Ok(.Some(roc)) {
+        if (try roc.opt_str("podId")) is .Ok(.Some(p)) {
+            if p.len() > 0u64 { run_on_pod = .Some(p) }
+        }
+        if (try roc.opt_bool("only")) is .Ok(.Some(o)) { run_on_only = o }
+    }
+
+    let home_pod = match run_on_pod.clone() {
+        .Some(rp) => rp,
+        .None => match (try pc.opt_str("homePodId")) {
+            .Ok(.Some(v)) => if v.len() > 0u64 { v } else { st.pod_id.clone() },
+            _ => st.pod_id.clone(),
+        },
+    }
+
+    let now = alone_now_iso()
+    let thread_id = match (try pc.opt_str("threadId")) {
+        .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "" },
+        _ => "",
+    }
+    if thread_id.len() == 0u64 {
+        // Auto-create a dedicated thread for the trigger (matches TS `core.saveTrigger`)
+        thread_id = alone_new_id("thr")
+        let tf = std.bytes.Bytes.with_capacity(256u64)
+        tf.push_byte(123u8)
+        json_push_kv_str(mut tf, "id", thread_id.clone(), true)
+        json_push_kv_str(mut tf, "role_id", helmd_oplog.DEFAULT_MAIN_AGENT_ID, false)
+        json_push_kv_str(mut tf, "title", name.clone(), false)
+        json_push_kv_str(mut tf, "kind", "side_chat", false)
+        json_push_kv_str(mut tf, "status", "active", false)
+        if run_on_only {
+            if run_on_pod.clone() is .Some(pp) {
+                json_push_kv_str(mut tf, "pinned_pod_id", pp, false)
+            }
+        }
+        json_push_kv_str(mut tf, "created_at", now.clone(), false)
+        json_push_kv_str(mut tf, "updated_at", now.clone(), false)
+        tf.push_byte(125u8)
+        let _ = st.eng.commit("threads", thread_id.clone(), "upsert", helmd_oplog.bytes_to_str(tf), false, .None, .None)
+    } else if run_on_only {
+        if run_on_pod.clone() is .Some(pp) {
+            let _ = st.eng.commit("threads", thread_id.clone(), "patch", "{\"pinned_pod_id\":${std.json.encode(pp)},\"updated_at\":${std.json.encode(now.clone())}}", false, .None, .None)
+        }
+    }
+
+    let trg_id = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => if v.len() > 0u64 { v } else { alone_new_id("trg") },
+        _ => alone_new_id("trg"),
+    }
+
+    let f = std.bytes.Bytes.with_capacity(384u64)
+    f.push_byte(123u8)
+    json_push_kv_str(mut f, "id", trg_id.clone(), true)
+    json_push_kv_str(mut f, "name", name.clone(), false)
+    json_push_kv_str(mut f, "when_json", when_json.clone(), false)
+    json_push_kv_str(mut f, "say", say.clone(), false)
+    json_push_kv_str(mut f, "thread_id", thread_id.clone(), false)
+    json_push_kv_str(mut f, "home_pod_id", home_pod.clone(), false)
+    json_push_kv_i64(mut f, "enabled", if enabled { 1i64 } else { 0i64 }, false)
+    json_push_kv_str(mut f, "since", now.clone(), false)
+    json_push_kv_str(mut f, "created_at", now.clone(), false)
+    json_push_kv_str(mut f, "updated_at", now.clone(), false)
+    json_push_kv_raw(mut f, "deleted_at", "null", false)
+    f.push_byte(125u8)
+
+    if st.eng.commit("triggers", trg_id.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) is .Err(e) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None)
+    }
+
+    let in_words = when_in_words(when_json.clone())
+    let item = std.bytes.Bytes.with_capacity(384u64)
+    item.push_byte(123u8)
+    json_push_kv_str(mut item, "id", trg_id.clone(), true)
+    json_push_kv_str(mut item, "name", name, false)
+    json_push_kv_raw(mut item, "when", when_json, false)
+    json_push_kv_str(mut item, "inWords", in_words, false)
+    json_push_kv_str(mut item, "say", say, false)
+    json_push_kv_str(mut item, "threadId", thread_id, false)
+    json_push_kv_str(mut item, "homePodId", home_pod, false)
+    json_push_kv_bool(mut item, "enabled", enabled, false)
+    json_push_kv_str(mut item, "since", now.clone(), false)
+    json_push_kv_str(mut item, "createdAt", now.clone(), false)
+    json_push_kv_str(mut item, "updatedAt", now, false)
+    item.push_byte(125u8)
+    let item_s = helmd_oplog.bytes_to_str(item)
+    (200u16, helmd_protocol.rpc_ok_raw(id, "{\"item\":${item_s.clone()}}"), .Some(("triggers", "trigger.updated", "{\"type\":\"trigger.updated\",\"triggerId\":${std.json.encode(trg_id)}}")))
+}
+
+/// `triggers.runNow` & `triggers.draft` RPCs
+pub fn continuity_triggers_extra_rpc(
+    mut st: AloneState,
+    id: str,
+    method: str,
+    params_raw: str,
+) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    if method == "triggers.runNow" {
+        let tid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"), .None),
+        }
+        let .Some(rb) = st.eng.db.query_rows_bin(
+            "SELECT name, say, thread_id FROM triggers WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+            "[${std.json.encode(tid.clone())}]",
+        ) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "trigger not found"), .None)
+        }
+        let rv = rb.view_of()
+        if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 {
+            return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "trigger not found"), .None)
+        }
+        let (tname, p1) = helmd_oplog.bin_str(rv, 8u64)
+        let (say, p2) = helmd_oplog.bin_str(rv, p1)
+        let (thr_id, _) = helmd_oplog.bin_str(rv, p2)
+        let now = alone_now_iso()
+        let key = "manual:${tid}:${alone_new_id("m")}"
+        let .Some(rid) = continuity_start_once(mut st, thr_id, key, say, "owner", "owner", tname, st.pod_id.clone(), .Some(tid), .Some(now), .None) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "internal", "failed to start trigger run"), .None)
+        }
+        return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"runId\":${std.json.encode(rid.clone())}}"), .Some(("runs", "run.updated", "{\"type\":\"run.updated\",\"runId\":${std.json.encode(rid)},\"status\":\"queued\"}")))
+    }
+
+    if method == "triggers.draft" {
+        let prompt = match (try pc.opt_str("prompt")) {
+            .Ok(.Some(v)) => v.trim().clone(),
+            _ => match (try pc.opt_str("text")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" },
+        }
+        if prompt.len() == 0u64 {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "prompt is required"), .None)
+        }
+        let tz = match (try pc.opt_str("timezone")) { .Ok(.Some(v)) => v, _ => "UTC" }
+        let low = std.text.ascii_lower_str(prompt.clone())
+        let cron = if (try low.find("every hour")) is .Ok(_) || (try low.find("hourly")) is .Ok(_) {
+            "0 * * * *"
+        } else if (try low.find("monday")) is .Ok(_) {
+            "0 9 * * 1"
+        } else {
+            "0 9 * * *"
+        }
+        let when_j = "{\"kind\":\"repeat\",\"cron\":${std.json.encode(cron)},\"timezone\":${std.json.encode(tz)}}"
+        let in_words = when_in_words(when_j.clone())
+        let res = "{\"draft\":{\"name\":${std.json.encode(prompt.clone())},\"say\":${std.json.encode(prompt)},\"when\":${when_j},\"inWords\":${std.json.encode(in_words)}}}"
+        return (200u16, helmd_protocol.rpc_ok_raw(id, res), .None)
+    }
+
+    (200u16, helmd_protocol.rpc_error_json(id, "not_found", "unknown trigger method"), .None)
+}

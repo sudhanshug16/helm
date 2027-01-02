@@ -1,10 +1,11 @@
 import { memo, useState } from "react";
-import { Image, Linking, Modal, Pressable, Text, View } from "react-native";
+import { Image, Linking, Modal, Pressable, StyleSheet, View } from "react-native";
 import type { Attachment, MessagePart } from "@helm/protocol";
 import { canUseFiles, saveToPhone } from "../../lib/device-files";
-import { errorText, pod } from "../../lib/helm";
-import { useThemeColors } from "../../lib/theme";
-import { Button, monoFont } from "../ui";
+import { pod } from "../../lib/helm";
+import { plainErrorText } from "../../lib/plain-error";
+import { radius, useThemeColors } from "../../lib/theme";
+import { Button, Icon, Text } from "../kit";
 import { resolveImageUri, safeImageUrl, safeLinkUrl } from "./MarkdownText";
 
 type ContextPart = Extract<MessagePart, { kind: "context" }>;
@@ -54,19 +55,17 @@ const ContextChipItem = memo(function ContextChipItem({
           gap: 6,
           paddingHorizontal: 10,
           paddingVertical: 5,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: c.line,
-          backgroundColor: c.panel,
+          borderRadius: radius.full,
+          backgroundColor: c.surface,
           maxWidth: "100%",
         }}
       >
-        <Text style={{ color: c.muted, fontSize: 11 }}>◎</Text>
-        <Text numberOfLines={1} style={{ color: c.text, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
+        <Icon name="globe" size={12} color={c.muted} />
+        <Text numberOfLines={1} variant="caption" weight="medium" style={{ flexShrink: 1 }}>
           {part.label}
         </Text>
         {host && host !== part.label ? (
-          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11.5, maxWidth: 120 }}>
+          <Text numberOfLines={1} variant="caption" tone="muted" style={{ maxWidth: 120 }}>
             {host}
           </Text>
         ) : null}
@@ -105,33 +104,28 @@ const ContextChipItem = memo(function ContextChipItem({
           gap: 6,
           paddingHorizontal: 10,
           paddingVertical: 5,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: open ? c.accent + "66" : c.line,
-          backgroundColor: c.panel,
+          borderRadius: radius.full,
+          backgroundColor: pressed ? c.press : c.surface,
           maxWidth: "100%",
-          opacity: pressed ? 0.7 : 1,
         })}
       >
-        <Text style={{ color: c.accent, fontSize: 11, flexShrink: 0 }}>{glyph}</Text>
-        <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11.5, flexShrink: 0 }}>{prefix}</Text>
-        <Text numberOfLines={1} style={{ color: c.text, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
+        <Text variant="caption" tone="accent" style={{ flexShrink: 0 }}>{glyph}</Text>
+        <Text numberOfLines={1} variant="caption" tone="muted" style={{ flexShrink: 0 }}>{prefix}</Text>
+        <Text numberOfLines={1} variant="caption" weight="medium" style={{ flexShrink: 1 }}>
           {part.label}
         </Text>
-        <Text style={{ color: c.muted, fontSize: 10, flexShrink: 0 }}>{open ? "▾" : "▸"}</Text>
+        <Icon name={open ? "chevron-down" : "chevron-right"} size={12} color={c.subtle} />
       </Pressable>
       {open ? (
         <View
           style={{
             alignSelf: "stretch",
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: c.line,
-            backgroundColor: c.panel,
+            borderRadius: radius.sm,
+            backgroundColor: c.surface,
             padding: 10,
           }}
         >
-          <Text selectable style={{ color: c.muted, fontFamily: monoFont, fontSize: 11.5, lineHeight: 17 }}>
+          <Text selectable variant="caption" mono tone="muted">
             {part.detail}
           </Text>
         </View>
@@ -179,21 +173,19 @@ export const CitationCard = memo(function CitationCard({
   const cardBody = (
     <View
       style={{
-        borderRadius: 9,
-        backgroundColor: c.panel,
-        borderLeftWidth: 2.5,
+        borderRadius: radius.sm,
+        backgroundColor: c.surface,
+        borderLeftWidth: 2,
         borderLeftColor: c.accent,
-        borderWidth: 1,
-        borderColor: c.line,
         paddingHorizontal: 10,
         paddingVertical: 7,
       }}
     >
-      <Text numberOfLines={3} style={{ color: c.muted, fontSize: 12.5, lineHeight: 18 }}>
+      <Text numberOfLines={3} variant="meta" tone="muted">
         {hasSurrounding ? (
           <>
             {prefix ? `…${prefix} ` : null}
-            <Text style={{ color: c.text, backgroundColor: c.accentSoft }}>{quote}</Text>
+            <Text variant="meta" style={{ backgroundColor: c.accentSoft }}>{quote}</Text>
             {suffix ? ` ${suffix}…` : null}
           </>
         ) : (
@@ -218,7 +210,7 @@ export const CitationCard = memo(function CitationCard({
         cardBody
       )}
       {citation.comment ? (
-        <Text selectable style={{ color: c.text, fontSize: 15, lineHeight: 22 }}>
+        <Text selectable variant="row">
           {citation.comment}
         </Text>
       ) : null}
@@ -253,7 +245,7 @@ const AttachmentItem = memo(function AttachmentItem({
       const place = await saveToPhone(pod, savePath, attachment.name, attachment.mimeType ?? "application/octet-stream");
       setState(place ? { text: `Saved to ${place}` } : {});
     } catch (error) {
-      setState({ text: errorText(error), error: true });
+      setState({ text: plainErrorText(error), error: true });
     }
   }
 
@@ -323,23 +315,22 @@ const AttachmentItem = memo(function AttachmentItem({
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
-        backgroundColor: c.panel,
-        borderRadius: 10,
-        borderWidth: 1,
+        backgroundColor: pressed ? c.press : c.surface,
+        borderRadius: radius.sm,
+        borderWidth: StyleSheet.hairlineWidth,
         borderColor: c.line,
         paddingHorizontal: 10,
         paddingVertical: 6,
-        opacity: pressed ? 0.68 : 1,
         maxWidth: "100%",
       })}
     >
-      <Text style={{ color: c.muted, fontSize: 12 }}>{isImage ? "▣" : "📎"}</Text>
-      <Text numberOfLines={1} style={{ color: c.text, fontSize: 12.5, fontWeight: "600", flexShrink: 1, maxWidth: 180 }}>
+      <Icon name={isImage ? "image" : "paperclip"} size={13} color={c.muted} />
+      <Text numberOfLines={1} variant="caption" weight="medium" style={{ flexShrink: 1, maxWidth: 180 }}>
         {attachment.name}
       </Text>
-      {sizeLabel ? <Text style={{ color: c.muted, fontSize: 11 }}>{sizeLabel}</Text> : null}
+      {sizeLabel ? <Text variant="caption" tone="subtle">{sizeLabel}</Text> : null}
       {state.text ? (
-        <Text numberOfLines={2} style={{ color: state.error ? c.red : c.muted, fontSize: 11, flexShrink: 1 }}>
+        <Text numberOfLines={2} variant="caption" tone={state.error ? "danger" : "muted"} style={{ flexShrink: 1 }}>
           · {state.text}
         </Text>
       ) : null}

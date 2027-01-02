@@ -1,24 +1,24 @@
 import { useState } from "react";
-import { Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import { toPlainError, type AppConnectionMatch, type AppSourceState, type ComponentId, type QueryId } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Banner, Button, useUi, type Tone } from "../ui";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, Icon, Text } from "../kit";
 import { shortClockTime, type MobileAppHost } from "./types";
 
-function titleForError(state: AppSourceState, noun: string): { title: string; tone: Tone } {
+function titleForError(state: AppSourceState, noun: string): { title: string; danger: boolean } {
   switch (state.errorKind) {
     case "not_signed_in":
-      return { title: `Sign in needed for ${noun}`, tone: "gold" };
+      return { title: `Sign in needed for ${noun}`, danger: false };
     case "not_allowed":
-      return { title: `You don't have access to ${noun}`, tone: "gold" };
+      return { title: `You don't have access to ${noun}`, danger: false };
     case "server_away":
-      return { title: `Can't reach the server for ${noun}`, tone: "gold" };
+      return { title: `Can't reach the server for ${noun}`, danger: false };
     case "too_slow":
-      return { title: `${noun} took too long to load`, tone: "gold" };
+      return { title: `${noun} took too long to load`, danger: false };
     case "changed":
-      return { title: `${noun} needs an update`, tone: "gold" };
+      return { title: `${noun} needs an update`, danger: false };
     default:
-      return { title: `Couldn't load ${noun}`, tone: "red" };
+      return { title: `Couldn't load ${noun}`, danger: true };
   }
 }
 
@@ -50,7 +50,7 @@ export function ConnectionPromptCard({
   onBind: (slot: string, connectionId: string) => Promise<void>;
   onRefresh: () => void;
 }) {
-  const s = useUi();
+  const c = useThemeColors();
   const [busy, setBusy] = useState(false);
 
   async function choose(connectionId: string) {
@@ -67,68 +67,71 @@ export function ConnectionPromptCard({
   if (match.state === "needs_consent" && match.candidates[0]) {
     const target = match.candidates[0];
     return (
-      <Banner
-        tone="accent"
-        title={`Let this app use ${match.name}?`}
-        body={`${match.why}${target.url ? ` (${target.url})` : ""}`}
-        action={
-          <View style={s.actions}>
-            <Button
-              size="sm"
-              tone="primary"
-              label={`Allow ${target.name}`}
-              loading={busy}
-              disabled={offline || busy}
-              onPress={() => void choose(target.id)}
-            />
-          </View>
-        }
-      />
+      <View accessibilityRole="alert" style={[styles.card, { backgroundColor: c.accentSoft, borderRadius: radius.sm }]}>
+        <Text variant="meta" weight="semibold" tone="accent">
+          Let this app use {match.name}?
+        </Text>
+        <Text variant="meta" tone="muted">
+          {match.why}{target.url ? ` (${target.url})` : ""}
+        </Text>
+        <View style={styles.actions}>
+          <Button
+            size="sm"
+            tone="primary"
+            label={`Allow ${target.name}`}
+            loading={busy}
+            disabled={offline || busy}
+            onPress={() => void choose(target.id)}
+          />
+        </View>
+      </View>
     );
   }
 
   if (match.state === "ambiguous" && match.candidates.length > 0) {
     return (
-      <Banner
-        tone="gold"
-        title={`Choose which ${match.name} connection to use`}
-        body={match.why}
-        action={
-          <View style={s.actions}>
-            {match.candidates.map((cand) => (
-              <Button
-                key={cand.id}
-                size="sm"
-                tone="primary"
-                label={cand.name}
-                loading={busy}
-                disabled={offline || busy}
-                onPress={() => void choose(cand.id)}
-              />
-            ))}
-          </View>
-        }
-      />
+      <View accessibilityRole="alert" style={[styles.card, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+        <Text variant="meta" weight="semibold" tone="warn">
+          Choose which {match.name} connection to use
+        </Text>
+        <Text variant="meta" tone="muted">{match.why}</Text>
+        <View style={styles.actions}>
+          {match.candidates.map((cand) => (
+            <Button
+              key={cand.id}
+              size="sm"
+              tone="primary"
+              label={cand.name}
+              loading={busy}
+              disabled={offline || busy}
+              onPress={() => void choose(cand.id)}
+            />
+          ))}
+        </View>
+      </View>
     );
   }
 
   return (
-    <Banner
-      tone="gold"
-      title={`Sign in to ${match.name}`}
-      body={offline ? `${match.why} You're offline — sign in once you're back online.` : `${match.why} Sign in on your computer, then tap Try again.`}
-      action={
-        <View style={s.actions}>
-          <Button
-            size="sm"
-            tone="primary"
-            label={`Sign in to ${match.name}`}
-            disabled={offline}
-            onPress={onRefresh}
-          />
-        </View>
-      }
-    />
+    <View accessibilityRole="alert" style={[styles.card, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+      <Text variant="meta" weight="semibold" tone="warn">
+        Sign in to {match.name}
+      </Text>
+      <Text variant="meta" tone="muted">
+        {offline
+          ? `${match.why} You're offline — sign in once you're back online.`
+          : `${match.why} Sign in on your computer, then tap Try again.`}
+      </Text>
+      <View style={styles.actions}>
+        <Button
+          size="sm"
+          tone="primary"
+          label={`Sign in to ${match.name}`}
+          disabled={offline}
+          onPress={onRefresh}
+        />
+      </View>
+    </View>
   );
 }
 
@@ -154,7 +157,6 @@ export function PartErrorCard({
   customErrorText?: string;
   hasLastGood?: boolean;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const [reported, setReported] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
@@ -174,9 +176,7 @@ export function PartErrorCard({
   }
 
   if (state.status === "cached" && !state.errorKind && !state.errorMessage) {
-    // Fresh online cache hits are normal live responses — never show a false "saved" warning bar.
     if (!state.stale) return null;
-    // When offline, the sticky offline bar at the top of the screen already shows the timestamp.
     if (host.offline) return null;
 
     const when = shortClockTime(state.fetchedAt);
@@ -185,29 +185,19 @@ export function PartErrorCard({
     return (
       <View
         accessibilityRole="alert"
-        style={{
-          backgroundColor: c.goldDark,
-          borderColor: c.gold + "55",
-          borderWidth: 1,
-          borderRadius: 12,
-          paddingHorizontal: 12,
-          paddingVertical: 8,
-          gap: 6,
-        }}
+        style={[styles.staleStrip, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Text style={{ color: c.gold, fontSize: 12, fontWeight: "700", flex: 1 }}>
-            {`Showing saved ${noun}${when ? ` from ${when}` : ""}`}
-          </Text>
-          {canRetry && queryId ? (
-            <Button size="sm" tone="ghost" label="Refresh" onPress={() => host.retrySource(queryId)} />
-          ) : null}
-        </View>
+        <Text variant="caption" weight="medium" tone="warn" style={styles.flex1}>
+          {`Showing saved ${noun}${when ? ` from ${when}` : ""}`}
+        </Text>
+        {canRetry && queryId ? (
+          <Button size="sm" tone="ghost" label="Refresh" onPress={() => host.retrySource(queryId)} />
+        ) : null}
       </View>
     );
   }
 
-  const { title, tone } = titleForError(state, noun);
+  const { title, danger } = titleForError(state, noun);
   const { body, details } = bodyForError(state, customErrorText);
   const when = (hasLastGood || state.status === "cached") && state.fetchedAt ? shortClockTime(state.fetchedAt) : "";
   const canRetry = state.canRetry !== false && !host.offline;
@@ -215,68 +205,106 @@ export function PartErrorCard({
   const canTell = Boolean(state.canTellOwner ?? host.isCompanyApp) && !host.offline;
 
   return (
-    <Banner
-      tone={tone}
-      title={title}
-      body={`${body}${when ? ` Showing what was there at ${when} below.` : ""}`}
-      action={
-        <View style={{ gap: 8 }}>
-          <View style={s.actions}>
-            {canRetry ? (
-              <Button
-                size="sm"
-                tone="primary"
-                label="Try again"
-                onPress={() => (queryId ? host.retrySource(queryId) : host.refresh())}
-              />
-            ) : null}
-            {canFix ? (
-              <Button
-                size="sm"
-                tone="violet"
-                label="Ask Helm to fix it"
-                onPress={() =>
-                  host.fixWithHelm({
-                    componentId,
-                    queryId,
-                    label: noun,
-                    detail: `${title}: ${body}`,
-                  })
-                }
-              />
-            ) : null}
-            {canTell ? (
-              <Button
-                size="sm"
-                label={reported ? "Owner told" : "Tell the owner"}
-                disabled={reported}
-                onPress={() => {
-                  setReported(true);
-                  host.tellOwner({
-                    componentId,
-                    sourceId: queryId,
-                    title,
-                    detail: body,
-                  });
-                }}
-              />
-            ) : null}
-            {details ? (
-              <Button
-                size="sm"
-                tone="ghost"
-                label={showDetails ? "Hide details" : "Details"}
-                onPress={() => setShowDetails((v) => !v)}
-              />
-            ) : null}
-          </View>
-          {showDetails && details ? (
-            <Text style={{ color: c.muted, fontSize: 11, lineHeight: 16 }}>
-              {details}
-            </Text>
-          ) : null}
+    <View
+      accessibilityRole="alert"
+      style={[styles.card, { backgroundColor: danger ? c.dangerSoft : c.warnSoft, borderRadius: radius.sm }]}
+    >
+      <View style={styles.head}>
+        <Icon name={danger ? "alert-circle" : "alert-triangle"} size={16} color={danger ? c.danger : c.warn} />
+        <Text variant="meta" weight="semibold" tone={danger ? "danger" : "warn"} style={styles.flex1}>
+          {title}
+        </Text>
+      </View>
+      <Text variant="meta" tone="muted">
+        {`${body}${when ? ` Showing what was there at ${when} below.` : ""}`}
+      </Text>
+      <View style={styles.actions}>
+        {canRetry ? (
+          <Button
+            size="sm"
+            tone="primary"
+            label="Try again"
+            onPress={() => (queryId ? host.retrySource(queryId) : host.refresh())}
+          />
+        ) : null}
+        {canFix ? (
+          <Button
+            size="sm"
+            tone="secondary"
+            label="Ask Helm to fix it"
+            onPress={() =>
+              host.fixWithHelm({
+                componentId,
+                queryId,
+                label: noun,
+                detail: `${title}: ${body}`,
+              })
+            }
+          />
+        ) : null}
+        {canTell ? (
+          <Button
+            size="sm"
+            tone="secondary"
+            label={reported ? "Owner told" : "Tell the owner"}
+            disabled={reported}
+            onPress={() => {
+              setReported(true);
+              host.tellOwner({
+                componentId,
+                sourceId: queryId,
+                title,
+                detail: body,
+              });
+            }}
+          />
+        ) : null}
+        {details ? (
+          <Button
+            size="sm"
+            tone="ghost"
+            label={showDetails ? "Hide details" : "Details"}
+            onPress={() => setShowDetails((v) => !v)}
+          />
+        ) : null}
+      </View>
+      {showDetails && details ? (
+        <View style={[styles.detailsBox, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+          <Text variant="caption" tone="muted" mono selectable>
+            {details}
+          </Text>
         </View>
-      }
-    />
+      ) : null}
+    </View>
   );
 }
+
+const styles = StyleSheet.create({
+  card: {
+    padding: space.md,
+    gap: space.sm,
+  },
+  head: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  staleStrip: {
+    paddingHorizontal: space.md,
+    paddingVertical: space.xs,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  actions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.sm,
+  },
+  detailsBox: {
+    padding: space.sm,
+  },
+  flex1: {
+    flex: 1,
+  },
+});

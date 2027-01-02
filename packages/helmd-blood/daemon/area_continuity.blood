@@ -1,8 +1,10 @@
 namespace helmd_blood
 
 // ============================================================================
-// Extension Area: Continuity, Infra, Background Hub Sync, SecretStore,
-// Updates, Desktop, Android, `/app` — Owned by Helper 1 (`xd/helmd-blood`).
+// Extension Area: Continuity (Desk, Checkpoints, Beats, Handover, Stand-In,
+// Quiet Time, TriggerClock), Infra (Background Hub Sync, SecretStore, RO Pool,
+// Thin Supervisor), Mesh Peers, Updates, Diagnostics, Desktop, Android, `/app`
+// — Owned by Helper 1 (`xd/helmd-blood`).
 // ============================================================================
 
 priv linear struct HubLoopThreadArgs {
@@ -12,45 +14,148 @@ priv linear struct HubLoopThreadArgs {
     bg_env: BgEnvSnapshot
 }
 
-priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
+priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Threads, crypto.Crypto } {
     let HubLoopThreadArgs { writer, events, stop, bg_env } = move args
+    let timing = parse_run_timing_json(bg_env.run_timing_raw.clone())
+    let desk = std.sync.Shared.new_mutex(desk_mem_new())
+
+    // Startup crash recovery: kill any leftover agent PIDs from a prior `SIGKILL`, reset asleep flag
+    let stale_pids = read_active_pids_file(writer.data_dir.clone())
+    for i in 0u64..stale_pids.len() {
+        let (_, pid) = stale_pids[i].clone()
+        kill_pid_tree(pid)
+    }
+    let _ = try std.sys.Fs.remove("${writer.data_dir}/continuity/active_pids.json")
+    if writer.acquire() is .Some(st) {
+        let _ = st.eng.db.exec("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.asleep', '0')")
+        writer.put(st)
+    }
+
+    let worker_threads: Vec<std.sys.Thread<u64>> = []
     let last_sync_ms: i64 = 0i64
+    let last_beat_ms: i64 = 0i64
+    let last_clock_ms: i64 = 0i64
+    let prev_tick_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+
     while std.sync.Shared.with(stop, |a| a.load(.Acquire)) == 0u64 {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
         if !bg_env.disable_bg {
-            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-            let interval_ms: i64 = match writer.open_readonly_db() {
+            // Load Hub config from RO handle
+            let (hub_opt, sync_iv_ms): (Option<(str, str)>, i64) = match writer.open_readonly_db() {
                 .Ok(ro) => {
-                    let iv = match hub_load_bg_config(ro, writer.data_dir.clone(), bg_env.sync_interval_override_ms) {
-                        .Some((_, _, _, _, ms)) => ms,
-                        .None => 5_000i64,
+                    let r = match hub_load_bg_config(ro, writer.data_dir.clone(), bg_env.sync_interval_override_ms) {
+                        .Some((u, k, _, _, ms)) => (.Some((u, k)), ms),
+                        .None => (.None, 5_000i64),
                     }
                     helmd_sqlite.Db.close(ro)
-                    iv
+                    r
                 },
-                .Err(_) => 5_000i64,
+                .Err(_) => (.None, 5_000i64),
             }
-            if now_ms - last_sync_ms >= interval_ms {
+
+            // Sync asleep state from `local_meta` BEFORE deciding whether to send a beat
+            // (so `power.sleeping` is never overwritten by a trailing non-leaving beat!).
+            let meta_asleep_now = match writer.open_readonly_db() {
+                .Ok(ro) => {
+                    let v = (ro.get_local_meta("continuity.asleep") ?? "0") == "1"
+                    helmd_sqlite.Db.close(ro)
+                    v
+                },
+                .Err(_) => false,
+            }
+            let (has_busy, asleep_now, _last_ok_ms) = std.sync.Shared.with(desk, |m| {
+                std.sync.Mutex.with(m) { mut dm =>
+                    let pa = dm.asleep
+                    dm.asleep = meta_asleep_now
+                    if pa && !meta_asleep_now { dm.held_all = true }
+                    (dm.active.len() > 0u64 || dm.ended.len() > 0u64 || dm.claims.len() > 0u64 || dm.held_all, dm.asleep, dm.last_beat_ok_ms)
+                }
+            })
+            let beat_iv = if has_busy { timing.beat_ms } else { timing.idle_beat_ms }
+            if !asleep_now {
+                if hub_opt.clone() is .Some((hu, hk)) {
+                    if now_ms - last_beat_ms >= beat_iv {
+                        let _ = desk_send_beat(bg_env.clone(), writer, events, desk, timing.clone(), hu, hk, .None)
+                        last_beat_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                    }
+                }
+            }
+
+            let cur_ok_ms = std.sync.Shared.with(desk, |m| {
+                std.sync.Mutex.with(m) { mut dm => dm.last_beat_ok_ms }
+            })
+            let hub_online = (hub_opt is .Some(_)) && cur_ok_ms > 0i64 && ((now_ms - cur_ok_ms) < timing.silent_ms)
+
+            // 2. Desk tick: sleep-gap freeze, owner-stops freeze, cancel killer, crash recovery, claims, dispatch
+            desk_tick_round(bg_env.clone(), writer, events, desk, timing.clone(), hub_opt.clone(), hub_online, prev_tick_ms, mut worker_threads)
+
+            // 3. TriggerClock tick (missed schedules up to `lateMs` / 2h run once!)
+            let clock_iv = if timing.beat_ms < 500i64 { timing.beat_ms } else { 500i64 }
+            if now_ms - last_clock_ms >= clock_iv {
+                let created = continuity_trigger_clock_round(writer, events, hub_opt is .Some(_), hub_online, timing.late_ms)
+                if created > 0i64 {
+                    if hub_opt is .Some(_) {
+                        let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, false)
+                    }
+                }
+                last_clock_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            }
+
+            // 4. Periodic full Hub sync (ops + encrypted secrets + attachments + workspace + waiting webhooks)
+            if !asleep_now && now_ms - last_sync_ms >= sync_iv_ms {
                 let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, !bg_env.disable_cloud)
                 last_sync_ms = std.sys.Clock.wall().ns / 1_000_000i64
             }
         }
-        std.sys.Clock.sleep(std.time.millis(100))
+        prev_tick_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        std.sys.Clock.sleep(std.time.millis(60))
     }
 
+    // Graceful shutdown: kill any running agent trees, join worker threads, and send `leaving: "shutdown"` beat
+    let live_pids: Vec<u64> = std.sync.Shared.with(desk, |m| {
+        std.sync.Mutex.with(m) { mut dm =>
+            let out: Vec<u64> = []
+            let ks = dm.active.keys()
+            for i in 0u64..ks.len() {
+                if (try dm.active.get(ks[i].clone())) is .Ok(e) {
+                    if e.pid > 1u64 { out.push(e.pid) }
+                }
+            }
+            out
+        }
+    })
+    for i in 0u64..live_pids.len() { kill_pid_tree(live_pids[i]) }
+    for wt in move worker_threads {
+        let _ = std.sys.Thread.join(move wt)
+    }
+    let _ = try std.sys.Fs.remove("${writer.data_dir}/continuity/active_pids.json")
+
+    if !bg_env.disable_bg {
+        if writer.open_readonly_db() is .Ok(ro) {
+            if hub_load_bg_config(ro, writer.data_dir.clone(), bg_env.sync_interval_override_ms) is .Some((hu, hk, _, _, _)) {
+                helmd_sqlite.Db.close(ro)
+                let _ = desk_send_beat(bg_env, writer, events, desk, timing, hu, hk, .Some("shutdown"))
+            } else {
+                helmd_sqlite.Db.close(ro)
+            }
+        }
+    }
+
+    std.sync.Shared.release_mutex(move desk)
     AloneEventPublisher.release(move events)
     AloneWriter.release(move writer)
     std.sync.Shared.release_atomic(move stop)
     0u64
 }
 
-/// Stub for Step 2 (Continuity + TriggerClock): fires matching event triggers on incoming Hub webhooks.
+/// Fires matching enabled `event` triggers on incoming Hub webhooks & Android events.
 pub fn continuity_fire_event_triggers(
-    _writer: view AloneWriter,
-    _events: view AloneEventPublisher,
-    _topic: str,
-    _event_id: str,
+    writer: view AloneWriter,
+    events: view AloneEventPublisher,
+    topic: str,
+    event_id: str,
 ) -> i64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    0i64
+    continuity_fire_event_triggers_impl(writer, events, topic, event_id)
 }
 
 pub fn area_continuity_rpc(
@@ -58,14 +163,54 @@ pub fn area_continuity_rpc(
     ctx: AloneRpcCtx,
     ws_hub: view AloneWsHub,
 ) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
-    if ctx.method.starts_with("secrets.") {
+    let m = ctx.method.clone()
+    if m.starts_with("secrets.") {
         return alone_secrets_rpc(mut st, ctx)
     }
-    if ctx.method == "hub.configure" || ctx.method == "hub.account" || ctx.method.starts_with("hub.webhooks.")
-        || ctx.method == "hub.files.status" || ctx.method == "hub.files.syncNow"
-        || ctx.method == "hub.sync.fleetStatus" || ctx.method == "hub.cloud.status"
+    if m == "hub.configure" || m == "hub.account" || m.starts_with("hub.webhooks.")
+        || m == "hub.files.status" || m == "hub.files.syncNow"
+        || m == "hub.sync.fleetStatus" || m == "hub.cloud.status"
+        || m == "hub.cloud.ensure" || m == "hub.cloud.restart"
     {
         return alone_hub_extra_rpc(mut st, ctx, ws_hub)
+    }
+    if m == "integrations.github.get" || m == "integrations.github.set"
+        || m == "integrations.t3_code.get" || m == "integrations.t3_code.set"
+    {
+        return alone_integrations_settings_rpc(mut st, ctx)
+    }
+    if m == "mesh.add_peer" || m == "mesh.remove_peer" || m == "mesh.sync"
+        || m == "mesh.status" || m == "mesh.sync_status"
+    {
+        return alone_mesh_peers_rpc(mut st, ctx)
+    }
+    if m == "system.update_check" || m == "system.update_apply" {
+        return alone_updates_full_rpc(mut st, ctx, ws_hub)
+    }
+    if m == "system.diagnostics" || m == "system.diagnostics_bundle" {
+        return alone_diagnostics_rpc(st, ctx, ws_hub)
+    }
+    if m == "agents.list" {
+        return rpc_reply_plain(continuity_agents_list_json(st.eng.db, ctx.id))
+    }
+    if m == "agents.upsert" {
+        return rpc_reply_plain(continuity_agents_upsert_rpc(mut st, ctx.id, ctx.params_raw))
+    }
+    if m == "agents.stand_in" {
+        return rpc_reply_plain(continuity_agents_stand_in_rpc(st, ctx.id, ctx.params_raw))
+    }
+    if m == "triggers.save" {
+        return rpc_reply_opt_ev(continuity_triggers_save_rpc(mut st, ctx.id, ctx.params_raw))
+    }
+    if m == "triggers.runNow" || m == "triggers.draft" {
+        return rpc_reply_opt_ev(continuity_triggers_extra_rpc(mut st, ctx.id, m, ctx.params_raw))
+    }
+    if m == "power.sleeping" || m == "power.woke" || m == "runs.continue_here"
+        || m == "run.dispatch" || m == "board.dispatch"
+        || m == "threads.create" || m == "threads.send"
+        || m == "runs.get" || m == "runs.list" || m == "runs.cancel" || m == "mesh.pods.list"
+    {
+        return continuity_desk_rpc(mut st, ctx, ws_hub)
     }
     AloneRpcDispatch.Unhandled
 }
@@ -74,7 +219,7 @@ pub fn area_continuity_http(
     mut st: AloneState,
     ctx: AloneHttpCtx,
     req: http.Request,
-    _ws_hub: view AloneWsHub,
+    ws_hub: view AloneWsHub,
 ) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
     if req.method() is .Post && ctx.path == "/api/mesh/secrets" {
         if !auth_mesh_route(st.cfg.clone(), req.clone()) {
@@ -85,6 +230,19 @@ pub fn area_continuity_http(
         }
         return .Reply(alone_mesh_secrets_http(st, req))
     }
+    if req.method() is .Post && ctx.path == "/api/mesh/update" {
+        if !auth_mesh_route(st.cfg.clone(), req.clone()) {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        if !alone_verify_mesh_sig(st.cfg.clone(), req.header("x-helm-signature"), req.body_bytes()) {
+            return .Reply(json_resp(401u16, r#"{"error":"invalid mesh signature"}"#))
+        }
+        return .Reply(alone_mesh_update_http(st, req))
+    }
+    let da = alone_desktop_android_app_http(mut st, ctx, req, ws_hub)
+    if !(da is .Unhandled) {
+        return da
+    }
     AloneHttpDispatch.Unhandled
 }
 
@@ -92,7 +250,7 @@ pub fn area_continuity_start_bg(
     writer: view AloneWriter,
     ws_hub: view AloneWsHub,
     move stop: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Threads, crypto.Crypto } {
+) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Threads, crypto.Crypto } {
     let bg_env = capture_bg_env()
     let args = HubLoopThreadArgs {
         writer: writer.share(),

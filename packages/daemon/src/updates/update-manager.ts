@@ -203,7 +203,10 @@ export class UpdateManager {
       this.assertReleaseAllowed(release, reason);
       const includeDaemon = input.includeDaemon !== false;
       const includeDesktop = scope !== "daemon" && input.includeDesktop !== false;
-      const wantsClients = scope === "mesh" && includeDesktop;
+      // On Windows (or a headless pod with a thin desktop client), helmd does not replace the desktop app on disk itself,
+      // so scope "pod" must also send client commands to self-updating desktop clients attached to that pod.
+      const needsClientCommands = (state: PeerUpdateStatus) => !state.pod.desktopInstalled || state.desktopKind === "windows";
+      const wantsLocalClients = includeDesktop && (scope === "mesh" || (scope === "pod" && which.has(local.pod.podId) && needsClientCommands(local)));
       const useLocal = scope !== "pod" || which.has(local.pod.podId);
       const components = useLocal ? this.components(local, release, includeDaemon, includeDesktop, reason) : [];
       const plans: PlannedPeer[] = [];
@@ -216,7 +219,8 @@ export class UpdateManager {
           if (id === local.pod.podId || remoteIds.has(id) || this.peerErrors.has(url) || (scope === "pod" && !which.has(id))) continue;
           const peerComponents = this.components(status, release, includeDaemon, includeDesktop, reason, false)
             .filter((part) => this.canRetry(release, `peer:${id}:${part}`, reason));
-          const clients = wantsClients ? this.eligibleClients(release, status.clients)
+          const wantsPeerClients = includeDesktop && (scope === "mesh" || (scope === "pod" && needsClientCommands(status)));
+          const clients = wantsPeerClients ? this.eligibleClients(release, status.clients)
             .filter(({ clientId }) => this.canRetry(release, `peer:${id}:client:${clientId}`, reason)) : [];
           if (!peerComponents.length && !clients.length) continue;
           remoteIds.add(id);
@@ -269,7 +273,7 @@ export class UpdateManager {
         result.clientCommandsSent += item.response.clientCommandsSent;
         if (item.response.targets.length) watching.push({ ...item.plan, components: item.response.targets[0]!.components });
       }
-      if (wantsClients) result.clientCommandsSent += this.commandClients(release, this.localClients(), reason);
+      if (wantsLocalClients) result.clientCommandsSent += this.commandClients(release, this.localClients(), reason);
 
       if (components.length && !this.localJob && !this.restartPending) {
         result.targets.push({ podId: local.pod.podId, podName: local.pod.podName, components });

@@ -44,3 +44,22 @@ test "a restart that was called off doesn't come back with the next end" {
         assert app.quit.again
     }
 }
+
+test "relaunch preserves quiet vs open setup window and refuses a broken target without quitting" {
+    assert relaunch_args(false) == ["--helm-quiet"]
+    assert relaunch_args(true) == ["--helm-quiet", "--helm-setup"]
+
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-quit-relaunch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let broken = "${dir.path()}/Missing.app"
+        let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", path: broken.clone(), own: dir.path().clone(), port: 4342 })
+        assert can_relaunch(app.config, "").is_err()
+
+        // A failed updated restart leaves the running app alive and notifies updates.
+        hear(mut app, helm.Msg { to: "quit", kind: "updated", data: std.json.encode(Restart { window: true, target: broken }) })
+        assert app.quit.step == .Runs && !app.quit.again
+        let .Some(reply) = app.next() else { assert false; return }
+        assert reply.to == "updates" && reply.kind == "restart-failed"
+    }
+}

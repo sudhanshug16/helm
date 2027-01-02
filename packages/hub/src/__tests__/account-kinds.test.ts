@@ -54,7 +54,7 @@ describe("API keys next to subscriptions", () => {
     const { hub, provider, addKey } = setup();
     provider("claude");
     provider("codex");
-    hub.store.createProvider({ slug: "agy", name: "Agy", type: "antigravity" });
+    hub.store.createProvider({ slug: "antigravity", name: "Antigravity", type: "antigravity" });
 
     const added = await addKey("claude", ANTHROPIC_KEY, "Company");
     expect(added.status).toBe(201);
@@ -64,7 +64,7 @@ describe("API keys next to subscriptions", () => {
     expect((await addKey("claude", "sk-ant-oat01-a-login-token")).status).toBe(400);
     expect((await addKey("codex", ANTHROPIC_KEY)).status).toBe(400);
     expect((await addKey("codex", OPENAI_KEY)).status).toBe(201);
-    expect((await addKey("agy", OPENAI_KEY)).status).toBe(400);
+    expect((await addKey("antigravity", OPENAI_KEY)).status).toBe(400);
     const member = await createUser(hub, "m@example.com");
     expect((await call(hub, "POST", "/api/admin/providers/claude/accounts", { key: member.key, body: { apiKey: ANTHROPIC_KEY } })).status).toBe(403);
 
@@ -261,9 +261,9 @@ describe("API keys next to subscriptions", () => {
   test("a key without credit fails over like one at its limit", async () => {
     const { hub, seen, provider, subscription, addKey } = setup((s) =>
       s.headers.get("x-api-key") === ANTHROPIC_KEY
-        ? Response.json({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." } }, { status: 400 })
+        ? Response.json({ type: "error", error: { type: "credit_balance_too_low", message: "Out of credit" } }, { status: 402 })
         : s.headers.get("x-api-key") === "sk-ant-api03-capped-key"
-          ? Response.json({ type: "error", error: { type: "invalid_request_error", message: "You have reached your specified API usage limits. You will regain access on 2027-02-01 at 00:00 UTC." } }, { status: 400 })
+          ? Response.json({ type: "error", error: { type: "insufficient_quota", message: "Quota exhausted" } }, { status: 429 })
           : undefined);
     const p = provider("claude", "api_key");
     const broke = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
@@ -284,14 +284,17 @@ describe("API keys next to subscriptions", () => {
   });
 
   test("a request the vendor finds wrong is not blamed on the key", async () => {
-    const wrong = { type: "error", error: { type: "invalid_request_error", message: "max_tokens: Field required" } };
+    const wrong = { type: "error", error: { type: "invalid_request_error", message: "max_tokens: Field required (org_internal_leak)" } };
     const { hub, seen, provider, addKey } = setup(() => Response.json(wrong, { status: 400 }));
     provider("claude");
     const id = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
     await addKey("claude", "sk-ant-api03-second-key");
     const user = await createUser(hub, "m@example.com");
     const res = await call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
-    expect([res.status, res.json]).toEqual([400, wrong]);
+    expect(res.status).toBe(400);
+    // Preserves Anthropic error shape with plain Hub wording and never leaks raw vendor body.
+    expect(res.json).toMatchObject({ type: "error", error: { type: "invalid_request_error" } });
+    expect(res.text).not.toContain("org_internal_leak");
     expect(seen).toHaveLength(1);
     expect(hub.store.getProviderAccount(id)?.cooldownUntil).toBeNull();
   });
@@ -309,7 +312,8 @@ describe("API keys next to subscriptions", () => {
     const turn = (session: string, input: Json[]) =>
       call(hub, "POST", "/p/codex/v1/responses", { key: user.key, headers: { "session-id": session }, body: { model: "gpt-6.3-astra", stream: true, input } });
     const said = { type: "message", role: "user", content: "hi" };
-    const used = () => seen.at(-1)!.headers.get("chatgpt-account-id");
+    const modelCalls = () => seen.filter((s) => !s.url.includes("/wham/usage"));
+    const used = () => modelCalls().at(-1)!.headers.get("chatgpt-account-id");
 
     await turn("s1", [said]);
     expect(used()).toBe("acct_a");
@@ -317,12 +321,12 @@ describe("API keys next to subscriptions", () => {
     expect(used()).toBe("acct_b");
     await turn("s1", [said, { type: "reasoning", encrypted_content: "acct_a" }]);
     expect(used()).toBe("acct_a");
-    expect(seen).toHaveLength(3);
+    expect(modelCalls()).toHaveLength(3);
 
     hub.store.updateProviderAccount(a.id, { disabled: true });
     expect((await turn("s1", [said, { type: "reasoning", encrypted_content: "acct_a" }])).status).toBe(200);
     expect(used()).toBe("acct_b");
-    expect(seen.at(-1)!.body.input).toEqual([said]);
+    expect(modelCalls().at(-1)!.body.input).toEqual([said]);
     expect(b.id).not.toBe(a.id);
   });
 });
@@ -421,5 +425,5 @@ describe("dictation is not a second way to the models", () => {
 
 test("the dashboard adds keys, picks the first kind and sets each user's accounts", () => {
   const html = readFileSync(join(import.meta.dir, "..", "dashboard.ts"), "utf8");
-  for (const part of ['data-add-key="', 'name="firstKind"', 'name="accountAccess"', 'data-access-for="', "patch.accountAccess", "The key is not shown again."]) expect(html).toContain(part);
+  for (const part of ['data-add-key-type="', 'data-prov-first-kind="', 'name="accountAccess"', 'data-access-for="', "patch.accountAccess", "never shown again."]) expect(html).toContain(part);
 });

@@ -3,6 +3,7 @@ import {
   HubProviderConfigSchema,
   HubProviderSlugSchema,
   HubProviderTypeSchema,
+  isPooledProviderType,
   type HubProviderAccess,
   type HubProviderList,
   type ProviderQuotaSnapshot,
@@ -11,10 +12,10 @@ import {
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { constantTimeEquals, isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
-import { getOAuthSessions, parseJsonBody, sameServer, type HubContext, type HubOAuthSession } from "../context";
+import { getOAuthSessions, parseJsonBody, sameServer, type FetchLike, type HubContext, type HubOAuthSession } from "../context";
 import {
   newHubId,
-  sanitizeProviderAccount,
+  summarizeProviderAccount,
   type HubProvider,
   type HubProviderAccount,
   type HubUser,
@@ -22,9 +23,11 @@ import {
 } from "../db";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import {
+  accountQuotaStatus,
   adaptAntigravityModelsResponse,
   adaptCodexModelsResponse,
   ANTIGRAVITY_FALLBACK_BASE_URL,
+  briefVendorError,
   bufferCodexSseResponse,
   buildAntigravityForwardRequest,
   buildClaudeApiKeyRequest,
@@ -32,31 +35,48 @@ import {
   buildCodexApiKeyRequest,
   buildCodexForwardRequest,
   buildOpenAiCompatForwardRequest,
+  buildSafeVendorErrorResponse,
+  buildVendorErrorResponse,
+  choosePoolAccounts,
   createAntigravitySseUnwrapStream,
+  describeVendorError,
   discoverAntigravityProject,
   exchangeAntigravityOAuth,
   exchangeClaudeOAuth,
   exchangeCodexOAuth,
   extractAntigravityThinkingLevel,
+  extractChatKey,
   fetchAntigravityAvailableModelIds,
   fetchAntigravityUsageStats,
   fetchClaudeUsageStats,
   fetchCodexUsageStats,
   isForeignReasoningError,
+  isForeignThinkingError,
+  isForeignThoughtSignatureError,
   isOutOfCreditError,
+  isRequestDependentLimitError,
   isSubscriptionProvider,
   isTokenExpiringSoon,
+  modelGroupFor,
   parseAntigravityActionModel,
   parseCallbackInput,
   parseClaudeRateLimitHeaders,
   parseCodexRateLimitHeaders,
+  parseRestDecision,
+  PoolRuntimeTracker,
   providerAccess,
   providerLabel,
   ProviderHttpError,
+  quotaShowsRoomForGroup,
+  redactAccountDetailsForViewer,
   refreshAntigravityToken,
   refreshClaudeToken,
   refreshCodexToken,
   resolveAntigravityModelCandidate,
+  REST_RECHECK_INTERVAL_MS,
+  sanitizeVendorErrorJsonPayload,
+  sanitizeVendorSseEvent,
+  shouldRecheckLongRest,
   SingleflightRefreshLock,
   startAntigravityOAuth,
   startClaudeOAuth,
@@ -64,6 +84,8 @@ import {
   unwrapAntigravityJsonBody,
   userBudgetAccess,
   withoutEncryptedReasoning,
+  withoutThinkingBlocks,
+  withoutThoughtSignatures,
   type AntigravityAccountTrack,
   type AntigravityClientVariant,
   type QuotaSnapshot,
@@ -93,13 +115,23 @@ import {
  */
 
 const OAUTH_SESSION_TTL_MS = 15 * 60_000;
-const DEFAULT_COOLDOWN_MS = 60_000;
 /** A key without credit is tried again after this, as somebody may have paid. */
 const OUT_OF_CREDIT_COOLDOWN_MS = 10 * 60_000;
 const STATS_CACHE_TTL_MS = 60_000;
+const CHAT_PRUNE_INTERVAL_MS = 3_600_000;
+/** Hard per-request caps against upstream 5xx / failover amplification (R8-F4, R11-F5). */
+const MAX_ACCOUNTS_PER_REQUEST = 3;
+const MAX_VENDOR_CALLS_PER_REQUEST = 6;
+
+class VendorCallBudgetExhaustedError extends Error {
+  constructor() {
+    super("vendor call budget exhausted");
+    this.name = "VendorCallBudgetExhaustedError";
+  }
+}
 
 const CreateProviderBodySchema = z.object({
-  slug: HubProviderSlugSchema,
+  slug: HubProviderSlugSchema.optional(),
   name: z.string().trim().min(1).max(120).optional(),
   type: HubProviderTypeSchema,
   enabled: z.boolean().default(true),
@@ -116,6 +148,8 @@ const PatchProviderBodySchema = z.object({
 const OAuthStartBodySchema = z.object({
   label: z.string().trim().max(120).optional(),
   clientVariant: z.enum(["consumer", "unified"]).optional(),
+  oauthClientId: z.string().trim().min(1).optional(),
+  oauthClientSecret: z.string().trim().min(1).optional(),
   redirectUri: z.url().optional(),
 });
 
@@ -151,6 +185,7 @@ export function isProviderAllowedForUser(user: HubUser, provider: Pick<HubProvid
     `llm/${provider.type}`,
     `p:${provider.slug}`,
     `p/${provider.slug}`,
+    `/p/${provider.slug}`,
   ]);
   return user.allowedProviders.some((p) => accepted.has(p));
 }
@@ -168,10 +203,22 @@ function getAntigravityTrack(account: HubProviderAccount): AntigravityAccountTra
   return undefined;
 }
 
-function getAntigravityOAuthCredentials(provider: HubProvider): { clientId?: string; clientSecret?: string } {
+function getAntigravityOAuthCredentials(
+  provider: HubProvider,
+  account?: HubProviderAccount,
+  override?: { clientId?: string; clientSecret?: string },
+): { clientId?: string; clientSecret?: string } {
+  const acctId = typeof account?.metadata.oauthClientId === "string" && account.metadata.oauthClientId.trim()
+    ? account.metadata.oauthClientId.trim()
+    : undefined;
+  const acctSecret = typeof account?.metadata.oauthClientSecret === "string" && account.metadata.oauthClientSecret.trim()
+    ? account.metadata.oauthClientSecret.trim()
+    : undefined;
+  const clientId = override?.clientId?.trim() || acctId || provider.config.oauthClientId || undefined;
+  const clientSecret = override?.clientSecret?.trim() || acctSecret || provider.config.oauthClientSecret || undefined;
   return {
-    ...(provider.config.oauthClientId ? { clientId: provider.config.oauthClientId } : {}),
-    ...(provider.config.oauthClientSecret ? { clientSecret: provider.config.oauthClientSecret } : {}),
+    ...(clientId ? { clientId } : {}),
+    ...(clientSecret ? { clientSecret } : {}),
   };
 }
 
@@ -205,32 +252,6 @@ export function mergeQuotaSnapshot(
     ...(incoming.error ? { error: incoming.error } : {}),
   };
 }
-
-/** Compute an ISO cooldown deadline from an upstream HTTP 429 `Retry-After` header (default 60s). */
-function computeCooldownUntil(headers: Headers, nowMs = Date.now()): string {
-  const retryAfter = headers.get("retry-after")?.trim();
-  let delayMs = DEFAULT_COOLDOWN_MS;
-  if (retryAfter) {
-    if (/^\d+(?:\.\d+)?$/.test(retryAfter)) {
-      const secs = Number(retryAfter);
-      if (Number.isFinite(secs) && secs > 0) {
-        delayMs = Math.max(5_000, Math.min(3_600_000, Math.ceil(secs * 1000)));
-      }
-    } else {
-      const targetMs = Date.parse(retryAfter);
-      if (Number.isFinite(targetMs) && targetMs > nowMs) {
-        delayMs = Math.max(5_000, Math.min(3_600_000, targetMs - nowMs));
-      }
-    }
-  }
-  return new Date(nowMs + delayMs).toISOString();
-}
-
-/** The conversation a request belongs to, as Claude Code and the Codex CLI name it. */
-const sessionOf = (headers: Headers): string | undefined =>
-  (headers.get("x-claude-code-session-id") ?? headers.get("session-id") ?? headers.get("session_id"))?.slice(0, 200) || undefined;
-
-const MAX_REMEMBERED_SESSIONS = 5_000;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -268,38 +289,191 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
   const look = ctx.auth.requireAdmin({ changes: false });
   /** Per-HubServer singleflight refresh lock so concurrent requests never double-spend rotating refresh tokens. */
   const refreshLock = new SingleflightRefreshLock();
-  /**
-   * Account that served each conversation last. Staying with it keeps the vendor's prompt cache, and lets OpenAI read
-   * the encrypted reasoning it sent back earlier.
-   */
-  const sessionAccounts = new Map<string, string>();
-  const rememberSession = (key: string | undefined, accountId: string) => {
-    if (!key) return;
-    sessionAccounts.delete(key);
-    sessionAccounts.set(key, accountId);
-    if (sessionAccounts.size > MAX_REMEMBERED_SESSIONS) sessionAccounts.delete(sessionAccounts.keys().next().value!);
+  /** Live concurrency, recent new-chat assignments, and turn rotation per HubServer. */
+  const poolTracker = new PoolRuntimeTracker();
+  /** Shared singleflight in-flight quota polls per account (one at a time per account). */
+  const inflightQuotaPolls = new Map<string, Promise<HubProviderAccount>>();
+  /** Per-account rate limit for background checks (never more than 1 per minute per account). */
+  const lastBackgroundPollMs = new Map<string, number>();
+  /** Per-account rate limit for long-rest (> 15 min) quota rechecks (1 per 15 minutes per account). */
+  const lastRestRecheckMs = new Map<string, number>();
+  /** Accounts that entered a rest longer than 15 minutes (`accountId -> restEndMs`). */
+  const longRestUntilMs = new Map<string, number>();
+  let lastChatPruneMs = 0;
+
+  const summarizeProvider = (provider: HubProvider, includeAccounts = false) =>
+    ctx.store.summarizeProvider(provider, ctx.publicUrl, includeAccounts, new Date(), poolTracker.inUseSnapshot());
+
+  const summarizeAccount = (providerId: string, account: HubProviderAccount, now = new Date()) => {
+    const recentChats = ctx.store.countRecentChatsByAccount(providerId, new Date(now.getTime() - 24 * 3_600_000).toISOString());
+    const limits = ctx.store.listAccountLimits(account.id, now).map(({ group, until }) => ({ group, until }));
+    return summarizeProviderAccount(account, {
+      chats: recentChats.get(account.id) ?? 0,
+      limits,
+      inUse: poolTracker.getInUse(account.id),
+    });
   };
 
-  /**
-   * Refuse a request in words the chat can show. The clients are told not to try again: Claude Code obeys
-   * `x-should-retry`, and the Codex CLI stops only for `usage_limit_reached` (any other 429 makes it wait for the whole
-   * `Retry-After` without a word).
-   */
-  function refuse(c: Context<HubEnv>, provider: HubProvider, access: HubProviderAccess, check?: RollingBudgetCheckResult): Response {
-    c.header("x-should-retry", "false");
-    const limit = access.state === "budget_used" || access.state === "busy";
-    if (limit && provider.type === "codex") {
-      return c.json({
-        error: {
-          type: "usage_limit_reached",
-          message: access.message,
-          ...(access.resetAt ? { resets_at: Math.floor(Date.parse(access.resetAt) / 1000) } : {}),
-        },
-      }, 429);
+  /** End rests whenever fresh quota numbers show room again for the affected account or model group. */
+  function reconcileRestsFromQuota(provider: HubProvider, account: HubProviderAccount, quota: ProviderQuotaSnapshot, nowMs = Date.now()): HubProviderAccount {
+    if (quota.error || quota.windows.length === 0) return account;
+    let current = account;
+    if (
+      current.cooldownUntil &&
+      Date.parse(current.cooldownUntil) > nowMs &&
+      quotaShowsRoomForGroup(provider.type, quota, "all", nowMs)
+    ) {
+      const clearErr = current.lastError?.includes("429") || current.lastError === "Out of credit";
+      const cleared = ctx.store.updateProviderAccount(current.id, {
+        cooldownUntil: null,
+        lastError: clearErr ? null : current.lastError,
+      });
+      if (cleared) current = cleared;
     }
-    if (check && !check.allowed) return budgetExceededResponse(c, check);
-    if (limit && access.resetAt) c.header("Retry-After", String(Math.max(1, Math.ceil((Date.parse(access.resetAt) - Date.now()) / 1000))));
-    return c.json({ type: "error", error: { type: `hub_${access.state}`, message: access.message, resetAt: access.resetAt } }, limit ? 429 : 503);
+    const activeLimits = ctx.store.listAccountLimits(current.id, new Date(nowMs));
+    for (const lim of activeLimits) {
+      if (quotaShowsRoomForGroup(provider.type, quota, lim.group, nowMs)) {
+        ctx.store.clearAccountLimit(current.id, lim.group);
+      }
+    }
+    const remainingLimits = ctx.store.listAccountLimits(current.id, new Date(nowMs));
+    const hasCooldown = Boolean(current.cooldownUntil && Date.parse(current.cooldownUntil) > nowMs);
+    if (!hasCooldown && remainingLimits.length === 0) {
+      longRestUntilMs.delete(current.id);
+    }
+    return current;
+  }
+
+  function triggerBackgroundQuotaPoll(
+    provider: HubProvider,
+    accountId: string,
+    opts: { reason?: "stale" | "rest"; nowMs?: number } = {},
+  ): boolean {
+    if (!isSubscriptionProvider(provider.type) || inflightQuotaPolls.has(accountId)) return false;
+    const nowMs = opts.nowMs ?? Date.now();
+    const prevBg = lastBackgroundPollMs.get(accountId);
+    if (prevBg !== undefined && nowMs - prevBg < STATS_CACHE_TTL_MS) return false;
+    if (opts.reason === "rest") {
+      const prevRest = lastRestRecheckMs.get(accountId);
+      if (prevRest !== undefined && nowMs - prevRest < REST_RECHECK_INTERVAL_MS) return false;
+    }
+    const latest = ctx.store.getProviderAccount(accountId);
+    if (!latest || latest.disabled || latest.kind !== "subscription") return false;
+    lastBackgroundPollMs.set(accountId, nowMs);
+    if (opts.reason === "rest") lastRestRecheckMs.set(accountId, nowMs);
+    void pollAccountQuota(provider, latest, {
+      force: opts.reason === "rest",
+      maxAgeMs: STATS_CACHE_TTL_MS,
+      background: true,
+    }).catch(() => undefined);
+    return true;
+  }
+
+  function recheckRestingAccountsForProvider(
+    provider: HubProvider,
+    nowMs = Date.now(),
+    maxCount = Number.POSITIVE_INFINITY,
+  ): number {
+    if (!isSubscriptionProvider(provider.type) || !provider.enabled) return 0;
+    const accounts = ctx.store.listProviderAccounts(provider.id);
+    const limitsByAccount = ctx.store.listProviderAccountLimits(provider.id, new Date(nowMs));
+    let started = 0;
+    for (const acc of accounts) {
+      if (started >= maxCount) break;
+      const knownLongUntil = longRestUntilMs.get(acc.id);
+      if (knownLongUntil !== undefined && knownLongUntil <= nowMs) {
+        longRestUntilMs.delete(acc.id);
+      }
+      if (!shouldRecheckLongRest(acc, limitsByAccount.get(acc.id), nowMs, lastRestRecheckMs.get(acc.id), longRestUntilMs.get(acc.id))) {
+        continue;
+      }
+      if (triggerBackgroundQuotaPoll(provider, acc.id, { reason: "rest", nowMs })) {
+        started++;
+      }
+    }
+    return started;
+  }
+
+  function refreshStaleQuotasForProvider(provider: HubProvider, nowMs = Date.now()): number {
+    if (!isSubscriptionProvider(provider.type) || !provider.enabled) return 0;
+    const enabledSubs = ctx.store
+      .listProviderAccounts(provider.id)
+      .filter((a) => !a.disabled && a.kind === "subscription");
+    if (enabledSubs.length < 2) return 0;
+    let started = 0;
+    for (const acc of enabledSubs) {
+      if (accountQuotaStatus(acc, provider.type, undefined, nowMs).needsRefresh) {
+        if (triggerBackgroundQuotaPoll(provider, acc.id, { reason: "stale", nowMs })) started++;
+      }
+    }
+    return started;
+  }
+
+  ctx.recheckRestingAccounts = (nowMs = Date.now()) => {
+    for (const provider of ctx.store.listProviders()) {
+      if (!provider.enabled || !isSubscriptionProvider(provider.type)) continue;
+      recheckRestingAccountsForProvider(provider, nowMs, Number.POSITIVE_INFINITY);
+    }
+  };
+
+  /** Timer-driven background checks (stale quota refresh + >15m rest recheck); never triggered by proxy requests (R11-F5). */
+  ctx.runBackgroundPoolChecks = (nowMs = Date.now()) => {
+    for (const provider of ctx.store.listProviders()) {
+      if (!provider.enabled || !isSubscriptionProvider(provider.type)) continue;
+      recheckRestingAccountsForProvider(provider, nowMs, Number.POSITIVE_INFINITY);
+      refreshStaleQuotasForProvider(provider, nowMs);
+    }
+  };
+
+  function maybePruneChats(now: Date): void {
+    const nowMs = now.getTime();
+    if (nowMs - lastChatPruneMs < CHAT_PRUNE_INTERVAL_MS) return;
+    lastChatPruneMs = nowMs;
+    try {
+      ctx.store.pruneChatAccounts(now);
+      ctx.store.pruneExpiredAccountLimits(now);
+    } catch {
+      // non-fatal background maintenance
+    }
+  }
+
+  /**
+   * Refuse a request in words the chat can show, keeping each vendor's error shape (R11-F2).
+   * Claude Code obeys `x-should-retry`, Codex CLI stops on `usage_limit_reached`, and Antigravity
+   * receives Google's `{ error: { code, status, type, message, resetAt } }` shape.
+   */
+  function refuse(
+    c: Context<HubEnv>,
+    provider: HubProvider,
+    access: HubProviderAccess,
+    check?: RollingBudgetCheckResult,
+    extraHeaders?: Headers,
+  ): Response {
+    if (check && !check.allowed) {
+      c.header("x-should-retry", "false");
+      if (provider.type === "codex") {
+        return buildVendorErrorResponse({
+          providerType: provider.type,
+          status: 429,
+          kind: "usage_limit_reached",
+          message: access.message,
+          resetAt: access.resetAt,
+          shouldRetry: false,
+          headers: extraHeaders,
+        });
+      }
+      return budgetExceededResponse(c, check);
+    }
+    const limit = access.state === "budget_used" || access.state === "busy";
+    return buildVendorErrorResponse({
+      providerType: provider.type,
+      status: limit ? 429 : 503,
+      kind: `hub_${access.state}`,
+      message: access.message,
+      resetAt: limit ? access.resetAt : null,
+      shouldRetry: false,
+      headers: extraHeaders,
+    });
   }
 
   // -- shared account refresh & quota polling helpers ------------------------
@@ -307,8 +481,9 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
   async function refreshAccountTokens(
     provider: HubProvider,
     account: HubProviderAccount,
-    opts: { force?: boolean; staleAccessToken?: string } = {},
+    opts: { force?: boolean; staleAccessToken?: string; fetchFn?: FetchLike } = {},
   ): Promise<HubProviderAccount> {
+    const fetchFn = opts.fetchFn ?? ctx.fetch;
     return refreshLock.run(account.id, async () => {
       const latest = ctx.store.getProviderAccount(account.id);
       if (!latest) throw new Error(`provider account '${account.id}' no longer exists`);
@@ -325,17 +500,17 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       try {
         const refreshed =
           provider.type === "claude"
-            ? await refreshClaudeToken(latest.refreshToken, ctx.fetch)
+            ? await refreshClaudeToken(latest.refreshToken, fetchFn)
             : provider.type === "codex"
-              ? await refreshCodexToken(latest.refreshToken, ctx.fetch)
+              ? await refreshCodexToken(latest.refreshToken, fetchFn)
               : await refreshAntigravityToken(
                   latest.refreshToken,
                   {
                     clientVariant: getAntigravityVariant(provider, latest),
                     accountTrack: getAntigravityTrack(latest),
-                    ...getAntigravityOAuthCredentials(provider),
+                    ...getAntigravityOAuthCredentials(provider, latest),
                   },
-                  ctx.fetch,
+                  fetchFn,
                 );
 
         const updated = ctx.store.updateProviderAccountTokens(latest.id, {
@@ -352,20 +527,22 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         if (!updated) throw new Error(`provider account '${latest.id}' disappeared after refresh`);
         return updated;
       } catch (err) {
-        const msg = `token refresh failed: ${errorMessage(err)}`;
-        ctx.store.markProviderAccountError(latest.id, msg);
+        if (!(err instanceof VendorCallBudgetExhaustedError)) {
+          const msg = `token refresh failed: ${errorMessage(err)}`;
+          ctx.store.markProviderAccountError(latest.id, msg);
+        }
         throw err;
       }
     });
   }
 
-  async function ensureAntigravityProject(account: HubProviderAccount): Promise<HubProviderAccount> {
+  async function ensureAntigravityProject(account: HubProviderAccount, fetchFn: FetchLike = ctx.fetch): Promise<HubProviderAccount> {
     if (account.projectId) return account;
     const track = getAntigravityTrack(account);
     const info = await discoverAntigravityProject(
       account.accessToken,
       { accountTrack: track, pollIntervalMs: 100 },
-      ctx.fetch,
+      fetchFn,
     );
     const updated = ctx.store.updateProviderAccountTokens(account.id, {
       projectId: info.projectId,
@@ -381,68 +558,87 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
   async function pollAccountQuota(
     provider: HubProvider,
     account: HubProviderAccount,
-    opts: { force?: boolean; maxAgeMs?: number } = {},
+    opts: { force?: boolean; maxAgeMs?: number; background?: boolean } = {},
   ): Promise<HubProviderAccount> {
     if (account.kind !== "subscription" || account.disabled) return account;
+    const existing = inflightQuotaPolls.get(account.id);
+    if (existing) return existing;
+
     const maxAgeMs = opts.maxAgeMs ?? STATS_CACHE_TTL_MS;
     if (!opts.force && account.quota && account.quotaUpdatedAt && !account.quota.error) {
       const age = Date.now() - Date.parse(account.quotaUpdatedAt);
       if (Number.isFinite(age) && age < maxAgeMs) return account;
     }
 
-    let current = account;
-    try {
-      if (isTokenExpiringSoon(current.expiresAt) && current.refreshToken) {
-        current = await refreshAccountTokens(provider, current, { staleAccessToken: current.accessToken });
-      }
-
-      const fetchSnapshot = async (acct: HubProviderAccount): Promise<QuotaSnapshot> => {
-        if (provider.type === "claude") {
-          return fetchClaudeUsageStats(acct.accessToken, ctx.fetch);
-        }
-        if (provider.type === "codex") {
-          return fetchCodexUsageStats(acct.accessToken, acct.accountId ?? undefined, ctx.fetch);
-        }
-        const withProject = await ensureAntigravityProject(acct);
-        current = withProject;
-        const track = getAntigravityTrack(withProject);
-        try {
-          return await fetchAntigravityUsageStats(withProject.accessToken, withProject.projectId!, { accountTrack: track }, ctx.fetch);
-        } catch (err) {
-          if (err instanceof ProviderHttpError && err.status < 500 && err.status !== 429) throw err;
-          return fetchAntigravityUsageStats(
-            withProject.accessToken,
-            withProject.projectId!,
-            { accountTrack: track, baseUrl: ANTIGRAVITY_FALLBACK_BASE_URL },
-            ctx.fetch,
-          );
-        }
-      };
-
-      let snapshot: QuotaSnapshot;
+    const run = (async (): Promise<HubProviderAccount> => {
+      let current = account;
       try {
-        snapshot = await fetchSnapshot(current);
-      } catch (err) {
-        if (err instanceof ProviderHttpError && err.status === 401 && current.refreshToken) {
-          current = await refreshAccountTokens(provider, current, { force: true, staleAccessToken: current.accessToken });
-          snapshot = await fetchSnapshot(current);
-        } else {
-          throw err;
+        if (isTokenExpiringSoon(current.expiresAt) && current.refreshToken) {
+          current = await refreshAccountTokens(provider, current, { staleAccessToken: current.accessToken });
         }
-      }
 
-      const merged = mergeQuotaSnapshot(current.quota, snapshot);
-      return ctx.store.updateProviderAccountQuota(current.id, merged, merged.fetchedAt) ?? current;
-    } catch (err) {
-      const msg = errorMessage(err);
-      const errorSnap: ProviderQuotaSnapshot = {
-        ...(current.quota ?? { windows: [] }),
-        fetchedAt: new Date().toISOString(),
-        source: "poll",
-        error: msg,
-      };
-      return ctx.store.updateProviderAccountQuota(current.id, errorSnap, errorSnap.fetchedAt) ?? current;
-    }
+        const fetchSnapshot = async (acct: HubProviderAccount): Promise<QuotaSnapshot> => {
+          if (provider.type === "claude") {
+            return fetchClaudeUsageStats(acct.accessToken, ctx.fetch);
+          }
+          if (provider.type === "codex") {
+            return fetchCodexUsageStats(acct.accessToken, acct.accountId ?? undefined, ctx.fetch);
+          }
+          const withProject = await ensureAntigravityProject(acct);
+          current = withProject;
+          const track = getAntigravityTrack(withProject);
+          try {
+            return await fetchAntigravityUsageStats(
+              withProject.accessToken,
+              withProject.projectId!,
+              { accountTrack: track, singleRequest: Boolean(opts.background) },
+              ctx.fetch,
+            );
+          } catch (err) {
+            if (opts.background) throw err;
+            if (err instanceof ProviderHttpError && err.status < 500 && err.status !== 429) throw err;
+            return fetchAntigravityUsageStats(
+              withProject.accessToken,
+              withProject.projectId!,
+              { accountTrack: track, baseUrl: ANTIGRAVITY_FALLBACK_BASE_URL },
+              ctx.fetch,
+            );
+          }
+        };
+
+        let snapshot: QuotaSnapshot;
+        try {
+          snapshot = await fetchSnapshot(current);
+        } catch (err) {
+          if (err instanceof ProviderHttpError && err.status === 401 && current.refreshToken) {
+            current = await refreshAccountTokens(provider, current, { force: true, staleAccessToken: current.accessToken });
+            snapshot = await fetchSnapshot(current);
+          } else {
+            throw err;
+          }
+        }
+
+        const merged = mergeQuotaSnapshot(current.quota, snapshot);
+        const updated = ctx.store.updateProviderAccountQuota(current.id, merged, merged.fetchedAt) ?? current;
+        return reconcileRestsFromQuota(provider, updated, merged);
+      } catch (err) {
+        const msg = errorMessage(err);
+        const errorSnap: ProviderQuotaSnapshot = {
+          ...(current.quota ?? { windows: [] }),
+          fetchedAt: new Date().toISOString(),
+          source: "poll",
+          error: msg,
+        };
+        return ctx.store.updateProviderAccountQuota(current.id, errorSnap, errorSnap.fetchedAt) ?? current;
+      } finally {
+        lastBackgroundPollMs.set(account.id, Date.now());
+      }
+    })().finally(() => {
+      if (inflightQuotaPolls.get(account.id) === run) inflightQuotaPolls.delete(account.id);
+    });
+
+    inflightQuotaPolls.set(account.id, run);
+    return run;
   }
 
   // -- usage recording helper for `/p/:slug` ---------------------------------
@@ -501,7 +697,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
 
     const slug = c.req.param("slug") ?? "";
-    const provider = slug ? ctx.store.getProviderBySlug(slug) : null;
+    const provider = slug ? ctx.store.resolveProviderByAddress(slug) : null;
     if (!provider) return c.json({ error: `provider '${slug}' not found` }, 404);
     if (!provider.enabled) return refuse(c, provider, providerAccess(ctx.store, user, provider));
 
@@ -512,8 +708,6 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const budgetCheck = ctx.store.checkUserRollingBudget(user);
     const budgetAccess = userBudgetAccess(ctx.store, user, budgetCheck);
     if (!budgetCheck.allowed || budgetAccess.state !== "ready") return refuse(c, provider, budgetAccess, budgetCheck);
-    const access = providerAccess(ctx.store, user, provider);
-    if (access.state !== "ready") return refuse(c, provider, access);
 
     const incoming = new URL(c.req.url);
     const rest = incoming.pathname.replace(/^\/p\/[^/]+/, "") || "/";
@@ -528,9 +722,25 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const requested = await inspectRequest(provider.type, rest, req, bodyBuf);
     const stopped = stoppedMeanwhile(c);
     if (stopped) return stopped;
+    const agyRequestedModel = provider.type === "antigravity" ? parseAntigravityActionModel(rest) : undefined;
+    const requestedModel = agyRequestedModel || requested.model || undefined;
+
+    const nowDate = new Date();
+    const access = providerAccess(ctx.store, user, provider, nowDate, requestedModel);
+    if (access.state !== "ready") return refuse(c, provider, access);
+
     const acc = newUsageAccumulator(requested.model, requested.serviceTier);
     const startedAt = Date.now();
     const upstreamTag = `native:${provider.type}`;
+    let usageRecorded = false;
+    const recordUsageOnce = (
+      accountId: string | null,
+      t: { statusCode: number; startedAt: number; ttftMs: number | null },
+    ): void => {
+      if (usageRecorded) return;
+      usageRecorded = true;
+      recordNativeUsage(user, provider, accountId, acc, t);
+    };
 
     const attachHubHeaders = (headers: Headers): Headers => {
       headers.set("x-helm-hub-provider", provider.slug);
@@ -539,100 +749,174 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       return headers;
     };
 
+    const hubErrorHeaders = (): Headers => attachHubHeaders(new Headers());
+
+    const methodUpper = req.method.toUpperCase();
+    const cleanRest = rest.replace(/\/+$/, "") || "/";
     const isModelDiscoveryRequest =
-      (req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "HEAD") &&
-      /^\/(?:v1\/|v1beta\/|codex\/)?models(?:\/[^:]*)?$/i.test(rest.replace(/\/+$/, "") || "/");
+      (methodUpper === "GET" || methodUpper === "HEAD") &&
+      /^\/(?:v1\/|v1beta\/|codex\/)?models(?:\/[^:]*)?$/i.test(cleanRest);
+    const isTokenCountRequest =
+      methodUpper === "POST" &&
+      (/^\/(?:v1\/)?messages\/count_tokens$/i.test(cleanRest) ||
+        /:counttokens$/i.test(cleanRest) ||
+        /^\/(?:v1\/|codex\/)?responses\/input_tokens$/i.test(cleanRest));
+    /** Utility calls that do not bill inference tokens never count for balance or chat affinity (R11-F7). */
+    const isZeroCostUtility = isModelDiscoveryRequest || isTokenCountRequest;
 
     const finalizeResponse = async (
       upstream: Response,
       plan: UpstreamForwardPlan,
       accountId: string | null,
+      releaseInUse?: () => void,
     ): Promise<Response> => {
-      acc.serviceTier = headerServiceTier(upstream.headers) || acc.serviceTier;
-      const outHeaders = new Headers(upstream.headers);
-      for (const h of STRIPPED_RESPONSE_HEADERS) outHeaders.delete(h);
-      attachHubHeaders(outHeaders);
+      let handedToStream = false;
+      try {
+        acc.serviceTier = headerServiceTier(upstream.headers) || acc.serviceTier;
+        const outHeaders = new Headers(upstream.headers);
+        for (const h of STRIPPED_RESPONSE_HEADERS) outHeaders.delete(h);
+        attachHubHeaders(outHeaders);
 
-      // 1. Live models catalog adaptation (Antigravity `:fetchAvailableModels` or Codex `/backend-api/codex/models`).
-      if (plan.adaptAntigravityModelsList || plan.adaptCodexModelsList) {
-        const ttftMs = Date.now() - startedAt;
-        const text = await upstream.text();
-        if (!isModelDiscoveryRequest) {
-          recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
-        }
-        if (upstream.ok) {
-          try {
-            const parsed = JSON.parse(text);
-            const adapted = plan.adaptAntigravityModelsList
-              ? adaptAntigravityModelsResponse(parsed, plan.adaptAntigravityModelsList)
-              : adaptCodexModelsResponse(parsed);
-            outHeaders.set("content-type", "application/json; charset=utf-8");
-            return new Response(JSON.stringify(adapted), { status: upstream.status, headers: outHeaders });
-          } catch {
-            // Fall through with original text if upstream returned unexpected payload.
+        const viewerIsAdmin = isAdmin(c.get("principal"));
+
+        // Single vendor error exit:
+        // - Admins get 400/404/413/422 and request-dependent 429 UNCHANGED, always, also in streams.
+        // - Members pass through an anchored allow-list + clean structure + second-belt account check;
+        //   everything else becomes plain Hub text while keeping known safe `type` / `code`.
+        if (upstream.status >= 400) {
+          const ttftMs = Date.now() - startedAt;
+          const rawErr = await upstream.text().catch(() => "");
+          ctx.log(`upstream ${provider.slug} returned HTTP ${upstream.status}: ${briefVendorError(rawErr)}`);
+          if (!isModelDiscoveryRequest) {
+            recordUsageOnce(accountId, { statusCode: upstream.status, startedAt, ttftMs });
           }
+          const retryHdr = upstream.headers.get("retry-after")?.trim();
+          const retrySec = retryHdr && /^\d+(?:\.\d+)?$/.test(retryHdr) ? Number(retryHdr) : undefined;
+          const knownAccountTokens = ctx.store.listAllAccountIdentityTokens();
+          return buildSafeVendorErrorResponse({
+            providerType: provider.type,
+            providerLabel: providerLabel(provider),
+            upstreamStatus: upstream.status,
+            rawBody: rawErr,
+            knownAccountTokens,
+            viewerIsAdmin,
+            retryAfterSec: retrySec,
+            headers: outHeaders,
+            onRedacted: (brief) => {
+              if (accountId && brief) {
+                ctx.store.markProviderAccountError(accountId, `HTTP ${upstream.status}: ${brief}`);
+              }
+            },
+          });
         }
-        return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
-      }
 
-      // 2. Codex non-streaming callers: buffer mandatory SSE back into a single JSON response.
-      if (plan.bufferCodexSseToJson) {
-        const buffered = await bufferCodexSseResponse(upstream);
+        const streamKnownTokens = ctx.store.listAllAccountIdentityTokens();
+        const streamSanitizeOpts = {
+          providerType: provider.type,
+          providerLabel: providerLabel(provider),
+          knownAccountTokens: streamKnownTokens,
+          viewerIsAdmin,
+          onAccountError: (brief: string) => {
+            ctx.log(`upstream ${provider.slug} stream error redacted: ${brief}`);
+            if (accountId && brief) {
+              ctx.store.markProviderAccountError(accountId, `Stream error: ${brief}`);
+            }
+          },
+        };
+
+        // 1. Live models catalog adaptation (Antigravity `:fetchAvailableModels` or Codex `/backend-api/codex/models`).
+        if (plan.adaptAntigravityModelsList || plan.adaptCodexModelsList) {
+          const ttftMs = Date.now() - startedAt;
+          const text = await upstream.text();
+          if (!isModelDiscoveryRequest) {
+            recordUsageOnce(accountId, { statusCode: upstream.status, startedAt, ttftMs });
+          }
+          if (upstream.ok) {
+            try {
+              const parsed = JSON.parse(text);
+              const adapted = plan.adaptAntigravityModelsList
+                ? adaptAntigravityModelsResponse(parsed, plan.adaptAntigravityModelsList)
+                : adaptCodexModelsResponse(parsed);
+              outHeaders.set("content-type", "application/json; charset=utf-8");
+              return new Response(JSON.stringify(adapted), { status: upstream.status, headers: outHeaders });
+            } catch {
+              // Fall through with original text if upstream returned unexpected payload.
+            }
+          }
+          return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
+        }
+
+        // 2. Codex non-streaming callers: buffer mandatory SSE back into a single JSON response.
+        if (plan.bufferCodexSseToJson) {
+          const buffered = await bufferCodexSseResponse(upstream);
+          const ttftMs = Date.now() - startedAt;
+          let text = await buffered.text();
+          try {
+            accumulateUsage(acc, JSON.parse(text));
+          } catch {
+            // non-JSON body
+          }
+          text = sanitizeVendorErrorJsonPayload(text, streamSanitizeOpts);
+          recordUsageOnce(accountId, { statusCode: buffered.status, startedAt, ttftMs });
+          const bufferedHeaders = new Headers(buffered.headers);
+          for (const h of STRIPPED_RESPONSE_HEADERS) bufferedHeaders.delete(h);
+          bufferedHeaders.set("content-type", "application/json; charset=utf-8");
+          attachHubHeaders(bufferedHeaders);
+          return new Response(text, { status: buffered.status, statusText: buffered.statusText, headers: bufferedHeaders });
+        }
+
+        const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
+
+        // 3. Streaming SSE passthrough (with optional Antigravity `v1internal` envelope unwrapping + stream error filter).
+        if (contentType.includes("text/event-stream") && upstream.body) {
+          const sourceStream = plan.unwrapAntigravitySse ? createAntigravitySseUnwrapStream(upstream.body) : upstream.body;
+          let ttftMs: number | null = null;
+          handedToStream = true;
+          const stream = meteredStream(sourceStream, acc, {
+            finishAnswersMs: ctx.finishAnswersMs,
+            hideUsage: plan.hideUsage,
+            sanitizeSseEvent: (ev) => sanitizeVendorSseEvent(ev, streamSanitizeOpts),
+            onFirstByte: () => { ttftMs = Date.now() - startedAt; },
+            onCancel: () => { releaseInUse?.(); },
+            onEnd: () => {
+              releaseInUse?.();
+              recordUsageOnce(accountId, { statusCode: upstream.status, startedAt, ttftMs });
+            },
+          });
+          outHeaders.set("cache-control", "no-cache");
+          outHeaders.set("x-accel-buffering", "no");
+          return new Response(stream, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
+        }
+
+        // 4. Non-streaming JSON (with optional Antigravity `v1internal` envelope unwrapping).
         const ttftMs = Date.now() - startedAt;
-        const text = await buffered.text();
-        try {
-          accumulateUsage(acc, JSON.parse(text));
-        } catch {
-          // non-JSON body
+        if (contentType.includes("json")) {
+          let text = await upstream.text();
+          if (plan.unwrapAntigravityJson) {
+            text = unwrapAntigravityJsonBody(text);
+          }
+          try {
+            accumulateUsage(acc, JSON.parse(text));
+          } catch {
+            // non-JSON body despite header
+          }
+          if (text.includes('"error"')) {
+            text = sanitizeVendorErrorJsonPayload(text, streamSanitizeOpts);
+          }
+          if (!isModelDiscoveryRequest) {
+            recordUsageOnce(accountId, { statusCode: upstream.status, startedAt, ttftMs });
+          }
+          return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
         }
-        recordNativeUsage(user, provider, accountId, acc, { statusCode: buffered.status, startedAt, ttftMs });
-        const bufferedHeaders = new Headers(buffered.headers);
-        for (const h of STRIPPED_RESPONSE_HEADERS) bufferedHeaders.delete(h);
-        bufferedHeaders.set("content-type", "application/json; charset=utf-8");
-        attachHubHeaders(bufferedHeaders);
-        return new Response(text, { status: buffered.status, statusText: buffered.statusText, headers: bufferedHeaders });
-      }
 
-      const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
-
-      // 3. Streaming SSE passthrough (with optional Antigravity `v1internal` envelope unwrapping).
-      if (contentType.includes("text/event-stream") && upstream.body) {
-        const sourceStream = plan.unwrapAntigravitySse ? createAntigravitySseUnwrapStream(upstream.body) : upstream.body;
-        let ttftMs: number | null = null;
-        const stream = meteredStream(sourceStream, acc, {
-          finishAnswersMs: ctx.finishAnswersMs,
-          hideUsage: plan.hideUsage,
-          onFirstByte: () => { ttftMs = Date.now() - startedAt; },
-          onEnd: () => recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs }),
-        });
-        outHeaders.set("cache-control", "no-cache");
-        outHeaders.set("x-accel-buffering", "no");
-        return new Response(stream, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
-      }
-
-      // 4. Non-streaming JSON (with optional Antigravity `v1internal` envelope unwrapping).
-      const ttftMs = Date.now() - startedAt;
-      if (contentType.includes("json")) {
-        let text = await upstream.text();
-        if (plan.unwrapAntigravityJson) {
-          text = unwrapAntigravityJsonBody(text);
-        }
-        try {
-          accumulateUsage(acc, JSON.parse(text));
-        } catch {
-          // non-JSON body despite header
-        }
+        // 5. Any other binary/text payload: pass through untouched.
         if (!isModelDiscoveryRequest) {
-          recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
+          recordUsageOnce(accountId, { statusCode: upstream.status, startedAt, ttftMs });
         }
-        return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
+        return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
+      } finally {
+        if (!handedToStream) releaseInUse?.();
       }
-
-      // 5. Any other binary/text payload: pass through untouched.
-      if (!isModelDiscoveryRequest) {
-        recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
-      }
-      return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
     };
 
     // -- OpenAI-compatible API-key provider ----------------------------------
@@ -666,8 +950,14 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         );
       } catch (err) {
         ctx.log(`native openai_compatible request for '${provider.slug}' failed: ${errorMessage(err)}`);
-        recordNativeUsage(user, provider, null, acc, { statusCode: 502, startedAt, ttftMs: null });
-        return c.json({ error: "upstream request failed", type: "hub_upstream_unreachable" }, 502);
+        recordUsageOnce(null, { statusCode: 502, startedAt, ttftMs: null });
+        return buildVendorErrorResponse({
+          providerType: provider.type,
+          status: 502,
+          kind: "hub_upstream_unreachable",
+          message: `${providerLabel(provider)} could not be reached. Try again shortly.`,
+          headers: hubErrorHeaders(),
+        });
       }
       return finalizeResponse(upstream, plan, null);
     }
@@ -694,19 +984,84 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     }
 
     // -- Providers with accounts: subscriptions, and API keys for `claude` / `codex` -----
-    const session = sessionOf(req.headers);
-    const sessionKey = session ? `${user.id}:${provider.id}:${session}` : undefined;
-    const candidates = ctx.store.selectAvailableProviderAccounts(provider.id, new Date(), {
+    maybePruneChats(nowDate);
+    const chatModelGroup = modelGroupFor(provider.type, requestedModel);
+    const chatKey = isZeroCostUtility
+      ? undefined
+      : extractChatKey(req.headers, bodyBytes, user.id, provider.id, chatModelGroup);
+    const chatReservationKey = chatKey ? `${user.id}:${provider.id}:${chatKey.chatHash}` : undefined;
+    const affinityRow = chatKey ? ctx.store.getChatAccount(user.id, provider.id, chatKey.chatHash, nowDate) : null;
+    const reservedAccountId = !affinityRow && chatReservationKey ? poolTracker.getReservedChatAccount(chatReservationKey) : undefined;
+    const affinityAccountId = affinityRow?.accountId ?? reservedAccountId;
+
+    const nowMs = nowDate.getTime();
+    const allAccounts = ctx.store.listProviderAccounts(provider.id);
+    const limitsByAccount = ctx.store.listProviderAccountLimits(provider.id, nowDate);
+    const selection = choosePoolAccounts({
+      providerType: provider.type,
+      accounts: allAccounts,
+      limitsByAccount,
       access: user.accountAccess,
       firstKind: provider.config.firstKind,
-      sessionAccountId: sessionKey ? sessionAccounts.get(sessionKey) : undefined,
+      model: requestedModel,
+      affinityAccountId,
+      inUseCounts: poolTracker.inUseSnapshot(),
+      recentAssignments: poolTracker.recentSnapshot(nowMs),
+      turnCursor: poolTracker.getCursor(provider.id),
+      nowMs,
     });
-    const accountRefused = () => {
-      c.header("x-should-retry", "false");
-      return c.json({
-        type: "error",
-        error: { type: "hub_account_refused", message: `The Hub could not sign in to ${providerLabel(provider)}. Whoever runs the Hub has to check its account.` },
-      }, 502);
+    const candidates = selection.candidates;
+    if (candidates.length === 0) {
+      return refuse(c, provider, providerAccess(ctx.store, user, provider, nowDate, requestedModel), undefined, hubErrorHeaders());
+    }
+
+    // Reserve the chosen account synchronously before any `await` so concurrent first requests of the
+    // same new chat (title + answer, or subagents) all land on one account.
+    let activeReservation = chatReservationKey ? poolTracker.reserveChat(chatReservationKey, candidates[0]!.id) : undefined;
+    const isNewChatAssignment = Boolean(
+      chatKey &&
+        !affinityRow &&
+        (activeReservation?.isFirst || candidates[0]?.id !== reservedAccountId),
+    );
+
+    const accountRefused = (message?: string) =>
+      buildVendorErrorResponse({
+        providerType: provider.type,
+        status: 502,
+        kind: "hub_account_refused",
+        message: message ?? `The Hub could not sign in to ${providerLabel(provider)}. Whoever runs the Hub has to check its account.`,
+        shouldRetry: false,
+        headers: hubErrorHeaders(),
+      });
+
+    const accountSetupFailed = () =>
+      buildVendorErrorResponse({
+        providerType: provider.type,
+        status: 503,
+        kind: "hub_account_unavailable",
+        message: `The Hub could not set up ${providerLabel(provider)}. Whoever runs the Hub has to check its account.`,
+        shouldRetry: false,
+        headers: hubErrorHeaders(),
+      });
+
+    const upstreamUnreachable = () =>
+      buildVendorErrorResponse({
+        providerType: provider.type,
+        status: 502,
+        kind: "hub_upstream_unreachable",
+        message: `${providerLabel(provider)} could not be reached. Try again shortly.`,
+        headers: hubErrorHeaders(),
+      });
+
+    // Single per-request upstream call budget (R8-F4, R11-F5): at most 6 vendor calls in all,
+    // including token refresh, Antigravity project discovery, fallback host, and 404 model lookup.
+    // Background quota/rest checks run strictly on the Hub's timer, never triggered by requests.
+    let vendorCalls = 0;
+    const hasCallBudget = (needed = 1): boolean => vendorCalls + needed <= MAX_VENDOR_CALLS_PER_REQUEST;
+    const budgetedFetch: FetchLike = (input, init) => {
+      if (vendorCalls >= MAX_VENDOR_CALLS_PER_REQUEST) throw new VendorCallBudgetExhaustedError();
+      vendorCalls++;
+      return ctx.fetch(input, init);
     };
 
     const buildPlanForAccount = (
@@ -763,14 +1118,13 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       });
     };
 
-    const agyRequestedModel = provider.type === "antigravity" ? parseAntigravityActionModel(rest) : undefined;
     const agyThinkingLevel = agyRequestedModel ? extractAntigravityThinkingLevel(bodyBytes) : undefined;
 
     const sendWithFallback = async (
       account: HubProviderAccount,
     ): Promise<{ upstream: Response; plan: UpstreamForwardPlan }> => {
       const send = (p: UpstreamForwardPlan) =>
-        ctx.fetch(new Request(p.url, { method: p.method, headers: p.headers, body: p.body ?? undefined, redirect: "manual" }));
+        budgetedFetch(new Request(p.url, { method: p.method, headers: p.headers, body: p.body ?? undefined, redirect: "manual" }));
 
       if (provider.type !== "antigravity") {
         const primaryPlan = buildPlanForAccount(account);
@@ -791,19 +1145,20 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         const primaryPlan = buildPlanForAccount(account, undefined, modelOverride);
         try {
           const res = await send(primaryPlan);
-          if (res.status < 500) return { upstream: res, plan: primaryPlan };
-          // Antigravity primary endpoint returned 5xx -> retry once on fallback host.
+          if (res.status < 500 || !hasCallBudget(1)) return { upstream: res, plan: primaryPlan };
+          // Antigravity primary endpoint returned 5xx -> retry once on fallback host if call budget permits.
           await res.body?.cancel().catch(() => {});
           const fallbackPlan = buildPlanForAccount(account, ANTIGRAVITY_FALLBACK_BASE_URL, modelOverride);
           return { upstream: await send(fallbackPlan), plan: fallbackPlan };
-        } catch {
+        } catch (err) {
+          if (err instanceof VendorCallBudgetExhaustedError || !hasCallBudget(1)) throw err;
           const fallbackPlan = buildPlanForAccount(account, ANTIGRAVITY_FALLBACK_BASE_URL, modelOverride);
           return { upstream: await send(fallbackPlan), plan: fallbackPlan };
         }
       };
 
       const first = await sendAgy(initialModel);
-      if (first.upstream.status !== 404 || !agyRequestedModel) {
+      if (first.upstream.status !== 404 || !agyRequestedModel || !hasCallBudget(2)) {
         return first;
       }
 
@@ -813,10 +1168,10 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         account.accessToken,
         account.projectId!,
         { accountTrack: getAntigravityTrack(account) },
-        ctx.fetch,
+        budgetedFetch,
       ).catch(() => []);
       const resolvedModel = resolveAntigravityModelCandidate(agyRequestedModel, agyThinkingLevel, liveModels);
-      if (!resolvedModel || resolvedModel === initialModel) {
+      if (!resolvedModel || resolvedModel === initialModel || !hasCallBudget(1)) {
         return first;
       }
       await first.upstream.body?.cancel().catch(() => {});
@@ -824,142 +1179,466 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       return sendAgy(resolvedModel);
     };
 
+    const triedAccountIds = new Set<string>();
+    let accountsTried = 0;
     let lastFetchErr: unknown;
-    for (let i = 0; i < candidates.length; i++) {
-      const hasMore = i < candidates.length - 1;
-      let account = candidates[i]!;
+    let lastAttempt: { accountId: string; statusCode: number; resetAt?: string | null } | null = null;
+    let reservationFailed = true;
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        if (accountsTried >= MAX_ACCOUNTS_PER_REQUEST || !hasCallBudget(1)) break;
+        const candidate = candidates[i]!;
+        if (triedAccountIds.has(candidate.id)) continue;
+        triedAccountIds.add(candidate.id);
 
-      // Proactive token refresh before expiry.
-      if (isTokenExpiringSoon(account.expiresAt) && account.refreshToken) {
+        // When failing over to a backup candidate, give up the failed account's reservation and reserve the new one.
+        if (i > 0 && chatReservationKey) {
+          activeReservation?.release(true);
+          activeReservation = poolTracker.reserveChat(chatReservationKey, candidate.id);
+        }
+
+        // Re-read account in case it was disabled or deleted while an earlier attempt ran.
+        const freshAccount = ctx.store.getProviderAccount(candidate.id);
+        if (!freshAccount || freshAccount.disabled) {
+          activeReservation?.release(true);
+          if (i < candidates.length - 1) continue;
+          if (lastAttempt && !isModelDiscoveryRequest) {
+            recordUsageOnce(lastAttempt.accountId, {
+              statusCode: lastAttempt.statusCode,
+              startedAt,
+              ttftMs: Date.now() - startedAt,
+            });
+          }
+          const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+          if (nowAccess.state !== "ready") return refuse(c, provider, nowAccess, undefined, hubErrorHeaders());
+          if (lastAttempt) {
+            const desc = describeVendorError(providerLabel(provider), lastAttempt.statusCode);
+            return buildVendorErrorResponse({
+              providerType: provider.type,
+              status: desc.status,
+              kind: desc.kind,
+              message: desc.message,
+              resetAt: lastAttempt.resetAt ?? null,
+              shouldRetry: desc.shouldRetry,
+              headers: hubErrorHeaders(),
+            });
+          }
+          return accountSetupFailed();
+        }
+        let account = freshAccount;
+        accountsTried++;
+        const canFailover = (): boolean =>
+          accountsTried < MAX_ACCOUNTS_PER_REQUEST && hasCallBudget(1) && i < candidates.length - 1;
+
+        const isAccountStillLive = (id: string): HubProviderAccount | null => {
+          const cur = ctx.store.getProviderAccount(id);
+          return cur && !cur.disabled ? cur : null;
+        };
+
+        const releaseInUse = poolTracker.acquire(account.id);
+        const onClientAbort = () => releaseInUse();
+        req.signal.addEventListener("abort", onClientAbort, { once: true });
+        let handedOff = false;
+
         try {
-          account = await refreshAccountTokens(provider, account, { staleAccessToken: account.accessToken });
-        } catch (err) {
-          ctx.log(`proactive token refresh failed for account ${account.id}: ${errorMessage(err)}`);
-          lastFetchErr = err;
-          if (hasMore) continue;
-          recordNativeUsage(user, provider, account.id, acc, { statusCode: 502, startedAt, ttftMs: null });
-          return accountRefused();
-        }
-      }
+          // Proactive token refresh before expiry.
+          if (isTokenExpiringSoon(account.expiresAt) && account.refreshToken) {
+            try {
+              account = await refreshAccountTokens(provider, account, {
+                staleAccessToken: account.accessToken,
+                fetchFn: budgetedFetch,
+              });
+            } catch (err) {
+              ctx.log(`proactive token refresh failed for account ${account.id}: ${errorMessage(err)}`);
+              lastFetchErr = err;
+              lastAttempt = { accountId: account.id, statusCode: 502 };
+              activeReservation?.release(true);
+              if (canFailover()) continue;
+              if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 502, startedAt, ttftMs: null });
+              return accountRefused();
+            }
+            const afterRefresh = isAccountStillLive(account.id);
+            if (!afterRefresh) {
+              lastAttempt = { accountId: account.id, statusCode: 503 };
+              activeReservation?.release(true);
+              if (canFailover()) continue;
+              if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 503, startedAt, ttftMs: null });
+              const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+              return nowAccess.state !== "ready" ? refuse(c, provider, nowAccess, undefined, hubErrorHeaders()) : accountSetupFailed();
+            }
+            account = afterRefresh;
+          }
 
-      // Antigravity accounts require a companion projectId.
-      if (provider.type === "antigravity" && !account.projectId) {
-        try {
-          account = await ensureAntigravityProject(account);
-        } catch (err) {
-          ctx.store.markProviderAccountError(account.id, `project discovery failed: ${errorMessage(err)}`);
-          lastFetchErr = err;
-          if (hasMore) continue;
-          recordNativeUsage(user, provider, account.id, acc, { statusCode: 503, startedAt, ttftMs: null });
-          return c.json({ error: `antigravity project discovery failed: ${errorMessage(err)}` }, 503);
-        }
-      }
+          // Antigravity accounts require a companion projectId.
+          if (provider.type === "antigravity" && !account.projectId) {
+            try {
+              account = await ensureAntigravityProject(account, budgetedFetch);
+            } catch (err) {
+              if (!(err instanceof VendorCallBudgetExhaustedError)) {
+                ctx.log(`antigravity project discovery failed for account ${account.id}: ${errorMessage(err)}`);
+                ctx.store.markProviderAccountError(account.id, `project discovery failed: ${briefVendorError(errorMessage(err))}`);
+              }
+              lastFetchErr = err;
+              lastAttempt = { accountId: account.id, statusCode: 503 };
+              activeReservation?.release(true);
+              if (canFailover()) continue;
+              if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 503, startedAt, ttftMs: null });
+              return accountSetupFailed();
+            }
+            const afterProject = isAccountStillLive(account.id);
+            if (!afterProject) {
+              lastAttempt = { accountId: account.id, statusCode: 503 };
+              activeReservation?.release(true);
+              if (canFailover()) continue;
+              if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 503, startedAt, ttftMs: null });
+              const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+              return nowAccess.state !== "ready" ? refuse(c, provider, nowAccess, undefined, hubErrorHeaders()) : accountSetupFailed();
+            }
+            account = afterProject;
+          }
 
-      // Validate request shape before touching upstream (bad client path/JSON should 400 immediately).
-      try {
-        buildPlanForAccount(account);
-      } catch (err) {
-        return c.json({ error: errorMessage(err) }, 400);
-      }
+          // Validate request shape before touching upstream (bad client path/JSON should 400 immediately).
+          try {
+            buildPlanForAccount(account);
+          } catch (err) {
+            return c.json({ error: errorMessage(err) }, 400);
+          }
 
-      let upstream: Response;
-      let plan: UpstreamForwardPlan;
-      try {
-        ({ upstream, plan } = await sendWithFallback(account));
-      } catch (err) {
-        ctx.log(`upstream request for '${provider.slug}' (${account.id}) failed: ${errorMessage(err)}`);
-        ctx.store.markProviderAccountError(account.id, errorMessage(err));
-        lastFetchErr = err;
-        if (hasMore) continue;
-        recordNativeUsage(user, provider, account.id, acc, { statusCode: 502, startedAt, ttftMs: null });
-        return c.json({ error: "upstream request failed", type: "hub_upstream_unreachable" }, 502);
-      }
-
-      // 401 retry: atomically refresh once via SingleflightRefreshLock and retry the request.
-      if (upstream.status === 401 && account.refreshToken) {
-        await upstream.body?.cancel().catch(() => {});
-        try {
-          account = await refreshAccountTokens(provider, account, { force: true, staleAccessToken: account.accessToken });
-          ({ upstream, plan } = await sendWithFallback(account));
-        } catch (err) {
-          ctx.log(`401 refresh retry failed for account ${account.id}: ${errorMessage(err)}`);
-          lastFetchErr = err;
-          if (hasMore) continue;
-          recordNativeUsage(user, provider, account.id, acc, { statusCode: 502, startedAt, ttftMs: null });
-          return accountRefused();
-        }
-      }
-
-      if (upstream.status === 401) {
-        await upstream.body?.cancel().catch(() => {});
-        ctx.store.markProviderAccountError(account.id, "HTTP 401: the vendor refused this account");
-        if (hasMore) continue;
-        recordNativeUsage(user, provider, account.id, acc, { statusCode: 401, startedAt, ttftMs: null });
-        return accountRefused();
-      }
-
-      if ((upstream.status === 400 || upstream.status === 402) && bodyBytes) {
-        const text = await upstream.text();
-        // An API key without credit is what a subscription at its limit is, but Anthropic does not answer 429 for it.
-        if (provider.type === "claude" && isOutOfCreditError(upstream.status, text)) {
-          ctx.store.markProviderAccountError(account.id, "Out of credit", new Date(Date.now() + OUT_OF_CREDIT_COOLDOWN_MS).toISOString());
-          if (hasMore) continue;
-          recordNativeUsage(user, provider, account.id, acc, { statusCode: upstream.status, startedAt, ttftMs: null });
-          const now = providerAccess(ctx.store, user, provider);
-          return now.state === "ready" ? accountRefused() : refuse(c, provider, now);
-        }
-        // Reasoning of another account or key, from before this conversation changed accounts: go on without it.
-        const trimmed = provider.type === "codex" && isForeignReasoningError(text) ? withoutEncryptedReasoning(bodyBytes) : null;
-        if (trimmed) {
-          bodyBytes = trimmed as Uint8Array<ArrayBuffer>;
+          let upstream: Response;
+          let plan: UpstreamForwardPlan;
           try {
             ({ upstream, plan } = await sendWithFallback(account));
           } catch (err) {
-            ctx.store.markProviderAccountError(account.id, errorMessage(err));
-            recordNativeUsage(user, provider, account.id, acc, { statusCode: 502, startedAt, ttftMs: null });
-            return c.json({ error: "upstream request failed", type: "hub_upstream_unreachable" }, 502);
+            ctx.log(`upstream request for '${provider.slug}' (${account.id}) failed: ${errorMessage(err)}`);
+            if (!(err instanceof VendorCallBudgetExhaustedError)) {
+              ctx.store.markProviderAccountError(account.id, briefVendorError(errorMessage(err)) || errorMessage(err));
+            }
+            lastFetchErr = err;
+            lastAttempt = { accountId: account.id, statusCode: 502 };
+            activeReservation?.release(true);
+            if (canFailover()) continue;
+            if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 502, startedAt, ttftMs: null });
+            return upstreamUnreachable();
           }
-        } else upstream = new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: upstream.headers });
-      }
 
-      // Passive rate-limit header capture (Claude / Codex subscriptions).
-      const passiveQuota =
-        account.kind === "api_key"
-          ? null
-          : provider.type === "claude"
-          ? parseClaudeRateLimitHeaders(upstream.headers)
-          : provider.type === "codex"
-            ? parseCodexRateLimitHeaders(upstream.headers)
-            : null;
-      if (passiveQuota) {
-        const merged = mergeQuotaSnapshot(account.quota, passiveQuota);
-        const updated = ctx.store.updateProviderAccountQuota(account.id, merged, merged.fetchedAt);
-        if (updated) account = updated;
-      }
+          // Evaluate upstream status in a bounded loop so a post-400 foreign-signature retry still goes
+          // through the exact same sanitized 401/402/403/429/5xx handlers (R11-F2).
+          let did401Refresh = false;
+          let didForeignStrip = false;
+          let failOverToNextAccount = false;
 
-      // Multi-account failover on upstream 429: cooldown this account and try next candidate if one exists.
-      if (upstream.status === 429) {
-        const cooldownUntil = computeCooldownUntil(upstream.headers);
-        ctx.store.markProviderAccountError(account.id, "HTTP 429 rate limited", cooldownUntil);
-        if (hasMore) {
-          await upstream.body?.cancel().catch(() => {});
-          continue;
+          while (true) {
+            lastAttempt = { accountId: account.id, statusCode: upstream.status };
+
+            // 401 retry: atomically refresh once via SingleflightRefreshLock and retry the request.
+            if (upstream.status === 401 && !did401Refresh && account.refreshToken && hasCallBudget(2)) {
+              did401Refresh = true;
+              await upstream.body?.cancel().catch(() => {});
+              try {
+                account = await refreshAccountTokens(provider, account, {
+                  force: true,
+                  staleAccessToken: account.accessToken,
+                  fetchFn: budgetedFetch,
+                });
+              } catch (err) {
+                ctx.log(`401 refresh retry failed for account ${account.id}: ${errorMessage(err)}`);
+                lastFetchErr = err;
+                lastAttempt = { accountId: account.id, statusCode: 502 };
+                activeReservation?.release(true);
+                if (canFailover()) {
+                  failOverToNextAccount = true;
+                  break;
+                }
+                if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 502, startedAt, ttftMs: null });
+                return accountRefused();
+              }
+              const after401Refresh = isAccountStillLive(account.id);
+              if (!after401Refresh) {
+                lastAttempt = { accountId: account.id, statusCode: 503 };
+                activeReservation?.release(true);
+                if (canFailover()) {
+                  failOverToNextAccount = true;
+                  break;
+                }
+                if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 503, startedAt, ttftMs: null });
+                const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+                return nowAccess.state !== "ready" ? refuse(c, provider, nowAccess, undefined, hubErrorHeaders()) : accountSetupFailed();
+              }
+              account = after401Refresh;
+              try {
+                ({ upstream, plan } = await sendWithFallback(account));
+              } catch (err) {
+                ctx.log(`401 retry send failed for account ${account.id}: ${errorMessage(err)}`);
+                if (!(err instanceof VendorCallBudgetExhaustedError)) {
+                  ctx.store.markProviderAccountError(account.id, briefVendorError(errorMessage(err)) || errorMessage(err));
+                }
+                lastFetchErr = err;
+                lastAttempt = { accountId: account.id, statusCode: 502 };
+                activeReservation?.release(true);
+                if (canFailover()) {
+                  failOverToNextAccount = true;
+                  break;
+                }
+                if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 502, startedAt, ttftMs: null });
+                return accountRefused();
+              }
+              continue;
+            }
+
+            if (upstream.status === 401) {
+              const raw401 = await upstream.text().catch(() => "");
+              const brief = briefVendorError(raw401);
+              ctx.store.markProviderAccountError(
+                account.id,
+                brief ? `HTTP 401: ${brief}` : "HTTP 401: the vendor refused this account",
+              );
+              activeReservation?.release(true);
+              if (canFailover()) {
+                failOverToNextAccount = true;
+                break;
+              }
+              if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 401, startedAt, ttftMs: Date.now() - startedAt });
+              return accountRefused();
+            }
+
+            // HTTP 400: NEVER treated as out-of-credit and NEVER retried on another account (R11-F3).
+            // Only strips foreign reasoning/thinking/thought signatures once on the SAME account.
+            if (upstream.status === 400) {
+              const text = await upstream.text().catch(() => "");
+              const trimmed =
+                !didForeignStrip && bodyBytes && hasCallBudget(1) && provider.type === "codex" && isForeignReasoningError(text)
+                  ? withoutEncryptedReasoning(bodyBytes)
+                  : !didForeignStrip && bodyBytes && hasCallBudget(1) && provider.type === "claude" && isForeignThinkingError(text)
+                    ? withoutThinkingBlocks(bodyBytes)
+                    : !didForeignStrip && bodyBytes && hasCallBudget(1) && provider.type === "antigravity" && isForeignThoughtSignatureError(text)
+                      ? withoutThoughtSignatures(bodyBytes)
+                      : null;
+              if (trimmed) {
+                didForeignStrip = true;
+                const stillLive = isAccountStillLive(account.id);
+                if (!stillLive) {
+                  lastAttempt = { accountId: account.id, statusCode: 503 };
+                  activeReservation?.release(true);
+                  if (canFailover()) {
+                    failOverToNextAccount = true;
+                    break;
+                  }
+                  if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 503, startedAt, ttftMs: Date.now() - startedAt });
+                  const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+                  return nowAccess.state !== "ready" ? refuse(c, provider, nowAccess, undefined, hubErrorHeaders()) : accountSetupFailed();
+                }
+                account = stillLive;
+                bodyBytes = trimmed as Uint8Array<ArrayBuffer>;
+                try {
+                  ({ upstream, plan } = await sendWithFallback(account));
+                } catch (err) {
+                  if (!(err instanceof VendorCallBudgetExhaustedError)) {
+                    ctx.store.markProviderAccountError(account.id, briefVendorError(errorMessage(err)) || errorMessage(err));
+                  }
+                  lastFetchErr = err;
+                  lastAttempt = { accountId: account.id, statusCode: 502 };
+                  activeReservation?.release(true);
+                  if (canFailover()) {
+                    failOverToNextAccount = true;
+                    break;
+                  }
+                  if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 502, startedAt, ttftMs: null });
+                  return upstreamUnreachable();
+                }
+                continue;
+              }
+              reservationFailed = false;
+              upstream = new Response(text, { status: 400, statusText: upstream.statusText, headers: upstream.headers });
+              req.signal.removeEventListener("abort", onClientAbort);
+              handedOff = true;
+              return await finalizeResponse(upstream, plan, account.id, releaseInUse);
+            }
+
+            // HTTP 402: structured out-of-credit for API-key accounts only (R11-F3).
+            if (upstream.status === 402) {
+              const text = await upstream.text().catch(() => "");
+              const brief = briefVendorError(text);
+              if (account.kind === "api_key") {
+                const untilIso = new Date(Date.now() + OUT_OF_CREDIT_COOLDOWN_MS).toISOString();
+                ctx.store.markProviderAccountError(account.id, "Out of credit", untilIso);
+                lastAttempt = { accountId: account.id, statusCode: 402, resetAt: untilIso };
+              } else {
+                ctx.store.markProviderAccountError(account.id, brief ? `HTTP 402: ${brief}` : "HTTP 402");
+              }
+              activeReservation?.release(true);
+              if (canFailover()) {
+                failOverToNextAccount = true;
+                break;
+              }
+              if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 402, startedAt, ttftMs: Date.now() - startedAt });
+              const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+              return nowAccess.state === "ready"
+                ? accountRefused(
+                    account.kind === "api_key"
+                      ? `The Hub's ${providerLabel(provider)} account is out of credit. Whoever runs the Hub has to check it.`
+                      : undefined,
+                  )
+                : refuse(c, provider, nowAccess, undefined, hubErrorHeaders());
+            }
+
+            // Passive rate-limit header capture (Claude / Codex subscriptions).
+            const passiveQuota =
+              account.kind === "api_key"
+                ? null
+                : provider.type === "claude"
+                  ? parseClaudeRateLimitHeaders(upstream.headers)
+                  : provider.type === "codex"
+                    ? parseCodexRateLimitHeaders(upstream.headers)
+                    : null;
+            if (passiveQuota) {
+              const merged = mergeQuotaSnapshot(account.quota, passiveQuota);
+              const updated = ctx.store.updateProviderAccountQuota(account.id, merged, merged.fetchedAt);
+              if (updated) account = reconcileRestsFromQuota(provider, updated, merged);
+            }
+
+            // Multi-account failover on upstream 429: rest this account (whole account or model group) and try next candidate.
+            if (upstream.status === 429) {
+              const bodyText = await upstream.text().catch(() => "");
+              const brief = briefVendorError(bodyText);
+
+              // Structured out-of-credit on API-key accounts (e.g. OpenAI 429 insufficient_quota) (R11-F3).
+              if (account.kind === "api_key" && isOutOfCreditError(429, bodyText)) {
+                const untilIso = new Date(Date.now() + OUT_OF_CREDIT_COOLDOWN_MS).toISOString();
+                ctx.store.markProviderAccountError(account.id, "Out of credit", untilIso);
+                lastAttempt = { accountId: account.id, statusCode: 429, resetAt: untilIso };
+                activeReservation?.release(true);
+                if (canFailover()) {
+                  failOverToNextAccount = true;
+                  break;
+                }
+                if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 429, startedAt, ttftMs: Date.now() - startedAt });
+                const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+                return nowAccess.state === "ready"
+                  ? accountRefused(`The Hub's ${providerLabel(provider)} account is out of credit. Whoever runs the Hub has to check it.`)
+                  : refuse(c, provider, nowAccess, undefined, hubErrorHeaders());
+              }
+
+              // Request-dependent 429 (prompt too long, unknown model) NEVER rests an account or fails over.
+              if (isRequestDependentLimitError(bodyText)) {
+                upstream = new Response(bodyText, { status: 429, statusText: upstream.statusText, headers: upstream.headers });
+                req.signal.removeEventListener("abort", onClientAbort);
+                handedOff = true;
+                return await finalizeResponse(upstream, plan, account.id, releaseInUse);
+              }
+
+              const restNowMs = Date.now();
+              const restDecision = parseRestDecision({
+                providerType: provider.type,
+                model: requestedModel,
+                headers: upstream.headers,
+                bodyText,
+                passiveQuota,
+                storedQuota: account.quota,
+                nowMs: restNowMs,
+              });
+              const restReason = brief ? `HTTP 429: ${brief}` : "HTTP 429 rate limited";
+              if (restDecision.scope === "group" && restDecision.group) {
+                ctx.store.setAccountLimit(account.id, restDecision.group, restDecision.until, restReason);
+              } else {
+                ctx.store.markProviderAccountError(account.id, restReason, restDecision.until);
+              }
+              const restUntilMs = Date.parse(restDecision.until);
+              if (Number.isFinite(restUntilMs) && restUntilMs - restNowMs > REST_RECHECK_INTERVAL_MS) {
+                lastRestRecheckMs.set(account.id, restNowMs);
+                const prevUntil = longRestUntilMs.get(account.id) ?? 0;
+                if (restUntilMs > prevUntil) longRestUntilMs.set(account.id, restUntilMs);
+              }
+              lastAttempt = { accountId: account.id, statusCode: 429, resetAt: restDecision.until };
+              activeReservation?.release(true);
+              if (canFailover()) {
+                failOverToNextAccount = true;
+                break;
+              }
+              if (!isModelDiscoveryRequest) recordUsageOnce(account.id, { statusCode: 429, startedAt, ttftMs: Date.now() - startedAt });
+              const nowAccess = providerAccess(ctx.store, user, provider, new Date(), requestedModel);
+              if (nowAccess.state === "busy") {
+                return refuse(c, provider, nowAccess, undefined, hubErrorHeaders());
+              }
+              // Even when another account is still ready (e.g. 3-account cap reached), never leak raw vendor 429 body (R11-F2).
+              return buildVendorErrorResponse({
+                providerType: provider.type,
+                status: 429,
+                kind: "rate_limit_error",
+                message: `${providerLabel(provider)} is busy right now. Try again shortly.`,
+                resetAt: restDecision.until,
+                headers: hubErrorHeaders(),
+              });
+            }
+
+            // Failover on 403 or 5xx before any byte reaches the client; never return raw vendor body (R11-F2).
+            if (upstream.status === 403 || upstream.status >= 500) {
+              const rawErr = await upstream.text().catch(() => "");
+              const brief = briefVendorError(rawErr);
+              ctx.store.markProviderAccountError(
+                account.id,
+                brief ? `HTTP ${upstream.status}: ${brief}` : `HTTP ${upstream.status}`,
+              );
+              activeReservation?.release(true);
+              if (canFailover()) {
+                failOverToNextAccount = true;
+                break;
+              }
+              if (!isModelDiscoveryRequest) {
+                recordUsageOnce(account.id, { statusCode: upstream.status, startedAt, ttftMs: Date.now() - startedAt });
+              }
+              const retryHdr = upstream.headers.get("retry-after")?.trim();
+              const retrySec = retryHdr && /^\d+(?:\.\d+)?$/.test(retryHdr) ? Number(retryHdr) : undefined;
+              const desc = describeVendorError(providerLabel(provider), upstream.status, rawErr);
+              return buildVendorErrorResponse({
+                providerType: provider.type,
+                status: desc.status,
+                kind: desc.kind,
+                message: desc.message,
+                retryAfterSec: retrySec,
+                shouldRetry: desc.shouldRetry,
+                headers: hubErrorHeaders(),
+              });
+            }
+
+            if (upstream.status >= 200 && upstream.status < 400) {
+              reservationFailed = false;
+              if (!isZeroCostUtility) {
+                if (isNewChatAssignment) {
+                  poolTracker.recordNewAssignment(provider.id, account.id, Date.now(), user.id);
+                } else if (!chatKey) {
+                  poolTracker.advanceCursor(provider.id);
+                }
+                ctx.store.markProviderAccountUsed(account.id);
+                if (chatKey) {
+                  ctx.store.setChatAccount(user.id, provider.id, chatKey.chatHash, account.id, new Date());
+                }
+              }
+            }
+
+            req.signal.removeEventListener("abort", onClientAbort);
+            handedOff = true;
+            return await finalizeResponse(upstream, plan, account.id, releaseInUse);
+          }
+
+          if (failOverToNextAccount) continue;
+        } finally {
+          req.signal.removeEventListener("abort", onClientAbort);
+          if (!handedOff) releaseInUse();
         }
-        return finalizeResponse(upstream, plan, account.id);
       }
-
-      if (upstream.status >= 200 && upstream.status < 400) {
-        ctx.store.markProviderAccountUsed(account.id);
-        rememberSession(sessionKey, account.id);
-      } else if (upstream.status >= 500 || upstream.status === 403) {
-        ctx.store.markProviderAccountError(account.id, `HTTP ${upstream.status}`);
-      }
-
-      return finalizeResponse(upstream, plan, account.id);
+    } finally {
+      activeReservation?.release(reservationFailed);
     }
 
     ctx.log(`all candidate accounts failed for '${provider.slug}': ${errorMessage(lastFetchErr)}`);
-    return c.json({ error: "upstream request failed", type: "hub_upstream_unreachable" }, 502);
+    if (!isModelDiscoveryRequest) {
+      recordUsageOnce(lastAttempt?.accountId ?? null, {
+        statusCode: lastAttempt?.statusCode ?? 502,
+        startedAt,
+        ttftMs: null,
+      });
+    }
+    return upstreamUnreachable();
   }
 
   const proxyAuth = ctx.auth.requireAuth({ queryParam: "key" });
@@ -975,23 +1654,27 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const budget = user ? userBudgetAccess(ctx.store, user, ctx.store.checkUserRollingBudget(user)) : null;
     // A paused provider stays in the list, so the computer can say that it is paused.
     const providers = ctx.store.listProviders().filter((p) => admin || (user && isProviderAllowedForUser(user, p)));
-    return c.json({
+    const payload = {
       items: providers.map((p) => {
         const allowed = user && isProviderAllowedForUser(user, p);
-        return {
-          ...ctx.store.summarizeProvider(p, ctx.publicUrl, false),
-          ...(allowed ? { access: budget?.state === "ready" ? providerAccess(ctx.store, user, p) : budget! } : {}),
-        };
+        return redactAccountDetailsForViewer(
+          {
+            ...summarizeProvider(p, false),
+            ...(allowed ? { access: budget?.state === "ready" ? providerAccess(ctx.store, user, p) : budget! } : {}),
+          },
+          admin,
+        );
       }),
       vendors: user ? allowedVendors(ctx, user) : [],
-    } satisfies HubProviderList);
+    } satisfies HubProviderList;
+    return c.json(redactAccountDetailsForViewer(payload, admin));
   });
 
   // -- admin provider CRUD ---------------------------------------------------
 
   app.get("/api/admin/providers", admin, (c) => {
     c.header("Cache-Control", "no-store");
-    const items = ctx.store.listProviders().map((p) => ctx.store.summarizeProvider(p, ctx.publicUrl, true));
+    const items = ctx.store.listProviders().map((p) => summarizeProvider(p, true));
     return c.json({ items });
   });
 
@@ -1007,13 +1690,14 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         const updatedAccounts = isSubscriptionProvider(provider.type)
           ? await Promise.all(accounts.map((acc) => pollAccountQuota(provider, acc, { force })))
           : accounts;
+        const now = new Date();
         return {
           providerId: provider.id,
           slug: provider.slug,
           name: provider.name,
           type: provider.type,
           enabled: provider.enabled,
-          accounts: updatedAccounts.map(sanitizeProviderAccount),
+          accounts: updatedAccounts.map((acc) => summarizeAccount(provider.id, acc, now)),
         };
       }),
     );
@@ -1026,7 +1710,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const provider = ctx.store.getProvider(c.req.param("id"));
     if (!provider) return c.json({ error: "provider not found" }, 404);
     c.header("Cache-Control", "no-store");
-    return c.json({ provider: ctx.store.summarizeProvider(provider, ctx.publicUrl, true) });
+    return c.json({ provider: summarizeProvider(provider, true) });
   });
 
   app.post("/api/admin/providers", admin, async (c) => {
@@ -1034,13 +1718,26 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const input = body.data;
 
-    if (input.type === "openai_compatible") {
-      if (!input.config?.baseUrl?.trim() || !input.config?.apiKey?.trim()) {
-        return c.json({ error: "openai_compatible providers require config.baseUrl and config.apiKey" }, 400);
+    if (isPooledProviderType(input.type)) {
+      const { provider, created } = ctx.store.ensurePooledProvider(input.type, {
+        enabled: input.enabled,
+        config: input.config,
+      });
+      if (created) {
+        ctx.auth.audit(c, "Added a provider", { detail: provider.slug });
       }
+      return c.json({ provider: summarizeProvider(provider, true) }, created ? 201 : 200);
     }
-    if (ctx.store.getProviderBySlug(input.slug)) {
-      return c.json({ error: `a provider with slug '${input.slug}' already exists` }, 409);
+
+    if (!input.slug) {
+      return c.json({ error: "openai_compatible providers require slug" }, 400);
+    }
+    if (!input.config?.baseUrl?.trim() || !input.config?.apiKey?.trim()) {
+      return c.json({ error: "openai_compatible providers require config.baseUrl and config.apiKey" }, 400);
+    }
+    const slugBlocked = ctx.store.reservedSlugReason(input.slug);
+    if (slugBlocked) {
+      return c.json({ error: slugBlocked }, 409);
     }
 
     const created = ctx.store.createProvider({
@@ -1052,7 +1749,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     });
     // The address is where people's prompts go from now on.
     ctx.auth.audit(c, "Added a provider", { detail: [created.slug, created.config.baseUrl].filter(Boolean).join(", ") });
-    return c.json({ provider: ctx.store.summarizeProvider(created, ctx.publicUrl, true) }, 201);
+    return c.json({ provider: summarizeProvider(created, true) }, 201);
   });
 
   app.patch("/api/admin/providers/:id", admin, async (c) => {
@@ -1062,8 +1759,16 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const patch = body.data;
 
-    if (patch.slug && patch.slug !== existing.slug && ctx.store.getProviderBySlug(patch.slug)) {
-      return c.json({ error: `a provider with slug '${patch.slug}' already exists` }, 409);
+    if (isPooledProviderType(existing.type)) {
+      if (patch.slug !== undefined && patch.slug !== existing.slug) {
+        return c.json({ error: `slug cannot be changed for '${existing.type}'` }, 400);
+      }
+      if (patch.name !== undefined && patch.name !== existing.name) {
+        return c.json({ error: `name cannot be changed for '${existing.type}'` }, 400);
+      }
+    } else if (patch.slug && patch.slug !== existing.slug) {
+      const slugBlocked = ctx.store.reservedSlugReason(patch.slug, existing.id);
+      if (slugBlocked) return c.json({ error: slugBlocked }, 409);
     }
 
     let nextConfig = patch.config;
@@ -1096,7 +1801,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       config: nextConfig,
     });
     ctx.auth.audit(c, "Changed a provider", { detail: [updated?.slug, updated?.config.baseUrl, updated?.enabled ? "" : "off"].filter(Boolean).join(", ") });
-    return c.json({ provider: updated ? ctx.store.summarizeProvider(updated, ctx.publicUrl, true) : null });
+    return c.json({ provider: updated ? summarizeProvider(updated, true) : null });
   });
 
   app.delete("/api/admin/providers/:id", admin, (c) => {
@@ -1118,6 +1823,13 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseOptionalJsonBody(c, OAuthStartBodySchema);
     if (!body.ok) return body.response;
     const opts = body.data;
+    const agyOAuthCreds =
+      provider.type === "antigravity"
+        ? getAntigravityOAuthCredentials(provider, undefined, {
+            clientId: opts.oauthClientId,
+            clientSecret: opts.oauthClientSecret,
+          })
+        : {};
 
     let spec;
     try {
@@ -1129,10 +1841,16 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
             : startAntigravityOAuth({
                 clientVariant: opts.clientVariant ?? (provider.config.clientVariant === "unified" ? "unified" : "consumer"),
                 redirectUri: opts.redirectUri,
-                ...getAntigravityOAuthCredentials(provider),
+                ...agyOAuthCreds,
               });
     } catch (err) {
       return c.json({ error: errorMessage(err) }, 400);
+    }
+
+    const sessionMeta: Record<string, unknown> = { ...(spec.metadata ?? {}) };
+    if (provider.type === "antigravity") {
+      if (agyOAuthCreds.clientId) sessionMeta.oauthClientId = agyOAuthCreds.clientId;
+      if (agyOAuthCreds.clientSecret) sessionMeta.oauthClientSecret = agyOAuthCreds.clientSecret;
     }
 
     const nowMs = Date.now();
@@ -1149,7 +1867,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       callbackPath: spec.callbackPath,
       authorizeUrl: spec.authorizeUrl,
       ...(opts.label ? { label: opts.label } : {}),
-      ...(spec.metadata ? { metadata: spec.metadata } : {}),
+      ...(Object.keys(sessionMeta).length > 0 ? { metadata: sessionMeta } : {}),
       createdAt: nowMs,
       expiresAt: nowMs + OAUTH_SESSION_TTL_MS,
     };
@@ -1207,6 +1925,14 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     // Consume session once callback is validated so it cannot be replayed.
     sessions.delete(session.sessionId);
 
+    const sessionOAuthCreds =
+      provider.type === "antigravity"
+        ? getAntigravityOAuthCredentials(provider, undefined, {
+            clientId: typeof session.metadata?.oauthClientId === "string" ? session.metadata.oauthClientId : undefined,
+            clientSecret: typeof session.metadata?.oauthClientSecret === "string" ? session.metadata.oauthClientSecret : undefined,
+          })
+        : {};
+
     let tokens;
     try {
       tokens =
@@ -1216,14 +1942,20 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
             ? await exchangeCodexOAuth(parsedCallback, session, ctx.fetch)
             : await exchangeAntigravityOAuth(parsedCallback, session, ctx.fetch, {
                 pollIntervalMs: 100,
-                ...getAntigravityOAuthCredentials(provider),
+                ...sessionOAuthCreds,
               });
     } catch (err) {
       const status = err instanceof ProviderHttpError && err.status >= 400 && err.status < 500 ? 400 : 502;
       return c.json({ error: errorMessage(err) }, status);
     }
 
-    const stored = ctx.store.upsertProviderAccount({
+    const accountMetadata: Record<string, unknown> = { ...(tokens.metadata ?? {}) };
+    if (provider.type === "antigravity") {
+      if (sessionOAuthCreds.clientId) accountMetadata.oauthClientId = sessionOAuthCreds.clientId;
+      if (sessionOAuthCreds.clientSecret) accountMetadata.oauthClientSecret = sessionOAuthCreds.clientSecret;
+    }
+
+    const { account: stored, renewed } = ctx.store.upsertProviderAccountWithStatus({
       providerId: provider.id,
       label: input.label || session.label || tokens.email || provider.slug,
       email: tokens.email ?? null,
@@ -1234,7 +1966,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       refreshToken: tokens.refreshToken ?? null,
       idToken: tokens.idToken ?? null,
       expiresAt: tokens.expiresAt ?? null,
-      metadata: tokens.metadata,
+      metadata: accountMetadata,
     });
     ctx.auth.audit(c, "Connected a provider account", { detail: `${provider.slug}, ${stored.label}` });
 
@@ -1242,7 +1974,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const finalAccount = await pollAccountQuota(provider, stored, { force: true }).catch(() => stored);
 
     c.header("Cache-Control", "no-store");
-    return c.json({ account: sanitizeProviderAccount(finalAccount) }, 201);
+    return c.json({ account: summarizeAccount(provider.id, finalAccount), renewed }, 201);
   });
 
   /** Add a company API key. The answer never carries it, and no route gives it back later. */
@@ -1263,7 +1995,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const stored = ctx.store.createProviderAccount({ providerId: provider.id, kind: "api_key", label: label || "API key", accessToken: apiKey });
     ctx.auth.audit(c, "Added a company API key", { detail: `${provider.slug}, ${stored.label}` });
     c.header("Cache-Control", "no-store");
-    return c.json({ account: sanitizeProviderAccount(stored) }, 201);
+    return c.json({ account: summarizeAccount(provider.id, stored) }, 201);
   });
 
   app.post("/api/admin/providers/:id/accounts/:accountId/refresh", look, async (c) => {
@@ -1279,7 +2011,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     try {
       const refreshed = await refreshAccountTokens(provider, account, { force: true, staleAccessToken: account.accessToken });
       c.header("Cache-Control", "no-store");
-      return c.json({ account: sanitizeProviderAccount(refreshed) });
+      return c.json({ account: summarizeAccount(provider.id, refreshed) });
     } catch (err) {
       return c.json({ error: errorMessage(err) }, 502);
     }
@@ -1300,8 +2032,13 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       disabled,
       ...(clearCooldown ? { cooldownUntil: null, lastError: null } : {}),
     });
+    if (clearCooldown) {
+      ctx.store.clearAllAccountLimits(existing.id);
+      longRestUntilMs.delete(existing.id);
+      lastRestRecheckMs.delete(existing.id);
+    }
     ctx.auth.audit(c, "Changed a provider account", { detail: `${provider.slug}, ${existing.label}` });
-    return c.json({ account: updated ? sanitizeProviderAccount(updated) : null });
+    return c.json({ account: updated ? summarizeAccount(provider.id, updated) : null });
   });
 
   app.delete("/api/admin/providers/:id/accounts/:accountId", admin, (c) => {
@@ -1310,6 +2047,10 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const existing = ctx.store.getProviderAccount(c.req.param("accountId"));
     if (!existing || existing.providerId !== provider.id) return c.json({ error: "account not found" }, 404);
     ctx.store.deleteProviderAccount(existing.id);
+    poolTracker.forgetAccount(existing.id);
+    longRestUntilMs.delete(existing.id);
+    lastRestRecheckMs.delete(existing.id);
+    lastBackgroundPollMs.delete(existing.id);
     ctx.auth.audit(c, "Removed a provider account", { detail: `${provider.slug}, ${existing.label}` });
     return c.json({ ok: true });
   });
@@ -1322,11 +2063,12 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       await Promise.all(accounts.filter((a) => !a.disabled).map((acc) => pollAccountQuota(provider, acc, { force: true })));
     }
     const refreshed = ctx.store.listProviderAccounts(provider.id);
+    const now = new Date();
     c.header("Cache-Control", "no-store");
     return c.json({
       providerId: provider.id,
       slug: provider.slug,
-      accounts: refreshed.map(sanitizeProviderAccount),
+      accounts: refreshed.map((acc) => summarizeAccount(provider.id, acc, now)),
     });
   });
 

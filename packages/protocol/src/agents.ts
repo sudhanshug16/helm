@@ -113,6 +113,14 @@ export const ThreadNotices = z.object({
 });
 export type ThreadNotices = z.infer<typeof ThreadNotices>;
 
+/** One-line redacted preview of a thread's newest message (derived on read, never persisted). */
+export const ThreadLastMessage = z.object({
+  text: z.string(),
+  authorType: AuthorType,
+  authorName: z.string().optional(),
+});
+export type ThreadLastMessage = z.infer<typeof ThreadLastMessage>;
+
 export const Thread = z
   .object({
     id: ThreadId,
@@ -123,6 +131,8 @@ export const Thread = z
     kind: ThreadKind,
     /** Optional redacted list preview for automatically titled chats. Never persisted. */
     firstQuestion: z.string().optional(),
+    /** Optional redacted one-line preview of the newest message for lists. Never persisted. */
+    lastMessage: ThreadLastMessage.optional(),
     /** Optional finished display & notification texts from helmd (`chatPreview`). Never persisted. */
     notices: ThreadNotices.optional(),
     parentThreadId: ThreadId.optional(),

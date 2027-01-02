@@ -94,6 +94,10 @@ export interface HubContext {
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;
+  /** Background recheck of provider accounts resting longer than 15 minutes (registered by `providerRoutes`). */
+  recheckRestingAccounts?: (nowMs?: number) => void;
+  /** Timer-driven background pool checks (stale quota refresh + long-rest recheck; never triggered by requests). */
+  runBackgroundPoolChecks?: (nowMs?: number) => void;
 }
 
 /** Return (and lazily initialize) the in-memory OAuth session map on `ctx`, pruning expired entries. */

@@ -85,6 +85,23 @@ pub fn is_health(a: Answer) -> bool {
     a.status == 200 && (std.json.Cursor.new(a.body).str_or("service", "") ?? "") == "helmd"
 }
 
+/// Facts reported by helmd's `/health` endpoint. `active_runs` and `active_jobs` are populated when authenticated.
+@derive(Eq)
+pub struct Health {
+    pub version: str = ""
+    pub active_runs: u64 = 0
+    pub active_jobs: u64 = 0
+}
+
+pub fn parse_health(body: str) -> Health {
+    let c = std.json.Cursor.new(body)
+    Health {
+        version: c.str_or("version", "") ?? ""
+        active_runs: c.u64_or("activeRuns", 0) ?? 0
+        active_jobs: c.u64_or("activeJobs", 0) ?? 0
+    }
+}
+
 // --- Who has the port ---------------------------------------------------------------------------------------------------
 
 @derive(Eq)
@@ -95,7 +112,7 @@ pub struct Holder {
     pub trusted: bool = false
 }
 
-/// `/Applications/Helm.app/…/helmd`, `C:\…\helmd.exe`, `helmd` and `helmd.exe`, nothing else.
+/// `/Applications/Helm.app/…/helmd`, `C:\…\helmd.exe`, `helmd` and `helmd.exe` (and Windows `helmd.exe*.old` renamed while running).
 pub fn is_helmd(command: str) -> bool {
     let c = command.trim()
     let last = 0u64
@@ -104,7 +121,44 @@ pub fn is_helmd(command: str) -> bool {
         if b == '/' || b == '\\' { last = i + 1 }
     }
     let name = c[last..c.len()]
-    std.text.eq_ignore_ascii_case(name, "helmd") || std.text.eq_ignore_ascii_case(name, "helmd.exe")
+    if std.text.eq_ignore_ascii_case(name, "helmd") || std.text.eq_ignore_ascii_case(name, "helmd.exe") { return true }
+    is_old_win_helmd(name)
+}
+
+priv fn is_old_win_helmd(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low == "helmd.exe.old" { return true }
+    if !low.starts_with("helmd.exe.") || !low.ends_with(".old") { return false }
+    let mid = low[10..low.len() - 4]
+    if mid.is_empty() { return false }
+    for i in 0..mid.len() {
+        let b = mid.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// True when `command` is a helmd bundled inside a Helm desktop app rather than a standalone CLI binary (e.g. `~/.local/bin/helmd`).
+pub fn is_bundled(config: helm.Config, command: str) -> bool {
+    let raw = command.trim()
+    if raw.is_empty() || !is_helmd(raw) { return false }
+    let norm = raw.replace("\\", "/")
+    let low = std.text.ascii_lower_str(norm)
+    // On macOS/Linux, proc_pidpath / /proc/pid/exe can fall back to bare comm name "helmd" after a bundle swap unlinks the old binary.
+    if low == "helmd" { return true }
+    let res = config.resources.replace("\\", "/")
+    let res_trimmed = if res.ends_with("/") { res[0..res.len() - 1].clone() } else { res }
+    if !res_trimmed.is_empty() {
+        let res_low = std.text.ascii_lower_str(res_trimmed)
+        if low == "$res_low/bin/helmd" || low == "$res_low/bin/helmd.exe" || low.starts_with("$res_low/bin/helmd.exe.") { return true }
+    }
+    let path = config.path.replace("\\", "/")
+    let path_trimmed = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
+    if !path_trimmed.is_empty() && low.starts_with("${std.text.ascii_lower_str(path_trimmed)}/") { return true }
+    low.contains(".app/contents/resources/bin/helmd") ||
+        low.contains("/usr/lib/helm/resources/bin/helmd") ||
+        low.contains("/usr/bin/resources/bin/helmd") ||
+        low.contains("/programs/helm/resources/bin/helmd.exe")
 }
 
 /// The program that answers at 127.0.0.1:`port`. None when nobody does, or somebody else's program, which macOS doesn't show.

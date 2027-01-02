@@ -293,13 +293,14 @@ export class SingleflightRefreshLock {
   }
 }
 
-/** Client headers never forwarded upstream (hub credentials and hop-by-hop headers). */
+/** Client headers never forwarded upstream (hub credentials, hop-by-hop, and caller vendor identity headers). */
 export const STRIPPED_REQUEST_HEADERS: readonly string[] = [
   "authorization",
   "x-api-key",
   "x-goog-api-key",
   "api-subscription-key",
   "x-management-key",
+  "x-helm-chat",
   "host",
   "connection",
   "content-length",
@@ -314,13 +315,61 @@ export const STRIPPED_REQUEST_HEADERS: readonly string[] = [
   "upgrade",
 ];
 
-/** Clone incoming headers while stripping client auth & hop-by-hop headers. */
-export function cloneSanitizedHeaders(incoming?: HeadersInput): Headers {
-  const headers = new Headers(incoming);
-  for (const name of STRIPPED_REQUEST_HEADERS) {
-    headers.delete(name);
+/**
+ * Incoming vendor account, organization, workspace, and project headers stripped for all four
+ * provider types (`claude`, `codex`, `antigravity`, `openai_compatible`) before the Hub attaches
+ * the chosen pool account's own identity headers.
+ */
+export const STRIPPED_VENDOR_IDENTITY_HEADERS: readonly string[] = [
+  // OpenAI / Codex / OpenAI-compatible
+  "openai-organization",
+  "openai-project",
+  "openai-account",
+  "x-openai-organization",
+  "x-openai-project",
+  // Anthropic / Claude
+  "anthropic-organization",
+  "anthropic-organization-id",
+  "anthropic-workspace-id",
+  "anthropic-account-id",
+  "x-anthropic-organization",
+  "x-anthropic-organization-id",
+  "x-anthropic-workspace-id",
+  "x-anthropic-account-id",
+  // Google / Gemini / Antigravity
+  "x-goog-user-project",
+  "x-goog-project-id",
+  "x-goog-quota-user",
+  "x-cloud-project",
+  "x-aicode-account-track",
+  // Generic account / organization / workspace / project selectors
+  "x-organization-id",
+  "x-account-id",
+  "x-workspace-id",
+  "x-project-id",
+];
+
+/** Incoming vendor identity header prefixes stripped for all provider types before pool headers are set. */
+export const STRIPPED_VENDOR_IDENTITY_PREFIXES: readonly string[] = [
+  "chatgpt-",
+];
+
+/** Strip all hub credential, hop-by-hop, and caller vendor account/org/project headers in place. */
+export function stripIncomingRequestHeaders(headers: Headers): Headers {
+  for (const name of STRIPPED_REQUEST_HEADERS) headers.delete(name);
+  for (const name of STRIPPED_VENDOR_IDENTITY_HEADERS) headers.delete(name);
+  for (const name of [...headers.keys()]) {
+    const lower = name.toLowerCase();
+    if (STRIPPED_VENDOR_IDENTITY_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+      headers.delete(name);
+    }
   }
   return headers;
+}
+
+/** Clone incoming headers while stripping client auth, hop-by-hop, and vendor account/org/project headers. */
+export function cloneSanitizedHeaders(incoming?: HeadersInput): Headers {
+  return stripIncomingRequestHeaders(new Headers(incoming));
 }
 
 export function isRecord(v: unknown): v is Record<string, unknown> {

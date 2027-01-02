@@ -251,6 +251,26 @@ export class ChatStore {
     return this.read<ThreadMessage>("SELECT json FROM messages WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", [threadId, limit]);
   }
 
+  /**
+   * Oldest first (chronological), containing the newest `limit` cached messages for `threadId`.
+   * Reads synchronously in feed order so opening a chat paints the bottom immediately.
+   */
+  messagesChronological(threadId: string, limit = SHOWN): ThreadMessage[] {
+    return this.messages(threadId, limit).reverse();
+  }
+
+  /** Synchronous cached snapshot for opening one chat (both message orders, runs, inline UIs, thread). */
+  openSnapshot(threadId: string, limit = SHOWN) {
+    const messages = this.messages(threadId, limit);
+    return {
+      thread: this.thread(threadId),
+      messages,
+      messagesChronological: [...messages].reverse(),
+      runs: this.threadRuns(threadId, limit),
+      uis: this.uis(threadId),
+    };
+  }
+
   /** Newest first, like `runs.list`. */
   threadRuns(threadId: string, limit = SHOWN): AgentRun[] {
     return this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ? ORDER BY id DESC LIMIT ?", [threadId, limit]);

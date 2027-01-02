@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import {
-  HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, parseHubJoinLink, requestHubJoin, setupCommandsFromItems,
+  HUB_API_KEY_PROVIDER_TYPES, HUB_POOLED_PROVIDER_NAMES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, isPooledProviderType, parseHubJoinLink, requestHubJoin, setupCommandsFromItems,
   type HubAccountKind, type HubInvite, type HubInviteForPod, type HubJoinLink, type HubProviderAccess,
 } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
@@ -133,10 +133,10 @@ Hub subcommands:
   helm hub login '<invite link>'        Join a Hub with the link you were sent
   helm hub login --url <url> --key <key> [--admin-key <key>]
   helm hub status                       Show Hub identity, 5h/weekly spend, providers & local CLIs
-  helm hub providers [--stats]          List /p/<slug> providers (or live quota stats with --stats)
-  helm hub provider add <type> <slug>   Create a provider (claude|codex|antigravity|openai_compatible)
-  helm hub auth <slug> [--label <lbl>]  Connect an OAuth subscription account via browser loopback
-  helm hub add-key <slug>               Add a company API key to a claude or codex provider
+  helm hub providers [--stats]          List Hub providers (/p/claude, /p/codex, /p/antigravity, /p/<slug>)
+  helm hub provider add <type> [slug]   Ensure a pooled provider (claude|codex|antigravity) or add openai_compatible <slug>
+  helm hub auth <provider> [--label]    Connect an OAuth subscription account via browser loopback
+  helm hub add-key <claude|codex>       Add a company API key to Claude or Codex
   helm hub setup [tool|all]             Configure claude, codex, antigravity (agy), or openai
   helm hub unsetup [tool|all]           Restore local coding CLI configs cleanly
 
@@ -171,14 +171,13 @@ Usage:
   helm hub login --url <url> --key <key> [--admin-key <key>] [--yes] [--no-daemon-sync]
   helm hub status
   helm hub providers [--stats]
-  helm hub provider add <claude|codex|antigravity|openai_compatible> <slug>
-                        [--name <name>] [--base-url <url>] [--api-key <key>]
-                        [--models m1,m2] [--variant consumer|unified]
-  helm hub auth <slug> [--label <label>] [--variant consumer|unified] [--no-browser]
-  helm hub add-key <slug> [--label <label>]
+  helm hub provider add <claude|codex|antigravity>
+  helm hub provider add openai_compatible <slug> --base-url <url> [--name <name>] [--api-key <key>] [--models m1,m2]
+  helm hub auth <claude|codex|antigravity> [--label <label>] [--variant consumer|unified] [--no-browser]
+  helm hub add-key <claude|codex> [--label <label>]
                         Asks for an Anthropic or OpenAI API key (or reads it from a pipe)
-  helm hub provider first <slug> <subscription|api_key>
-                        Which accounts of a claude or codex provider are used first
+  helm hub provider first <claude|codex> <subscription|api_key>
+                        Which accounts of Claude or Codex are used first
   helm hub user accounts <email> <any|subscription|api_key>
                         Which accounts a user's requests may use
   helm hub setup [claude|codex|antigravity|openai|all]
@@ -694,7 +693,7 @@ export async function renewHubKey(
   for (const { tool, file, key } of toolKeys) {
     if (unknown.has(key)) failed(file, new Error(`the Hub does not say whose key stands there. To use the new one for ${tool}, run: helm hub setup ${tool}`));
   }
-  const files = replaceToolKeys(toolKeys.filter(({ key }) => old.has(key)), joined.key, failed);
+  const files = replaceToolKeys(toolKeys.filter(({ key }) => old.has(key)), joined.key, failed, deps);
   if (stored && cliKey && cliKey !== joined.key && old.has(cliKey)) {
     const { hubId, email, key: apiKey } = joined;
     try {
@@ -829,16 +828,16 @@ function providerTypeToTool(type: HubProviderType): CodingTool {
   return type === "openai_compatible" ? "openai" : type;
 }
 
-/** The enabled ones for this tool that this person may use, those that answer now before the others. */
+/** The enabled provider(s) for this tool that this person may use. */
 function usable(providers: HubProviderItem[], tool: CodingTool, hasAccess = false): HubProviderItem[] {
-  const ready = (p: HubProviderItem) => p.access?.state === "ready";
-  return providers
-    .filter((p) => p.enabled && p.type === toolTypeMatch(tool) && (!hasAccess || !!p.access))
-    .sort((a, b) => Number(ready(b)) - Number(ready(a)));
+  return providers.filter((p) => p.enabled && p.type === toolTypeMatch(tool) && (!hasAccess || !!p.access));
 }
 
 function pickProviderForTool(providers: HubProviderItem[], tool: CodingTool, explicitSlug?: string, hasAccess = false): HubProviderItem {
   if (explicitSlug) {
+    if (isPooledProviderType(tool) && explicitSlug !== tool) {
+      throw new Error(`'${tool}' has one shared pool on the Hub (/p/${tool}). Omit --provider.`);
+    }
     const found = providers.find((p) => p.slug === explicitSlug || p.id === explicitSlug);
     if (!found) {
       const available = providers.map((p) => p.slug).join(", ") || "(none)";
@@ -855,7 +854,7 @@ function pickProviderForTool(providers: HubProviderItem[], tool: CodingTool, exp
     const available = providers.map((p) => `${p.slug} (${p.type}${p.enabled ? "" : ", disabled"})`).join(", ") || "(none)";
     throw new Error(`No enabled '${wantType}' provider found on Hub for ${tool}. Available: ${available}`);
   }
-  return matching.find((p) => (p.slug === tool || p.slug === wantType) && p.access?.state === matching[0]!.access?.state) ?? matching[0]!;
+  return matching[0]!;
 }
 
 /* ----------------------------- Browser & Prompt ----------------------------- */
@@ -1169,7 +1168,7 @@ async function cmdStatus(deps: HubCliDeps, out: (s: string) => void): Promise<nu
   out("");
   out(`Providers (${providers.length}):`);
   if (providers.length === 0) {
-    out("  (none configured — add one with 'helm hub provider add <type> <slug>')");
+    out("  (none configured — add one with 'helm hub provider add <claude|codex|antigravity>' or 'helm hub provider add openai_compatible <slug>')");
   } else {
     for (const p of providers) {
       const stateLabel = p.enabled ? "enabled" : "disabled";
@@ -1289,7 +1288,7 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
   const sub = args[0];
   if (!sub || sub === "--help" || sub === "-h") {
     out(
-      "Usage: helm hub provider add <claude|codex|antigravity|openai_compatible> <slug> [--name <name>] [--base-url <url>] [--api-key <key>] [--models m1,m2] [--variant consumer|unified] [--client-id <id>] [--client-secret <secret>]",
+      "Usage: helm hub provider add <claude|codex|antigravity> [--models m1,m2] [--variant consumer|unified] [--client-id <id>] [--client-secret <secret>]\n       helm hub provider add openai_compatible <slug> --base-url <url> [--name <name>] [--api-key <key>] [--models m1,m2]",
     );
     return 0;
   }
@@ -1299,7 +1298,7 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
   if (sub === "first") {
     const [slug, rawKind] = args.slice(1);
     const kind = HubAccountKindSchema.safeParse(rawKind);
-    if (!slug || !kind.success) throw new Error("Usage: helm hub provider first <slug> <subscription|api_key>");
+    if (!slug || !kind.success) throw new Error("Usage: helm hub provider first <claude|codex> <subscription|api_key>");
     await adminRequest(deps, "PATCH", `/api/admin/providers/${encodeURIComponent(slug)}`, { config: { firstKind: kind.data } });
     out(`'${slug}' now uses ${kind.data === "api_key" ? "API keys" : "subscriptions"} first`);
     return 0;
@@ -1311,13 +1310,13 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
   const { positional, flags } = parseArgs(args.slice(1));
   if (boolFlag(flags, "--help")) {
     out(
-      "Usage: helm hub provider add <claude|codex|antigravity|openai_compatible> <slug> [--name <name>] [--base-url <url>] [--api-key <key>] [--models m1,m2] [--variant consumer|unified] [--client-id <id>] [--client-secret <secret>]",
+      "Usage: helm hub provider add <claude|codex|antigravity> [--models m1,m2] [--variant consumer|unified] [--client-id <id>] [--client-secret <secret>]\n       helm hub provider add openai_compatible <slug> --base-url <url> [--name <name>] [--api-key <key>] [--models m1,m2]",
     );
     return 0;
   }
 
   const rawType = (positional[0] ?? "").trim().toLowerCase().replace(/-/g, "_");
-  const slug = (positional[1] ?? "").trim().toLowerCase();
+  const rawSlug = (positional[1] ?? "").trim().toLowerCase();
 
   if (!VALID_PROVIDER_TYPES.has(rawType as HubProviderType)) {
     throw new Error(
@@ -1325,6 +1324,11 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
     );
   }
   const type = rawType as HubProviderType;
+  const pooled = isPooledProviderType(type);
+  if (pooled && rawSlug && rawSlug !== type) {
+    throw new Error(`Provider type '${type}' has one shared pool at /p/${type} (no custom slug). Run 'helm hub provider add ${type}'.`);
+  }
+  const slug = pooled ? type : rawSlug;
   if (!slug || !SLUG_RE.test(slug)) {
     throw new Error(`Invalid provider slug '${slug}'. Must match /^[a-z0-9][a-z0-9_-]{0,63}$/.`);
   }
@@ -1335,7 +1339,7 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
   }
   const adminKey = creds.adminKey ?? creds.apiKey!;
 
-  const name = stringFlag(flags, "--name") ?? `${type === "openai_compatible" ? "OpenAI" : type[0]!.toUpperCase() + type.slice(1)} (${slug})`;
+  const name = pooled ? HUB_POOLED_PROVIDER_NAMES[type] : (stringFlag(flags, "--name") ?? `OpenAI (${slug})`);
   const baseUrl = stringFlag(flags, "--base-url");
   const apiKey = stringFlag(flags, "--api-key", "--key");
   const modelsRaw = stringFlag(flags, "--models");
@@ -1582,7 +1586,7 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
   let targets: Array<{ tool: CodingTool; provider: HubProviderItem }> = [];
   if (target === "all") {
     if (explicitSlug) {
-      const provider = pickProviderForTool(providers, "claude", explicitSlug, hasAccess);
+      const provider = pickProviderForTool(providers, "openai", explicitSlug, hasAccess);
       targets = [{ tool: providerTypeToTool(provider.type), provider }];
     } else {
       const detected = detectInstalledTools(toolOpts);
@@ -1609,10 +1613,11 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
 
   const reloadProfiles = new Set<string>();
   for (const { tool, provider } of targets) {
+    const slug = isPooledProviderType(provider.type) ? provider.type : provider.slug;
     const result = setupTool(tool, {
       ...toolOpts,
       hubUrl: creds.url,
-      slug: provider.slug,
+      slug,
       apiKey: creds.apiKey,
       writeShell,
       dryRun,

@@ -11,10 +11,13 @@ pub struct BgEnvSnapshot {
     pub disable_cloud: bool
     pub sync_interval_override_ms: i64
     pub proxy_port: u16
+    pub run_timing_raw: Option<str>
+    pub fake_runner: bool
 }
 
 pub fn capture_bg_env() -> BgEnvSnapshot needs { std.sys.Env } {
     let disable_bg = (std.sys.Env.var("HELM_DISABLE_BACKGROUND_LOOPS") ?? "") == "1"
+        || (std.sys.Env.var("HELM_BLOOD_DISABLE_BG") ?? "") == "1"
     let disable_cloud = (std.sys.Env.var("HELM_DISABLE_CLOUD_SYNC") ?? "") == "1"
     let sync_override: i64 = match std.sys.Env.var("HELM_SYNC_INTERVAL_MS") {
         .Some(es) => {
@@ -31,7 +34,9 @@ pub fn capture_bg_env() -> BgEnvSnapshot needs { std.sys.Env } {
     } else {
         0u16
     }
-    BgEnvSnapshot { disable_bg, disable_cloud, sync_interval_override_ms: sync_override, proxy_port: pport }
+    let run_timing_raw = std.sys.Env.var("HELM_RUN_TIMING")
+    let fake_runner = (std.sys.Env.var("HELM_FAKE_RUNNER") ?? "") == "1"
+    BgEnvSnapshot { disable_bg, disable_cloud, sync_interval_override_ms: sync_override, proxy_port: pport, run_timing_raw, fake_runner }
 }
 
 /// Thread-safe Hub config lookup (uses `secrets.json` only, no `std.sys.Env` needed in bg threads).
@@ -981,8 +986,41 @@ pub fn alone_hub_extra_rpc(
         return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
     }
     if m == "hub.cloud.status" {
+        if hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some((u, k, _, _, _)) {
+            if hub_http_text_req(.Get, "${u}/api/cloud/pod", .Some(k), .None) is .Ok((sc, body)) {
+                if sc >= 200u16 && sc < 300u16 {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+                }
+            }
+        }
         let res = "{\"enabled\":false,\"pod\":null,\"regions\":[]}"
         return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+    if m == "hub.cloud.ensure" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub is not configured")))
+        }
+        match hub_http_text_req(.Post, "${u}/api/cloud/pod/ensure", .Some(k), .Some(ctx.params_raw.clone())) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub returned HTTP ${sc}")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+    if m == "hub.cloud.restart" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub is not configured")))
+        }
+        match hub_http_text_req(.Post, "${u}/api/cloud/pod/restart", .Some(k), .Some("{}")) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub returned HTTP ${sc}")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
     }
 
     let _ = ws_hub

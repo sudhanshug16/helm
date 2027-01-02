@@ -425,6 +425,13 @@ export type HubUsageByModel = z.infer<typeof HubUsageByModelSchema>;
 
 export const HubUsageByServiceTierSchema = HubUsageCountersSchema.extend({ serviceTier: z.string() });
 export const HubUsageByUpstreamSchema = HubUsageCountersSchema.extend({ upstream: z.string() });
+export const HubUsageByAccountSchema = HubUsageCountersSchema.extend({
+  provider: z.string(),
+  accountId: z.string().nullable(),
+  accountLabel: z.string(),
+  accountEmail: z.string().nullable(),
+});
+export type HubUsageByAccount = z.infer<typeof HubUsageByAccountSchema>;
 
 export const HubUsageFilterOptionsSchema = z.object({
   users: z.array(z.object({ id: z.string(), name: z.string(), email: z.string() })),
@@ -454,6 +461,7 @@ export const HubUsageAnalyticsSchema = z.object({
   byModel: z.array(HubUsageByModelSchema),
   byServiceTier: z.array(HubUsageByServiceTierSchema),
   byUpstream: z.array(HubUsageByUpstreamSchema),
+  byAccount: z.array(HubUsageByAccountSchema).optional(),
   filterOptions: HubUsageFilterOptionsSchema,
   quota: HubUsageQuotaSchema.optional(),
 });
@@ -1077,6 +1085,33 @@ export type HubTemplateAppliedState = z.infer<typeof HubTemplateAppliedStateSche
 export const HubProviderTypeSchema = z.enum(["claude", "codex", "antigravity", "openai_compatible"]);
 export type HubProviderType = z.infer<typeof HubProviderTypeSchema>;
 
+/** Provider types that always have one pooled row per type (`slug === type`, `/p/<type>`). */
+export const HUB_POOLED_PROVIDER_TYPES = ["claude", "codex", "antigravity"] as const;
+export type HubPooledProviderType = (typeof HUB_POOLED_PROVIDER_TYPES)[number];
+
+/** Canonical display names for pooled providers (cannot be renamed). */
+export const HUB_POOLED_PROVIDER_NAMES: Record<HubPooledProviderType, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+};
+
+export const isPooledProviderType = (type: string): type is HubPooledProviderType =>
+  (HUB_POOLED_PROVIDER_TYPES as readonly string[]).includes(type);
+
+/** HTTP header Helm sends to the Hub to name a chat for account affinity. Never forwarded to vendors. */
+export const HUB_CHAT_HEADER = "x-helm-chat";
+export const HUB_CHAT_HEADER_MAX_LEN = 200;
+
+/** Accept 1..200 printable ASCII characters (0x20..0x7e) after trimming; reject anything else. */
+export function normalizeHubChatHeader(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > HUB_CHAT_HEADER_MAX_LEN) return undefined;
+  if (!/^[\x20-\x7e]+$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 export const HUB_PROVIDER_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const HubProviderSlugSchema = z
   .string()
@@ -1193,6 +1228,13 @@ export const ProviderQuotaSnapshotSchema = z.object({
 });
 export type ProviderQuotaSnapshot = z.infer<typeof ProviderQuotaSnapshotSchema>;
 
+/** A model group currently resting (rate-limited) on a provider account. */
+export const HubProviderAccountLimitSchema = z.object({
+  group: z.string().min(1),
+  until: z.string(),
+});
+export type HubProviderAccountLimit = z.infer<typeof HubProviderAccountLimitSchema>;
+
 /** Sanitized connected account view (never exposes accessToken, refreshToken, idToken, or raw secrets). */
 export const HubProviderAccountSummarySchema = z.object({
   id: z.string().min(1),
@@ -1210,6 +1252,12 @@ export const HubProviderAccountSummarySchema = z.object({
   lastUsedAt: z.string().nullable(),
   lastError: z.string().nullable(),
   disabled: z.boolean(),
+  /** Number of chats that used this account last within the last 24 hours. */
+  chats: tokenCount.default(0),
+  /** Model groups currently resting on this account. */
+  limits: z.array(HubProviderAccountLimitSchema).default([]),
+  /** Requests currently running on this account. */
+  inUse: tokenCount.default(0),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -1238,8 +1286,8 @@ export const HubProviderSummarySchema = z.object({
   protocol: HubProviderProtocolSchema,
   models: z.array(z.string()).optional(),
   configSummary: HubProviderConfigSummarySchema.optional(),
-  accountCount: tokenCount,
-  activeAccountCount: tokenCount,
+  accountCount: tokenCount.optional(),
+  activeAccountCount: tokenCount.optional(),
   accounts: z.array(HubProviderAccountSummarySchema).optional(),
   /** For the user who asks; absent for the admin key. */
   access: HubProviderAccessSchema.optional(),

@@ -1,7 +1,7 @@
-import { Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import type { AppsActionResult } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Banner, Button, Feedback, ModalSheet, monoFont, useUi } from "../ui";
+import { Button, ErrorLine, Sheet, Text } from "../kit";
+import { radius, space, useThemeColors } from "../../lib/theme";
 import { displayValue, humanizeValue } from "./types";
 
 export interface PendingConfirmState {
@@ -34,7 +34,6 @@ export function ConfirmActionSheet({
   onCancel: () => void;
   onCheckResult: () => void;
 }) {
-  const s = useUi();
   const c = useThemeColors();
 
   const isUncertain = pending?.status === "uncertain";
@@ -50,19 +49,20 @@ export function ConfirmActionSheet({
     : rawArgEntries;
 
   return (
-    <ModalSheet
-      visible={Boolean(pending)}
+    <Sheet
+      open={Boolean(pending)}
       onClose={() => { if (!busy) onCancel(); }}
+      dismissDisabled={busy}
       title={title}
       footer={
         !pending ? undefined : isUncertain ? (
-          <View style={[s.actions, { justifyContent: "flex-end" }]}>
-            <Button label="Close" onPress={onCancel} />
+          <View style={styles.footerRow}>
+            <Button label="Close" tone="ghost" onPress={onCancel} />
             <Button tone="primary" label="Check the page now" onPress={onCheckResult} />
           </View>
         ) : (
-          <View style={[s.actions, { justifyContent: "flex-end" }]}>
-            <Button label="Cancel" disabled={busy} onPress={onCancel} />
+          <View style={styles.footerRow}>
+            <Button label="Cancel" tone="ghost" disabled={busy} onPress={onCancel} />
             <Button
               tone={pending.tone === "danger" ? "danger" : "primary"}
               loading={busy}
@@ -74,43 +74,44 @@ export function ConfirmActionSheet({
       }
     >
       {!pending ? null : isUncertain ? (
-        <Banner
-          tone="gold"
-          title="Connection dropped mid-action"
-          body={
-            pending.error
-            || "The reply was lost before we heard back. We did not send it a second time so nothing happens twice. Check the page to see if it went through."
-          }
-        />
+        <View style={[styles.surfaceBox, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
+          <Text variant="meta" weight="semibold" tone="warn">
+            Connection dropped mid-action
+          </Text>
+          <Text variant="meta" tone="muted">
+            {pending.error ||
+              "The reply was lost before we heard back. We did not send it a second time so nothing happens twice. Check the page to see if it went through."}
+          </Text>
+        </View>
       ) : (
         <>
           {pending.targetLabel ? (
-            <View style={[s.panelClear, { padding: 12, gap: 2, backgroundColor: c.panelAlt }]}>
-              <Text style={s.muted}>Record</Text>
-              <Text style={{ color: c.text, fontSize: 15, fontWeight: "800" }}>{pending.targetLabel}</Text>
+            <View style={[styles.surfaceBox, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+              <Text variant="caption" tone="subtle">Record</Text>
+              <Text variant="body" weight="semibold">{pending.targetLabel}</Text>
             </View>
           ) : null}
 
-          {pending.confirm?.message ? (
-            <Text style={s.body}>{pending.confirm.message}</Text>
-          ) : null}
+          {pending.confirm?.message ? <Text variant="body">{pending.confirm.message}</Text> : null}
 
           {pending.summary ? (
-            <View style={[s.panelClear, { padding: 12, gap: 8 }]}>
-              <Text style={[s.muted, { fontSize: 11, fontWeight: "800", textTransform: "uppercase", letterSpacing: 0.6 }]}>
+            <View style={[styles.surfaceBox, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+              <Text variant="caption" weight="medium" tone="subtle">
                 What Helm will send
               </Text>
-              <Text style={{ color: c.text, fontSize: 14, lineHeight: 20 }}>
-                <Text style={{ fontWeight: "700" }}>{pending.label || humanizeValue(pending.summary.tool)}</Text>
+              <Text variant="meta">
+                <Text variant="meta" weight="semibold">{pending.label || humanizeValue(pending.summary.tool)}</Text>
                 {" via "}
-                <Text style={{ fontWeight: "700" }}>{humanizeValue(pending.summary.connection)}</Text>
+                <Text variant="meta" weight="semibold">{humanizeValue(pending.summary.connection)}</Text>
               </Text>
               {argEntries.length > 0 ? (
-                <View style={[s.divider, { gap: 6, paddingTop: 8 }]}>
+                <View style={[styles.argsList, { borderTopColor: c.line }]}>
                   {argEntries.map(([key, val]) => (
-                    <View key={key} style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
-                      <Text style={[s.muted, { width: 100 }]} numberOfLines={2}>{humanizeValue(key)}</Text>
-                      <Text style={[s.body, { flex: 1, fontSize: 13 }]} selectable>
+                    <View key={key} style={styles.argRow}>
+                      <Text variant="meta" tone="muted" numberOfLines={2} style={styles.argKey}>
+                        {humanizeValue(key)}
+                      </Text>
+                      <Text variant="meta" selectable style={styles.argVal}>
                         {Array.isArray(val)
                           ? val.length > 5
                             ? `${val.slice(0, 5).map((v) => displayValue(v)).join(", ")} (+${val.length - 5} more)`
@@ -122,17 +123,46 @@ export function ConfirmActionSheet({
                 </View>
               ) : null}
               {pending.summary.undoable ? (
-                <Text style={[s.muted, { color: c.green }]}>This action can be undone.</Text>
+                <Text variant="caption" tone="ok">This action can be undone.</Text>
               ) : null}
-              <Text style={[s.muted, { fontSize: 11, fontFamily: monoFont, paddingTop: 4 }]}>
+              <Text variant="caption" tone="subtle" mono>
                 {pending.summary.connection} · {pending.summary.tool}
               </Text>
             </View>
           ) : null}
 
-          <Feedback text={pending.error} error />
+          <ErrorLine error={pending.error} />
         </>
       )}
-    </ModalSheet>
+    </Sheet>
   );
 }
+
+const styles = StyleSheet.create({
+  footerRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: space.sm,
+  },
+  surfaceBox: {
+    padding: space.md,
+    gap: space.xs,
+  },
+  argsList: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: space.sm,
+    marginTop: space.xxs,
+    gap: space.xs,
+  },
+  argRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+  },
+  argKey: {
+    width: 100,
+  },
+  argVal: {
+    flex: 1,
+  },
+});

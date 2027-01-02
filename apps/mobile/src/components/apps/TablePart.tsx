@@ -1,12 +1,12 @@
 import { useMemo, useState } from "react";
-import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
 import {
   appActionId, isRowButtonVisible, isRowSelectable, renderConfirmText, rowIdOf,
   type ComponentId, type StudioColumn, type StudioRow, type StudioTableComponent,
 } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Button, Chip, EmptyState, ModalSheet, monoFont, useUi } from "../ui";
-import { CheckIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "../Icons";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, Field, Icon, Row, Sheet, Text } from "../kit";
+import { AppBadge } from "./AppPrimitives";
 import { PartErrorCard } from "./PartErrorCard";
 import {
   badgeToneFor, connectionForSlot, displayValue, pageHasSearchControl, present, primaryRowLabel,
@@ -30,11 +30,10 @@ function rangeSummary(
 }
 
 /**
- * Mobile table rendered as clean touch cards:
- * - Each card leads with its name (primary column + secondary title), state chip, key details, and a right-aligned `›`.
- * - Slow reloads keep old rows visible, softly dimmed, with a hairline indicator at the top.
- * - Row actions work directly on the card; selecting rows pins a clear action bar at the foot.
- * - Never clips text mid-character; handles empty, loading, error, offline, and 300+ row paged lists.
+ * Flat mobile table rendered as hairline-separated rows on the canvas:
+ * - Each row leads with its primary title, status badge, compact two-column details, and chevron.
+ * - Strictly constrained to phone width so the page never jumps or scrolls sideways.
+ * - Slow reloads keep existing rows visible while showing a quiet top updating line.
  */
 export function TablePart({
   host,
@@ -45,7 +44,6 @@ export function TablePart({
   cid: ComponentId;
   component: StudioTableComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const [quickFind, setQuickFind] = useState("");
   const [sortOpen, setSortOpen] = useState(false);
@@ -69,9 +67,7 @@ export function TablePart({
   );
   const waitingForConnection = Boolean(connMatch && connMatch.state !== "matched");
 
-  // Pick which columns serve as title, subtitle, status badge, and secondary fields on each mobile card.
-  // Prefer a status/state badge column over priority or tag badges so the top-right chip reflects record state.
-  const layout = useMemo(() => {
+  const columnsLayout = useMemo(() => {
     const badgeCol =
       component.columns.find((col) => col.format === "badge" && /status|state/i.test(`${col.field} ${col.label}`))
       ?? component.columns.find((col) => col.format === "badge");
@@ -82,7 +78,6 @@ export function TablePart({
     return { primary, secondary, badgeCol, details };
   }, [component.columns]);
 
-  // Client-side quick filter over currently loaded rows when the page doesn't have a separate Filters part.
   const visibleRows = useMemo(() => {
     if (!rows) return undefined;
     const needle = quickFind.trim().toLowerCase();
@@ -145,16 +140,15 @@ export function TablePart({
       ...(state?.currency ? { currency: state.currency } : {}),
       row,
     });
+    const muted = text === "—";
     if (emphasis === "title") {
       return (
         <Text
+          variant="row"
+          weight="semibold"
+          tone={muted ? "muted" : "default"}
+          mono={col.format === "mono"}
           numberOfLines={2}
-          style={{
-            color: text === "—" ? c.muted : c.text,
-            fontSize: 15,
-            fontWeight: "800",
-            fontFamily: col.format === "mono" ? monoFont : undefined,
-          }}
         >
           {text}
         </Text>
@@ -162,20 +156,18 @@ export function TablePart({
     }
     if (emphasis === "sub") {
       return (
-        <Text numberOfLines={2} style={{ color: c.text, fontSize: 14, lineHeight: 20 }}>
+        <Text variant="body" tone={muted ? "muted" : "default"} numberOfLines={2}>
           {text}
         </Text>
       );
     }
     return (
       <Text
+        variant="meta"
+        tone={muted ? "muted" : "default"}
+        mono={col.format === "mono"}
+        tabular={col.format === "number" || col.format === "date" || col.format === "datetime"}
         numberOfLines={2}
-        style={{
-          color: text === "—" ? c.muted : c.text,
-          fontSize: 13,
-          lineHeight: 18,
-          fontFamily: col.format === "mono" ? monoFont : undefined,
-        }}
       >
         {text}
       </Text>
@@ -183,23 +175,26 @@ export function TablePart({
   }
 
   return (
-    <View style={{ gap: 10 }}>
-      {/* Section heading + count + quiet Sort button (sheet, never a row of sort chips) */}
+    <View style={styles.root}>
       {component.title || countLine || (sortable.length > 0 && query) ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <View style={styles.headerRow}>
           {component.title ? (
-            <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flexShrink: 1, minWidth: 0 }}>
+            <Text variant="row" weight="semibold" numberOfLines={1} style={styles.titleText}>
               {component.title}
             </Text>
           ) : (
-            <View style={{ flex: 1 }} />
+            <View style={styles.flex1} />
           )}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {countLine ? <Text style={[s.muted, { fontWeight: "600" }]}>{countLine}</Text> : null}
+          <View style={styles.headerRight}>
+            {countLine ? (
+              <Text variant="caption" tone="subtle" weight="medium" tabular>
+                {countLine}
+              </Text>
+            ) : null}
             {sortable.length > 0 && query ? (
               <Button
                 size="sm"
-                tone={sort ? "accent" : "ghost"}
+                tone={sort ? "secondary" : "ghost"}
                 disabled={host.offline}
                 label={sort ? `Sort: ${sortable.find((col) => col.field === sort.field)?.label ?? sort.field} ${sort.dir === "asc" ? "↑" : "↓"}` : "Sort"}
                 accessibilityLabel="Sort list"
@@ -210,45 +205,31 @@ export function TablePart({
         </View>
       ) : null}
 
-      {/* Inline quick search only when the page has no dedicated search/filter bar */}
       {!hasPageSearch && rows && rows.length > 6 ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 44 }}>
-          <SearchIcon size={15} color={c.muted} />
-          <TextInput
-            value={quickFind}
-            onChangeText={setQuickFind}
-            placeholder={searchPlaceholder(noun)}
-            placeholderTextColor={c.muted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            accessibilityLabel={searchA11yLabel(noun)}
-            style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 14, paddingVertical: 6 }}
-          />
-          {quickFind ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Clear search"
-              hitSlop={6}
-              onPress={() => setQuickFind("")}
-              style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
-            >
-              <CloseIcon size={14} color={c.muted} />
-            </Pressable>
-          ) : null}
-        </View>
+        <Field
+          value={quickFind}
+          onChangeText={setQuickFind}
+          placeholder={searchPlaceholder(noun)}
+          accessibilityLabel={searchA11yLabel(noun)}
+          autoCapitalize="none"
+          autoCorrect={false}
+          leading={<Icon name="search" size={16} color={c.subtle} />}
+          onClear={() => setQuickFind("")}
+        />
       ) : null}
 
-      {/* Sort sheet (keeps sort out of chip rows on phone) */}
       {sortable.length > 0 && query ? (
-        <ModalSheet visible={sortOpen} onClose={() => setSortOpen(false)} title="Sort by">
-          <View style={{ gap: 8 }}>
+        <Sheet open={sortOpen} onClose={() => setSortOpen(false)} title="Sort by">
+          <View>
             {sortable.map((col) => {
               const active = sort?.field === col.field;
               return (
-                <Button
+                <Row
                   key={col.id ?? col.field}
-                  tone={active ? "primary" : "normal"}
-                  label={`${col.label}${active ? (sort?.dir === "asc" ? " (A–Z ↑)" : " (Z–A ↓)") : ""}`}
+                  inset={false}
+                  title={col.label}
+                  value={active ? (sort?.dir === "asc" ? "A–Z ↑" : "Z–A ↓") : undefined}
+                  trailing={active ? <Icon name="check" size={16} color={c.accent} /> : undefined}
                   onPress={() => {
                     host.setSort(query, col.field);
                     setSortOpen(false);
@@ -257,10 +238,9 @@ export function TablePart({
               );
             })}
           </View>
-        </ModalSheet>
+        </Sheet>
       ) : null}
 
-      {/* Source error or cached banner (never hides last-known rows; stays quiet while waiting on top connection prompt) */}
       {!waitingForConnection && state && state.status !== "ok" ? (
         <PartErrorCard
           host={host}
@@ -273,87 +253,74 @@ export function TablePart({
         />
       ) : null}
 
-      {/* Thin top loading strip while refreshing existing rows */}
       {host.loading && rows && rows.length > 0 ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
+        <View style={styles.updatingRow}>
           <ActivityIndicator size="small" color={c.accent} />
-          <Text style={[s.muted, { color: c.accent, fontWeight: "600" }]}>Updating…</Text>
+          <Text variant="caption" weight="medium" tone="accent">Updating…</Text>
         </View>
       ) : null}
 
-      {/* Initial loading / empty / card list */}
       {!rows ? (
         host.loading ? (
-          <View style={[s.panel, { alignItems: "center", paddingVertical: 24, gap: 8 }]}>
-            <ActivityIndicator color={c.accent} />
-            <Text style={s.muted}>Loading {noun.toLowerCase()}…</Text>
+          <View style={styles.emptyBlock}>
+            <ActivityIndicator color={c.subtle} />
+            <Text variant="meta" tone="muted">Loading {noun.toLowerCase()}…</Text>
           </View>
         ) : state?.status === "error" || (connMatch && connMatch.state !== "matched") ? null : host.offline ? (
-          <View style={s.panel}>
-            <EmptyState title="You're offline" body={`Reconnect to load ${noun.toLowerCase()}.`} />
+          <View style={styles.emptyBlock}>
+            <Text variant="meta" weight="medium">You&apos;re offline</Text>
+            <Text variant="meta" tone="muted">Reconnect to load {noun.toLowerCase()}.</Text>
           </View>
         ) : (
-          <View style={s.panel}>
-            <EmptyState title={`No ${noun.toLowerCase()} yet`} body={component.emptyText ?? "Nothing to show right now."} />
+          <View style={styles.emptyBlock}>
+            <Text variant="meta" weight="medium">No {noun.toLowerCase()} yet</Text>
+            <Text variant="meta" tone="muted">{component.emptyText ?? "Nothing to show right now."}</Text>
           </View>
         )
       ) : visibleRows && visibleRows.length === 0 ? (
-        <View style={s.panel}>
-          <EmptyState
-            title={quickFind ? "No matches on this page" : "Nothing here yet"}
-            body={quickFind ? `Try another search term or clear "${quickFind}".` : (component.emptyText ?? "No rows match your current view.")}
-            action={quickFind ? <Button size="sm" label="Clear search" onPress={() => setQuickFind("")} /> : undefined}
-          />
+        <View style={styles.emptyBlock}>
+          <Text variant="meta" weight="medium">
+            {quickFind ? "No matches on this page" : "Nothing here yet"}
+          </Text>
+          <Text variant="meta" tone="muted">
+            {quickFind ? `Try another search term or clear "${quickFind}".` : (component.emptyText ?? "No rows match your current view.")}
+          </Text>
+          {quickFind ? (
+            <Button size="sm" tone="secondary" label="Clear search" onPress={() => setQuickFind("")} />
+          ) : null}
         </View>
       ) : (
-        <View style={{ gap: 8, opacity: host.loading ? 0.58 : 1 }}>
+        <View style={[styles.listWrap, { borderTopColor: c.line, opacity: host.loading ? 0.58 : 1 }]}>
           {(visibleRows ?? []).map((row, index) => {
             const id = rowIdOf(component, row);
             const selectable = isRowSelectable(component, row);
             const isSelected = id !== undefined && selected.some((v) => String(v) === String(id));
-            const badgeRaw = layout.badgeCol ? readTableCell(host.doc, layout.badgeCol, row, sources) : undefined;
+            const badgeRaw = columnsLayout.badgeCol ? readTableCell(host.doc, columnsLayout.badgeCol, row, sources) : undefined;
             const badgeText = present(badgeRaw) ? displayValue(badgeRaw, "badge") : undefined;
             const rowTitle = primaryRowLabel(host.doc, component, row, sources);
 
             const mainInfo = (
-              <View style={{ flex: 1, gap: 6, minWidth: 0 }}>
-                {/* Header row: primary name + status badge + right-aligned disclosure chevron */}
-                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                  <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
-                    {layout.primary ? renderCellInline(layout.primary, row, "title") : null}
-                    {layout.secondary ? renderCellInline(layout.secondary, row, "sub") : null}
+              <View style={styles.mainInfo}>
+                <View style={styles.rowTop}>
+                  <View style={styles.titleStack}>
+                    {columnsLayout.primary ? renderCellInline(columnsLayout.primary, row, "title") : null}
+                    {columnsLayout.secondary ? renderCellInline(columnsLayout.secondary, row, "sub") : null}
                   </View>
 
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                    {badgeText ? <Chip label={badgeText} tone={badgeToneFor(badgeRaw)} selected /> : null}
-                    {component.rowLink ? (
-                      <ChevronRightIcon size={15} color={c.muted} />
-                    ) : null}
+                  <View style={styles.rowTrailing}>
+                    {badgeText ? <AppBadge label={badgeText} tone={badgeToneFor(badgeRaw)} /> : null}
+                    {component.rowLink ? <Icon name="chevron-right" size={16} color={c.subtle} /> : null}
                   </View>
                 </View>
 
-                {/* Compact two-column key-value grid so 3–4 records fit on a phone screen */}
-                {layout.details.length > 0 ? (
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      flexWrap: "wrap",
-                      columnGap: 12,
-                      rowGap: 6,
-                      paddingTop: 6,
-                      borderTopWidth: 1,
-                      borderTopColor: c.line + "66",
-                    }}
-                  >
-                    {layout.details.map((col, colIdx) => {
+                {columnsLayout.details.length > 0 ? (
+                  <View style={styles.detailGrid}>
+                    {columnsLayout.details.map((col, colIdx) => {
                       const val = readTableCell(host.doc, col, row, sources);
                       if (!present(val)) return null;
                       return (
-                        <View
-                          key={col.id ?? `${col.field}-${colIdx}`}
-                          style={{ minWidth: "42%", flexGrow: 1, flexShrink: 1, gap: 1 }}
-                        >
-                          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, fontWeight: "600" }}>
+                        <View key={col.id ?? `${col.field}-${colIdx}`} style={styles.detailCell}>
+                          <Text variant="caption" tone="subtle" numberOfLines={1}>
                             {col.label}
                           </Text>
                           {renderCellInline(col, row, "meta")}
@@ -367,21 +334,22 @@ export function TablePart({
 
             const key = id !== undefined ? String(id) : String(index);
             const rowLink = component.rowLink;
+            const visibleButtons = (component.rowButtons ?? []).filter((btn) => isRowButtonVisible(btn, row));
+
             return (
               <View
                 key={key}
                 style={[
-                  s.panel,
+                  styles.rowCard,
                   {
-                    padding: 12,
-                    gap: 8,
-                    borderRadius: 14,
-                    backgroundColor: c.panel,
-                    borderColor: isSelected ? c.accent : c.line,
+                    borderBottomColor: c.line,
+                    backgroundColor: isSelected ? c.accentSoft : "transparent",
+                    borderRadius: isSelected ? radius.sm : 0,
+                    paddingHorizontal: isSelected ? space.sm : 0,
                   },
                 ]}
               >
-                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+                <View style={styles.rowBody}>
                   {component.selection ? (
                     <Pressable
                       accessibilityRole="checkbox"
@@ -389,29 +357,18 @@ export function TablePart({
                       accessibilityState={{ checked: isSelected, disabled: !selectable }}
                       disabled={!selectable || id === undefined}
                       onPress={() => id !== undefined && host.toggleSelected(cid, id)}
-                      style={{
-                        minWidth: 44,
-                        minHeight: 44,
-                        marginLeft: -10,
-                        marginTop: -8,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        opacity: selectable ? 1 : 0.35,
-                      }}
+                      style={[styles.checkboxHit, { opacity: selectable ? 1 : 0.35 }]}
                     >
                       <View
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: 6,
-                          borderWidth: 2,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          borderColor: isSelected ? c.accent : c.line,
-                          backgroundColor: isSelected ? c.accent : "transparent",
-                        }}
+                        style={[
+                          styles.checkboxBox,
+                          {
+                            borderColor: isSelected ? c.accent : c.lineStrong,
+                            backgroundColor: isSelected ? c.accent : "transparent",
+                          },
+                        ]}
                       >
-                        {isSelected ? <CheckIcon size={12} color="#ffffff" /> : null}
+                        {isSelected ? <Icon name="check" size={12} color={c.accentInk} strokeWidth={2.4} /> : null}
                       </View>
                     </Pressable>
                   ) : null}
@@ -420,8 +377,12 @@ export function TablePart({
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel={`Open ${rowTitle}`}
+                      unstable_pressDelay={0}
                       onPress={() => host.follow(rowLink, row)}
-                      style={({ pressed }) => ({ flex: 1, minWidth: 0, opacity: pressed ? 0.72 : 1 })}
+                      style={({ pressed }) => [
+                        styles.rowPress,
+                        pressed ? { backgroundColor: c.press, borderRadius: radius.sm } : null,
+                      ]}
                     >
                       {mainInfo}
                     </Pressable>
@@ -430,79 +391,62 @@ export function TablePart({
                   )}
                 </View>
 
-                {/* Row buttons sit outside the rowLink Pressable so clicks never conflict on web or native */}
-                {(() => {
-                  const visibleButtons = (component.rowButtons ?? []).filter((btn) => isRowButtonVisible(btn, row));
-                  if (visibleButtons.length === 0) return null;
-                  return (
-                    <View style={[s.actions, { paddingTop: 2 }]}>
-                      {visibleButtons.map((btn, btnIdx) => {
-                        if (btn.action) {
-                          const act = btn.action;
-                          const actionKey = appActionId({ kind: "rowButton", button: btn });
-                          return (
-                            <Button
-                              key={btn.id ?? btnIdx}
-                              size="sm"
-                              tone={btn.tone === "danger" ? "danger" : "normal"}
-                              label={btn.label}
-                              disabled={host.offline || !actionKey}
-                              onPress={() => {
-                                if (!actionKey) return;
-                                host.runAction({
-                                  actionKey,
-                                  label: act.label,
-                                  tone: act.tone ?? btn.tone,
-                                  componentId: cid,
-                                  row,
-                                  targetLabel: rowTitle,
-                                  confirm: act.confirm,
-                                });
-                              }}
-                            />
-                          );
-                        }
-                        if (btn.link) {
-                          const link = btn.link;
-                          return (
-                            <Button
-                              key={btn.id ?? btnIdx}
-                              size="sm"
-                              tone={btn.tone === "danger" ? "danger" : "normal"}
-                              label={`${btn.label} →`}
-                              onPress={() => host.follow(link, row)}
-                            />
-                          );
-                        }
-                        return null;
-                      })}
-                    </View>
-                  );
-                })()}
+                {visibleButtons.length > 0 ? (
+                  <View style={styles.rowButtons}>
+                    {visibleButtons.map((btn, btnIdx) => {
+                      if (btn.action) {
+                        const act = btn.action;
+                        const actionKey = appActionId({ kind: "rowButton", button: btn });
+                        return (
+                          <Button
+                            key={btn.id ?? btnIdx}
+                            size="sm"
+                            tone={btn.tone === "danger" ? "danger" : "secondary"}
+                            label={btn.label}
+                            disabled={host.offline || !actionKey}
+                            onPress={() => {
+                              if (!actionKey) return;
+                              host.runAction({
+                                actionKey,
+                                label: act.label,
+                                tone: act.tone ?? btn.tone,
+                                componentId: cid,
+                                row,
+                                targetLabel: rowTitle,
+                                confirm: act.confirm,
+                              });
+                            }}
+                          />
+                        );
+                      }
+                      if (btn.link) {
+                        const link = btn.link;
+                        return (
+                          <Button
+                            key={btn.id ?? btnIdx}
+                            size="sm"
+                            tone={btn.tone === "danger" ? "danger" : "secondary"}
+                            label={`${btn.label} →`}
+                            onPress={() => host.follow(link, row)}
+                          />
+                        );
+                      }
+                      return null;
+                    })}
+                  </View>
+                ) : null}
               </View>
             );
           })}
         </View>
       )}
 
-      {/* Selection action bar when rows are chosen */}
       {component.batchAction && selected.length > 0 ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            backgroundColor: c.accentSoft,
-            borderColor: c.accent + "66",
-            borderWidth: 1,
-            borderRadius: 14,
-            paddingHorizontal: 12,
-            paddingVertical: 10,
-          }}
-        >
-          <View style={s.row}>
-            <Text style={{ color: c.accent, fontWeight: "800", fontSize: 13 }}>{selected.length} chosen</Text>
+        <View style={[styles.batchBar, { backgroundColor: c.accentSoft, borderRadius: radius.sm }]}>
+          <View style={styles.batchLeft}>
+            <Text variant="meta" weight="semibold" tone="accent" tabular>
+              {selected.length} chosen
+            </Text>
             <Button size="sm" tone="ghost" label="Clear" onPress={() => host.clearSelected(cid)} />
           </View>
           <Button
@@ -515,18 +459,19 @@ export function TablePart({
         </View>
       ) : null}
 
-      {/* Paging controls */}
       {query && state && (page > 1 || state.hasMore) ? (
-        <View style={[s.row, { justifyContent: "space-between", paddingTop: 4 }]}>
+        <View style={styles.pagerRow}>
           <Button
             size="sm"
+            tone="secondary"
             label="‹ Previous"
             disabled={page <= 1 || host.loading || host.offline}
             onPress={() => host.setPage(query, page - 1)}
           />
-          <Text style={s.muted}>Page {page}</Text>
+          <Text variant="caption" tone="muted" tabular>Page {page}</Text>
           <Button
             size="sm"
+            tone="secondary"
             label="Next ›"
             disabled={!state.hasMore || host.loading || host.offline}
             onPress={() => host.setPage(query, page + 1)}
@@ -536,3 +481,136 @@ export function TablePart({
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  root: {
+    gap: space.sm,
+    width: "100%",
+    minWidth: 0,
+  },
+  headerRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.xs,
+  },
+  titleText: {
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  headerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+    flexShrink: 0,
+  },
+  flex1: {
+    flex: 1,
+  },
+  updatingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  emptyBlock: {
+    paddingVertical: space.lg,
+    gap: space.xs,
+    alignItems: "flex-start",
+  },
+  listWrap: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  rowCard: {
+    paddingVertical: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: space.sm,
+    minWidth: 0,
+  },
+  rowBody: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: space.xs,
+    minWidth: 0,
+  },
+  rowPress: {
+    flex: 1,
+    minWidth: 0,
+  },
+  mainInfo: {
+    flex: 1,
+    minWidth: 0,
+    gap: space.sm,
+  },
+  rowTop: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: space.sm,
+    minWidth: 0,
+  },
+  titleStack: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  rowTrailing: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+    flexShrink: 0,
+    maxWidth: "46%",
+  },
+  detailGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    columnGap: space.gutter,
+    rowGap: space.xs,
+    minWidth: 0,
+  },
+  detailCell: {
+    minWidth: "42%",
+    flexGrow: 1,
+    flexShrink: 1,
+    gap: 1,
+  },
+  checkboxHit: {
+    minWidth: 44,
+    minHeight: 44,
+    marginLeft: -10,
+    marginTop: -8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  checkboxBox: {
+    width: 20,
+    height: 20,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  rowButtons: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.sm,
+  },
+  batchBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+  },
+  batchLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  pagerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingTop: space.xs,
+  },
+});

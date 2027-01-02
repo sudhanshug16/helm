@@ -1,4 +1,5 @@
 import type { ModelConfig } from "@helm/protocol";
+import { whenAgain } from "../hub/client";
 
 /** Provider-neutral content blocks used by the agent loop. */
 export type LlmBlock =
@@ -51,6 +52,8 @@ export interface LlmRequest {
   messages: LlmMessage[];
   tools: LlmToolDef[];
   signal?: AbortSignal;
+  /** Helm thread id, sent to the connected Hub in `x-helm-chat` for account affinity (never sent to non-Hub endpoints). */
+  chatId?: string;
   /** Called with each streamed text fragment. */
   onTextDelta?: (delta: string) => void;
   /**
@@ -76,6 +79,8 @@ export interface LlmResult extends LlmResponse {
 export interface ProviderContext {
   apiKey?: string;
   fetch: typeof fetch;
+  /** Extra HTTP headers added by the router (e.g. `x-helm-chat` when routed to the connected Hub). */
+  extraHeaders?: Record<string, string>;
 }
 
 export interface LlmProvider {
@@ -88,6 +93,8 @@ export class LlmError extends Error {
     message: string,
     readonly status?: number,
     readonly provider?: string,
+    /** Plain-English Hub refusal (e.g. per-model-group busy with reset time) when returned directly by the Hub. */
+    readonly hubMessage?: string,
   ) {
     super(message);
     this.name = "LlmError";
@@ -111,16 +118,35 @@ export function parseToolArgs(raw: string): { input: Record<string, unknown>; in
 /** Throw a sanitized error for a non-2xx provider response (never echoes credentials). */
 export async function throwHttpError(provider: string, res: Response): Promise<never> {
   let detail = "";
+  let hubMessage: string | undefined;
   try {
     const text = await res.text();
     try {
-      const j = JSON.parse(text) as { error?: { message?: string } | string; message?: string };
+      const j = JSON.parse(text) as {
+        error?: { type?: string; message?: string; resetAt?: string | null; resets_at?: number } | string;
+        message?: string;
+      };
       detail = typeof j.error === "string" ? j.error : (j.error?.message ?? j.message ?? text);
+      if (j.error && typeof j.error === "object" && typeof j.error.message === "string") {
+        const isHubLimit =
+          j.error.type === "hub_busy" ||
+          j.error.type === "hub_budget_used" ||
+          (j.error.type === "usage_limit_reached" && /on your Hub/i.test(j.error.message));
+        if (isHubLimit) {
+          const resetAt =
+            typeof j.error.resetAt === "string"
+              ? j.error.resetAt
+              : typeof j.error.resets_at === "number" && Number.isFinite(j.error.resets_at)
+                ? new Date(j.error.resets_at * 1000).toISOString()
+                : undefined;
+          hubMessage = `${j.error.message}${whenAgain(resetAt)}`;
+        }
+      }
     } catch {
       detail = text;
     }
   } catch {
     // ignore
   }
-  throw new LlmError(`${provider} HTTP ${res.status}: ${detail.slice(0, 500)}`, res.status, provider);
+  throw new LlmError(`${provider} HTTP ${res.status}: ${detail.slice(0, 500)}`, res.status, provider, hubMessage);
 }

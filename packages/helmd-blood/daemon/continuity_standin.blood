@@ -1,0 +1,484 @@
+namespace helmd_blood
+
+// ============================================================================
+// Stand-In Routing (Least-Privilege `canStandInFor` / `standInOrder` / `pickPod`),
+// Quiet Time Evaluation, `agents.stand_in`, and `agents.list`/`agents.upsert`
+// with `podOverrides` Support
+// ============================================================================
+
+pub struct RoleModelCfg {
+    pub provider: str
+    pub model: str
+    pub acp_preset: str
+    pub acp_command: str
+    pub acp_args: Vec<str>
+    pub acp_cwd: str
+    pub base_url: str
+    pub api_key_ref: str
+}
+
+pub fn parse_role_model_cfg(mc_json: str) -> RoleModelCfg {
+    let out = RoleModelCfg {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        acp_preset: "",
+        acp_command: "",
+        acp_args: [],
+        acp_cwd: "",
+        base_url: "",
+        api_key_ref: "",
+    }
+    if mc_json.trim().len() < 2u64 { return out }
+    let c = std.json.Cursor.new(std.bytes.of_str(mc_json).view_of())
+    if (try c.opt_str("provider")) is .Ok(.Some(v)) { out.provider = v }
+    if (try c.opt_str("model")) is .Ok(.Some(v)) { out.model = v }
+    if (try c.opt_str("acpPreset")) is .Ok(.Some(v)) { out.acp_preset = v }
+    if (try c.opt_str("acpCommand")) is .Ok(.Some(v)) { out.acp_command = v }
+    if (try c.opt_str("acpCwd")) is .Ok(.Some(v)) { out.acp_cwd = v }
+    if (try c.opt_str("baseUrl")) is .Ok(.Some(v)) { out.base_url = v }
+    if (try c.opt_str("apiKeyEnvOrRef")) is .Ok(.Some(v)) { out.api_key_ref = v }
+    if (try c.opt_field("acpArgs")) is .Ok(.Some(ac)) {
+        let cur = ac
+        while true {
+            match (try cur.next_elem()) {
+                .Ok(.Some(el)) => {
+                    if (try el.as_str()) is .Ok(s) { out.acp_args.push(s) }
+                },
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+pub fn harness_key_of(cfg: RoleModelCfg) -> str {
+    if cfg.provider != "acp" { return "api:${cfg.provider}" }
+    if cfg.acp_command.len() > 0u64 { return "command:${cfg.acp_command}" }
+    if cfg.acp_preset.len() > 0u64 { cfg.acp_preset.clone() } else { "custom" }
+}
+
+priv fn is_acp_standin_key(k: str) -> bool {
+    k == "claude-acp" || k == "codex-acp" || k == "gemini-acp" || k == "antigravity-acp" || k == "opencode"
+}
+
+priv fn is_api_standin_key(k: str) -> bool {
+    k == "api:anthropic" || k == "api:openai" || k == "api:gemini" || k == "api:openrouter"
+}
+
+/// Exact port of `allowsStandIn` from `packages/daemon/src/continuity/computers.ts`.
+pub fn allows_stand_in(cfg: RoleModelCfg) -> bool {
+    if cfg.provider == "acp" {
+        if cfg.acp_command.len() > 0u64 { return false }
+        if cfg.acp_preset.len() == 0u64 || cfg.acp_preset == "custom" { return false }
+        if cfg.acp_args.len() > 0u64 { return false }
+        return true
+    }
+    if cfg.provider == "openai-compatible" { return false }
+    if cfg.base_url.len() > 0u64 { return false }
+    if cfg.api_key_ref.len() > 0u64 {
+        let is_seeded = cfg.provider == "anthropic" && cfg.model == "claude-sonnet-4-6" && cfg.api_key_ref == "env:ANTHROPIC_API_KEY"
+        if !is_seeded { return false }
+    }
+    true
+}
+
+/// Exact least-privilege predicate `canStandInFor`:
+/// - Direct-API roles (`api:*`) may only be stood in for by another `api:*` (never escalate to ACP CLI).
+/// - Custom ACP commands/presets/args, `openai-compatible`, custom `baseUrl`, pinned credential refs: no stand-in.
+/// - ACP with `acpCwd` may only be stood in for by another built-in ACP CLI where `folder_available == true`.
+pub fn can_stand_in_for(cfg: RoleModelCfg, candidate_key: str, folder_available: bool) -> bool {
+    if !allows_stand_in(cfg.clone()) { return false }
+    if candidate_key == harness_key_of(cfg.clone()) { return false }
+    let cand_api = is_api_standin_key(candidate_key.clone())
+    let cand_acp = is_acp_standin_key(candidate_key)
+    if !cand_api && !cand_acp { return false }
+    if cfg.provider != "acp" { return cand_api }
+    if cfg.acp_args.len() > 0u64 { return false }
+    if cfg.acp_cwd.len() > 0u64 { return cand_acp && folder_available }
+    true
+}
+
+/// Best-first stand-in order: same model family first, then general order, filtered by `can_stand_in_for`.
+pub fn stand_in_order(cfg: RoleModelCfg, folder_available: bool) -> Vec<str> {
+    if !allows_stand_in(cfg.clone()) { return [] }
+    let exact = harness_key_of(cfg.clone())
+    let candidates: Vec<str> = []
+    if exact == "antigravity-acp" { candidates.push("gemini-acp"); candidates.push("api:gemini") }
+    else if exact == "gemini-acp" { candidates.push("antigravity-acp"); candidates.push("api:gemini") }
+    else if exact == "claude-acp" { candidates.push("api:anthropic") }
+    else if exact == "codex-acp" { candidates.push("api:openai") }
+
+    let general: Vec<str> = [
+        "claude-acp", "codex-acp", "opencode", "gemini-acp", "antigravity-acp",
+        "api:anthropic", "api:openai", "api:gemini", "api:openrouter",
+    ]
+    for i in 0u64..general.len() {
+        let g = general[i].clone()
+        let dup = false
+        for j in 0u64..candidates.len() {
+            if candidates[j] == g { dup = true; break }
+        }
+        if !dup { candidates.push(g) }
+    }
+    let out: Vec<str> = []
+    for i in 0u64..candidates.len() {
+        let k = candidates[i].clone()
+        if can_stand_in_for(cfg.clone(), k.clone(), folder_available) {
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// Load `run_placement` setting (`order`, `off`).
+pub fn load_run_placement(db: helmd_sqlite.Db) -> (Vec<str>, Vec<str>) needs { helmd_sqlite.Sqlite } {
+    let order: Vec<str> = []
+    let off: Vec<str> = []
+    let raw_opt = db.get_setting("run_placement")
+    let .Some(raw) = raw_opt else {
+        order.push("here")
+        return (order, off)
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    if (try c.opt_field("order")) is .Ok(.Some(oc)) {
+        let cur = oc
+        while true {
+            match (try cur.next_elem()) {
+                .Ok(.Some(el)) => { if (try el.as_str()) is .Ok(s) { order.push(s) } },
+                _ => break,
+            }
+        }
+    }
+    if order.len() == 0u64 { order.push("here") }
+    if (try c.opt_field("off")) is .Ok(.Some(fc)) {
+        let cur = fc
+        while true {
+            match (try cur.next_elem()) {
+                .Ok(.Some(el)) => { if (try el.as_str()) is .Ok(s) { off.push(s) } },
+                _ => break,
+            }
+        }
+    }
+    (order, off)
+}
+
+pub fn str_vec_contains(xs: view Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Exact port of `pickPod` from `packages/protocol/src/run-continuity.ts`:
+/// Returns the sorted list of eligible online pods in preference order (owner's `order`, then lexicographic tie-break).
+pub fn rank_eligible_pods(order: Vec<str>, off: Vec<str>, online: Vec<str>, here_opt: Option<str>) -> Vec<str> {
+    let on: Vec<str> = []
+    for i in 0u64..online.len() {
+        let p = online[i].clone()
+        if !str_vec_contains(off, p.clone()) && !str_vec_contains(on, p.clone()) {
+            on.push(p)
+        }
+    }
+    // Insertion sort `on` lexicographically so all pods agree
+    let n = on.len()
+    for i in 1u64..n {
+        let key = on[i].clone()
+        let j = i
+        while j > 0u64 && on[j - 1u64] > key {
+            on[j] = on[j - 1u64].clone()
+            j -= 1u64
+        }
+        on[j] = key
+    }
+
+    let ranked: Vec<str> = []
+    for i in 0u64..order.len() {
+        let entry = order[i].clone()
+        let target_opt: Option<str> = if entry == "here" { here_opt.clone() } else { .Some(entry) }
+        if target_opt is .Some(t) {
+            if str_vec_contains(on, t.clone()) && !str_vec_contains(ranked, t.clone()) {
+                ranked.push(t)
+            }
+        }
+    }
+    for i in 0u64..on.len() {
+        let p = on[i].clone()
+        if !str_vec_contains(ranked, p.clone()) { ranked.push(p) }
+    }
+    ranked
+}
+
+pub fn pick_preferred_pod(order: Vec<str>, off: Vec<str>, online: Vec<str>, here_opt: Option<str>) -> Option<str> {
+    let ranked = rank_eligible_pods(order, off, online, here_opt)
+    if ranked.len() > 0u64 { .Some(ranked[0u64].clone()) } else { .None }
+}
+
+/// Evaluate whether `now_ms` falls inside configured `quiet_time` (`enabled`, `startHour`, `endHour`, `timezone`).
+pub fn is_in_quiet_time(db: helmd_sqlite.Db, now_ms: i64) -> bool needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    let .Some(raw) = db.get_setting("quiet_time") else { return false }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let enabled = match (try c.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => false }
+    if !enabled { return false }
+    let sh = match (try c.opt_i64("startHour")) { .Ok(.Some(v)) => v, _ => 22i64 }
+    let eh = match (try c.opt_i64("endHour")) { .Ok(.Some(v)) => v, _ => 7i64 }
+    let tz = match (try c.opt_str("timezone")) { .Ok(.Some(v)) => v, _ => "UTC" }
+    let tz_data = load_tz(tz) ?? tz_utc()
+    let off_s = tz_offset_ms(now_ms, tz_data) / 1_000i64
+    let local_sec = (now_ms / 1_000i64) + off_s
+    let day_sec = ((local_sec % 86400i64) + 86400i64) % 86400i64
+    let cur_h = day_sec / 3600i64
+    if sh < eh {
+        cur_h >= sh && cur_h < eh
+    } else if sh > eh {
+        cur_h >= sh || cur_h < eh
+    } else {
+        false
+    }
+}
+
+/// Resolve the effective `(command, args)` for `(role_id, pod_id)`, honoring `podOverrides[pod_id]`.
+pub fn resolve_role_acp_command(db: helmd_sqlite.Db, role_id: str, pod_id: str) -> Option<(str, Vec<str>)> needs { helmd_sqlite.Sqlite } {
+    let .Some(rb) = db.query_rows_bin("SELECT model_config_json FROM agent_roles WHERE id = ? LIMIT 1", "[${std.json.encode(role_id)}]") else {
+        return .None
+    }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .None }
+    let (mc_json, _) = helmd_oplog.bin_str(rv, 8u64)
+    let base_cfg = parse_role_model_cfg(mc_json.clone())
+    let cmd = base_cfg.acp_command
+    let args = base_cfg.acp_args
+
+    // Check `podOverrides[pod_id]` inside `model_config_json`
+    let c = std.json.Cursor.new(std.bytes.of_str(mc_json).view_of())
+    if (try c.opt_field("podOverrides")) is .Ok(.Some(poc)) {
+        if (try poc.opt_field(pod_id)) is .Ok(.Some(ov)) {
+            if (try ov.opt_str("acpCommand")) is .Ok(.Some(oc)) {
+                if oc.len() > 0u64 { cmd = oc }
+            }
+            if (try ov.opt_field("acpArgs")) is .Ok(.Some(oa)) {
+                let next_args: Vec<str> = []
+                let cur = oa
+                while true {
+                    match (try cur.next_elem()) {
+                        .Ok(.Some(el)) => { if (try el.as_str()) is .Ok(s) { next_args.push(s) } },
+                        _ => break,
+                    }
+                }
+                args = next_args
+            }
+        }
+    }
+    if cmd.len() == 0u64 { return .None }
+    .Some((cmd, args))
+}
+
+/// Format `agents.list` splitting `podOverrides` out of `model_config_json` (matches TS `roles.ts:41`).
+pub fn continuity_agents_list_json(db: helmd_sqlite.Db, id: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"roles\":[")
+    if db.query_rows_bin(
+        "SELECT id, slug, name, description, kind, default_domain, system_instructions, model_config_json, allowed_tools_json, allowed_mcp_servers_json, policy_profile_json, auto_archive_side_chats, created_at, updated_at FROM agent_roles WHERE deleted_at IS NULL ORDER BY created_at, id",
+        "[]",
+    ) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for r in 0u64..nrows {
+                let (rid, p1) = helmd_oplog.bin_str(rv, pos)
+                let (slug, p2) = helmd_oplog.bin_str(rv, p1)
+                let (name, p3) = helmd_oplog.bin_str(rv, p2)
+                let (desc, p4) = helmd_oplog.bin_str(rv, p3)
+                let (kind, p5) = helmd_oplog.bin_str(rv, p4)
+                let (dom, p6) = helmd_oplog.bin_str(rv, p5)
+                let (sys, p7) = helmd_oplog.bin_str(rv, p6)
+                let (mc, p8) = helmd_oplog.bin_str(rv, p7)
+                let (at, p9) = helmd_oplog.bin_str(rv, p8)
+                let (am, p10) = helmd_oplog.bin_str(rv, p9)
+                let (pp, p11) = helmd_oplog.bin_str(rv, p10)
+                let (aa, p12) = helmd_oplog.bin_i64(rv, p11)
+                let (cre, p13) = helmd_oplog.bin_str(rv, p12)
+                let (upd, p14) = helmd_oplog.bin_str(rv, p13)
+                pos = p14
+
+                let pod_ov_opt: Option<str> = {
+                    let mcc = std.json.Cursor.new(std.bytes.of_str(mc.clone()).view_of())
+                    match (try mcc.opt_field("podOverrides")) {
+                        .Ok(.Some(poc)) => {
+                            let pb = std.bytes.Bytes.with_capacity(128u64)
+                            if helmd_oplog.write_canonical_cursor(poc, mut pb) { .Some(helmd_oplog.bytes_to_str(pb)) } else { .None }
+                        },
+                        _ => .None,
+                    }
+                }
+
+                if r > 0u64 { out.push_byte(44u8) }
+                out.push_byte(123u8)
+                json_push_kv_str(mut out, "id", rid, true)
+                json_push_kv_str(mut out, "slug", slug, false)
+                json_push_kv_str(mut out, "name", name, false)
+                json_push_kv_str(mut out, "description", desc, false)
+                json_push_kv_str(mut out, "kind", kind, false)
+                json_push_kv_str(mut out, "defaultDomain", dom, false)
+                json_push_kv_str(mut out, "systemInstructions", sys, false)
+                json_push_kv_raw(mut out, "modelConfig", mc, false)
+                if pod_ov_opt is .Some(pov) { json_push_kv_raw(mut out, "podOverrides", pov, false) }
+                json_push_kv_raw(mut out, "allowedTools", at, false)
+                json_push_kv_raw(mut out, "allowedMcpServers", am, false)
+                json_push_kv_raw(mut out, "policyProfile", pp, false)
+                json_push_kv_bool(mut out, "autoArchiveSideChats", aa != 0i64, false)
+                json_push_kv_str(mut out, "createdAt", cre, false)
+                json_push_kv_str(mut out, "updatedAt", upd, false)
+                out.push_byte(125u8)
+            }
+        }
+    }
+    out.push_str("]}")
+    (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)))
+}
+
+/// Upgraded `agents.upsert`: supports both `{ role: { ... } }` and flat params,
+/// embedding `podOverrides` inside `model_config_json` exactly like TS `roles.ts:89`.
+pub fn continuity_agents_upsert_rpc(mut st: AloneState, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw.clone())
+    let root_c = std.json.Cursor.new(pb.view_of())
+    let pc = match (try root_c.opt_field("role")) {
+        .Ok(.Some(rc)) => rc,
+        _ => std.json.Cursor.new(pb.view_of()),
+    }
+    let name = match (try pc.opt_str("name")) { .Ok(.Some(v)) => v, _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name required")) }
+    let rid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { alone_new_id("rol") }, _ => alone_new_id("rol") }
+    let slug = match (try pc.opt_str("slug")) { .Ok(.Some(v)) => v, _ => std.text.ascii_lower_str(name.clone()) }
+    let desc = match (try pc.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+    let kind = match (try pc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "main" }
+    let dom = match (try pc.opt_str("defaultDomain")) { .Ok(.Some(v)) => v, _ => "hybrid" }
+    let sys = match (try pc.opt_str("systemInstructions")) { .Ok(.Some(v)) => v, _ => "" }
+
+    // Build `model_config_json` with optional `podOverrides` merged in
+    let mc_raw = match (try pc.opt_field("modelConfig")) {
+        .Ok(.Some(mcc)) => {
+            let mb = std.bytes.Bytes.with_capacity(256u64)
+            if helmd_oplog.write_canonical_cursor(mcc, mut mb) { helmd_oplog.bytes_to_str(mb) } else { "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-6\"}" }
+        },
+        _ => "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-6\"}",
+    }
+    let pod_ov_opt: Option<str> = match (try pc.opt_field("podOverrides")) {
+        .Ok(.Some(poc)) => {
+            let ob = std.bytes.Bytes.with_capacity(256u64)
+            if helmd_oplog.write_canonical_cursor(poc, mut ob) { .Some(helmd_oplog.bytes_to_str(ob)) } else { .None }
+        },
+        _ => .None,
+    }
+    let stored_mc = match pod_ov_opt.clone() {
+        .Some(pov) => {
+            let t = mc_raw.trim()
+            let tb = std.bytes.of_str(t)
+            if tb.len() >= 2u64 && tb.view_of()[tb.len() - 1u64] == 125u8 {
+                let prefix = std.text.from_utf8_slice(tb.view_of()[0u64..(tb.len() - 1u64)]) ?? "{"
+                let sep = if tb.len() > 2u64 { "," } else { "" }
+                "${prefix}${sep}\"podOverrides\":${pov}}"
+            } else {
+                mc_raw.clone()
+            }
+        },
+        .None => mc_raw.clone(),
+    }
+
+    let at_json = match (try pc.opt_field("allowedTools")) {
+        .Ok(.Some(c1)) => { let b1 = std.bytes.Bytes.with_capacity(64u64); if helmd_oplog.write_canonical_cursor(c1, mut b1) { helmd_oplog.bytes_to_str(b1) } else { "[]" } },
+        _ => "[]",
+    }
+    let am_json = match (try pc.opt_field("allowedMcpServers")) {
+        .Ok(.Some(c2)) => { let b2 = std.bytes.Bytes.with_capacity(64u64); if helmd_oplog.write_canonical_cursor(c2, mut b2) { helmd_oplog.bytes_to_str(b2) } else { "[]" } },
+        _ => "[]",
+    }
+    let pp_json = match (try pc.opt_field("policyProfile")) {
+        .Ok(.Some(c3)) => { let b3 = std.bytes.Bytes.with_capacity(64u64); if helmd_oplog.write_canonical_cursor(c3, mut b3) { helmd_oplog.bytes_to_str(b3) } else { "{\"level\":\"balanced\"}" } },
+        _ => "{\"level\":\"balanced\"}",
+    }
+    let now = alone_now_iso()
+
+    let f = std.bytes.Bytes.with_capacity(512u64)
+    f.push_byte(123u8)
+    json_push_kv_str(mut f, "id", rid.clone(), true)
+    json_push_kv_str(mut f, "slug", slug.clone(), false)
+    json_push_kv_str(mut f, "name", name.clone(), false)
+    json_push_kv_str(mut f, "description", desc.clone(), false)
+    json_push_kv_str(mut f, "kind", kind.clone(), false)
+    json_push_kv_str(mut f, "default_domain", dom.clone(), false)
+    json_push_kv_str(mut f, "system_instructions", sys.clone(), false)
+    json_push_kv_str(mut f, "model_config_json", stored_mc, false)
+    json_push_kv_str(mut f, "allowed_tools_json", at_json.clone(), false)
+    json_push_kv_str(mut f, "allowed_mcp_servers_json", am_json.clone(), false)
+    json_push_kv_str(mut f, "policy_profile_json", pp_json.clone(), false)
+    json_push_kv_i64(mut f, "auto_archive_side_chats", 1i64, false)
+    json_push_kv_str(mut f, "created_at", now.clone(), false)
+    json_push_kv_str(mut f, "updated_at", now.clone(), false)
+    f.push_byte(125u8)
+
+    match st.eng.commit("agent_roles", rid.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) {
+        .Ok(_) => {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("{\"role\":{")
+            json_push_kv_str(mut out, "id", rid, true)
+            json_push_kv_str(mut out, "slug", slug, false)
+            json_push_kv_str(mut out, "name", name, false)
+            json_push_kv_str(mut out, "description", desc, false)
+            json_push_kv_str(mut out, "kind", kind, false)
+            json_push_kv_str(mut out, "defaultDomain", dom, false)
+            json_push_kv_str(mut out, "systemInstructions", sys, false)
+            json_push_kv_raw(mut out, "modelConfig", mc_raw, false)
+            if pod_ov_opt is .Some(pov) { json_push_kv_raw(mut out, "podOverrides", pov, false) }
+            json_push_kv_raw(mut out, "allowedTools", at_json, false)
+            json_push_kv_raw(mut out, "allowedMcpServers", am_json, false)
+            json_push_kv_raw(mut out, "policyProfile", pp_json, false)
+            json_push_kv_bool(mut out, "autoArchiveSideChats", true, false)
+            json_push_kv_str(mut out, "createdAt", now.clone(), false)
+            json_push_kv_str(mut out, "updatedAt", now, false)
+            out.push_str("}}")
+            (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)))
+        },
+        .Err(e) => (200u16, helmd_protocol.rpc_error_json(id, "internal", e)),
+    }
+}
+
+/// `agents.stand_in` RPC: computes least-privilege stand-in order for a role or explicit `modelConfig`.
+pub fn continuity_agents_stand_in_rpc(st: view AloneState, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let folder_avail = match (try pc.opt_bool("folderAvailable")) { .Ok(.Some(v)) => v, _ => true }
+
+    let mc_json = match (try pc.opt_field("modelConfig")) {
+        .Ok(.Some(mcc)) => {
+            let mb = std.bytes.Bytes.with_capacity(128u64)
+            if helmd_oplog.write_canonical_cursor(mcc, mut mb) { helmd_oplog.bytes_to_str(mb) } else { "{}" }
+        },
+        _ => {
+            let role_id = match (try pc.opt_str("roleId")) {
+                .Ok(.Some(r)) => r,
+                _ => helmd_oplog.DEFAULT_MAIN_AGENT_ID,
+            }
+            if st.eng.db.query_rows_bin("SELECT model_config_json FROM agent_roles WHERE id = ? LIMIT 1", "[${std.json.encode(role_id)}]") is .Some(rb) {
+                let rv = rb.view_of()
+                if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                    let (m, _) = helmd_oplog.bin_str(rv, 8u64)
+                    m
+                } else { "{}" }
+            } else { "{}" }
+        },
+    }
+
+    let cfg = parse_role_model_cfg(mc_json)
+    let allowed = allows_stand_in(cfg.clone())
+    let order = stand_in_order(cfg.clone(), folder_avail)
+    let exact = harness_key_of(cfg)
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"exact\":${std.json.encode(exact)},\"allowsStandIn\":${if allowed { "true" } else { "false" }},\"candidates\":[")
+    for i in 0u64..order.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode(order[i].clone()))
+    }
+    out.push_str("]}")
+    (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)))
+}

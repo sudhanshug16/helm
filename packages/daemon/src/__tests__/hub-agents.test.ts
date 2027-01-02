@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, isHubKey, type AcpPreset, type HubAccountKind, type HubAgentMode, type HubConfigPatch, type ModelConfig } from "@helm/protocol";
-import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
-import { HarnessAccess } from "../acp/access";
+import { HarnessAccess, withAnthropicCustomHeader, withGeminiCustomHeader } from "../acp/access";
 import { ANTIGRAVITY_PROXY_PREFIX, AntigravityHubProxy } from "../acp/antigravity-proxy";
-import { setupTool, unsetupTool, type ToolSetupInput } from "../hub/tool-config";
+import { keepToolsOnHub, setupTool, unsetupTool, type ToolSetupInput } from "../hub/tool-config";
+import { AnthropicProvider } from "../llm/providers/anthropic";
 import { LlmRouter, type HubLlm } from "../llm/router";
 import { silentLogger } from "../util/log";
 import { SecretStore } from "../secrets";
@@ -61,8 +62,8 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
   };
   const key = await makeMember(hub, { email: "m@example.com" }), userId = hub.store.getUserByEmail("m@example.com")!.id;
   for (const cli of opts.accounts ?? (["claude", "codex", "gemini"] as const)) {
-    const p = hub.store.createProvider({ slug: `team-${cli}`, name: cli, type: TYPE[cli] });
-    hub.store.createProviderAccount({ providerId: p.id, label: "seat", email: "seat@example.com", accountId: "acct", projectId: "proj", accessToken: "oauth_seat", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+    const { provider: p } = hub.store.ensurePooledProvider(TYPE[cli]);
+    hub.store.createProviderAccount({ providerId: p.id, label: "seat", email: `seat-${cli}@example.com`, accountId: `acct-${cli}`, projectId: "proj", accessToken: "oauth_seat", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
   }
 
   const t = await startDaemon({
@@ -93,10 +94,38 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
   const allow = (accountAccess: "any" | HubAccountKind) => admin("PATCH", `/api/admin/users/${userId}`, { accountAccess });
   /** Forget the Hub's last answer, as ten seconds would. */
   const later = () => t.daemon.hubClient.refreshLlm(0);
-  /** Another provider of this type. */
-  const provide = (cli: Cli, slug: string) => {
-    const p = hub.store.createProvider({ slug, name: slug, type: TYPE[cli] });
-    hub.store.createProviderAccount({ providerId: p.id, label: "seat", email: "seat@example.com", accountId: "acct", projectId: "proj", accessToken: "oauth_seat", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+  /** Ensure this pooled provider exists and add an account to it. */
+  const provide = (
+    cli: Cli,
+    label = "seat",
+    extra: { email?: string; accountId?: string; accessToken?: string; remainingPercent?: number } = {},
+  ) => {
+    const { provider: p } = hub.store.ensurePooledProvider(TYPE[cli]);
+    const now = new Date().toISOString();
+    const quota =
+      extra.remainingPercent !== undefined
+        ? {
+            fetchedAt: now,
+            source: "poll" as const,
+            windows: [
+              {
+                name: TYPE[cli] === "claude" ? "5h" : TYPE[cli] === "codex" ? "primary" : "gemini-4-neon",
+                remainingPercent: extra.remainingPercent,
+                usedPercent: 100 - extra.remainingPercent,
+              },
+            ],
+          }
+        : undefined;
+    return hub.store.createProviderAccount({
+      providerId: p.id,
+      label,
+      email: extra.email ?? `${label}@example.com`,
+      accountId: extra.accountId ?? `acct_${label}`,
+      projectId: "proj",
+      accessToken: extra.accessToken ?? `oauth_${label}`,
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      ...(quota ? { quota, quotaUpdatedAt: now } : {}),
+    });
   };
   /** What somebody gets who types `claude` in a terminal here. */
   const typeClaude = async () => {
@@ -124,10 +153,10 @@ describe("agents on the Hub's accounts", () => {
 
     const url = s.hub.ctx.publicUrl;
     const [claude, codex, gemini, agy] = [s.turns("claude")[0]!, s.turns("codex")[0]!, s.turns("gemini")[0]!, s.turns("agy")[0]!];
-    expect(claude.env).toMatchObject({ ANTHROPIC_BASE_URL: `${url}/p/team-claude`, ANTHROPIC_AUTH_TOKEN: s.key, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" });
-    expect(codex.args.join(" ")).toContain(`base_url="${url}/p/team-codex/v1"`);
+    expect(claude.env).toMatchObject({ ANTHROPIC_BASE_URL: `${url}/p/claude`, ANTHROPIC_AUTH_TOKEN: s.key, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" });
+    expect(codex.args.join(" ")).toContain(`base_url="${url}/p/codex/v1"`);
     expect(codex.env.HELM_CODEX_HUB_TOKEN).toBe(s.key);
-    expect(gemini.env).toMatchObject({ GOOGLE_GEMINI_BASE_URL: `${url}/p/team-gemini`, GEMINI_API_KEY: s.key });
+    expect(gemini.env).toMatchObject({ GOOGLE_GEMINI_BASE_URL: `${url}/p/antigravity`, GEMINI_API_KEY: s.key });
     expect(agy.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`);
     expect(agy.env.GEMINI_API_KEY).toBeTruthy();
     expect(agy.env.GEMINI_API_KEY).not.toBe(s.key);
@@ -145,8 +174,8 @@ describe("agents on the Hub's accounts", () => {
     for (const own of [".claude", ".claude.json", ".codex", ".gemini"]) expect(existsSync(join(s.home, own))).toBe(false);
 
     // Everybody to API keys: nothing changes on the computer, not even in a running chat.
-    await s.admin("POST", "/api/admin/providers/team-claude/accounts", { apiKey: "sk-ant-api03-company" });
-    await s.admin("POST", "/api/admin/providers/team-codex/accounts", { apiKey: "sk-proj-company" });
+    await s.admin("POST", "/api/admin/providers/claude/accounts", { apiKey: "sk-ant-api03-company" });
+    await s.admin("POST", "/api/admin/providers/codex/accounts", { apiKey: "sk-proj-company" });
     await s.allow("api_key");
     await s.later();
     expect((await s.say(s.thread("claude"), "again")).replies).toEqual(["paid by API key"]);
@@ -166,9 +195,10 @@ describe("agents on the Hub's accounts", () => {
     const text = readFileSync(env.GEMINI_CLI_SYSTEM_SETTINGS_PATH!, "utf8");
     expect(text).not.toContain(s.key);
     const redaction = JSON.parse(text).security.environmentVariableRedaction;
-    expect(redaction).toMatchObject({ enabled: true, blocked: ["GEMINI_API_KEY"] });
+    expect(redaction).toMatchObject({ enabled: true, blocked: ["GEMINI_API_KEY", "GEMINI_CLI_CUSTOM_HEADERS"] });
     expect(redaction.allowed).toContain("PATH");
     expect(redaction.allowed).not.toContain("GEMINI_API_KEY");
+    expect(redaction.allowed).not.toContain("GEMINI_CLI_CUSTOM_HEADERS");
   }, 30_000);
 
   test("internal requests, model lists and direct API calls use it too", async () => {
@@ -389,7 +419,7 @@ describe("agents on the Hub's accounts", () => {
     const s = await setup({ logins: { claude: "ok", codex: "ok" } });
     for (const cli of ["claude", "codex"] as const) expect((await s.say(s.thread(cli), "hi")).replies).toEqual([`${cli} with its own login`]);
     expect(s.turns("claude")[0]!.env.ANTHROPIC_BASE_URL).toBeUndefined();
-    expect(JSON.stringify(s.seen())).not.toContain("team-claude");
+    expect(JSON.stringify(s.seen())).not.toContain("/p/claude");
 
     const status = await s.configure({ agentMode: "hub_first" });
     expect(status.config.agentMode).toBe("hub_first");
@@ -397,7 +427,7 @@ describe("agents on the Hub's accounts", () => {
     expect(JSON.stringify(s.t.daemon.core.settings.get("integration.hub", {}))).not.toContain("agentMode");
     for (const cli of ["claude", "codex"] as const) expect((await s.say(s.thread(cli), "hi")).replies).toEqual(["paid by subscription"]);
     // The Hub cannot help: back to the own login.
-    s.hub.store.updateProvider("team-claude", { enabled: false });
+    s.hub.store.updateProvider("claude", { enabled: false });
     await s.later();
     expect((await s.say(s.thread("claude"), "hi")).replies).toEqual(["claude with its own login"]);
 
@@ -490,7 +520,7 @@ describe("agents on the Hub's accounts", () => {
     };
     expect(await fails("gemini")).toBe("Your Hub has no Antigravity for you. Whoever runs the Hub can add it.");
     // Paused and used up after the last answer: the Hub refuses the request itself.
-    s.hub.store.updateProvider("team-claude", { enabled: false });
+    s.hub.store.updateProvider("claude", { enabled: false });
     expect(await fails("claude")).toBe("Claude is paused on your Hub.");
     s.hub.store.updateUser(s.userId, { limit5hUsd: 0 });
     expect(await fails("codex")).toStartWith("Your 5-hour budget on the Hub is used up ($0.00 of $0.00).");
@@ -499,7 +529,7 @@ describe("agents on the Hub's accounts", () => {
     expect(await fails("codex")).toStartWith("Your 5-hour budget on the Hub is used up");
     expect(s.turns("codex")).toHaveLength(before);
     s.hub.store.updateUser(s.userId, { limit5hUsd: null });
-    s.hub.store.updateProvider("team-claude", { enabled: true });
+    s.hub.store.updateProvider("claude", { enabled: true });
     await s.later();
     await s.hub.close();
     for (const cli of ["claude", "codex"] as const) expect(await fails(cli)).toBe("Your company's server isn't answering right now.");
@@ -513,7 +543,7 @@ describe("agents on the Hub's accounts", () => {
     await s.configure({ url: s.hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true });
     await until(() => listed().length === 2);
     expect(listed()).toEqual([{ preset: "claude-acp", via: "own" }, { preset: "codex-acp", via: "hub" }]);
-    s.hub.store.updateProvider("team-codex", { enabled: false });
+    s.hub.store.updateProvider("codex", { enabled: false });
     await s.later();
     await until(() => listed().length === 1);
   }, 30_000);
@@ -531,45 +561,30 @@ test("a Hub address and key in helmd's environment, from `helm hub setup antigra
 describe("the CLIs' own settings", () => {
   const PAID = { status: "completed" as const, error: undefined, replies: ["paid by subscription"] };
 
-  test("in a Cloud Pod chats and terminals use a provider that this person may use, and follow the Hub", async () => {
+  test("in a Cloud Pod chats and terminals use the pooled Hub provider, and follow the Hub", async () => {
     const s = await setup({ accounts: [], inPod: true });
-    for (const slug of ["claude-exec", "claude-team"]) s.provide("claude", slug);
-    for (const slug of ["codex-exec", "codex-team"]) s.provide("codex", slug);
+    s.provide("claude", "claude");
+    s.provide("codex", "codex");
     const allowed = (...allowedProviders: string[]) => s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders });
-    await allowed("claude-team", "codex-team");
+    await allowed("claude", "codex");
     await s.later();
-    await until(() => s.settings().claude === "claude-team" && s.settings().codex === "codex-team");
+    await until(() => s.settings().claude === "claude" && s.settings().codex === "codex");
     expect(await s.typeClaude()).toBe("paid by subscription");
     for (const cli of ["claude", "codex"] as const) expect(await s.say(s.thread(cli), "hi")).toEqual(PAID);
 
-    // Taken from them, and others given.
-    const chat = s.thread("claude");
-    await s.say(chat, "hi");
-    await allowed("claude-exec", "codex-exec");
-    await s.later();
-    await until(() => s.settings().claude === "claude-exec" && s.settings().codex === "codex-exec");
-    expect(await s.typeClaude()).toBe("paid by subscription");
-    expect(await s.say(chat, "and now?")).toEqual(PAID);
-
-    // One that stays usable is kept, whatever else there is now. One that can't answer isn't.
-    await allowed();
+    // Paused: the Hub says why, in the terminal too, while keeping /p/claude configured.
+    s.hub.store.updateProvider("claude", { enabled: false });
     await s.later();
     await s.look();
-    expect(s.settings()).toEqual({ claude: "claude-exec", codex: "codex-exec" });
-    s.hub.store.updateProvider("claude-exec", { enabled: false });
-    s.hub.store.updateProvider("codex-exec", { slug: "codex-new-name" });
-    await s.later();
-    await until(() => s.settings().claude === "claude-team" && s.settings().codex !== "codex-exec");
-    expect(await s.typeClaude()).toBe("paid by subscription");
-
-    // None answers: the Hub says why, in the terminal too.
-    s.hub.store.updateProvider("claude-team", { enabled: false });
-    await s.later();
-    await s.look();
-    expect(s.settings().claude).toBe("claude-team");
+    expect(s.settings().claude).toBe("claude");
     expect(await s.typeClaude()).toContain("paused on your Hub");
 
-    // None left: the CLIs are as if there had been no Hub.
+    // Re-enabled: answers again.
+    s.hub.store.updateProvider("claude", { enabled: true });
+    await s.later();
+    expect(await s.typeClaude()).toBe("paid by subscription");
+
+    // Revoked: the CLIs are as if there had been no Hub.
     await allowed("nothing");
     await s.later();
     await until(() => !s.settings().claude && !s.settings().codex);
@@ -578,7 +593,7 @@ describe("the CLIs' own settings", () => {
 
   test("somebody's own login in a Cloud Pod is used by chats and terminals, until it is refused or gone", async () => {
     const s = await setup({ accounts: ["claude", "codex"], inPod: true });
-    await until(() => s.settings().claude === "team-claude" && s.settings().codex === "team-codex");
+    await until(() => s.settings().claude === "claude" && s.settings().codex === "codex");
     for (const cli of ["claude", "codex"] as const) s.login(cli, "ok");
     (s.t.daemon.harnessAccess as unknown as { logins: Map<string, unknown> }).logins.clear();
     // Right away, while the settings still name the Hub.
@@ -589,7 +604,7 @@ describe("the CLIs' own settings", () => {
     expect(JSON.parse(readFileSync(join(s.home, ".claude.json"), "utf8")).hasCompletedOnboarding).toBe(true);
 
     await s.configure({ agentMode: "hub_first" });
-    await until(() => s.settings().claude === "team-claude");
+    await until(() => s.settings().claude === "claude");
     await s.configure({ agentMode: "own_first" });
     await until(() => !s.settings().claude);
 
@@ -600,10 +615,10 @@ describe("the CLIs' own settings", () => {
     utimesSync(credentials, new Date(), new Date(Date.now() - 3_600_000));
     s.login("claude", "expired");
     expect(await s.say(s.thread("claude"), "hi")).toEqual(PAID);
-    await until(() => s.settings().claude === "team-claude");
+    await until(() => s.settings().claude === "claude");
     (s.t.daemon.harnessAccess as unknown as { refusedUntil: Map<string, number> }).refusedUntil.set("claude-acp", Date.now());
     await s.look();
-    expect(s.settings().claude).toBe("team-claude");
+    expect(s.settings().claude).toBe("claude");
     expect(await s.typeClaude()).toBe("paid by subscription");
     s.login("claude", "ok");
     utimesSync(credentials, new Date(), new Date());
@@ -613,72 +628,74 @@ describe("the CLIs' own settings", () => {
 
   test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
     const s = await setup({ accounts: ["claude"], inPod: true });
-    await until(() => s.settings().claude === "team-claude");
+    await until(() => s.settings().claude === "claude");
     writeFileSync(join(s.home, ".claude/settings.json"), '{ "model": "opus", }');
-    s.provide("codex", "team-codex");
+    s.provide("codex", "codex-seat");
     await s.later();
-    await until(() => s.settings().codex === "team-codex");
+    await until(() => s.settings().codex === "codex");
     expect(readFileSync(join(s.home, ".claude/settings.json"), "utf8")).toBe('{ "model": "opus", }');
   }, 30_000);
 
-  test("on a computer that `helm hub setup` changed, chats take the right login, and only a provider that is gone is replaced", async () => {
+  test("on a computer that `helm hub setup` changed, chats take the right login, and old slugs update to the pool address", async () => {
     const s = await setup({ accounts: ["claude", "codex"], probeHarnesses: true });
     const wrote = (tool: "claude" | "codex" | "antigravity", slug: string, apiKey = s.key) => setupTool(tool, {
       homeDir: s.home, env: { HOME: s.home, SHELL: "/bin/zsh", HELM_DATA_DIR: s.t.daemon.config.dataDir }, hubUrl: s.hub.ctx.publicUrl, slug, apiKey,
     } satisfies ToolSetupInput);
-    for (const cli of ["claude", "codex"] as const) s.provide(cli, `${cli}-exec`);
-    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["team-claude", "team-codex"] });
-    wrote("claude", "claude-exec");
-    wrote("codex", "codex-exec");
-    expect(await s.typeClaude()).toContain("not allowed");
-    // Not a login of this computer: the chats take the Hub, and what this person may use there.
+    wrote("claude", "claude-old");
+    wrote("codex", "codex-old");
+    // Not a login of this computer: the chats take the Hub, and helmd moves old Helm-written slugs to /p/claude & /p/codex.
     for (const cli of ["claude", "codex"] as const) expect(await s.say(s.thread(cli), "hi")).toEqual(PAID);
     await s.look();
-    await until(() => s.settings().claude === "team-claude" && s.settings().codex === "team-codex");
+    await until(() => s.settings().claude === "claude" && s.settings().codex === "codex");
     expect(await s.typeClaude()).toBe("paid by subscription");
 
     // Signed in here: chats use that. The terminal stays as the person set it up.
     for (const cli of ["claude", "codex"] as const) s.login(cli, "ok");
     await s.look();
     for (const cli of ["claude", "codex"] as const) expect((await s.say(s.thread(cli), "hi")).replies).toEqual([`${cli} with its own login`]);
-    expect(s.settings()).toEqual({ claude: "team-claude", codex: "team-codex" });
+    expect(s.settings()).toEqual({ claude: "claude", codex: "codex" });
 
     // With a key that is not this Helm's it is not Helm's to change. Nor is a CLI that was never set up.
-    wrote("claude", "claude-exec", "hk_SOMEBODY_ELSE");
+    wrote("claude", "claude-old", "hk_SOMEBODY_ELSE");
     unsetupTool("codex", { homeDir: s.home, env: { HOME: s.home, HELM_DATA_DIR: s.t.daemon.config.dataDir } });
     await s.look();
-    expect(s.settings()).toEqual({ claude: "claude-exec", codex: undefined });
+    expect(s.settings()).toEqual({ claude: "claude-old", codex: undefined });
 
     // `agy` has its address in the shell profile it was written to, also when helmd knows no shell.
-    s.provide("gemini", "agy-team");
+    s.provide("gemini", "agy-seat");
     await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: [] });
     wrote("antigravity", "agy-gone");
     await s.later();
-    await until(() => readFileSync(join(s.home, ".zshrc"), "utf8").includes("/p/agy-team\""));
+    await until(() => readFileSync(join(s.home, ".zshrc"), "utf8").includes("/p/antigravity\""));
     expect(existsSync(join(s.home, ".bashrc"))).toBe(false);
   }, 30_000);
 
-  test("two providers of one type: withdrawing the allowed one switches chats, direct API and terminal settings without waiting for cache expiry", async () => {
+  test("two accounts in one pool: pausing the active account switches chats, direct API and terminal calls cleanly without waiting for cache expiry", async () => {
     const s = await setup({ accounts: [], inPod: true });
-    for (const slug of ["claude-a", "claude-b"]) s.provide("claude", slug);
-    for (const slug of ["codex-a", "codex-b"]) s.provide("codex", slug);
-    const allowed = (...allowedProviders: string[]) => s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders });
-    await allowed("claude-a", "codex-a");
+    const clA = s.provide("claude", "claude-a", { remainingPercent: 90 });
+    const clB = s.provide("claude", "claude-b", { remainingPercent: 50 });
+    const cxA = s.provide("codex", "codex-a", { remainingPercent: 90 });
+    const cxB = s.provide("codex", "codex-b", { remainingPercent: 50 });
     await s.later();
-    await until(() => s.settings().claude === "claude-a" && s.settings().codex === "codex-a");
+    await until(() => s.settings().claude === "claude" && s.settings().codex === "codex");
+
     const claudeChat = s.thread("claude");
     const codexChat = s.thread("codex");
     expect(await s.say(claudeChat, "first")).toEqual(PAID);
     expect(await s.say(codexChat, "first")).toEqual(PAID);
+    expect(s.hub.store.getProviderAccount(clA.id)?.lastUsedAt).toBeTruthy();
+    expect(s.hub.store.getProviderAccount(clB.id)?.lastUsedAt).toBeNull();
+    expect(s.hub.store.getProviderAccount(cxA.id)?.lastUsedAt).toBeTruthy();
+    expect(s.hub.store.getProviderAccount(cxB.id)?.lastUsedAt).toBeNull();
 
-    // Withdraw claude-a and codex-a and allow claude-b and codex-b WITHOUT refreshing the 10-second cache first.
-    await allowed("claude-b", "codex-b");
+    // Pause seat A in both pools WITHOUT refreshing the daemon's 10-second cache: chats, direct API, and terminal all switch to seat B.
+    s.hub.store.updateProviderAccount(clA.id, { disabled: true });
+    s.hub.store.updateProviderAccount(cxA.id, { disabled: true });
     expect(await s.say(claudeChat, "second")).toEqual(PAID);
     expect(await s.say(codexChat, "second")).toEqual(PAID);
-    // Direct API call (LlmRouter) with a stale cache switches to claude-b on retry too.
-    await allowed("claude-a", "codex-b");
-    await s.later();
-    await allowed("claude-b", "codex-b");
+    expect(s.hub.store.getProviderAccount(clB.id)?.lastUsedAt).toBeTruthy();
+    expect(s.hub.store.getProviderAccount(cxB.id)?.lastUsedAt).toBeTruthy();
+
     const router = new LlmRouter({ secrets: s.t.daemon.secrets, hub: s.t.daemon.hubClient });
     const apiRes = await router.complete({
       system: "Be brief.",
@@ -687,22 +704,20 @@ describe("the CLIs' own settings", () => {
       tools: [],
     });
     expect(apiRes.content).toEqual([{ type: "text", text: "paid by subscription" }]);
-    // Refreshing providers during those turns also updated the terminal settings to claude-b / codex-b.
-    await until(() => s.settings().claude === "claude-b" && s.settings().codex === "codex-b");
+    // Terminal settings stay on the canonical pool addresses `/p/claude` and `/p/codex`.
+    expect(s.settings()).toEqual({ claude: "claude", codex: "codex" });
     expect(await s.typeClaude()).toBe("paid by subscription");
   }, 30_000);
 
   test("Hub settings in ~/.claude/settings.json or ~/.codex/config.toml without cli-tools-state.json are not treated as an own login, and a real vendor key in env survives", async () => {
     const s = await setup({ accounts: ["claude", "codex"], probeHarnesses: true });
-    for (const cli of ["claude", "codex"] as const) s.provide(cli, `${cli}-exec`);
-    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["team-claude", "team-codex"] });
     // Write Hub settings directly without any cli-tools-state.json (as after a changed HELM_DATA_DIR or manual edit).
     mkdirSync(join(s.home, ".claude"), { recursive: true });
     writeFileSync(join(s.home, ".claude/settings.json"), JSON.stringify({
-      env: { ANTHROPIC_BASE_URL: `${s.hub.ctx.publicUrl}/p/claude-exec`, ANTHROPIC_AUTH_TOKEN: s.key, ANTHROPIC_API_KEY: "" },
+      env: { ANTHROPIC_BASE_URL: `${s.hub.ctx.publicUrl}/p/claude-old`, ANTHROPIC_AUTH_TOKEN: s.key, ANTHROPIC_API_KEY: "" },
     }));
     mkdirSync(join(s.home, ".codex"), { recursive: true });
-    writeFileSync(join(s.home, ".codex/config.toml"), `model_provider = "helm"\n\n[model_providers.helm]\nbase_url = "${s.hub.ctx.publicUrl}/p/codex-exec/v1"\nexperimental_bearer_token = "${s.key}"\n`);
+    writeFileSync(join(s.home, ".codex/config.toml"), `model_provider = "helm"\n\n[model_providers.helm]\nbase_url = "${s.hub.ctx.publicUrl}/p/codex-old/v1"\nexperimental_bearer_token = "${s.key}"\n`);
     for (const cli of ["claude", "codex"] as const) expect(await s.say(s.thread(cli), "hi")).toEqual(PAID);
 
     // Real vendor ANTHROPIC_API_KEY in env is not wiped out by --settings claude.json when own login is chosen.
@@ -722,18 +737,19 @@ describe("the CLIs' own settings", () => {
 
   test("overlapping provider changes serialize checkHarnesses and settle on the latest allowed provider", async () => {
     const s = await setup({ accounts: [], inPod: true });
-    for (const slug of ["claude-a", "claude-b"]) s.provide("claude", slug);
-    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["claude-a"] });
+    s.provide("claude", "claude-seat");
+    s.provide("codex", "codex-seat");
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["claude"] });
     await s.later();
-    await until(() => s.settings().claude === "claude-a");
-    // Fire two overlapping checks while switching claude-a -> claude-b.
+    await until(() => s.settings().claude === "claude" && !s.settings().codex);
+    // Fire two overlapping checks while switching allowed providers claude -> codex.
     const first = s.look();
-    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["claude-b"] });
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["codex"] });
     await s.later();
     const second = s.look();
     await Promise.all([first, second]);
-    await until(() => s.settings().claude === "claude-b");
-    expect(s.settings().claude).toBe("claude-b");
+    await until(() => !s.settings().claude && s.settings().codex === "codex");
+    expect(s.settings()).toEqual({ claude: undefined, codex: "codex" });
   }, 30_000);
 });
 
@@ -768,27 +784,24 @@ describe("Antigravity (agy) via Helm Hub", () => {
     await until(() => (s.t.daemon as unknown as { harnessesChecked: boolean }).harnessesChecked);
     expect(hasAgy()).toBe(false);
 
-    // Connect with two Antigravity providers on the Hub.
-    s.provide("agy", "agy-a");
-    s.provide("agy", "agy-b");
+    // Connect with TWO Antigravity accounts inside the ONE Antigravity pool on the Hub.
+    const agyA = s.provide("agy", "agy-a", { remainingPercent: 90 });
+    const agyB = s.provide("agy", "agy-b", { remainingPercent: 50 });
     s.t.daemon.secrets.set("hub_api_key", s.key);
     await s.configure({ url: s.hub.ctx.publicUrl, apiKeyRef: "secret:hub_api_key", enabled: true });
     await until(() => hasAgy("hub"));
 
-    // Hub admin "allowed providers": restrict to agy-a, then switch to agy-b without waiting for cache expiry.
-    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["agy-a"] });
-    await s.later();
+    // First turn picks agy-a (more room); pausing agy-a switches the chat to agy-b without waiting for cache expiry.
     const chat = s.thread("agy");
     expect((await s.say(chat, "first")).replies).toEqual(["paid by subscription"]);
     expect(s.turns("agy").at(-1)!.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`);
     expect(s.turns("agy").at(-1)!.env.GEMINI_API_KEY).not.toBe(s.key);
-    const agyUsed = (slug: string) => s.hub.store.listProviderAccounts(s.hub.store.getProviderBySlug(slug)!.id)[0]?.lastUsedAt;
-    expect(agyUsed("agy-a")).toBeTruthy();
-    expect(agyUsed("agy-b")).toBeNull();
+    expect(s.hub.store.getProviderAccount(agyA.id)?.lastUsedAt).toBeTruthy();
+    expect(s.hub.store.getProviderAccount(agyB.id)?.lastUsedAt).toBeNull();
 
-    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["agy-b"] });
+    s.hub.store.updateProviderAccount(agyA.id, { disabled: true });
     expect((await s.say(chat, "second")).replies).toEqual(["paid by subscription"]);
-    expect(agyUsed("agy-b")).toBeTruthy();
+    expect(s.hub.store.getProviderAccount(agyB.id)?.lastUsedAt).toBeTruthy();
 
     // Exclude Antigravity from allowed providers -> not offered and chat explains why.
     await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["only-other"] });
@@ -1022,4 +1035,493 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(varsWithKey, `${preset} key-bearing env vars`).toEqual(expectedKeep ? [expectedKeep] : []);
     }
   });
+});
+
+describe("provider pools: x-helm-chat, busy time, and one-time CLI config address update", () => {
+  test("every harness and direct API sends x-helm-chat to the connected Hub only, preserving user custom headers and separating threads", async () => {
+    const work = mkdtempSync(join(tmpdir(), "helm-chat-header-"));
+    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+    const [bin, home, log] = [join(work, "bin"), join(work, "home"), join(work, "cli.log")];
+    mkdirSync(bin);
+    mkdirSync(home);
+    for (const cli of Object.keys(PRESET)) installFakeCli(bin, cli);
+
+    const hubSeen: Array<{ path: string; chat: string | null; extraAnthropic: string | null; extraGemini: string | null }> = [];
+    const fakeHub = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/me") {
+          return Response.json({
+            hubId: "hub_pool", userId: "usr_1", email: "ana@example.com", name: "Ana", role: "member",
+            gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: [],
+          });
+        }
+        if (url.pathname === "/api/providers") {
+          const meta = { accountCount: 1, activeAccountCount: 1, createdAt: "2027-01-01T00:00:00.000Z", updatedAt: "2027-01-01T00:00:00.000Z" };
+          return Response.json({
+            items: [
+              { id: "p_c", slug: "claude", name: "Claude", type: "claude", enabled: true, protocol: "anthropic", endpointUrl: `${url.origin}/p/claude`, ...meta, access: { state: "ready", message: "", resetAt: null } },
+              { id: "p_x", slug: "codex", name: "Codex", type: "codex", enabled: true, protocol: "openai-responses", endpointUrl: `${url.origin}/p/codex`, ...meta, access: { state: "ready", message: "", resetAt: null } },
+              { id: "p_a", slug: "antigravity", name: "Antigravity", type: "antigravity", enabled: true, protocol: "gemini", endpointUrl: `${url.origin}/p/antigravity`, ...meta, access: { state: "ready", message: "", resetAt: null } },
+            ],
+            vendors: [],
+          });
+        }
+        if (url.pathname.startsWith("/p/")) {
+          hubSeen.push({
+            path: url.pathname,
+            chat: req.headers.get("x-helm-chat"),
+            extraAnthropic: req.headers.get("x-user-anthropic"),
+            extraGemini: req.headers.get("x-user-gemini"),
+          });
+          if (url.pathname.includes(":streamGenerateContent")) {
+            const payload = { candidates: [{ content: { role: "model", parts: [{ text: "paid by subscription" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 } };
+            return new Response(`data: ${JSON.stringify(payload)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+          }
+          return fakeVendor(req);
+        }
+        return Response.json({});
+      },
+    });
+    cleanups.push(() => fakeHub.stop(true));
+    const hubUrl = `http://127.0.0.1:${fakeHub.port}`;
+
+    const t = await startDaemon({
+      env: {
+        PATH: bin,
+        HOME: home,
+        FAKE_CLI_LOG: log,
+        HUB_KEY: "hk_pool_test_key",
+        ANTHROPIC_CUSTOM_HEADERS: "X-User-Anthropic: keep-me\nx-helm-chat: stale-old-chat",
+        GEMINI_CLI_CUSTOM_HEADERS: "X-User-Gemini: keep-gem, x-helm-chat: stale-old-gem",
+      },
+      llmProviders: { anthropic: new AnthropicProvider() },
+      internalModel: "real",
+    });
+    cleanups.push(() => t.stop());
+    expect((await t.rpc("hub.configure", { config: { url: hubUrl, apiKeyRef: "env:HUB_KEY", enabled: true, agentMode: "hub_first" } })).connected).toBe(true);
+
+    const helm = t.daemon.core.getRole(t.daemon.core.getDefaultRoleId()!)!;
+    const runOn = async (threadId: string, modelConfig: ModelConfig) => {
+      t.daemon.core.upsertRole({ id: helm.id, role: { ...helm, modelConfig } });
+      const { runId } = await t.rpc("threads.send", { threadId, content: "hello" });
+      const run = await t.daemon.runtime.waitForRun(runId);
+      expect(run.status).toBe("completed");
+    };
+
+    // 1. Main chat on Claude Code: sends x-helm-chat=<threadId>, keeps X-User-Anthropic, replaces stale x-helm-chat.
+    const mainThread = t.daemon.core.ensureRoleMainThread(helm.id).id;
+    await runOn(mainThread, { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp", acpCwd: work });
+    expect(hubSeen.at(-1)).toEqual({ path: "/p/claude/v1/messages", chat: mainThread, extraAnthropic: "keep-me", extraGemini: null });
+
+    // 2. Side chat + Board task on shared Codex app-server: ONE process, distinct x-helm-chat per thread, never in env.
+    const sideThread = t.daemon.core.createThread({ roleId: helm.id, kind: "side_chat", title: "Side" }).id;
+    const task = t.daemon.core.createTask({ title: "Board item" });
+    const taskThread = t.daemon.core.createThread({ roleId: helm.id, kind: "side_chat", taskId: task.id, title: "Task chat" }).id;
+    await runOn(sideThread, { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "codex-acp", acpCwd: work });
+    await runOn(taskThread, { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "codex-acp", acpCwd: work });
+    expect(hubSeen.slice(-2)).toEqual([
+      { path: "/p/codex/v1/responses", chat: sideThread, extraAnthropic: null, extraGemini: null },
+      { path: "/p/codex/v1/responses", chat: taskThread, extraAnthropic: null, extraGemini: null },
+    ]);
+    const codexLogs = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Seen).filter((s) => s.cli === "codex" && s.what === "thread/start");
+    expect(codexLogs).toHaveLength(2);
+    expect(codexLogs[0]!.params.config["model_providers.helm_hub.http_headers.x-helm-chat"]).toBe(sideThread);
+    expect(codexLogs[1]!.params.config["model_providers.helm_hub.http_headers.x-helm-chat"]).toBe(taskThread);
+    expect(JSON.stringify(codexLogs[0]!.env)).not.toContain(sideThread);
+
+    // 3. Gemini CLI: sends x-helm-chat=<threadId>, keeps X-User-Gemini, redacts GEMINI_CLI_CUSTOM_HEADERS from shell commands.
+    const gemThread = t.daemon.core.createThread({ roleId: helm.id, kind: "side_chat", title: "Automation run" }).id;
+    await runOn(gemThread, { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "gemini-acp", acpCwd: work });
+    expect(hubSeen.at(-1)).toEqual({ path: "/p/antigravity/v1beta/models/gemini-4-neon:generateContent", chat: gemThread, extraAnthropic: null, extraGemini: "keep-gem" });
+
+    // 4. Antigravity (agy): two threads get separate grants with distinct x-helm-chat added by loopback proxy (never in agy env).
+    const agy1 = t.daemon.core.createThread({ roleId: helm.id, kind: "side_chat", title: "Agy 1" }).id;
+    const agy2 = t.daemon.core.createThread({ roleId: helm.id, kind: "side_chat", title: "Agy 2" }).id;
+    await runOn(agy1, { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "antigravity-acp", acpCwd: work });
+    await runOn(agy2, { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "antigravity-acp", acpCwd: work });
+    expect(hubSeen.slice(-2)).toEqual([
+      { path: "/p/antigravity/v1beta/models/gemini-4-neon:generateContent", chat: agy1, extraAnthropic: null, extraGemini: null },
+      { path: "/p/antigravity/v1beta/models/gemini-4-neon:generateContent", chat: agy2, extraAnthropic: null, extraGemini: null },
+    ]);
+    const agyTurns = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Seen).filter((s) => s.cli === "agy" && s.what === "turn");
+    expect(agyTurns).toHaveLength(2);
+    expect(JSON.stringify(agyTurns[0]!.env)).not.toContain(agy1);
+    expect(JSON.stringify(agyTurns[0]!.env)).not.toContain("hk_pool_test_key");
+
+    // 5. Direct API (Anthropic, OpenAI, Gemini) via AgentRuntime sends x-helm-chat=<threadId> to connected Hub.
+    for (const [provider, model, expectedPath] of [
+      ["anthropic", "claude-sonnet-5-5", "/p/claude/v1/messages"],
+      ["openai", "gpt-6.3-astra", "/p/codex/v1/responses"],
+      ["gemini", "gemini-4-neon", "/p/antigravity/v1beta/models/gemini-4-neon:streamGenerateContent"],
+    ] as const) {
+      const directThread = t.daemon.core.createThread({ roleId: helm.id, kind: "side_chat", title: provider }).id;
+      await runOn(directThread, { provider, model });
+      expect(hubSeen.at(-1)?.path).toBe(expectedPath);
+      expect(hubSeen.at(-1)?.chat).toBe(directThread);
+    }
+
+    // 6. Non-Hub endpoints (own vendor key or custom baseUrl) NEVER receive x-helm-chat.
+    const nonHubSeen: Array<{ url: string; chat: string | null }> = [];
+    const nonHubRouter = new LlmRouter({
+      secrets: new SecretStore(undefined, { OPENAI_API_KEY: "sk-own-vendor", CUSTOM_KEY: "sk-custom" }),
+      hub: t.daemon.hubClient,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        nonHubSeen.push({ url: req.url, chat: req.headers.get("x-helm-chat") });
+        return fakeVendor(req);
+      }) as typeof fetch,
+    });
+    await t.rpc("hub.configure", { config: { agentMode: "own_first" } });
+    await nonHubRouter.complete({
+      config: { provider: "openai", model: "gpt-6.3-astra" },
+      system: "", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], chatId: "thr_never_to_vendor",
+    });
+    await nonHubRouter.complete({
+      config: { provider: "openai", model: "gpt-6.3-astra", baseUrl: "https://other-hub.example/p/codex/v1", apiKeyEnvOrRef: "env:CUSTOM_KEY" },
+      system: "", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], chatId: "thr_never_to_other_hub",
+    });
+    expect(nonHubSeen).toEqual([
+      { url: "https://api.openai.com/v1/responses", chat: null },
+      { url: "https://other-hub.example/p/codex/v1/responses", chat: null },
+    ]);
+
+    // 7. Header merge helpers keep user headers cleanly.
+    expect(withAnthropicCustomHeader("X-One: 1\nX-Helm-Chat: old\nX-Two: 2", "x-helm-chat", "thr_new")).toBe("X-One: 1\nX-Two: 2\nx-helm-chat: thr_new");
+    expect(withGeminiCustomHeader("X-One: a, b, X-Helm-Chat: old, X-Two: 2", "x-helm-chat", "thr_new")).toBe("X-One: a, b, X-Two: 2, x-helm-chat: thr_new");
+  }, 30_000);
+
+  test("Hub busy message shows in the chat with the reset time (whole provider and per-model-group 429)", async () => {
+    const resetAt = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+    let busyMode: "all" | "group" = "all";
+    const fakeHub = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/me") {
+          return Response.json({
+            hubId: "hub_busy", userId: "usr_1", email: "ana@example.com", name: "Ana", role: "member",
+            gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: [],
+          });
+        }
+        if (url.pathname === "/api/providers") {
+          return Response.json({
+            items: [
+              {
+                id: "p_a", slug: "antigravity", name: "Antigravity", type: "antigravity", enabled: true, protocol: "gemini",
+                endpointUrl: `${url.origin}/p/antigravity`,
+                accountCount: 1, activeAccountCount: 1, createdAt: "2027-01-01T00:00:00.000Z", updatedAt: "2027-01-01T00:00:00.000Z",
+                access: busyMode === "all"
+                  ? { state: "busy", message: "Every Antigravity account on your Hub has reached its limit.", resetAt }
+                  : { state: "ready", message: "", resetAt: null },
+              },
+            ],
+            vendors: [],
+          });
+        }
+        if (url.pathname.startsWith("/p/antigravity")) {
+          return Response.json(
+            { type: "error", error: { type: "hub_busy", message: "Every Antigravity account on your Hub has reached its limit.", resetAt } },
+            { status: 429, headers: { "retry-after": "7200" } },
+          );
+        }
+        return Response.json({});
+      },
+    });
+    cleanups.push(() => fakeHub.stop(true));
+    const hubUrl = `http://127.0.0.1:${fakeHub.port}`;
+    const t = await startDaemon({ env: { PATH: "", HUB_KEY: "hk_busy_test" }, llmProviders: {}, internalModel: "real" });
+    cleanups.push(() => t.stop());
+    expect((await t.rpc("hub.configure", { config: { url: hubUrl, apiKeyRef: "env:HUB_KEY", enabled: true, agentMode: "hub_first" } })).connected).toBe(true);
+
+    const helm = t.daemon.core.getRole(t.daemon.core.getDefaultRoleId()!)!;
+    t.daemon.core.upsertRole({ id: helm.id, role: { ...helm, modelConfig: { provider: "gemini", model: "gemini-4-neon" } } });
+    const ask = async () => {
+      const { id } = t.daemon.core.createThread({ roleId: helm.id, kind: "side_chat", title: "busy" });
+      const { runId } = await t.rpc("threads.send", { threadId: id, content: "hi" });
+      return t.daemon.runtime.waitForRun(runId);
+    };
+
+    // Whole provider resting: /api/providers busy message + time.
+    const r1 = await ask();
+    expect(r1.status).toBe("failed");
+    expect(r1.error).toMatch(/Every Antigravity account on your Hub has reached its limit\. Try again after .*\d{2}:\d{2}\./);
+
+    // Only one model group resting: /api/providers still reports ready, 429 body still shows message + time.
+    busyMode = "group";
+    await t.daemon.hubClient.refreshLlm(0);
+    const r2 = await ask();
+    expect(r2.status).toBe("failed");
+    expect(r2.error).toMatch(/Every Antigravity account on your Hub has reached its limit\. Try again after .*\d{2}:\d{2}\./);
+  }, 20_000);
+
+  test("helmd auto-corrects old /p/<old-slug> URLs in Helm-written CLI configs once, preserving formatting/comments/permissions and leaving non-Helm files alone", async () => {
+    const home = mkdtempSync(join(tmpdir(), "helm-tool-migrate-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const dataDir = join(home, ".helm");
+    const hubUrl = "https://hub.example.test";
+    const apiKey = "hk_migrate_key_12345";
+    const realZshrc = join(home, "dotfiles", "zshrc");
+    mkdirSync(join(home, "dotfiles"), { recursive: true });
+    writeFileSync(realZshrc, '# My zsh config\nexport EDITOR="nvim"\n', { mode: 0o640 });
+    symlinkSync(realZshrc, join(home, ".zshrc"));
+
+    // Pre-existing user configs with custom comments, formatting, and permissions.
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(join(home, ".codex", "config.toml"), '# Top comment\nmodel = "gpt-5.3"\n# Keep this comment\nmodel_provider = "openai"\n', { mode: 0o600 });
+    const env = { HOME: home, SHELL: "/bin/zsh", HELM_DATA_DIR: dataDir };
+
+    // Simulate previous `helm hub setup` with old slugs.
+    setupTool("claude", { homeDir: home, env, hubUrl, slug: "claude-old", apiKey });
+    setupTool("codex", { homeDir: home, env, hubUrl, slug: "codex-old", apiKey });
+    setupTool("antigravity", { homeDir: home, env, hubUrl, slug: "agy-old", apiKey });
+
+    // Customize Claude JSON formatting (4-space indent + extra key) to prove ONLY the URL value changes.
+    const claudeFile = join(home, ".claude", "settings.json");
+    const customClaude = [
+      "{",
+      '    "theme": "dark",',
+      '    "env": {',
+      `        "ANTHROPIC_BASE_URL": "${hubUrl}/p/claude-old",`,
+      `        "ANTHROPIC_AUTH_TOKEN": "${apiKey}",`,
+      '        "ANTHROPIC_API_KEY": ""',
+      "    }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(claudeFile, customClaude, { mode: 0o600 });
+    if (process.platform !== "win32") chmodSync(claudeFile, 0o600);
+
+    const changed: Array<[string, string | null]> = [];
+    const failed: Array<[string, string]> = [];
+    const runKeep = () =>
+      keepToolsOnHub({
+        env,
+        hub: {
+          agentMode: () => "own_first",
+          agentProvider: async (type) => ({ ready: true, url: `${hubUrl}/p/${type}`, apiKey }),
+        },
+        access: { forTerminal: async () => "own" },
+        changed: (tool, url) => changed.push([tool, url]),
+        failed: (tool, err) => failed.push([tool, err.message]),
+      });
+
+    await runKeep();
+    expect(failed).toEqual([]);
+    expect(changed.sort()).toEqual([
+      ["antigravity", `${hubUrl}/p/antigravity`],
+      ["claude", `${hubUrl}/p/claude`],
+      ["codex", `${hubUrl}/p/codex`],
+    ]);
+
+    // Claude: ONLY the URL changed; 4-space indentation, key order, and 0600 permissions preserved!
+    expect(readFileSync(claudeFile, "utf8")).toBe(customClaude.replace("/p/claude-old", "/p/claude"));
+    if (process.platform !== "win32") expect(statSync(claudeFile).mode & 0o777).toBe(0o600);
+    // No extra backup file containing the Hub key was created beside settings.json or config.toml!
+    expect(readdirSync(join(home, ".claude")).filter((f) => f !== "settings.json")).toEqual([]);
+    expect(readdirSync(join(home, ".codex")).filter((f) => f !== "config.toml")).toEqual([]);
+
+    // Codex: comments and top-level keys preserved, ONLY base_url updated.
+    const codexText = readFileSync(join(home, ".codex", "config.toml"), "utf8");
+    expect(codexText).toContain("# Top comment");
+    expect(codexText).toContain("# Keep this comment");
+    expect(codexText).toContain(`base_url = "${hubUrl}/p/codex/v1"`);
+    expect(codexText).not.toContain("/p/codex-old");
+
+    // Antigravity: symlinked zshrc updated through symlink, comments preserved, and key-bearing file tightened to 0600.
+    const zshText = readFileSync(realZshrc, "utf8");
+    expect(zshText).toContain("# My zsh config");
+    expect(zshText).toContain(`export GOOGLE_GEMINI_BASE_URL="${hubUrl}/p/antigravity"`);
+    expect(zshText).not.toContain("/p/agy-old");
+    if (process.platform !== "win32") expect(statSync(realZshrc).mode & 0o777).toBe(0o600);
+
+    // Running again is a no-op (corrected once).
+    changed.length = 0;
+    await runKeep();
+    expect(changed).toEqual([]);
+
+    // `helm hub unsetup` still restores pre-Helm settings from cli-tools-state.json.
+    unsetupTool("codex", { homeDir: home, env });
+    expect(readFileSync(join(home, ".codex", "config.toml"), "utf8")).toContain('model_provider = "openai"');
+
+    // Hand-written (non-Helm) files and files for ANOTHER Hub are left untouched!
+    const manualHome = mkdtempSync(join(tmpdir(), "helm-tool-manual-"));
+    cleanups.push(() => rmSync(manualHome, { recursive: true, force: true }));
+    mkdirSync(join(manualHome, ".claude"), { recursive: true });
+    const manualClaude = JSON.stringify({ env: { ANTHROPIC_BASE_URL: `${hubUrl}/p/claude-old`, ANTHROPIC_AUTH_TOKEN: apiKey } }, null, 2);
+    writeFileSync(join(manualHome, ".claude", "settings.json"), manualClaude);
+    const manualEnv = { HOME: manualHome, SHELL: "/bin/zsh", HELM_DATA_DIR: join(manualHome, ".helm") };
+    const manualChanged: unknown[] = [];
+    await keepToolsOnHub({
+      env: manualEnv,
+      hub: { agentMode: () => "own_first", agentProvider: async (type) => ({ ready: true, url: `${hubUrl}/p/${type}`, apiKey }) },
+      access: { forTerminal: async () => "own" },
+      changed: (tool, url) => manualChanged.push([tool, url]),
+      failed: () => {},
+    });
+    expect(manualChanged).toEqual([]);
+    expect(readFileSync(join(manualHome, ".claude", "settings.json"), "utf8")).toBe(manualClaude);
+
+    // File written by Helm for a DIFFERENT Hub is also left untouched!
+    setupTool("claude", { homeDir: manualHome, env: manualEnv, hubUrl: "https://other.example.test", slug: "claude-other", apiKey });
+    const otherBefore = readFileSync(join(manualHome, ".claude", "settings.json"), "utf8");
+    await keepToolsOnHub({
+      env: manualEnv,
+      hub: { agentMode: () => "own_first", agentProvider: async (type) => ({ ready: true, url: `${hubUrl}/p/${type}`, apiKey }) },
+      access: { forTerminal: async () => "own" },
+      changed: (tool, url) => manualChanged.push([tool, url]),
+      failed: () => {},
+    });
+    expect(manualChanged).toEqual([]);
+    expect(readFileSync(join(manualHome, ".claude", "settings.json"), "utf8")).toBe(otherBefore);
+  });
+
+  test("end-to-end handover: real Hub + two helmd computers + made-up CLIs keep a chat on its account across computers", async () => {
+    const work = mkdtempSync(join(tmpdir(), "helm-pool-handover-"));
+    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+    const [bin, home1, home2, log1, log2] = [
+      join(work, "bin"),
+      join(work, "home1"),
+      join(work, "home2"),
+      join(work, "cli1.log"),
+      join(work, "cli2.log"),
+    ];
+    for (const d of [bin, home1, home2]) mkdirSync(d);
+    for (const cli of ["claude", "agy"] as const) installFakeCli(bin, cli);
+
+    const vendorCalls: Array<{ host: string; auth: string; leakedChatHeader: string | null }> = [];
+    const hub = createHubServer({
+      dataDir: join(work, "hub"),
+      env: {},
+      log: () => {},
+      fetch: async (req) => {
+        vendorCalls.push({
+          host: new URL(req.url).host,
+          auth: req.headers.get("authorization") ?? "",
+          leakedChatHeader: req.headers.get("x-helm-chat"),
+        });
+        return fakeVendor(req);
+      },
+    });
+    hub.listen(0);
+    cleanups.push(() => hub.close());
+
+    const key = await makeMember(hub, { email: "ana@example.com", name: "Ana" });
+    const now = new Date().toISOString();
+
+    const clPool = hub.store.ensurePooledProvider("claude").provider;
+    const clA = hub.store.createProviderAccount({
+      providerId: clPool.id,
+      label: "Claude Seat A",
+      email: "seat-a@example.com",
+      accountId: "cl_a",
+      accessToken: "oauth_cl_a",
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 90, usedPercent: 10 }] },
+      quotaUpdatedAt: now,
+    });
+    const clB = hub.store.createProviderAccount({
+      providerId: clPool.id,
+      label: "Claude Seat B",
+      email: "seat-b@example.com",
+      accountId: "cl_b",
+      accessToken: "oauth_cl_b",
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 50, usedPercent: 50 }] },
+      quotaUpdatedAt: now,
+    });
+
+    const agyPool = hub.store.ensurePooledProvider("antigravity").provider;
+    const agyA = hub.store.createProviderAccount({
+      providerId: agyPool.id,
+      label: "Agy Seat A",
+      email: "agy-a@example.com",
+      accountId: "agy_a",
+      projectId: "proj_a",
+      accessToken: "oauth_agy_a",
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "gemini-4-neon", remainingPercent: 90, usedPercent: 10 }] },
+      quotaUpdatedAt: now,
+    });
+    const agyB = hub.store.createProviderAccount({
+      providerId: agyPool.id,
+      label: "Agy Seat B",
+      email: "agy-b@example.com",
+      accountId: "agy_b",
+      projectId: "proj_b",
+      accessToken: "oauth_agy_b",
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "gemini-4-neon", remainingPercent: 50, usedPercent: 50 }] },
+      quotaUpdatedAt: now,
+    });
+
+    const startComputer = async (home: string, logFile: string) => {
+      const t = await startDaemon({
+        env: { PATH: bin, HOME: home, FAKE_CLI_LOG: logFile, HUB_KEY: key },
+        probeHarnesses: false,
+      });
+      cleanups.push(() => t.stop());
+      expect((await t.rpc("hub.configure", { config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true, agentMode: "hub_first" } })).connected).toBe(true);
+      const send = async (threadId: string, cli: "claude" | "agy", content: string) => {
+        const roleId = t.daemon.core.getThread(threadId)?.roleId ?? t.daemon.core.getDefaultRoleId()!;
+        const role = t.daemon.core.getRole(roleId)!;
+        t.daemon.core.upsertRole({
+          id: role.id,
+          role: { ...role, modelConfig: { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: PRESET[cli], acpCwd: work } },
+        });
+        const { runId } = await t.rpc("threads.send", { threadId, content });
+        const run = await t.daemon.runtime.waitForRun(runId);
+        expect(run.status).toBe("completed");
+      };
+      return { t, send };
+    };
+
+    const computer1 = await startComputer(home1, log1);
+    const computer2 = await startComputer(home2, log2);
+
+    // 1. Computer 1 starts a Claude chat and an Antigravity chat -> Hub picks Seat A (90% > 50%) for both.
+    const clThread = computer1.t.daemon.core.createThread({ roleId: computer1.t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title: "Claude handover" }).id;
+    const agyThread = computer1.t.daemon.core.createThread({ roleId: computer1.t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title: "Agy handover" }).id;
+    await computer1.send(clThread, "claude", "turn 1 on computer 1");
+    expect(vendorCalls.at(-1)?.auth).toBe("Bearer oauth_cl_a");
+    await computer1.send(agyThread, "agy", "turn 1 on computer 1");
+    expect(vendorCalls.at(-1)?.auth).toBe("Bearer oauth_agy_a");
+
+    // 2. Flip quotas so Seat B has 99% room and Seat A only 15% room — any NEW chat would pick Seat B!
+    const now2 = new Date().toISOString();
+    hub.store.updateProviderAccountQuota(clA.id, { fetchedAt: now2, source: "poll", windows: [{ name: "5h", remainingPercent: 15, usedPercent: 85 }] }, now2);
+    hub.store.updateProviderAccountQuota(clB.id, { fetchedAt: now2, source: "poll", windows: [{ name: "5h", remainingPercent: 99, usedPercent: 1 }] }, now2);
+    hub.store.updateProviderAccountQuota(agyA.id, { fetchedAt: now2, source: "poll", windows: [{ name: "gemini-4-neon", remainingPercent: 15, usedPercent: 85 }] }, now2);
+    hub.store.updateProviderAccountQuota(agyB.id, { fetchedAt: now2, source: "poll", windows: [{ name: "gemini-4-neon", remainingPercent: 99, usedPercent: 1 }] }, now2);
+
+    // 3. Computer 2 syncs the threads from Computer 1 and takes over BOTH chats -> Hub keeps BOTH on Seat A!
+    computer2.t.daemon.core.pullFrom(computer1.t.daemon.core);
+    await computer2.send(clThread, "claude", "turn 2 taken over by computer 2");
+    expect(vendorCalls.at(-1)?.auth).toBe("Bearer oauth_cl_a");
+    await computer2.send(agyThread, "agy", "turn 2 taken over by computer 2");
+    expect(vendorCalls.at(-1)?.auth).toBe("Bearer oauth_agy_a");
+
+    // 4. A brand-new chat started on Computer 2 goes to Seat B (99% > 15%).
+    const freshClThread = computer2.t.daemon.core.createThread({ roleId: computer2.t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title: "Fresh chat" }).id;
+    await computer2.send(freshClThread, "claude", "new chat on computer 2");
+    expect(vendorCalls.at(-1)?.auth).toBe("Bearer oauth_cl_b");
+
+    // 5. Pause Seat A -> Turn 3 on Computer 2 moves clThread to Seat B; re-enabling Seat A does NOT jump it back on Computer 1!
+    hub.store.updateProviderAccount(clA.id, { disabled: true });
+    await computer2.send(clThread, "claude", "turn 3 after seat A paused");
+    expect(vendorCalls.at(-1)?.auth).toBe("Bearer oauth_cl_b");
+
+    hub.store.updateProviderAccount(clA.id, { disabled: false });
+    hub.store.updateProviderAccountQuota(clA.id, { fetchedAt: now2, source: "poll", windows: [{ name: "5h", remainingPercent: 99, usedPercent: 1 }] }, now2);
+    hub.store.updateProviderAccountQuota(clB.id, { fetchedAt: now2, source: "poll", windows: [{ name: "5h", remainingPercent: 20, usedPercent: 80 }] }, now2);
+    await computer1.send(clThread, "claude", "turn 4 back on computer 1");
+    expect(vendorCalls.at(-1)?.auth).toBe("Bearer oauth_cl_b");
+
+    // 6. x-helm-chat never leaked to any upstream vendor!
+    expect(vendorCalls.every((c) => c.leakedChatHeader === null)).toBe(true);
+  }, 30_000);
 });

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, StyleSheet, View } from "react-native";
 import {
   readField,
   type AppRecordCommentsComponent, type AppRecordHistoryComponent, type ComponentId, type StudioLinkValue,
 } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
 import { useDraft } from "../../lib/drafts";
-import { Banner, Button, EmptyState, Feedback, StatusDot, useUi } from "../ui";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, ErrorLine, Field, StatusDot, Text } from "../kit";
 import { displayValue, present, shortClockTime, sourceRows, type MobileAppHost } from "./types";
 
 function findPageGetState(
@@ -80,7 +80,6 @@ export function RecordHistoryPart({
   host: MobileAppHost;
   component: AppRecordHistoryComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const { recordId, recordErrored } = resolveRecordId(host, component.connection, component.resource, component.query, component.recordId);
   const connMatch = host.pageData?.connections.find((x) => x.slot === component.connection);
@@ -117,59 +116,60 @@ export function RecordHistoryPart({
   const title = component.label ?? "History";
 
   return (
-    <View style={[s.panel, { padding: 14, gap: 10 }]}>
-      <View style={s.spread}>
-        <Text style={[s.label, { fontSize: 15 }]}>{title}</Text>
+    <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+      <View style={styles.spread}>
+        <Text variant="row" weight="semibold">{title}</Text>
         {!host.offline && recordId ? (
           <Button size="sm" tone="ghost" label="Refresh" loading={loading} onPress={() => void load()} />
         ) : null}
       </View>
 
       {connPending ? (
-        <Text style={s.muted}>Waiting for {connMatch?.name ?? component.connection}.</Text>
+        <Text variant="meta" tone="muted">Waiting for {connMatch?.name ?? component.connection}.</Text>
       ) : !recordId ? (
         host.loading ? (
-          <View style={s.row}>
-            <ActivityIndicator size="small" color={c.muted} />
-            <Text style={s.muted}>Loading history…</Text>
+          <View style={styles.loadingRow}>
+            <ActivityIndicator size="small" color={c.subtle} />
+            <Text variant="meta" tone="muted">Loading history…</Text>
           </View>
         ) : recordErrored ? (
-          <Text style={s.muted}>History isn't available until this record loads.</Text>
+          <Text variant="meta" tone="muted">History isn&apos;t available until this record loads.</Text>
         ) : (
-          <Text style={s.muted}>Open a record to see its history.</Text>
+          <Text variant="meta" tone="muted">Open a record to see its history.</Text>
         )
       ) : null}
 
       {recordId && host.offline && !items ? (
-        <Text style={s.muted}>You're offline. History loads when your computer reconnects.</Text>
+        <Text variant="meta" tone="muted">You&apos;re offline. History loads when your computer reconnects.</Text>
       ) : null}
 
       {error ? (
-        <Banner
-          tone="red"
-          title={`Couldn't load ${title.toLowerCase()}`}
-          body={error}
-          action={!host.offline ? <Button size="sm" label="Try again" onPress={() => void load()} /> : undefined}
-        />
+        <ErrorLine error={error} onRetry={!host.offline ? () => void load() : undefined} />
       ) : null}
 
       {loading && !items ? (
-        <View style={s.row}>
-          <ActivityIndicator size="small" color={c.muted} />
-          <Text style={s.muted}>Loading history…</Text>
+        <View style={styles.loadingRow}>
+          <ActivityIndicator size="small" color={c.subtle} />
+          <Text variant="meta" tone="muted">Loading history…</Text>
         </View>
       ) : items && items.length === 0 ? (
-        <EmptyState title="No history yet" body={component.emptyText ?? "Changes to this record will appear here."} />
+        <Text variant="meta" tone="muted">{component.emptyText ?? "Changes to this record will appear here."}</Text>
       ) : items ? (
-        <View style={{ gap: 10 }}>
+        <View style={styles.list}>
           {items.map((entry, idx) => (
-            <View key={entry.id || idx} style={[{ flexDirection: "row", gap: 10, alignItems: "flex-start" }, idx > 0 ? s.divider : null]}>
-              <View style={{ paddingTop: 6 }}>
-                <StatusDot tone="accent" />
+            <View
+              key={entry.id || idx}
+              style={[
+                styles.entryRow,
+                idx > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line, paddingTop: space.sm } : null,
+              ]}
+            >
+              <View style={styles.dotCol}>
+                <StatusDot tone="accent" size={7} />
               </View>
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={s.body}>{entry.summary}</Text>
-                <Text style={s.muted}>
+              <View style={styles.entryBody}>
+                <Text variant="body">{entry.summary}</Text>
+                <Text variant="caption" tone="muted">
                   {entry.by} · {shortClockTime(entry.at)}
                 </Text>
               </View>
@@ -198,7 +198,6 @@ export function RecordCommentsPart({
   cid: ComponentId;
   component: AppRecordCommentsComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const { recordId, recordErrored } = resolveRecordId(host, component.connection, component.resource, component.query, component.recordId);
   const connMatch = host.pageData?.connections.find((x) => x.slot === component.connection);
@@ -213,7 +212,6 @@ export function RecordCommentsPart({
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
-  // Always display the person's own bound connection name, never the app author's slot label.
   const boundConnectionName = boundConnectionNameForSlot(host, component.connection);
 
   const load = useCallback(async () => {
@@ -273,63 +271,68 @@ export function RecordCommentsPart({
   const canAdd = component.allowAdd !== false;
 
   return (
-    <View style={[s.panel, { padding: 14, gap: 10 }]}>
-      <View style={s.spread}>
-        <Text style={[s.label, { fontSize: 15 }]}>{title}</Text>
-        {items ? <Text style={s.muted}>{items.length}</Text> : null}
+    <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+      <View style={styles.spread}>
+        <Text variant="row" weight="semibold">{title}</Text>
+        {items ? <Text variant="meta" tone="muted" tabular>{items.length}</Text> : null}
       </View>
 
-      {error ? <Feedback text={error} error /> : null}
+      {error ? <ErrorLine error={error} /> : null}
 
       {connPending ? (
-        <Text style={s.muted}>Waiting for {connMatch?.name ?? component.connection}.</Text>
+        <Text variant="meta" tone="muted">Waiting for {connMatch?.name ?? component.connection}.</Text>
       ) : !recordId ? (
         host.loading ? (
-          <View style={s.row}>
-            <ActivityIndicator size="small" color={c.muted} />
-            <Text style={s.muted}>Loading comments…</Text>
+          <View style={styles.loadingRow}>
+            <ActivityIndicator size="small" color={c.subtle} />
+            <Text variant="meta" tone="muted">Loading comments…</Text>
           </View>
         ) : recordErrored ? (
-          <Text style={s.muted}>Comments aren't available until this record loads.</Text>
+          <Text variant="meta" tone="muted">Comments aren&apos;t available until this record loads.</Text>
         ) : (
-          <Text style={s.muted}>Open a record to see comments.</Text>
+          <Text variant="meta" tone="muted">Open a record to see comments.</Text>
         )
       ) : loading && !items ? (
-        <View style={s.row}>
-          <ActivityIndicator size="small" color={c.muted} />
-          <Text style={s.muted}>Loading comments…</Text>
+        <View style={styles.loadingRow}>
+          <ActivityIndicator size="small" color={c.subtle} />
+          <Text variant="meta" tone="muted">Loading comments…</Text>
         </View>
       ) : items && items.length === 0 ? (
-        <Text style={s.muted}>{component.emptyText ?? "No comments yet."}</Text>
+        <Text variant="meta" tone="muted">{component.emptyText ?? "No comments yet."}</Text>
       ) : items ? (
-        <View style={{ gap: 10 }}>
+        <View style={styles.list}>
           {items.map((comment, idx) => (
-            <View key={comment.id || idx} style={[{ gap: 3 }, idx > 0 ? s.divider : null]}>
-              <View style={s.spread}>
-                <Text style={s.label}>{comment.by}</Text>
-                <Text style={s.muted}>{shortClockTime(comment.at)}</Text>
+            <View
+              key={comment.id || idx}
+              style={[
+                styles.commentItem,
+                idx > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line, paddingTop: space.sm } : null,
+              ]}
+            >
+              <View style={styles.spread}>
+                <Text variant="meta" weight="semibold">{comment.by}</Text>
+                <Text variant="caption" tone="subtle">{shortClockTime(comment.at)}</Text>
               </View>
-              <Text style={s.body}>{displayValue(comment.text)}</Text>
+              <Text variant="body">{displayValue(comment.text)}</Text>
             </View>
           ))}
         </View>
       ) : host.offline ? (
-        <Text style={s.muted}>You're offline. Comments load when your computer reconnects.</Text>
+        <Text variant="meta" tone="muted">You&apos;re offline. Comments load when your computer reconnects.</Text>
       ) : null}
 
       {canAdd && recordId ? (
-        <View style={[s.divider, { gap: 8 }]}>
-          <TextInput
+        <View style={[styles.composer, { borderTopColor: c.line }]}>
+          <Field
             value={draft}
             onChangeText={setDraft}
             placeholder={host.offline ? "Offline — can't post comments right now" : "Write a comment…"}
-            placeholderTextColor={c.muted}
             editable={!host.offline && !sending}
             multiline
             accessibilityLabel="Add comment"
-            style={[s.input, { minHeight: 46 }]}
+            inputContainerStyle={{ backgroundColor: c.canvas }}
           />
-          <View style={[s.actions, { justifyContent: "flex-end" }]}>
+          <View style={styles.endRow}>
             <Button
               size="sm"
               tone="primary"
@@ -344,3 +347,49 @@ export function RecordCommentsPart({
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  surface: {
+    padding: space.gutter,
+    gap: space.md,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  loadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  list: {
+    gap: space.sm,
+  },
+  entryRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: space.sm,
+  },
+  dotCol: {
+    paddingTop: 7,
+  },
+  entryBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  commentItem: {
+    gap: 3,
+  },
+  composer: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: space.md,
+    gap: space.sm,
+  },
+  endRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+  },
+});

@@ -152,12 +152,12 @@ pub fn AloneWriter.commit(
     kind: str,
     fields_json: str,
     seed: bool,
-    hlc_opt: Option<i64>,
-    clock_opt: Option<str>,
+    now_ms_opt: Option<i64>,
+    op_id_opt: Option<str>,
 ) -> Result<helmd_oplog.OpEntry, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
     let .Some(st0) = w.acquire() else { return .Err("writer busy") }
     let st = st0
-    let res = st.eng.commit(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), seed, hlc_opt, clock_opt)
+    let res = st.eng.commit(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), seed, now_ms_opt, op_id_opt)
     w.put(st)
     if res is .Ok(_) {
         alone_notify_op_committed(table, entity_id, kind, fields_json, false)

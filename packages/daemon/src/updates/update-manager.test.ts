@@ -500,3 +500,58 @@ test("manual apply without targetVersion asks GitHub for the newest release firs
   });
   await expect(empty.manager.apply({ scope: "client" })).rejects.toThrow(/no release is remembered.*network down/i);
 });
+
+test("scope pod sends client_command on Windows pods where helmd does not install desktop, but avoids duplicate download on macOS/Linux pods that do", async () => {
+  const names = [...ASSETS, `helmd-${VERSION}-windows-x64.zip`, `Helm_${VERSION}_x64.zip`];
+  const winRelease: Release = {
+    ...release,
+    assets: new Map(names.map((name) => [name, { name, url: urls(name) }])),
+  };
+  const windowsApp: ClientUpdateRegistration = { ...desktop, clientId: "app-pod_w", platform: "win32-x64" };
+
+  // 1. Local Windows pod (installer.desktop() -> undefined): scope "pod" updates daemon AND sends client_command.
+  const localWin = fixture({
+    releases: { release: async () => winRelease, checksums: async () => new Map() },
+    installer: {
+      platform: "win32-x64",
+      desktop: async () => undefined,
+      desktopAsset: () => undefined,
+      installDesktop: async () => {},
+      installDaemon: async () => async () => {},
+    },
+  });
+  localWin.manager.registerClient(windowsApp, {});
+  await localWin.manager.check();
+  const winResult = await localWin.manager.apply({ scope: "pod", podIds: ["pod_a"] });
+  expect(winResult.clientCommandsSent).toBe(1);
+  expect(localWin.events.some((e) => e.type === "system.update.client_command" && e.command.targetClientIds?.includes(windowsApp.clientId))).toBe(true);
+
+  // 2. Remote Windows pod: scope "pod" sends clients: true to that peer.
+  const sent: PeerUpdateRequest[] = [];
+  const winPeer: PeerUpdateStatus = {
+    pod: { podId: "pod_w", podName: "Win", baseUrl: "http://win:4242", daemonVersion: "0.1.0", desktopInstalled: false, phase: "idle", updateAvailable: true },
+    clients: [{ ...windowsApp, connectedAt: nowIso(), connectedPodId: "pod_w" }],
+    platform: "win32-x64",
+  };
+  const remoteWin = fixture({
+    releases: { release: async () => winRelease, checksums: async () => new Map() },
+    peers: () => [{ baseUrl: winPeer.pod.baseUrl, podId: winPeer.pod.podId }],
+    readPeer: async () => winPeer,
+    sendPeer: async (_url, request) => {
+      sent.push(request);
+      return { accepted: true, started: true, targetVersion: VERSION, targets: [{ podId: "pod_w", podName: "Win", components: ["daemon"] }], clientCommandsSent: 1 };
+    },
+  });
+  await remoteWin.manager.check();
+  const remoteResult = await remoteWin.manager.apply({ scope: "pod", podIds: ["pod_w"] });
+  expect(sent).toMatchObject([{ daemon: true, desktop: false, clients: true }]);
+  expect(remoteResult.clientCommandsSent).toBe(1);
+
+  // 3. Local Linux AppImage pod (desktopInstalled: true): scope "pod" installs desktop on disk without duplicate client_command.
+  const localLinux = fixture();
+  localLinux.manager.registerClient(desktop, {});
+  await localLinux.manager.check();
+  const linuxResult = await localLinux.manager.apply({ scope: "pod", podIds: ["pod_a"] });
+  expect(linuxResult.clientCommandsSent).toBe(0);
+  expect(localLinux.events.some((e) => e.type === "system.update.client_command")).toBe(false);
+});

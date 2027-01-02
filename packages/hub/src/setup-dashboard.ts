@@ -94,6 +94,10 @@ export const SETUP_DASHBOARD_STYLE = `
 .st-rel-main { flex: 1 1 240px; min-width: 0; }
 .st-rel-confirm { margin-top: 8px; padding: 10px 12px; border-radius: 9px; background: var(--warn-soft); border: 1px solid rgba(242,196,109,0.4); display: grid; gap: 8px; font-size: 12.5px; }
 .st-more { padding: 10px 16px; border-top: 1px solid var(--line); text-align: center; }
+.st-ai-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; padding: 12px 16px; }
+.st-ai-item { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.st-ai-item strong { font-size: 13.5px; color: var(--text); }
+.st-ai-foot { padding: 0 16px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-2); }
 @media (max-width: 640px) {
   .st-row { padding: 10px 12px; }
   .st-row-acts { margin-left: 0; width: 100%; }
@@ -621,6 +625,62 @@ var HelmSetup = (function () {
       '<div class="st-panel-body">' + body + "</div></div>";
   }
 
+  var AI_POOLED = [
+    { type: "claude", name: "Claude" },
+    { type: "codex", name: "Codex" },
+    { type: "antigravity", name: "Antigravity" }
+  ];
+
+  function summarizeProviders(providers) {
+    if (!Array.isArray(providers)) return [];
+    var byType = {};
+    var others = [];
+    providers.forEach(function (p) {
+      if (!p) return;
+      if (p.type === "claude" || p.type === "codex" || p.type === "antigravity") {
+        if (!byType[p.type] || p.slug === p.type) byType[p.type] = p;
+      } else {
+        others.push(p);
+      }
+    });
+    var rows = AI_POOLED.map(function (b) {
+      var p = byType[b.type];
+      if (!p) return { name: b.name, ready: false, paused: false, tone: "", status: "No account yet" };
+      var accts = Array.isArray(p.accounts) ? p.accounts : [];
+      var active = accts.length
+        ? accts.filter(function (a) {
+            if (a.disabled) return false;
+            if (a.lastError && /401|expired|invalid_grant|revoked|refresh failed|refused|sign in|unauthorized/i.test(String(a.lastError))) return false;
+            return true;
+          }).length
+        : (p.activeAccountCount != null ? Number(p.activeAccountCount) : 0);
+      if (!p.enabled) return { name: b.name, ready: false, paused: true, tone: "warn", status: "Paused" };
+      if (active <= 0) return { name: b.name, ready: false, paused: false, tone: "", status: "No account yet" };
+      return { name: b.name, ready: true, paused: false, tone: "ok", status: active === 1 ? "1 account ready" : active + " accounts ready" };
+    });
+    others.forEach(function (p) {
+      rows.push({
+        name: p.name || p.slug || "Server",
+        ready: !!p.enabled,
+        paused: !p.enabled,
+        tone: p.enabled ? "ok" : "warn",
+        status: p.enabled ? "Ready" : "Paused"
+      });
+    });
+    return rows;
+  }
+
+  function renderSharedAiCard(state, h) {
+    if (!Array.isArray(state.providers)) return "";
+    var rows = summarizeProviders(state.providers);
+    var readyCount = rows.filter(function (r) { return r.ready; }).length;
+    var body = '<div class="st-ai-list">' + rows.map(function (r) {
+      return '<div class="st-ai-item"><strong>' + esc(r.name) + '</strong><span class="spacer"></span><span class="badge ' + r.tone + '">' + esc(r.status) + "</span></div>";
+    }).join("") + '</div><div class="st-ai-foot"><span>Everyone who joins uses these shared AI accounts right away. New chats go to the account with the most room.</span><span class="spacer"></span>' +
+      (state.canLock ? '<button type="button" class="btn small" data-tab="providers">Manage AI accounts</button>' : "") + "</div>";
+    return h.card("Shared AI", readyCount + " ready", body);
+  }
+
   function renderPreviewPanel(state) {
     if (!state.previewOpen) return "";
     var role = state.previewRole || "person";
@@ -645,14 +705,23 @@ var HelmSetup = (function () {
       return '<button type="button" class="st-pill ' + (role === r[0] ? "on" : "") + '" data-setup-act="preview-role" data-role="' + r[0] + '">' + r[1] + "</button>";
     }).join("");
 
+    var readyAi = summarizeProviders(state.providers).filter(function (r) { return r.ready; });
+    var aiBox = readyAi.length
+      ? '<div class="st-preview-box"><h4>AI they can use <span class="badge ok">' + readyAi.length + '</span></h4>' +
+          '<ul class="st-preview-list">' + readyAi.map(function (r) {
+            return '<li><span>\u2713</span><div><strong>' + esc(r.name) + '</strong> <span class="muted">\u00b7 ready right away</span></div></li>';
+          }).join("") + "</ul></div>"
+      : "";
+
     var body = '<div class="form-row"><span class="muted" style="font-size:12.5px">Preview as:</span><div class="st-subtabs">' + roleTabs + '</div><span class="spacer"></span><span class="badge accent">' + matching.length + " " + (matching.length === 1 ? "item" : "items") + " received</span></div>";
 
-    if (!matching.length) {
+    if (!matching.length && !readyAi.length) {
       body += '<div class="empty">A new ' + esc(role) + " would start with a blank Helm. Add items to the setup to give them a head start.</div>";
     } else {
       body += '<div class="st-preview-shell">' +
         '<div><strong>Welcome to Helm \u2014 ready in your first minute</strong><div class="muted" style="font-size:12.5px">Everything below appears automatically after they open their invite link.</div></div>' +
         '<div class="st-preview-grid">' +
+          aiBox +
           '<div class="st-preview-box"><h4>First steps <span class="badge">' + allSteps.length + "</span></h4>" +
             (allSteps.length ? '<ul class="st-preview-list">' + allSteps.slice(0, 8).map(function (s) {
               return '<li><span>\u2610</span><div><strong>' + esc(s.label) + "</strong>" + (s.description ? "<div>" + esc(s.description) + "</div>" : "") + "</div></li>";
@@ -676,7 +745,7 @@ var HelmSetup = (function () {
         "</div>" +
         '<div class="st-preview-grid">' +
           '<div class="st-preview-box"><h4>What they can freely change or remove <span class="badge ok">' + canChange.length + "</span></h4>" +
-            '<div class="muted" style="font-size:12.5px">' + (canChange.length ? canChange.slice(0, 6).map(function (x) { return esc(x.label); }).join(", ") + (canChange.length > 6 ? " and " + (canChange.length - 6) + " more." : ".") : "Everything has a rule or lock on it.") + "</div></div>" +
+            '<div class="muted" style="font-size:12.5px">' + (canChange.length ? canChange.slice(0, 6).map(function (x) { return esc(x.label); }).join(", ") + (canChange.length > 6 ? " and " + (canChange.length - 6) + " more." : ".") : (matching.length ? "Everything has a rule or lock on it." : "No setup items added yet.")) + "</div></div>" +
           '<div class="st-preview-box"><h4>What stays fixed or partly locked <span class="badge warn">' + fixedItems.length + "</span></h4>" +
             '<div class="muted" style="font-size:12.5px">' + (fixedItems.length ? fixedItems.slice(0, 6).map(function (x) { return esc(x.label) + " (" + esc(describeRules(x).remove === "stays" ? "stays" : describeRules(x).edit) + ")"; }).join("; ") + (fixedItems.length > 6 ? "; +" + (fixedItems.length - 6) + " more." : ".") : "Nothing is locked \u2014 teammates can change or remove anything.") + "</div></div>" +
         "</div>" +
@@ -837,6 +906,8 @@ var HelmSetup = (function () {
         : '<div class="card"><div class="empty">Nothing matches your search or filter. <button type="button" class="btn small ghost" data-setup-act="clear-filters">Clear filters</button></div></div>';
     }
 
+    var sharedAiHtml = renderSharedAiCard(state, h);
+    if (sharedAiHtml) html += '<div style="height:16px"></div>' + sharedAiHtml;
     html += '<div style="height:16px"></div>' + renderReleasesCard(state, h);
     return html;
   }
