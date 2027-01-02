@@ -324,4 +324,41 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
     const afterLeave = await fetch(`${grant3.baseUrl}/v1beta/models`, { headers: { "x-goog-api-key": grant3.token } });
     expect(afterLeave.status).toBe(401);
   }, 20_000);
+
+  test("adds x-helm-chat from the grant only and ignores any client-supplied x-helm-chat", async () => {
+    const seen: Array<{ url: string; chat: string | null }> = [];
+    const proxy = new AntigravityHubProxy({
+      baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        seen.push({ url: req.url, chat: req.headers.get("x-helm-chat") });
+        return Response.json({ ok: true });
+      }) as typeof fetch,
+    });
+    const grantA = proxy.issue("https://hub.example/p/antigravity", "hk_secret", { chatId: "thr_chat_A" });
+    const grantB = proxy.issue("https://hub.example/p/antigravity", "hk_secret", { chatId: "thr_chat_B" });
+    const grantNone = proxy.issue("https://hub.example/p/antigravity", "hk_secret");
+    const grantBad = proxy.issue("https://hub.example/p/antigravity", "hk_secret", { chatId: "bad\nheader" });
+    const send = (token: string, spoofChat?: string) =>
+      proxy.handle(
+        new Request(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models/gemini-4-neon:generateContent`, {
+          method: "POST",
+          headers: {
+            host: "127.0.0.1:4242",
+            "x-goog-api-key": token,
+            "content-type": "application/json",
+            ...(spoofChat ? { "x-helm-chat": spoofChat } : {}),
+          },
+          body: "{}",
+        }),
+        "127.0.0.1",
+      );
+
+    expect((await send(grantA.token, "spoofed_thread")).status).toBe(200);
+    expect((await send(grantB.token)).status).toBe(200);
+    expect((await send(grantNone.token, "spoofed_thread")).status).toBe(200);
+    expect((await send(grantBad.token)).status).toBe(200);
+    expect(seen.map((s) => s.chat)).toEqual(["thr_chat_A", "thr_chat_B", null, null]);
+    proxy.revokeAll();
+  });
 });

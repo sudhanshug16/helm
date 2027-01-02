@@ -28,6 +28,32 @@ async function ask(url: string, headers: Record<string, string>, body: unknown):
 }
 const ownReply = (refusal: string) => (login === "ok" || login === "moved" ? { text: `${cli} with its own login` } : { error: refusal });
 
+/** Parse newline-separated `ANTHROPIC_CUSTOM_HEADERS` as real Claude Code does. */
+function parseAnthropicHeaders(raw: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of (raw ?? "").split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (name) out[name] = val;
+  }
+  return out;
+}
+
+/** Parse comma-separated `GEMINI_CLI_CUSTOM_HEADERS` as real Gemini CLI does. */
+function parseGeminiHeaders(raw: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of (raw ?? "").split(/,(?=\s*[^,:]+:)/)) {
+    const colon = entry.indexOf(":");
+    if (colon <= 0) continue;
+    const name = entry.slice(0, colon).trim();
+    const val = entry.slice(colon + 1).trim();
+    if (name) out[name] = val;
+  }
+  return out;
+}
+
 async function claude(): Promise<void> {
   if (args[0] === "--version") return console.log("2.1.358 (Claude Code)");
   const opt = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
@@ -50,8 +76,9 @@ async function claude(): Promise<void> {
   log("turn", { stdin });
   const out = (o: object) => print({ ...o, session_id: opt("--resume") ?? opt("--session-id") });
   out({ type: "system", subtype: "init", model: "claude-sonnet-5-5", tools: [], mcp_servers: [] });
+  const customHeaders = parseAnthropicHeaders(env.ANTHROPIC_CUSTOM_HEADERS);
   const res = env.ANTHROPIC_BASE_URL
-    ? await ask(`${env.ANTHROPIC_BASE_URL}/v1/messages`, { authorization: `Bearer ${env.ANTHROPIC_AUTH_TOKEN}` }, { model: "claude-sonnet-5-5", messages: [{ role: "user", content: "hi" }] })
+    ? await ask(`${env.ANTHROPIC_BASE_URL}/v1/messages`, { ...customHeaders, authorization: `Bearer ${env.ANTHROPIC_AUTH_TOKEN}` }, { model: "claude-sonnet-5-5", messages: [{ role: "user", content: "hi" }] })
     : login === "moved" && args.includes("--resume") ? { error: "API Error: 400 messages.1.content.0: Invalid `signature` in `thinking` block" }
     : ownReply("Failed to authenticate. API Error: 401 OAuth token has expired");
   const text = "error" in res ? res.error : res.text;
@@ -86,11 +113,24 @@ function codex(): void {
   const own = settings.model_providers?.[/model_provider="([^"]+)"/.exec(config)?.[1] ?? settings.model_provider];
   const baseUrl = /base_url="([^"]+)"/.exec(config)?.[1] ?? own?.base_url;
   const keyEnv = /env_key="([^"]+)"/.exec(config)?.[1];
+  const threadHeaders = new Map<string, Record<string, string>>();
+  const recordThreadHeaders = (threadId: string, cfg: Record<string, unknown> | undefined) => {
+    if (!cfg) return;
+    const h: Record<string, string> = {};
+    for (const [k, v] of Object.entries(cfg)) {
+      if (k.startsWith("model_providers.helm_hub.http_headers.") && typeof v === "string") {
+        h[k.slice("model_providers.helm_hub.http_headers.".length)] = v;
+      } else if (k === "model_providers.helm_hub.http_headers" && v && typeof v === "object") {
+        for (const [hk, hv] of Object.entries(v as Record<string, unknown>)) if (typeof hv === "string") h[hk] = hv;
+      }
+    }
+    if (Object.keys(h).length) threadHeaders.set(threadId, h);
+  };
   let n = 0;
   const used = new Set<string>();
   const turn = async (threadId: string, id: string) => {
     const res = baseUrl
-      ? await ask(`${baseUrl}/responses`, { authorization: `Bearer ${keyEnv ? env[keyEnv] : own.experimental_bearer_token}` }, { model: "gpt-6.3-astra", stream: true, input: [{ role: "user", content: "hi" }] })
+      ? await ask(`${baseUrl}/responses`, { ...threadHeaders.get(threadId), authorization: `Bearer ${keyEnv ? env[keyEnv] : own.experimental_bearer_token}` }, { model: "gpt-6.3-astra", stream: true, input: [{ role: "user", content: "hi" }] })
       : used.has(threadId) && readFileSync(`${env.HOME}/codex-login`, "utf8") === "moved" ? { error: "The encrypted content could not be verified. (invalid_encrypted_content)" }
       : ownReply("Your access token could not be refreshed. Please log out and sign in again.");
     used.add(threadId);
@@ -107,9 +147,12 @@ function codex(): void {
       case "config/read": return { config: { mcp_servers: {} } };
       case "model/list": return { data: [{ id: "gpt-6.3-astra", model: "gpt-6.3-astra", displayName: "Astra", description: "", hidden: false, isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [] }], nextCursor: null };
       case "thread/start":
-      case "thread/resume":
+      case "thread/resume": {
         log(method, { params });
-        return { thread: { id: params.threadId ?? `cthr_${process.pid}_${++n}` }, model: "gpt-6.3-astra" };
+        const id = params.threadId ?? `cthr_${process.pid}_${++n}`;
+        recordThreadHeaders(id, params.config);
+        return { thread: { id }, model: "gpt-6.3-astra" };
+      }
       case "thread/unsubscribe": return {};
       case "turn/start": {
         const id = `turn_${++n}`;
@@ -145,8 +188,9 @@ function gemini(): void {
         return { sessionId: `gem_${process.pid}` };
       case "session/prompt": {
         log("turn", { stdin: params.prompt.map((b: { text?: string }) => b.text ?? "").join("\n") });
+        const customHeaders = parseGeminiHeaders(env.GEMINI_CLI_CUSTOM_HEADERS);
         const res = byKey
-          ? await ask(`${env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/gemini-4-neon:generateContent`, { "x-goog-api-key": env.GEMINI_API_KEY! }, { contents: [{ role: "user", parts: [{ text: "hi" }] }] })
+          ? await ask(`${env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/gemini-4-neon:generateContent`, { ...customHeaders, "x-goog-api-key": env.GEMINI_API_KEY! }, { contents: [{ role: "user", parts: [{ text: "hi" }] }] })
           : ownReply("Not logged in");
         if ("error" in res) throw new Error(res.error);
         notify("session/update", { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: res.text } } });
