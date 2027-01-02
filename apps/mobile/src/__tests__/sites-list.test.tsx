@@ -19,8 +19,11 @@ test("Sites show in their order with their host, without addresses the phone mus
   const shown = await text([site("Notes", "https://www.notes.example/home", 2), site("Chat", "https://chat.example/", 1), site("Local", "file:///etc/passwd")]);
   expect(shown).toMatch(/Sites2Chatchat\.example.*Notesnotes\.example/);
   expect(shown).not.toContain("Local");
-  expect(await text()).toContain("Loading Sites");
-  expect(await text([])).toContain("No Sites yet");
+  const loadingView = await dom.mount(<SitesList apps={undefined} onOpen={() => undefined} />);
+  expect(loadingView.text()).toBe("");
+  await new Promise((resolve) => setTimeout(resolve, 330));
+  expect(loadingView.text()).toContain("Loading sites");
+  expect(await text([])).toContain("No sites yet");
 });
 
 test("only plain web addresses open on the phone", async () => {
