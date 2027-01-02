@@ -152,7 +152,7 @@ pub fn AloneWriter.commit(
     kind: str,
     fields_json: str,
     seed: bool,
-    hlc_opt: Option<str>,
+    hlc_opt: Option<i64>,
     clock_opt: Option<str>,
 ) -> Result<helmd_oplog.OpEntry, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
     let .Some(st0) = w.acquire() else { return .Err("writer busy") }
