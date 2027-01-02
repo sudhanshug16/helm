@@ -338,7 +338,8 @@ priv struct AlonePendingWsTable {
 }
 
 /// Core RPC dispatcher shared by both `POST /api/rpc` and `/ws` `{ kind: "rpc" }` frames.
-/// Returns `(http_status, rpc_json, optional_event_to_publish)`.
+/// Enforces envelope parsing, caller scope, and params validation, then delegates to the
+/// modular one-line-per-area table in `alone_registry.blood`.
 pub fn dispatch_alone_rpc_core(
     mut st: AloneState,
     caller: CallerKind,
@@ -346,7 +347,7 @@ pub fn dispatch_alone_rpc_core(
     auth_h: Option<str>,
     body: [u8],
     ws_hub: view AloneWsHub,
-) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> (u16, str, Option<AloneEvent>) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
     let parsed = helmd_protocol.parse_rpc_envelope_strict(body)
     let (id, method, params_is_obj, params_raw) = match parsed {
         .Ok { id, method, params_is_obj, params_raw } => (id, method, params_is_obj, params_raw),
@@ -365,163 +366,21 @@ pub fn dispatch_alone_rpc_core(
         }
     }
 
-    // Settings & Updates RPCs
-    if method == "quietTime.set" { return alone_quiet_time_set(mut st, id, params_raw) }
-    if method == "runPlacement.set" { return alone_run_placement_set(mut st, id, params_raw) }
-    if method == "dictation.get" || method == "dictation.set" {
-        let (sc, rj) = alone_dictation_settings_rpc(mut st, id, method, params_raw)
-        return (sc, rj, .None)
+    let ctx = AloneRpcCtx {
+        id: id.clone(),
+        method: method.clone(),
+        params_raw,
+        caller: caller.clone(),
+        caller_device_id: caller_device_id.clone(),
+        auth_header: auth_h.clone(),
     }
-    if method == "agents.internal_model.get" || method == "agents.internal_model.set" {
-        let (sc, rj) = alone_internal_model_rpc(mut st, id, method, params_raw)
-        return (sc, rj, .None)
+    match alone_dispatch_registered_rpc(mut st, ctx, ws_hub) {
+        .Reply { status, body: rj, event } => (status, rj, event),
+        .Unhandled => {
+            let (sc, rj) = alone_not_implemented_rpc(id, method)
+            (sc, rj, .None)
+        },
     }
-    if method == "system.update_status" || method == "system.update_config" {
-        let (sc, rj) = alone_updates_rpc(mut st, id, method, params_raw)
-        return (sc, rj, .None)
-    }
-
-    // Pairing & Device Management RPCs
-    if method == "mesh.ticket.create" { return alone_mesh_ticket_create(mut st, id, params_raw) }
-    if method == "mesh.ticket.status" {
-        let (sc, rj) = alone_mesh_ticket_status(st, id, params_raw)
-        return (sc, rj, .None)
-    }
-    if method == "mesh.ticket.cancel" {
-        let (sc, rj) = alone_mesh_ticket_cancel(mut st, id, params_raw)
-        return (sc, rj, .None)
-    }
-    if method == "mesh.devices.list" {
-        let (sc, rj) = alone_mesh_devices_list(st, id)
-        return (sc, rj, .None)
-    }
-    if method == "mesh.devices.rename" {
-        let (sc, rj) = alone_mesh_devices_rename(mut st, caller, caller_device_id, id, params_raw)
-        return (sc, rj, .None)
-    }
-    if method == "mesh.devices.remove" {
-        let (sc, rj) = alone_mesh_devices_remove(mut st, caller, caller_device_id, id, params_raw, ws_hub)
-        return (sc, rj, .None)
-    }
-
-    // Mesh status / cursor / pods / sync RPCs
-    if method == "mesh.status" || method == "mesh.pods.list" || method == "mesh.cursor" || method == "mesh.sync" || method == "mesh.sync_status" {
-        let (sc, rj) = alone_mesh_rpc(mut st, id, method, params_raw)
-        return (sc, rj, .None)
-    }
-
-    // Hub client & OpLog sync RPCs
-    if method == "hub.invite" || method == "hub.join" || method == "hub.configure" || method == "hub.status"
-        || method == "hub.test" || method == "hub.devices.invite" || method == "hub.devices.list"
-        || method == "hub.devices.rename" || method == "hub.devices.signOut" || method == "hub.syncNow"
-    {
-        let (sc, rj) = alone_hub_rpc(mut st, id, method, params_raw, ws_hub)
-        return (sc, rj, .None)
-    }
-
-    // Extra Core CRUD RPCs
-    if method == "agents.upsert" || method.starts_with("connectors.") || method.starts_with("issues.") || method.starts_with("activity.") {
-        let (sc, rj) = alone_extra_core_rpc(mut st, id, method, params_raw)
-        return (sc, rj, .None)
-    }
-
-    // Core CRUD write RPCs
-    if method == "projects.create" { return alone_projects_create(mut st, id, params_raw) }
-    if method == "projects.update" { return alone_projects_update(mut st, id, params_raw) }
-    if method == "projects.archive" { return alone_projects_archive(mut st, id, params_raw) }
-    if method == "projects.thread" { return alone_projects_thread(mut st, id, params_raw) }
-
-    if method == "tasks.create" { return alone_tasks_create(mut st, id, params_raw) }
-    if method == "tasks.update" { return alone_tasks_update(mut st, id, params_raw) }
-    if method == "tasks.comment" { return alone_tasks_comment(mut st, id, params_raw) }
-
-    if method == "threads.create" { return alone_threads_create(mut st, id, params_raw) }
-    if method == "threads.send" { return alone_threads_send(mut st, id, params_raw) }
-    if method == "threads.editMessage" { return alone_threads_edit_message(mut st, id, params_raw) }
-    if method == "threads.markRead" { return alone_threads_status_op(mut st, id, params_raw, "markRead") }
-    if method == "threads.archive" { return alone_threads_status_op(mut st, id, params_raw, "archive") }
-    if method == "threads.unarchive" { return alone_threads_status_op(mut st, id, params_raw, "unarchive") }
-    if method == "threads.setPod" { return alone_threads_status_op(mut st, id, params_raw, "setPod") }
-    if method == "threads.linkTask" { return alone_threads_status_op(mut st, id, params_raw, "linkTask") }
-    if method == "threads.bulk" { return alone_threads_bulk(mut st, id, params_raw) }
-    if method.starts_with("threads.links.") { return alone_thread_links_rpc(mut st, id, method, params_raw) }
-
-    if method == "agents.list" {
-        let (sc, rj) = alone_agents_list(st, id)
-        return (sc, rj, .None)
-    }
-    if method == "runs.list" || method == "runs.get" || method == "runs.cancel" {
-        return alone_runs_rpc(mut st, id, method, params_raw)
-    }
-
-    // Memory CRUD RPCs (Matters, Habits, Skills)
-    if method == "memory.matters.create" { return alone_matters_create(mut st, id, params_raw) }
-    if method == "memory.matters.update" { return alone_matters_update(mut st, id, params_raw) }
-    if method == "memory.matters.archive" { return alone_matters_archive(mut st, id, params_raw) }
-    if method == "habits.list" || method == "habits.upsert" || method == "habits.delete" {
-        return alone_habits_rpc(mut st, id, method, params_raw)
-    }
-    if method == "skills.list" || method == "skills.get" || method == "skills.upsert" || method == "skills.archive" {
-        return alone_skills_rpc(mut st, id, method, params_raw)
-    }
-
-    // Triggers write RPCs
-    if method == "triggers.save" { return alone_triggers_save(mut st, id, params_raw) }
-    if method == "triggers.delete" { return alone_triggers_delete(mut st, id, params_raw) }
-
-    // Clips CRUD RPCs
-    if method == "clips.list" || method == "clips.get" || method == "clips.update" || method == "clips.delete" {
-        let (sc, rj) = alone_clips_rpc(st.data_dir.clone(), id, method, params_raw)
-        return (sc, rj, .None)
-    }
-
-    // Wave 1 read RPCs run directly on `st.eng.db` (zero proxy hop!)
-    if method == "system.health" {
-        let now_ns = std.sys.Clock.wall().ns
-        let up_s = if now_ns > st.started_ns { ((now_ns - st.started_ns) / 1_000_000_000i64).to_u64() } else { 0u64 }
-        let res = helmd_protocol.SystemHealthResult {
-            ok: true,
-            pod_id: st.pod_id.clone(),
-            version: helmd_protocol.HELMD_VERSION,
-            protocol_version: helmd_protocol.PROTOCOL_VERSION,
-            uptime_sec: up_s,
-        }
-        return (200u16, helmd_protocol.rpc_ok_raw(id, std.json.encode(res)), .None)
-    }
-    if method == "quietTime.get" {
-        let res = if st.eng.db.get_setting("quiet_time") is .Some(vj) {
-            "{\"config\":${vj}}"
-        } else {
-            let def_qt = helmd_protocol.QuietTimeConfig { timezone: "UTC" }
-            std.json.encode(helmd_protocol.QuietTimeWrap { config: def_qt })
-        }
-        return (200u16, helmd_protocol.rpc_ok_raw(id, res), .None)
-    }
-    if method == "runPlacement.get" {
-        let res = if st.eng.db.get_setting("run_placement") is .Some(vj) {
-            "{\"placement\":${vj}}"
-        } else {
-            std.json.encode(helmd_protocol.RunPlacementWrap { placement: helmd_protocol.RunPlacement.default() })
-        }
-        return (200u16, helmd_protocol.rpc_ok_raw(id, res), .None)
-    }
-    if method == "projects.list" { let (sc, rj) = rpc_projects_list(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "tasks.list" { let (sc, rj) = rpc_tasks_list(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "tasks.get" { let (sc, rj) = rpc_tasks_get(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "threads.list" { let (sc, rj) = rpc_threads_list(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "threads.get" { let (sc, rj) = rpc_threads_get(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "threads.messages" { let (sc, rj) = rpc_threads_messages(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "threads.message" { let (sc, rj) = rpc_threads_message(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "threads.changes" { let (sc, rj) = rpc_threads_changes(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "threads.search" { let (sc, rj) = rpc_threads_search(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "threads.find" { let (sc, rj) = rpc_threads_find(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "memory.matters.list" { let (sc, rj) = rpc_matters_list(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "memory.matters.get" { let (sc, rj) = rpc_matters_get(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "memory.matters.search" { let (sc, rj) = rpc_matters_search(st.eng.db, id, params_raw); return (sc, rj, .None) }
-    if method == "triggers.list" { let (sc, rj) = rpc_triggers_list(st.eng.db, st.pod_id.clone(), 0u16, auth_h, id); return (sc, rj, .None) }
-
-    let (sc, rj) = alone_not_implemented_rpc(id, method)
-    (sc, rj, .None)
 }
 
 priv fn handle_alone_http(
@@ -551,119 +410,25 @@ priv fn handle_alone_http(
             return json_resp(401u16, r#"{"error":"unauthorized"}"#)
         }
         let (status, rj, ev_opt) = dispatch_alone_rpc_core(mut st, caller, dev_id, auth_h, req.body_bytes(), ws_hub)
-        if ev_opt is .Some((topic, etype, ejson)) {
-            let _ = ws_hub.publish(topic, etype, ejson)
+        if ev_opt is .Some(ev) {
+            let _ = ws_hub.publish(ev.topic, ev.event_type, ev.event_json)
         }
         return json_resp(status, move rj)
     }
 
-    // 2b. POST /api/pair/exchange (one-time pairing ticket redemption)
-    if req.method() is .Post && path == "/api/pair/exchange" {
-        return alone_pair_exchange_http(mut st, req, ws_hub)
+    // 3. Modular registered HTTP route areas (`alone_registry.blood`)
+    let hctx = AloneHttpCtx {
+        path: path.clone(),
+        auth_header: auth_h.clone(),
+        host_header: host_h.clone(),
+        origin_header: orig_h.clone(),
+        sec_fetch_site: sfs_h.clone(),
+    }
+    if alone_dispatch_registered_http(mut st, hctx, req.clone(), ws_hub) is .Reply(resp) {
+        return move resp
     }
 
-    // 3. Wave 1 HTTP media reads (already native Blood!)
-    if req.method() is .Get && path == "/api/files/list" {
-        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
-        }
-        return handle_files_list(st.eng.db, req.query())
-    }
-    if req.method() is .Get && path == "/api/files/content" {
-        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
-        }
-        return handle_files_content(st.eng.db, req.query())
-    }
-    if req.method() is .Get && path.starts_with("/api/attachments/") {
-        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
-        }
-        let pb = std.bytes.of_str(path.clone())
-        let att_id = std.text.from_utf8_slice(pb.view_of()[17u64..pb.view_of().len()]) ?? ""
-        return handle_attachment_get(st.data_dir.clone(), att_id)
-    }
-    if req.method() is .Get && path.starts_with("/clips/") && path.ends_with("/video") {
-        let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
-        }
-        if caller is .Phone {
-            return json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY")
-        }
-        let pb = std.bytes.of_str(path.clone())
-        let bv = pb.view_of()
-        let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
-        return handle_clip_video(st.data_dir.clone(), cid, req.header("range"))
-    }
-    if req.method() is .Get && path.starts_with("/clips/") && path.ends_with("/thumb") {
-        let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY")
-        }
-        if caller is .Phone {
-            return json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY")
-        }
-        let pb = std.bytes.of_str(path.clone())
-        let bv = pb.view_of()
-        let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
-        return handle_clip_thumb(st.data_dir.clone(), cid)
-    }
-
-    // 3b. Media HTTP writes + clip watch HTML (native Blood!)
-    if req.method() is .Post && path == "/api/files/mkdir" {
-        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
-        }
-        return alone_files_mkdir(st.eng.db, req.body_bytes())
-    }
-    if req.method() is .Put && path == "/api/files/content" {
-        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
-        }
-        return alone_files_put(st.eng.db, req.query(), req.body_bytes())
-    }
-    if req.method() is .Delete && path == "/api/files/entry" {
-        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
-        }
-        return alone_files_delete(st.eng.db, req.query())
-    }
-    if req.method() is .Post && path == "/api/attachments/upload" {
-        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
-        }
-        return alone_attachments_upload(st.data_dir.clone(), req.header("content-type"), req.body_bytes())
-    }
-    if req.method() is .Post && path == "/api/clips/upload" {
-        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
-        }
-        if caller is .Phone {
-            return json_resp(403u16, r#"{"error":"forbidden"}"#)
-        }
-        return alone_clips_upload(st.data_dir.clone(), req.header("content-type"), req.body_bytes())
-    }
-    if req.method() is .Get && path.starts_with("/clips/") && !path.ends_with("/video") && !path.ends_with("/thumb") {
-        let pb = std.bytes.of_str(path.clone())
-        let bv = pb.view_of()
-        let cid = if bv.len() > 7u64 { std.text.from_utf8_slice(bv[7u64..bv.len()]) ?? "" } else { "" }
-        if verify_clip_access(st.cfg.clone(), st.eng.db, cid.clone(), req.query(), auth_h, host_h, orig_h, sfs_h) is .Some(err_resp) {
-            return err_resp
-        }
-        return alone_clip_watch_html(st.data_dir.clone(), cid)
-    }
-
-    // 4. Native /api/mesh/* routes & exact auth/scope enforcement for remaining routes
-    if path.starts_with("/api/mesh/") {
-        if !auth_mesh_route(st.cfg.clone(), req.clone()) {
-            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
-        }
-        if req.method() is .Post {
-            if !alone_verify_mesh_sig(st.cfg.clone(), req.header("x-helm-signature"), req.body_bytes()) {
-                return json_resp(401u16, r#"{"error":"invalid mesh signature"}"#)
-            }
-        }
-        return alone_handle_mesh_http(mut st, req, path)
-    }
+    // 4. Auth/scope fallbacks for not-yet-implemented routes before returning `501 not_in_blood_yet`
     if path.starts_with("/api/internal/antigravity-proxy/") {
         return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-helm-status", "not_in_blood_yet")
     }
@@ -718,7 +483,7 @@ priv fn handle_alone_http(
 }
 
 priv layer AloneExchange(
-    state: view std.sync.Mutex<Option<AloneState>>,
+    writer: view AloneWriter,
     ws_hub: view AloneWsHub,
     pending_ws: view std.sync.Mutex<AlonePendingWsTable>,
 ): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
@@ -746,13 +511,7 @@ priv layer AloneExchange(
             let host_h = req.header("host")
             let orig_h = req.header("origin")
             let sfs_h = req.header("sec-fetch-site")
-            let cfg_db_opt: Option<(AuthConfig, helmd_sqlite.Db)> = std.sync.Mutex.with(state) { slot =>
-                match slot {
-                    .Some(st) => .Some((st.cfg.clone(), st.eng.db)),
-                    .None => .None,
-                }
-            }
-            let .Some((cfg_c, db_c)) = cfg_db_opt else {
+            let .Some((cfg_c, db_c)) = writer.peek_auth_and_db() else {
                 return http.Outcome.Reply(json_resp(503u16, r#"{"error":"busy"}"#))
             }
             let caller_opt = authenticate_allow_query_with_device(cfg_c, db_c, req.query(), auth_h.clone(), host_h, orig_h, sfs_h)
@@ -784,13 +543,12 @@ priv layer AloneExchange(
             return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
         }
 
-        let st_opt = std.sync.Mutex.with(state) { mut slot => slot.take() }
-        let .Some(st0) = st_opt else {
+        let .Some(st0) = writer.acquire() else {
             return http.Outcome.Reply(json_resp(503u16, r#"{"error":"busy"}"#))
         }
         let st = st0
         let resp = handle_alone_http(mut st, req, path, ws_hub)
-        std.sync.Mutex.with(state) { mut slot => slot = .Some(st) }
+        writer.put(st)
         http.Outcome.Reply(move resp)
     }
 
@@ -814,7 +572,7 @@ priv layer AloneExchange(
 }
 
 priv fn run_alone_bound(
-    state: view std.sync.Mutex<Option<AloneState>>,
+    writer: view AloneWriter,
     ws_hub: view AloneWsHub,
     pending_ws: view std.sync.Mutex<AlonePendingWsTable>,
     port: u16,
@@ -838,7 +596,7 @@ priv fn run_alone_bound(
         defer http.ServerHandle.release(move handle)
 
         std.sys.Stdio.eprintln("helmd-blood --alone listening on http://127.0.0.1:${port} (pod ${pod_id})")
-        provide { AloneExchange(state, ws_hub, pending_ws), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        provide { AloneExchange(writer, ws_hub, pending_ws), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
             srv.run_on_signals(sigs)?
         }
     }
@@ -921,7 +679,7 @@ pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, he
     }
     let started_ns = std.sys.Clock.wall().ns
     let pod_name = resolve_alone_pod_name()
-    let state = std.sync.Mutex.new(Option.Some(AloneState {
+    let writer = AloneWriter.new(AloneState {
         cfg,
         eng,
         pairing_db,
@@ -930,23 +688,20 @@ pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, he
         started_ns,
         data_dir: opts.data_dir.clone(),
         chrome_token: chrome_tok,
-    }))
+    })
     let stream_id = alone_new_id("str")
     let .Some(ws_hub) = AloneWsHub.start(pod_id.clone(), stream_id, opts.port) else {
-        if std.sync.Mutex.into_inner(move state) is .Some(s0) {
-            helmd_sqlite.Db.close(s0.pairing_db)
-            s0.eng.close()
-        }
+        AloneWriter.shutdown(move writer)
         std.sys.Stdio.eprintln("helmd-blood --alone: failed to start AloneWsHub")
         return
     }
     let pending_ws = std.sync.Mutex.new(AlonePendingWsTable { next_fid: 1u64, map: Map.new() })
 
-    run_alone_bound(state, ws_hub, pending_ws, opts.port, pod_id)
+    alone_start_area_services(writer, ws_hub)
+    run_alone_bound(writer, ws_hub, pending_ws, opts.port, pod_id)
+    alone_stop_area_services()
+
     let _ = std.sync.Mutex.into_inner(move pending_ws)
     AloneWsHub.shutdown(move ws_hub)
-    if std.sync.Mutex.into_inner(move state) is .Some(final_st) {
-        helmd_sqlite.Db.close(final_st.pairing_db)
-        final_st.eng.close()
-    }
+    AloneWriter.shutdown(move writer)
 }

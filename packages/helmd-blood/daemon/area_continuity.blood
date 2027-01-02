@@ -1,0 +1,43 @@
+namespace helmd_blood
+
+// ============================================================================
+// Extension Area: Continuity, Infra, Hub Sync Loop, Secrets, Desktop, Android, /app
+// Owned by Helper 1 (`xd/helmd-blood`).
+// Edit ONLY this file (and private `continuity_*.blood` / `secrets_*.blood` siblings)
+// — already registered in `alone_registry.blood`.
+// ============================================================================
+
+pub fn area_continuity_rpc(
+    mut _st: AloneState,
+    _ctx: AloneRpcCtx,
+    _ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    AloneRpcDispatch.Unhandled
+}
+
+pub fn area_continuity_http(
+    mut _st: AloneState,
+    _ctx: AloneHttpCtx,
+    _req: http.Request,
+    _ws_hub: view AloneWsHub,
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    AloneHttpDispatch.Unhandled
+}
+
+pub fn area_continuity_start(
+    _writer: view AloneWriter,
+    _ws_hub: view AloneWsHub,
+) needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
+}
+
+pub fn area_continuity_stop() needs { std.sys.Host } {
+}
+
+pub fn area_continuity_on_op(
+    _table: str,
+    _entity_id: str,
+    _kind: str,
+    _fields_json: str,
+    _is_remote: bool,
+) {
+}

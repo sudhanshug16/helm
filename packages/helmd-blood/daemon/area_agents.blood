@@ -1,0 +1,65 @@
+namespace helmd_blood
+
+// ============================================================================
+// Extension Area: AgentRuntime, Harnesses (codex/claude/ACP/LLM), RunExecutor,
+// MCP, CLI, Browser, Connectors, Slack/GitHub, Dictation, Debug.
+// Owned by Helper 2 (Agent Runtime helper).
+// Edit ONLY this file (and private `agents_*.blood` sibling files) — already
+// registered in `alone_registry.blood`.
+// ============================================================================
+
+pub fn area_agents_rpc(
+    mut _st: AloneState,
+    _ctx: AloneRpcCtx,
+    _ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    AloneRpcDispatch.Unhandled
+}
+
+pub fn area_agents_http(
+    mut _st: AloneState,
+    _ctx: AloneHttpCtx,
+    _req: http.Request,
+    _ws_hub: view AloneWsHub,
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    AloneHttpDispatch.Unhandled
+}
+
+pub fn area_agents_start(
+    _writer: view AloneWriter,
+    _ws_hub: view AloneWsHub,
+) needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
+}
+
+pub fn area_agents_stop() needs { std.sys.Host } {
+}
+
+pub fn area_agents_on_op(
+    _table: str,
+    _entity_id: str,
+    _kind: str,
+    _fields_json: str,
+    _is_remote: bool,
+) {
+}
+
+// ============================================================================
+// Canonical `RunExecutor` Hooks (Called by Continuity / Desk / TriggerClock)
+// Implemented by Helper 2; stub returns `not_in_blood_yet` until wired.
+// ============================================================================
+
+pub fn run_executor_start(req: RunStartRequest) -> RunStartResult {
+    RunStartResult {
+        started: false,
+        run_id: req.run_id,
+        error: .Some("not_in_blood_yet"),
+    }
+}
+
+pub fn run_executor_cancel(_run_id: str) -> bool {
+    false
+}
+
+pub fn run_executor_active_runs() -> Vec<ActiveRunSummary> {
+    []
+}

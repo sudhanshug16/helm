@@ -1,0 +1,586 @@
+namespace helmd_blood
+
+// ============================================================================
+// Modular Extension Registry, Shared Writer Handle, and Area Dispatch Tables
+// for `helmd-blood --alone`.
+//
+// Design goal: three parallel helpers (Continuity/Infra, Agents, Scripts/Wasm)
+// can build independently in their own files with ZERO merge conflicts:
+//   - Each area owns ONE file (`area_continuity.blood`, `area_agents.blood`,
+//     `area_scripts.blood`) plus any private sibling files it creates.
+//   - Adding a brand-new area takes ONE line in `alone_dispatch_registered_rpc`
+//     and/or `alone_dispatch_registered_http`.
+//   - Background threads obtain their own `AloneWriter` (`writer.share()`) and
+//     `AloneEventPublisher` (`ws_hub.publisher()`) to commit ops, open dedicated
+//     read-only SQLite handles, and broadcast `/ws` events safely.
+// ============================================================================
+
+pub struct AloneEvent {
+    pub topic: str
+    pub event_type: str
+    pub event_json: str
+}
+
+pub struct AloneRpcCtx {
+    pub id: str
+    pub method: str
+    pub params_raw: str
+    pub caller: CallerKind
+    pub caller_device_id: str
+    pub auth_header: Option<str>
+}
+
+pub enum AloneRpcDispatch {
+    Unhandled,
+    Reply { status: u16, body: str, event: Option<AloneEvent> },
+}
+
+pub struct AloneHttpCtx {
+    pub path: str
+    pub auth_header: Option<str>
+    pub host_header: Option<str>
+    pub origin_header: Option<str>
+    pub sec_fetch_site: Option<str>
+}
+
+pub enum AloneHttpDispatch {
+    Unhandled,
+    Reply(http.Response),
+}
+
+/// Helper to wrap legacy `(u16, str, Option<(str, str, str)>)` replies into `AloneRpcDispatch`.
+pub fn rpc_reply_opt_ev(r: (u16, str, Option<(str, str, str)>)) -> AloneRpcDispatch {
+    let (status, body, ev_opt) = r
+    let ev: Option<AloneEvent> = match ev_opt {
+        .Some((topic, event_type, event_json)) => .Some(AloneEvent {
+            topic: topic.clone(),
+            event_type: event_type.clone(),
+            event_json: event_json.clone(),
+        }),
+        .None => .None,
+    }
+    AloneRpcDispatch.Reply { status, body: body.clone(), event: ev }
+}
+
+/// Helper to wrap `(u16, str)` replies with no `/ws` event into `AloneRpcDispatch`.
+pub fn rpc_reply_plain(r: (u16, str)) -> AloneRpcDispatch {
+    let (status, body) = r
+    AloneRpcDispatch.Reply { status, body: body.clone(), event: .None }
+}
+
+// ============================================================================
+// Shared Thread-Safe Writer Handle (`AloneWriter`)
+// ============================================================================
+
+/// Thread-safe shared handle to the sole SQLite RW owner (`AloneState`).
+/// Clone for background threads via `writer.share()`, and release with `AloneWriter.release(move w)`.
+pub linear struct AloneWriter {
+    pub shared: std.sync.Shared<std.sync.Mutex<Option<AloneState>>>
+    pub pod_id: str
+    pub pod_name: str
+    pub data_dir: str
+    pub db_path: str
+    pub public_port: u16
+}
+
+pub fn AloneWriter.new(st: AloneState) -> AloneWriter {
+    let pod_id = st.pod_id.clone()
+    let pod_name = st.pod_name.clone()
+    let data_dir = st.data_dir.clone()
+    let db_path = st.cfg.db_path.clone()
+    let public_port = st.cfg.public_port
+    AloneWriter {
+        shared: std.sync.Shared.new(std.sync.Mutex.new(Option.Some(st.clone()))),
+        pod_id,
+        pod_name,
+        data_dir,
+        db_path,
+        public_port,
+    }
+}
+
+pub fn AloneWriter.share(w: view AloneWriter) -> AloneWriter {
+    AloneWriter {
+        shared: std.sync.Shared.share(w.shared),
+        pod_id: w.pod_id.clone(),
+        pod_name: w.pod_name.clone(),
+        data_dir: w.data_dir.clone(),
+        db_path: w.db_path.clone(),
+        public_port: w.public_port,
+    }
+}
+
+/// Acquire exclusive ownership of `AloneState`, waiting cleanly if another thread holds it.
+/// Always pair with `writer.put(st)` once finished (keep SQLite/Fs work outside `Mutex.with`).
+pub fn AloneWriter.acquire(w: view AloneWriter) -> Option<AloneState> needs { std.sys.Clock } {
+    // Up to ~10 seconds (10,000 * 1 ms) before giving up on a deadlocked holder.
+    for _attempt in 0u64..10_000u64 {
+        let taken = std.sync.Shared.with(w.shared, |m| {
+            std.sync.Mutex.with(m) { mut slot => slot.take() }
+        })
+        if taken is .Some(st) {
+            return .Some(st)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+pub fn AloneWriter.put(w: view AloneWriter, st: AloneState) {
+    std.sync.Shared.with(w.shared, |m| {
+        std.sync.Mutex.with(m) { mut slot => slot = .Some(st.clone()) }
+    })
+}
+
+/// Snapshot immutable `AuthConfig` + `Db` handle (read-only peek without taking `AloneState`).
+pub fn AloneWriter.peek_auth_and_db(w: view AloneWriter) -> Option<(AuthConfig, helmd_sqlite.Db)> {
+    std.sync.Shared.with(w.shared, |m| {
+        std.sync.Mutex.with(m) { slot =>
+            match slot {
+                .Some(st) => .Some((st.cfg.clone(), st.eng.db)),
+                .None => .None,
+            }
+        }
+    })
+}
+
+/// Commit a synced op through the sole writer handle and fire `alone_notify_op_committed`.
+pub fn AloneWriter.commit(
+    w: view AloneWriter,
+    table: str,
+    entity_id: str,
+    kind: str,
+    fields_json: str,
+    seed: bool,
+    hlc_opt: Option<str>,
+    clock_opt: Option<str>,
+) -> Result<helmd_oplog.OpEntry, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let .Some(st0) = w.acquire() else { return .Err("writer busy") }
+    let st = st0
+    let res = st.eng.commit(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), seed, hlc_opt, clock_opt)
+    w.put(st)
+    if res is .Ok(_) {
+        alone_notify_op_committed(table, entity_id, kind, fields_json, false)
+    }
+    res
+}
+
+/// Apply remote ops through the sole writer handle.
+pub fn AloneWriter.apply_remote_ops(
+    w: view AloneWriter,
+    ops_json: str,
+) -> Result<helmd_oplog.ApplyResult, str> needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let .Some(st0) = w.acquire() else { return .Err("writer busy") }
+    let st = st0
+    let res = st.eng.apply_remote_ops(ops_json, .None)
+    w.put(st)
+    if res.applied > 0i64 {
+        alone_notify_op_committed("*", "*", "remote_batch", "{}", true)
+    }
+    .Ok(res)
+}
+
+/// Execute parameterized SQL against pod-local tables (`automation_kv`, `automation_runs`,
+/// `agent_run_checkpoints`, `user_activity`, etc.) on the sole writer handle.
+pub fn AloneWriter.exec_local_sql(
+    w: view AloneWriter,
+    sql: str,
+    params_json: str,
+) -> bool needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let .Some(st0) = w.acquire() else { return false }
+    let st = st0
+    let ok = st.eng.db.exec_params(sql, params_json) == 0i32
+    w.put(st)
+    ok
+}
+
+/// Open a dedicated `SQLITE_OPEN_READONLY` handle to `helm.db` (WAL allows full read concurrency
+/// with zero contention on the writer lock). Caller closes it with `helmd_sqlite.Db.close(db)`.
+pub fn AloneWriter.open_readonly_db(w: view AloneWriter) -> Result<helmd_sqlite.Db, str> needs { helmd_sqlite.Sqlite } {
+    match (try helmd_sqlite.Db.open(w.db_path.clone(), true)) {
+        .Ok(db) => .Ok(db),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+/// Release a shared clone of `AloneWriter` (for background threads on exit).
+pub fn AloneWriter.release(move w: AloneWriter) {
+    let AloneWriter { shared, pod_id: _, pod_name: _, data_dir: _, db_path: _, public_port: _ } = move w
+    std.sync.Shared.release_mutex(move shared)
+}
+
+/// Final shutdown of the root `AloneWriter`: closes `pairing.sqlite` and `helm.db` cleanly.
+pub fn AloneWriter.shutdown(move w: AloneWriter) needs { helmd_sqlite.Sqlite } {
+    let AloneWriter { shared, pod_id: _, pod_name: _, data_dir: _, db_path: _, public_port: _ } = move w
+    let final_opt = std.sync.Shared.with(shared, |m| {
+        std.sync.Mutex.with(m) { mut slot => slot.take() }
+    })
+    if final_opt is .Some(final_st) {
+        helmd_sqlite.Db.close(final_st.pairing_db)
+        final_st.eng.close()
+    }
+    std.sync.Shared.release_mutex(move shared)
+}
+
+// ============================================================================
+// Canonical `RunExecutor` Interface (Shared Between Continuity & Agent Helper)
+// ============================================================================
+
+pub struct RunStartRequest {
+    pub run_id: str
+    pub thread_id: str
+    pub role_id: str
+    pub task_id: Option<str>
+    pub trigger_id: Option<str>
+    pub prompt: str
+    pub reason: str
+}
+
+pub struct RunStartResult {
+    pub started: bool
+    pub run_id: str
+    pub error: Option<str>
+}
+
+pub struct ActiveRunSummary {
+    pub id: str
+    pub agent_id: str
+    pub status: str
+    pub cost_usd: f64
+}
+
+// ============================================================================
+// Built-In Area Dispatchers (Already Ported in Rounds 3–4)
+// ============================================================================
+
+priv fn area_core_rpc(mut st: AloneState, ctx: AloneRpcCtx, _ws_hub: view AloneWsHub) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let id = ctx.id
+    let m = ctx.method
+    let p = ctx.params_raw
+    if m == "system.health" {
+        let now_ns = std.sys.Clock.wall().ns
+        let up_s = if now_ns > st.started_ns { ((now_ns - st.started_ns) / 1_000_000_000i64).to_u64() } else { 0u64 }
+        let res = helmd_protocol.SystemHealthResult {
+            ok: true,
+            pod_id: st.pod_id.clone(),
+            version: helmd_protocol.HELMD_VERSION,
+            protocol_version: helmd_protocol.PROTOCOL_VERSION,
+            uptime_sec: up_s,
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, std.json.encode(res))))
+    }
+    if m == "projects.list" { return rpc_reply_plain(rpc_projects_list(st.eng.db, id, p)) }
+    if m == "projects.create" { return rpc_reply_opt_ev(alone_projects_create(mut st, id, p)) }
+    if m == "projects.update" { return rpc_reply_opt_ev(alone_projects_update(mut st, id, p)) }
+    if m == "projects.archive" { return rpc_reply_opt_ev(alone_projects_archive(mut st, id, p)) }
+    if m == "projects.thread" { return rpc_reply_opt_ev(alone_projects_thread(mut st, id, p)) }
+
+    if m == "tasks.list" { return rpc_reply_plain(rpc_tasks_list(st.eng.db, id, p)) }
+    if m == "tasks.get" { return rpc_reply_plain(rpc_tasks_get(st.eng.db, id, p)) }
+    if m == "tasks.create" { return rpc_reply_opt_ev(alone_tasks_create(mut st, id, p)) }
+    if m == "tasks.update" { return rpc_reply_opt_ev(alone_tasks_update(mut st, id, p)) }
+    if m == "tasks.comment" { return rpc_reply_opt_ev(alone_tasks_comment(mut st, id, p)) }
+
+    if m == "threads.list" { return rpc_reply_plain(rpc_threads_list(st.eng.db, id, p)) }
+    if m == "threads.get" { return rpc_reply_plain(rpc_threads_get(st.eng.db, id, p)) }
+    if m == "threads.messages" { return rpc_reply_plain(rpc_threads_messages(st.eng.db, id, p)) }
+    if m == "threads.message" { return rpc_reply_plain(rpc_threads_message(st.eng.db, id, p)) }
+    if m == "threads.changes" { return rpc_reply_plain(rpc_threads_changes(st.eng.db, id, p)) }
+    if m == "threads.search" { return rpc_reply_plain(rpc_threads_search(st.eng.db, id, p)) }
+    if m == "threads.find" { return rpc_reply_plain(rpc_threads_find(st.eng.db, id, p)) }
+    if m == "threads.create" { return rpc_reply_opt_ev(alone_threads_create(mut st, id, p)) }
+    if m == "threads.send" { return rpc_reply_opt_ev(alone_threads_send(mut st, id, p)) }
+    if m == "threads.editMessage" { return rpc_reply_opt_ev(alone_threads_edit_message(mut st, id, p)) }
+    if m == "threads.markRead" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "markRead")) }
+    if m == "threads.archive" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "archive")) }
+    if m == "threads.unarchive" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "unarchive")) }
+    if m == "threads.setPod" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "setPod")) }
+    if m == "threads.linkTask" { return rpc_reply_opt_ev(alone_threads_status_op(mut st, id, p, "linkTask")) }
+    if m == "threads.bulk" { return rpc_reply_opt_ev(alone_threads_bulk(mut st, id, p)) }
+    if m.starts_with("threads.links.") { return rpc_reply_opt_ev(alone_thread_links_rpc(mut st, id, m, p)) }
+
+    if m == "agents.list" { return rpc_reply_plain(alone_agents_list(st, id)) }
+    if m == "runs.list" || m == "runs.get" || m == "runs.cancel" { return rpc_reply_opt_ev(alone_runs_rpc(mut st, id, m, p)) }
+    if m == "agents.upsert" || m.starts_with("connectors.") || m.starts_with("issues.") || m.starts_with("activity.") {
+        return rpc_reply_plain(alone_extra_core_rpc(mut st, id, m, p))
+    }
+    AloneRpcDispatch.Unhandled
+}
+
+priv fn area_memory_rpc(mut st: AloneState, ctx: AloneRpcCtx, _ws_hub: view AloneWsHub) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let id = ctx.id
+    let m = ctx.method
+    let p = ctx.params_raw
+    if m == "memory.matters.list" { return rpc_reply_plain(rpc_matters_list(st.eng.db, id, p)) }
+    if m == "memory.matters.get" { return rpc_reply_plain(rpc_matters_get(st.eng.db, id, p)) }
+    if m == "memory.matters.search" { return rpc_reply_plain(rpc_matters_search(st.eng.db, id, p)) }
+    if m == "memory.matters.create" { return rpc_reply_opt_ev(alone_matters_create(mut st, id, p)) }
+    if m == "memory.matters.update" { return rpc_reply_opt_ev(alone_matters_update(mut st, id, p)) }
+    if m == "memory.matters.archive" { return rpc_reply_opt_ev(alone_matters_archive(mut st, id, p)) }
+    if m == "habits.list" || m == "habits.upsert" || m == "habits.delete" { return rpc_reply_opt_ev(alone_habits_rpc(mut st, id, m, p)) }
+    if m == "skills.list" || m == "skills.get" || m == "skills.upsert" || m == "skills.archive" { return rpc_reply_opt_ev(alone_skills_rpc(mut st, id, m, p)) }
+    AloneRpcDispatch.Unhandled
+}
+
+priv fn area_media_rpc(mut st: AloneState, ctx: AloneRpcCtx, _ws_hub: view AloneWsHub) -> AloneRpcDispatch needs { std.sys.Fs, std.sys.Clock } {
+    let m = ctx.method
+    if m == "clips.list" || m == "clips.get" || m == "clips.update" || m == "clips.delete" {
+        return rpc_reply_plain(alone_clips_rpc(st.data_dir.clone(), ctx.id, m, ctx.params_raw))
+    }
+    AloneRpcDispatch.Unhandled
+}
+
+priv fn area_pairing_rpc(mut st: AloneState, ctx: AloneRpcCtx, ws_hub: view AloneWsHub) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let id = ctx.id
+    let m = ctx.method
+    let p = ctx.params_raw
+    if m == "mesh.ticket.create" { return rpc_reply_opt_ev(alone_mesh_ticket_create(mut st, id, p)) }
+    if m == "mesh.ticket.status" { return rpc_reply_plain(alone_mesh_ticket_status(st, id, p)) }
+    if m == "mesh.ticket.cancel" { return rpc_reply_plain(alone_mesh_ticket_cancel(mut st, id, p)) }
+    if m == "mesh.devices.list" { return rpc_reply_plain(alone_mesh_devices_list(st, id)) }
+    if m == "mesh.devices.rename" { return rpc_reply_plain(alone_mesh_devices_rename(mut st, ctx.caller, ctx.caller_device_id, id, p)) }
+    if m == "mesh.devices.remove" { return rpc_reply_plain(alone_mesh_devices_remove(mut st, ctx.caller, ctx.caller_device_id, id, p, ws_hub)) }
+    AloneRpcDispatch.Unhandled
+}
+
+priv fn area_triggers_rpc(mut st: AloneState, ctx: AloneRpcCtx, _ws_hub: view AloneWsHub) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let id = ctx.id
+    let m = ctx.method
+    let p = ctx.params_raw
+    if m == "triggers.list" { return rpc_reply_plain(rpc_triggers_list(st.eng.db, st.pod_id.clone(), 0u16, ctx.auth_header, id)) }
+    if m == "triggers.save" { return rpc_reply_opt_ev(alone_triggers_save(mut st, id, p)) }
+    if m == "triggers.delete" { return rpc_reply_opt_ev(alone_triggers_delete(mut st, id, p)) }
+    AloneRpcDispatch.Unhandled
+}
+
+priv fn area_settings_mesh_hub_rpc(mut st: AloneState, ctx: AloneRpcCtx, ws_hub: view AloneWsHub) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let id = ctx.id
+    let m = ctx.method
+    let p = ctx.params_raw
+    if m == "quietTime.get" {
+        let res = if st.eng.db.get_setting("quiet_time") is .Some(vj) {
+            "{\"config\":${vj}}"
+        } else {
+            let def_qt = helmd_protocol.QuietTimeConfig { timezone: "UTC" }
+            std.json.encode(helmd_protocol.QuietTimeWrap { config: def_qt })
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+    if m == "quietTime.set" { return rpc_reply_opt_ev(alone_quiet_time_set(mut st, id, p)) }
+    if m == "runPlacement.get" {
+        let res = if st.eng.db.get_setting("run_placement") is .Some(vj) {
+            "{\"placement\":${vj}}"
+        } else {
+            std.json.encode(helmd_protocol.RunPlacementWrap { placement: helmd_protocol.RunPlacement.default() })
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+    if m == "runPlacement.set" { return rpc_reply_opt_ev(alone_run_placement_set(mut st, id, p)) }
+    if m == "dictation.get" || m == "dictation.set" { return rpc_reply_plain(alone_dictation_settings_rpc(mut st, id, m, p)) }
+    if m == "agents.internal_model.get" || m == "agents.internal_model.set" { return rpc_reply_plain(alone_internal_model_rpc(mut st, id, m, p)) }
+    if m == "mesh.status" || m == "mesh.pods.list" || m == "mesh.cursor" || m == "mesh.sync" || m == "mesh.sync_status" {
+        return rpc_reply_plain(alone_mesh_rpc(mut st, id, m, p))
+    }
+    if m == "hub.invite" || m == "hub.join" || m == "hub.configure" || m == "hub.status"
+        || m == "hub.test" || m == "hub.devices.invite" || m == "hub.devices.list"
+        || m == "hub.devices.rename" || m == "hub.devices.signOut" || m == "hub.syncNow"
+    {
+        return rpc_reply_plain(alone_hub_rpc(mut st, id, m, p, ws_hub))
+    }
+    AloneRpcDispatch.Unhandled
+}
+
+priv fn area_updates_rpc(mut st: AloneState, ctx: AloneRpcCtx, _ws_hub: view AloneWsHub) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let m = ctx.method
+    if m == "system.update_status" || m == "system.update_config" {
+        return rpc_reply_plain(alone_updates_rpc(mut st, ctx.id, m, ctx.params_raw))
+    }
+    AloneRpcDispatch.Unhandled
+}
+
+priv fn area_media_http(mut st: AloneState, ctx: AloneHttpCtx, req: http.Request, _ws_hub: view AloneWsHub) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host } {
+    let path = ctx.path
+    let auth_h = ctx.auth_header
+    let host_h = ctx.host_header
+    let orig_h = ctx.origin_header
+    let sfs_h = ctx.sec_fetch_site
+    if req.method() is .Get && path == "/api/files/list" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+        }
+        return .Reply(handle_files_list(st.eng.db, req.query()))
+    }
+    if req.method() is .Get && path == "/api/files/content" {
+        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+        }
+        return .Reply(handle_files_content(st.eng.db, req.query()))
+    }
+    if req.method() is .Get && path.starts_with("/api/attachments/") {
+        let .Some(_) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+        }
+        let pb = std.bytes.of_str(path.clone())
+        let att_id = std.text.from_utf8_slice(pb.view_of()[17u64..pb.view_of().len()]) ?? ""
+        return .Reply(handle_attachment_get(st.data_dir.clone(), att_id))
+    }
+    if req.method() is .Get && path.starts_with("/clips/") && path.ends_with("/video") {
+        let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+        }
+        if caller is .Phone {
+            return .Reply(json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY"))
+        }
+        let pb = std.bytes.of_str(path.clone())
+        let bv = pb.view_of()
+        let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
+        return .Reply(handle_clip_video(st.data_dir.clone(), cid, req.header("range")))
+    }
+    if req.method() is .Get && path.starts_with("/clips/") && path.ends_with("/thumb") {
+        let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+        }
+        if caller is .Phone {
+            return .Reply(json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY"))
+        }
+        let pb = std.bytes.of_str(path.clone())
+        let bv = pb.view_of()
+        let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
+        return .Reply(handle_clip_thumb(st.data_dir.clone(), cid))
+    }
+    if req.method() is .Post && path == "/api/files/mkdir" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        return .Reply(alone_files_mkdir(st.eng.db, req.body_bytes()))
+    }
+    if req.method() is .Put && path == "/api/files/content" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        return .Reply(alone_files_put(st.eng.db, req.query(), req.body_bytes()))
+    }
+    if req.method() is .Delete && path == "/api/files/entry" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        return .Reply(alone_files_delete(st.eng.db, req.query()))
+    }
+    if req.method() is .Post && path == "/api/attachments/upload" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        return .Reply(alone_attachments_upload(st.data_dir.clone(), req.header("content-type"), req.body_bytes()))
+    }
+    if req.method() is .Post && path == "/api/clips/upload" {
+        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        if caller is .Phone {
+            return .Reply(json_resp(403u16, r#"{"error":"forbidden"}"#))
+        }
+        return .Reply(alone_clips_upload(st.data_dir.clone(), req.header("content-type"), req.body_bytes()))
+    }
+    if req.method() is .Get && path.starts_with("/clips/") && !path.ends_with("/video") && !path.ends_with("/thumb") {
+        let pb = std.bytes.of_str(path.clone())
+        let bv = pb.view_of()
+        let cid = if bv.len() > 7u64 { std.text.from_utf8_slice(bv[7u64..bv.len()]) ?? "" } else { "" }
+        if verify_clip_access(st.cfg.clone(), st.eng.db, cid.clone(), req.query(), auth_h, host_h, orig_h, sfs_h) is .Some(err_resp) {
+            return .Reply(err_resp)
+        }
+        return .Reply(alone_clip_watch_html(st.data_dir.clone(), cid))
+    }
+    AloneHttpDispatch.Unhandled
+}
+
+priv fn area_pairing_http(mut st: AloneState, ctx: AloneHttpCtx, req: http.Request, ws_hub: view AloneWsHub) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if req.method() is .Post && ctx.path == "/api/pair/exchange" {
+        return .Reply(alone_pair_exchange_http(mut st, req, ws_hub))
+    }
+    AloneHttpDispatch.Unhandled
+}
+
+priv fn area_mesh_http(mut st: AloneState, ctx: AloneHttpCtx, req: http.Request, _ws_hub: view AloneWsHub) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Fs } {
+    if ctx.path.starts_with("/api/mesh/") {
+        if !auth_mesh_route(st.cfg.clone(), req.clone()) {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        if req.method() is .Post {
+            if !alone_verify_mesh_sig(st.cfg.clone(), req.header("x-helm-signature"), req.body_bytes()) {
+                return .Reply(json_resp(401u16, r#"{"error":"invalid mesh signature"}"#))
+            }
+        }
+        return .Reply(alone_handle_mesh_http(mut st, req, ctx.path))
+    }
+    AloneHttpDispatch.Unhandled
+}
+
+// ============================================================================
+// MASTER EXTENSION DISPATCH TABLES (ONE REGISTRATION LINE PER AREA)
+// ============================================================================
+
+/// Master RPC dispatch table. Each area owns ONE registration line below.
+/// Parallel helper areas (`area_continuity`, `area_agents`, `area_scripts`) run BEFORE
+/// built-in fallbacks so a helper can seamlessly take over or extend any RPC in its domain.
+pub fn alone_dispatch_registered_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
+    if area_continuity_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_agents_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_scripts_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    // --- Core built-in areas ---
+    if area_core_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_memory_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_media_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_pairing_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_triggers_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_settings_mesh_hub_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_updates_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    AloneRpcDispatch.Unhandled
+}
+
+/// Master HTTP route dispatch table. Each area owns ONE registration line below.
+pub fn alone_dispatch_registered_http(
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+    ws_hub: view AloneWsHub,
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
+    if area_continuity_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
+    if area_agents_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
+    if area_scripts_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
+    // --- Core built-in areas ---
+    if area_pairing_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
+    if area_media_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
+    if area_mesh_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
+    AloneHttpDispatch.Unhandled
+}
+
+/// Lifecycle startup hook: called once after `AloneWriter` & `AloneWsHub` start, before accepting HTTP.
+/// Each area spawns any background threads it owns using `writer.share()` and `ws_hub.publisher()`.
+pub fn alone_start_area_services(
+    writer: view AloneWriter,
+    ws_hub: view AloneWsHub,
+) needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
+    area_continuity_start(writer, ws_hub)
+    area_agents_start(writer, ws_hub)
+    area_scripts_start(writer, ws_hub)
+}
+
+/// Lifecycle shutdown hook: called once after HTTP server stops, before `AloneWsHub` & `AloneWriter` close.
+pub fn alone_stop_area_services() needs { std.sys.Host } {
+    area_scripts_stop()
+    area_agents_stop()
+    area_continuity_stop()
+}
+
+/// Op-commit notification fan-out: called when `AloneWriter.commit` or `apply_remote_ops` succeeds.
+pub fn alone_notify_op_committed(table: str, entity_id: str, kind: str, fields_json: str, is_remote: bool) {
+    area_continuity_on_op(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), is_remote)
+    area_agents_on_op(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), is_remote)
+    area_scripts_on_op(table, entity_id, kind, fields_json, is_remote)
+}
