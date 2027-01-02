@@ -1,0 +1,1135 @@
+namespace helmd_blood
+
+// ============================================================================
+// Apps Runtime Service + Streamable HTTP MCP Client (`mcp.servers.list/register/remove`,
+// `apps.connections`, `apps.page`, `apps.action`, `apps.autoPage`, `apps.promoteAutoPage`,
+// `apps.check`, `apps.recordHistory`, `apps.recordComments`, `apps.flagIssue`).
+// ============================================================================
+
+pub struct McpServerEntry {
+    pub id: str
+    pub name: str
+    pub transport: str // "http" | "stdio"
+    pub url: Option<str>
+    pub command: Option<str>
+    pub enabled: bool
+}
+
+pub fn mcp_servers_file(data_dir: str) -> str { "${data_dir}/mcp-servers.json" }
+
+pub fn mcp_servers_load(data_dir: str) -> Vec<McpServerEntry> needs { std.sys.Fs } {
+    let out: Vec<McpServerEntry> = []
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(mcp_servers_file(data_dir))
+    let .Some(raw) = raw_opt else { return out }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    while true {
+        match (try c.next_elem()) {
+            .Ok(.Some(el)) => {
+                let id = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => continue }
+                let name = match (try el.opt_str("name")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { id.clone() }, _ => id.clone() }
+                let transport = match (try el.opt_str("transport")) { .Ok(.Some(v)) => v, _ => "http" }
+                let url: Option<str> = match (try el.opt_str("url")) { .Ok(v) => v, _ => .None }
+                let command: Option<str> = match (try el.opt_str("command")) { .Ok(v) => v, _ => .None }
+                let enabled = match (try el.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => true }
+                out.push(McpServerEntry { id, name, transport, url, command, enabled })
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+pub fn encode_mcp_server_json(s: McpServerEntry) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "id", s.id, true)
+    json_push_kv_str(mut b, "name", s.name, false)
+    json_push_kv_str(mut b, "transport", s.transport, false)
+    if s.url is .Some(u) { json_push_kv_str(mut b, "url", u, false) }
+    if s.command is .Some(c) { json_push_kv_str(mut b, "command", c, false) }
+    json_push_kv_bool(mut b, "enabled", s.enabled, false)
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+pub fn mcp_servers_save(data_dir: str, servers: view Vec<McpServerEntry>) needs { std.sys.Fs, std.sys.Random } {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(91u8)
+    for i in 0u64..servers.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(encode_mcp_server_json(servers[i].clone()))
+    }
+    b.push_byte(93u8)
+    let _ = write_private_atomic(mcp_servers_file(data_dir), helmd_oplog.bytes_to_str(b))
+}
+
+pub fn mcp_server_upsert(data_dir: str, entry: McpServerEntry) -> McpServerEntry needs { std.sys.Fs, std.sys.Random } {
+    let cur = mcp_servers_load(data_dir.clone())
+    let next: Vec<McpServerEntry> = []
+    let replaced = false
+    for i in 0u64..cur.len() {
+        if cur[i].id == entry.id {
+            next.push(entry.clone())
+            replaced = true
+        } else {
+            next.push(cur[i].clone())
+        }
+    }
+    if !replaced { next.push(entry.clone()) }
+    mcp_servers_save(data_dir, next)
+    entry.clone()
+}
+
+pub fn mcp_server_remove(data_dir: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let cur = mcp_servers_load(data_dir.clone())
+    let next: Vec<McpServerEntry> = []
+    let removed = false
+    for i in 0u64..cur.len() {
+        if cur[i].id == server_id { removed = true }
+        else { next.push(cur[i].clone()) }
+    }
+    if removed { mcp_servers_save(data_dir, next) }
+    removed
+}
+
+pub fn mcp_server_find(data_dir: str, server_id: str) -> Option<McpServerEntry> needs { std.sys.Fs } {
+    let cur = mcp_servers_load(data_dir)
+    for i in 0u64..cur.len() {
+        if cur[i].id == server_id { return .Some(cur[i].clone()) }
+    }
+    .None
+}
+
+// ============================================================================
+// Streamable HTTP MCP JSON-RPC 2.0 Client (`tools/list`, `tools/call`)
+// Supports both `application/json` and `text/event-stream` (SSE) responses!
+// ============================================================================
+
+priv fn mcp_extract_jsonrpc_body(raw_body: str) -> str {
+    let t = raw_body.trim().clone()
+    if t.starts_with("{") { return t }
+    // Parse SSE (`data: {...}`) lines and take the last JSON-RPC object with `result` or `error`
+    let last_json = ""
+    let lines = raw_body.lines()
+    for i in 0u64..lines.len() {
+        let l = lines[i].trim().clone()
+        if l.starts_with("data:") {
+            let lb = std.bytes.of_str(l)
+            let d = (std.text.from_utf8_slice(lb.view_of()[5u64..lb.len()]) ?? "").trim().clone()
+            if d.starts_with("{") { last_json = d }
+        }
+    }
+    if last_json.len() > 0u64 { last_json } else { t }
+}
+
+priv fn apps_parse_http_url(url: str) -> Option<(str, u16, str)> {
+    let rest = if url.starts_with("http://") {
+        let ub = std.bytes.of_str(url)
+        std.text.from_utf8_slice(ub.view_of()[7u64..ub.len()]) ?? ""
+    } else {
+        return .None
+    }
+    let (hp, path) = match (try rest.find("/")) {
+        .Ok(si) => {
+            let rb = std.bytes.of_str(rest)
+            (
+                std.text.from_utf8_slice(rb.view_of()[0u64..si]) ?? "",
+                std.text.from_utf8_slice(rb.view_of()[si..rb.len()]) ?? "/",
+            )
+        },
+        .Err(_) => (rest, "/"),
+    }
+    let (host, port): (str, u16) = match (try hp.find(":")) {
+        .Ok(ci) => {
+            let hb = std.bytes.of_str(hp)
+            let h = std.text.from_utf8_slice(hb.view_of()[0u64..ci]) ?? ""
+            let ps = std.text.from_utf8_slice(hb.view_of()[(ci + 1u64)..hb.len()]) ?? "80"
+            let po: Option<u64> = try std.num.parse_u64(ps)
+            (h, (po ?? 80u64).to_u16())
+        },
+        .Err(_) => (hp, 80u16),
+    }
+    if host.len() == 0u64 || port == 0u16 { return .None }
+    .Some((host, port, path))
+}
+
+priv fn mcp_http_post_rpc(url: str, body: str, session_id: Option<str>) -> Result<(u16, Option<str>, str), str> needs { std.sys.Net } {
+    let .Some((host, port, path)) = apps_parse_http_url(url) else {
+        return .Err("invalid MCP server URL")
+    }
+    let addr = if host == "localhost" || host == "127.0.0.1" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        return .Err("remote non-loopback HTTP MCP host not supported yet")
+    }
+    let .Ok(fd) = (try std.sys.Net.connect(addr, .None)) else {
+        return .Err("could not connect to MCP server")
+    }
+    let bb = std.bytes.of_str(body)
+    let bv = bb.view_of()
+    let req = std.bytes.Bytes.with_capacity(bv.len() + 384u64)
+    req.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${std.text.show(port)}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: ${std.text.show(bv.len())}")
+    if session_id is .Some(sid) {
+        if sid.len() > 0u64 { req.push_str("\r\nMcp-Session-Id: ${sid}") }
+    }
+    req.push_str("\r\n\r\n")
+    req.push_bytes(bv)
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("failed sending MCP request")
+    }
+    let resp = std.bytes.Bytes.with_capacity(8192u64)
+    while resp.len() < 8u64 * 1024u64 * 1024u64 {
+        let ch = std.bytes.Bytes.with_capacity(8192u64)
+        match (try std.sys.Net.recv_upto(fd, mut ch, 8192u64)) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                resp.push_bytes(ch.view_of())
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+
+    let rv = resp.view_of()
+    let n = rv.len()
+    let h_end: u64 = n
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if rv[i] == 13u8 && rv[i + 1u64] == 10u8 && rv[i + 2u64] == 13u8 && rv[i + 3u64] == 10u8 {
+            h_end = i
+            break
+        }
+        i += 1u64
+    }
+    let hdr_s = std.text.from_utf8_slice(rv[0u64..h_end]) ?? ""
+    let body_raw = if h_end + 4u64 <= n { std.text.from_utf8_slice(rv[(h_end + 4u64)..n]) ?? "" } else { "" }
+
+    // Parse status code, Mcp-Session-Id, and Transfer-Encoding: chunked
+    let sc: u16 = 0u16
+    let sid_out: Option<str> = .None
+    let is_chunked = false
+    let hlines = hdr_s.lines()
+    for hi in 0u64..hlines.len() {
+        let hl = hlines[hi].trim().clone()
+        if hi == 0u64 {
+            if (try hl.find(" ")) is .Ok(sp) {
+                let hlb = std.bytes.of_str(hl)
+                if sp + 4u64 <= hlb.len() {
+                    let cs = std.text.from_utf8_slice(hlb.view_of()[(sp + 1u64)..(sp + 4u64)]) ?? "0"
+                    let po: Option<u64> = try std.num.parse_u64(cs)
+                    sc = (po ?? 0u64).to_u16()
+                }
+            }
+        } else {
+            let low = std.text.ascii_lower_str(hl.clone())
+            if low.starts_with("mcp-session-id:") {
+                let hlb = std.bytes.of_str(hl)
+                let v = (std.text.from_utf8_slice(hlb.view_of()[15u64..hlb.len()]) ?? "").trim().clone()
+                if v.len() > 0u64 { sid_out = .Some(v) }
+            } else if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+                is_chunked = true
+            }
+        }
+    }
+    let body_s = if is_chunked { decode_http_chunked_str(body_raw) } else { body_raw }
+    .Ok((sc, sid_out, body_s))
+}
+
+priv fn decode_http_chunked_str(raw: str) -> str {
+    let rb = std.bytes.of_str(raw)
+    let rv = rb.view_of()
+    let n = rv.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_end = pos
+        while line_end + 1u64 < n && !(rv[line_end] == 13u8 && rv[line_end + 1u64] == 10u8) {
+            line_end += 1u64
+        }
+        let hex_s = (std.text.from_utf8_slice(rv[pos..line_end]) ?? "").trim().clone()
+        let sz = parse_hex_u64(hex_s)
+        pos = if line_end + 2u64 <= n { line_end + 2u64 } else { n }
+        if sz == 0u64 { break }
+        let take = if pos + sz <= n { sz } else { n - pos }
+        out.push_bytes(rv[pos..(pos + take)])
+        pos += take
+        if pos + 2u64 <= n && rv[pos] == 13u8 && rv[pos + 1u64] == 10u8 { pos += 2u64 }
+    }
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    let acc: u64 = 0u64
+    for i in 0u64..sv.len() {
+        let c = sv[i]
+        let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 97u8 + 10u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 65u8 + 10u8).to_u64() }
+            else { break }
+        acc = (acc << 4u64) | d
+    }
+    acc
+}
+
+/// Perform MCP `initialize` + `tools/call` (or `tools/list`) over Streamable HTTP.
+pub fn mcp_http_call_tool(
+    url: str,
+    tool_name: str,
+    args_json: str,
+) -> Result<(bool, str), str> needs { std.sys.Net } {
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"helmd-blood\",\"version\":\"0.1.0\"}}}"
+    let sid_opt: Option<str> = match mcp_http_post_rpc(url.clone(), init_req, .None) {
+        .Ok((sc, sid, _)) => if sc >= 200u16 && sc < 300u16 { sid } else { return .Err("MCP server returned HTTP ${std.text.show(sc)}") },
+        .Err(e) => return .Err(e),
+    }
+    let call_req = if tool_name == "__tools_list__" {
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool_name)},\"arguments\":${args_json}}}"
+    }
+    let .Ok((sc2, _, body2)) = mcp_http_post_rpc(url, call_req, sid_opt) else {
+        return .Err("MCP call failed")
+    }
+    if sc2 < 200u16 || sc2 >= 300u16 {
+        return .Err("MCP server returned HTTP ${std.text.show(sc2)}")
+    }
+    let rpc_json = mcp_extract_jsonrpc_body(body2)
+    let c = std.json.Cursor.new(std.bytes.of_str(rpc_json).view_of())
+    if (try c.opt_field("error")) is .Ok(.Some(ec)) {
+        let em = match (try ec.opt_str("message")) { .Ok(.Some(v)) => v, _ => "MCP error" }
+        return .Err(em)
+    }
+    let .Ok(.Some(res_c)) = (try c.opt_field("result")) else {
+        return .Err("MCP response missing result")
+    }
+    if tool_name == "__tools_list__" {
+        return .Ok((false, json_cursor_to_canonical(res_c)))
+    }
+    let is_err = match (try res_c.opt_bool("isError")) { .Ok(.Some(v)) => v, _ => false }
+    if (try res_c.opt_field("structuredContent")) is .Ok(.Some(sc_c)) {
+        let sj = json_cursor_to_canonical(sc_c)
+        if sj != "null" { return .Ok((is_err, sj)) }
+    }
+    // Extract first `content[i].text` and decode as JSON if valid
+    if (try res_c.opt_field("content")) is .Ok(.Some(cc)) {
+        let it = cc
+        while true {
+            match (try it.next_elem()) {
+                .Ok(.Some(el)) => {
+                    if (try el.opt_str("text")) is .Ok(.Some(txt)) {
+                        let tr = txt.trim().clone()
+                        if tr.starts_with("{") || tr.starts_with("[") {
+                            return .Ok((is_err, tr))
+                        }
+                        return .Ok((is_err, std.json.encode(txt)))
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+    .Ok((is_err, json_cursor_to_canonical(res_c)))
+}
+
+// ============================================================================
+// Connection Slot Matching (`apps.connections`)
+// ============================================================================
+
+pub struct SlotMatchData {
+    pub slot: str
+    pub name: str
+    pub why: str
+    pub state: str
+    pub bound_connection_id: Option<str>
+    pub candidates_json: str
+}
+
+priv fn collect_company_connection_ids(db: helmd_sqlite.Db) -> Vec<str> needs { helmd_sqlite.Sqlite } {
+    let out: Vec<str> = []
+    if db.query_rows_bin("SELECT item_id FROM setup_items WHERE kind = 'connection' AND state = 'on'", "[]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (iid, p1) = helmd_oplog.bin_str(rv, pos)
+                pos = p1
+                out.push(iid)
+            }
+        }
+    }
+    out
+}
+
+pub fn match_app_connections_data(
+    db: helmd_sqlite.Db,
+    data_dir: str,
+    doc: view ParsedAppDoc,
+    slot_bindings_json: str,
+) -> Vec<SlotMatchData> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    let out: Vec<SlotMatchData> = []
+    let servers = mcp_servers_load(data_dir)
+    let company_ids = collect_company_connection_ids(db)
+    let bindings = parse_json_obj_map(std.json.Cursor.new(std.bytes.of_str(slot_bindings_json).view_of()))
+
+    let slots = sorted_keys(doc.connections)
+    for i in 0u64..slots.len() {
+        let slot = slots[i].clone()
+        let spec_j = match (try doc.connections.get(slot.clone())) { .Ok(v) => v, .Err(_) => "{}" }
+        let sc = std.json.Cursor.new(std.bytes.of_str(spec_j).view_of())
+        let sname = match (try sc.opt_str("name")) { .Ok(.Some(v)) => v, _ => slot.clone() }
+        let swhy = match (try sc.opt_str("why")) { .Ok(.Some(v)) => v, _ => "Used by this app." }
+        let stpl: Option<str> = match (try sc.opt_str("template")) { .Ok(v) => v, _ => .None }
+
+        let bound_id: Option<str> = match (try bindings.get(slot.clone())) {
+            .Ok(raw_b) => {
+                let bc = std.json.Cursor.new(std.bytes.of_str(raw_b).view_of())
+                match (try bc.as_str()) { .Ok(v) => if v.len() > 0u64 { .Some(v) } else { .None }, .Err(_) => .None }
+            },
+            .Err(_) => .None,
+        }
+        if bound_id.clone() is .Some(bid) {
+            let found_s: Option<McpServerEntry> = .None
+            for si in 0u64..servers.len() {
+                if servers[si].enabled && servers[si].id == bid { found_s = .Some(servers[si].clone()); break }
+            }
+            if found_s is .Some(srv) {
+                let from_co = str_vec_contains(company_ids, srv.id.clone())
+                let cand = "[{\"id\":${std.json.encode(srv.id.clone())},\"name\":${std.json.encode(srv.name)},\"fromCompany\":${if from_co { "true" } else { "false" }}}]"
+                out.push(SlotMatchData {
+                    slot, name: sname, why: swhy, state: "matched",
+                    bound_connection_id: .Some(srv.id), candidates_json: cand,
+                })
+                continue
+            }
+        }
+
+        let matching: Vec<McpServerEntry> = []
+        let company_matching: Vec<McpServerEntry> = []
+        for si in 0u64..servers.len() {
+            let srv = servers[si].clone()
+            if !srv.enabled { continue }
+            let hit = srv.id == slot
+                || std.text.ascii_lower_str(srv.name.clone()) == std.text.ascii_lower_str(sname.clone())
+                || (match stpl.clone() { .Some(t) => srv.id == t || std.text.ascii_lower_str(srv.name.clone()) == std.text.ascii_lower_str(t), .None => false })
+            if hit {
+                matching.push(srv.clone())
+                if str_vec_contains(company_ids, srv.id.clone()) { company_matching.push(srv) }
+            }
+        }
+        let cb = std.bytes.Bytes.with_capacity(256u64)
+        cb.push_byte(91u8)
+        for ci in 0u64..matching.len() {
+            if ci > 0u64 { cb.push_byte(44u8) }
+            let srv = matching[ci].clone()
+            let fc = str_vec_contains(company_ids, srv.id.clone())
+            cb.push_str("{\"id\":${std.json.encode(srv.id)},\"name\":${std.json.encode(srv.name)},\"fromCompany\":${if fc { "true" } else { "false" }}}")
+        }
+        cb.push_byte(93u8)
+        let cands = helmd_oplog.bytes_to_str(cb)
+
+        if company_matching.len() == 1u64 {
+            out.push(SlotMatchData {
+                slot, name: sname, why: swhy, state: "matched",
+                bound_connection_id: .Some(company_matching[0u64].id.clone()), candidates_json: cands,
+            })
+        } else if company_matching.len() > 1u64 {
+            out.push(SlotMatchData {
+                slot, name: sname, why: swhy, state: "ambiguous",
+                bound_connection_id: .None, candidates_json: cands,
+            })
+        } else if matching.len() >= 1u64 {
+            out.push(SlotMatchData {
+                slot, name: sname, why: swhy, state: "needs_consent",
+                bound_connection_id: .None, candidates_json: cands,
+            })
+        } else {
+            out.push(SlotMatchData {
+                slot, name: sname, why: swhy, state: "missing",
+                bound_connection_id: .None, candidates_json: "[]",
+            })
+        }
+    }
+    out
+}
+
+priv fn encode_slot_matches_json(matches: view Vec<SlotMatchData>) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(91u8)
+    for i in 0u64..matches.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let m = matches[i].clone()
+        b.push_byte(123u8)
+        json_push_kv_str(mut b, "slot", m.slot, true)
+        json_push_kv_str(mut b, "name", m.name, false)
+        json_push_kv_str(mut b, "why", m.why, false)
+        json_push_kv_str(mut b, "state", m.state, false)
+        if m.bound_connection_id is .Some(bid) { json_push_kv_str(mut b, "boundConnectionId", bid, false) }
+        json_push_kv_raw(mut b, "candidates", m.candidates_json, false)
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+/// Resolve a value binding (`{ const }`, `{ input, key }`, `{ row }`, `{ param }`) to canonical JSON.
+priv fn resolve_app_binding(
+    vc: std.json.Cursor,
+    inputs_json: str,
+    params_json: str,
+    row_json: str,
+) -> Option<str> {
+    if (try vc.opt_field("const")) is .Ok(.Some(cc)) {
+        return .Some(json_cursor_to_canonical(cc))
+    }
+    if (try vc.opt_str("input")) is .Ok(.Some(comp_id)) {
+        let key = match (try vc.opt_str("key")) { .Ok(.Some(v)) => v, _ => "" }
+        let ic = std.json.Cursor.new(std.bytes.of_str(inputs_json).view_of())
+        if (try ic.opt_field(comp_id)) is .Ok(.Some(cc)) {
+            if key.len() > 0u64 {
+                if (try cc.opt_field(key)) is .Ok(.Some(kv)) {
+                    let vj = json_cursor_to_canonical(kv)
+                    if vj != "null" && vj != "\"\"" { return .Some(vj) }
+                }
+            } else {
+                let vj = json_cursor_to_canonical(cc)
+                if vj != "null" && vj != "\"\"" { return .Some(vj) }
+            }
+        }
+        return .None
+    }
+    if (try vc.opt_str("row")) is .Ok(.Some(field)) {
+        let rc = std.json.Cursor.new(std.bytes.of_str(row_json).view_of())
+        if (try rc.opt_field(field)) is .Ok(.Some(fv)) {
+            return .Some(json_cursor_to_canonical(fv))
+        }
+        return .None
+    }
+    if (try vc.opt_str("param")) is .Ok(.Some(pname)) {
+        let prc = std.json.Cursor.new(std.bytes.of_str(params_json).view_of())
+        if (try prc.opt_field(pname)) is .Ok(.Some(fv)) {
+            return .Some(json_cursor_to_canonical(fv))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn resolve_slot_server_url(
+    data_dir: str,
+    matches: view Vec<SlotMatchData>,
+    slot: str,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    for i in 0u64..matches.len() {
+        if matches[i].slot == slot {
+            if matches[i].state == "matched" {
+                if matches[i].bound_connection_id.clone() is .Some(cid) {
+                    if mcp_server_find(data_dir, cid) is .Some(srv) {
+                        if srv.url is .Some(u) { return .Ok(u) }
+                    }
+                }
+                return .Err(("broken", "Connection \"${matches[i].name}\" has no HTTP URL."))
+            }
+            if matches[i].state == "needs_consent" {
+                return .Err(("needs_consent", "Choose which local connection backs \"${matches[i].name}\"."))
+            }
+            return .Err(("missing", "Connection \"${matches[i].name}\" is not set up on this computer."))
+        }
+    }
+    // Direct fallback by server id if slot matches a registered MCP server
+    if mcp_server_find(data_dir, slot.clone()) is .Some(srv) {
+        if srv.url is .Some(u) { return .Ok(u) }
+    }
+    .Err(("missing", "Connection \"${slot}\" is not set up on this computer."))
+}
+
+priv fn app_cache_dir(data_dir: str) -> str { "${data_dir}/apps-cache" }
+
+priv fn app_invalidate_cache(data_dir: str, app_id: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("${app_cache_dir(data_dir)}/page_${app_id}.json")
+}
+
+/// Execute `apps.page` for one page: runs `list`, `get`, `tool`, and `script` sources (the latter via `ScriptExecutor`).
+priv fn execute_apps_page(
+    st: view AloneState,
+    app_id: str,
+    page_id: str,
+    doc: view ParsedAppDoc,
+    slot_bindings_json: str,
+    inputs_json: str,
+    params_json: str,
+    paging_json: str,
+) -> str needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    let now_iso = alone_now_iso()
+    let doc_hash = hash_app_doc(doc)
+    let matches = match_app_connections_data(st.eng.db, st.data_dir.clone(), doc, slot_bindings_json)
+
+    // Collect allowed servers for script sources
+    let allowed_srvs: Vec<str> = []
+    for mi in 0u64..matches.len() {
+        if matches[mi].state == "matched" {
+            allowed_srvs.push(matches[mi].slot.clone())
+            if matches[mi].bound_connection_id.clone() is .Some(bid) { allowed_srvs.push(bid) }
+        }
+    }
+
+    let sources_b = std.bytes.Bytes.with_capacity(2048u64)
+    sources_b.push_byte(123u8)
+    let sfirst = true
+    let script_specs: Vec<ScriptPageSourceSpec> = []
+
+    let qids = sorted_keys(doc.queries)
+    for qi in 0u64..qids.len() {
+        let qid = qids[qi].clone()
+        let qj = match (try doc.queries.get(qid.clone())) { .Ok(v) => v, .Err(_) => continue }
+        let qc = std.json.Cursor.new(std.bytes.of_str(qj).view_of())
+        let qpage = match (try qc.opt_str("pageId")) { .Ok(.Some(v)) => v, _ => "" }
+        if qpage.len() > 0u64 && qpage != page_id { continue }
+        let qkind = match (try qc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "list" }
+
+        if qkind == "script" {
+            let aid = match (try qc.opt_str("automationId")) { .Ok(.Some(v)) => v, _ => "" }
+            let src_opt = auto_get(st.eng.db, st.data_dir.clone(), aid.clone())
+            let (code, scope) = match src_opt {
+                .Some(s) => (s.code, s.manifest.scope),
+                .None => ("", "personal"),
+            }
+            script_specs.push(ScriptPageSourceSpec {
+                query_id: qid,
+                automation_id: aid,
+                source_code: code,
+                input_json: "{\"params\":${params_json},\"inputs\":${inputs_json}}",
+                scope,
+                approved: true,
+            })
+            continue
+        }
+
+        let conn_slot = match (try qc.opt_str("connection")) { .Ok(.Some(v)) => v, _ => "" }
+        let state_json = match resolve_slot_server_url(st.data_dir.clone(), matches, conn_slot.clone()) {
+            .Err((ek, em)) => "{\"queryId\":${std.json.encode(qid.clone())},\"status\":\"error\",\"error\":{\"kind\":${std.json.encode(ek)},\"message\":${std.json.encode(em)},\"canRetry\":true,\"canFixWithHelm\":false},\"fetchedAt\":${std.json.encode(now_iso.clone())},\"cached\":false,\"stale\":false}",
+            .Ok(url) => {
+                // Build MCP tool name + arguments
+                let (tool_name, args_j): (str, str) = if qkind == "list" {
+                    let res = match (try qc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => "" }
+                    let psize = match (try qc.opt_i64("pageSize")) { .Ok(.Some(v)) => v, _ => 25i64 }
+                    let page_num = 1i64
+                    let pgc = std.json.Cursor.new(std.bytes.of_str(paging_json.clone()).view_of())
+                    if (try pgc.opt_field(qid.clone())) is .Ok(.Some(qp)) {
+                        if (try qp.opt_i64("page")) is .Ok(.Some(pn)) { if pn > 0i64 { page_num = pn } }
+                    }
+                    let ab = std.bytes.Bytes.with_capacity(256u64)
+                    ab.push_str("{\"resource\":${std.json.encode(res)},\"page\":${std.text.show(page_num)},\"page_size\":${std.text.show(psize)}")
+                    // Resolve active filters
+                    if (try qc.opt_field("filters")) is .Ok(.Some(flc)) {
+                        let fb = std.bytes.Bytes.with_capacity(128u64)
+                        fb.push_byte(91u8)
+                        let ff = true
+                        let it = flc
+                        while true {
+                            match (try it.next_elem()) {
+                                .Ok(.Some(fel)) => {
+                                    let fld = match (try fel.opt_str("field")) { .Ok(.Some(v)) => v, _ => continue }
+                                    let op = match (try fel.opt_str("op")) { .Ok(.Some(v)) => v, _ => "eq" }
+                                    if (try fel.opt_field("value")) is .Ok(.Some(vc)) {
+                                        if resolve_app_binding(vc, inputs_json.clone(), params_json.clone(), "{}") is .Some(rv) {
+                                            if !ff { fb.push_byte(44u8) }
+                                            ff = false
+                                            fb.push_str("{\"field\":${std.json.encode(fld)},\"op\":${std.json.encode(op)},\"value\":${rv}}")
+                                        }
+                                    }
+                                },
+                                _ => break,
+                            }
+                        }
+                        fb.push_byte(93u8)
+                        if !ff { ab.push_str(",\"filters\":${helmd_oplog.bytes_to_str(fb)}") }
+                    }
+                    ab.push_byte(125u8)
+                    ("records_query", helmd_oplog.bytes_to_str(ab))
+                } else if qkind == "get" {
+                    let res = match (try qc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => "" }
+                    let id_v = match (try qc.opt_field("id")) {
+                        .Ok(.Some(vc)) => resolve_app_binding(vc, inputs_json.clone(), params_json.clone(), "{}") ?? "\"\"",
+                        _ => "\"\"",
+                    }
+                    ("records_get", "{\"resource\":${std.json.encode(res)},\"id\":${id_v}}")
+                } else {
+                    let tn = match (try qc.opt_str("tool")) { .Ok(.Some(v)) => v, _ => "" }
+                    let ab = std.bytes.Bytes.with_capacity(256u64)
+                    ab.push_byte(123u8)
+                    let af = true
+                    if (try qc.opt_field("args")) is .Ok(.Some(ac)) {
+                        let it = ac
+                        while true {
+                            match (try it.next_field()) {
+                                .Ok(.Some(fld)) => {
+                                    let k = std.text.from_utf8_slice(fld.key_raw) ?? ""
+                                    if resolve_app_binding(fld.value, inputs_json.clone(), params_json.clone(), "{}") is .Some(rv) {
+                                        if !af { ab.push_byte(44u8) }
+                                        af = false
+                                        ab.push_str("${std.json.encode(k)}:${rv}")
+                                    }
+                                },
+                                _ => break,
+                            }
+                        }
+                    }
+                    ab.push_byte(125u8)
+                    (tn, helmd_oplog.bytes_to_str(ab))
+                }
+
+                match mcp_http_call_tool(url, tool_name, args_j) {
+                    .Ok((is_err, val_j)) => {
+                        if is_err {
+                            "{\"queryId\":${std.json.encode(qid.clone())},\"status\":\"error\",\"error\":{\"kind\":\"broken\",\"message\":${std.json.encode(val_j)},\"canRetry\":true,\"canFixWithHelm\":true},\"fetchedAt\":${std.json.encode(now_iso.clone())},\"cached\":false,\"stale\":false}"
+                        } else {
+                            let vc = std.json.Cursor.new(std.bytes.of_str(val_j.clone()).view_of())
+                            let sb = std.bytes.Bytes.with_capacity(val_j.len() + 256u64)
+                            sb.push_str("{\"queryId\":${std.json.encode(qid.clone())},\"status\":\"ok\"")
+                            let has_rows = false
+                            if (try vc.opt_field("items")) is .Ok(.Some(ic)) {
+                                sb.push_str(",\"rows\":${json_cursor_to_canonical(ic)}")
+                                has_rows = true
+                            } else if (try vc.opt_field("rows")) is .Ok(.Some(rc)) {
+                                sb.push_str(",\"rows\":${json_cursor_to_canonical(rc)}")
+                                has_rows = true
+                            } else {
+                                sb.push_str(",\"data\":${val_j}")
+                            }
+                            if (try vc.opt_i64("total")) is .Ok(.Some(tot)) {
+                                sb.push_str(",\"total\":${std.text.show(tot)}")
+                            }
+                            if (try vc.opt_bool("hasMore")) is .Ok(.Some(hm)) {
+                                sb.push_str(",\"hasMore\":${if hm { "true" } else { "false" }}")
+                            }
+                            if !has_rows { sb.push_str(",\"page\":1") }
+                            sb.push_str(",\"fetchedAt\":${std.json.encode(now_iso.clone())},\"cached\":false,\"stale\":false}")
+                            helmd_oplog.bytes_to_str(sb)
+                        }
+                    },
+                    .Err(em) => "{\"queryId\":${std.json.encode(qid.clone())},\"status\":\"error\",\"error\":{\"kind\":\"offline\",\"message\":${std.json.encode(em)},\"canRetry\":true,\"canFixWithHelm\":false},\"fetchedAt\":${std.json.encode(now_iso.clone())},\"cached\":false,\"stale\":false}",
+                }
+            },
+        }
+        if !sfirst { sources_b.push_byte(44u8) }
+        sfirst = false
+        sources_b.push_str("${std.json.encode(qid)}:${state_json}")
+    }
+
+    // Run all `script` sources via the canonical `ScriptExecutor` boundary!
+    if script_specs.len() > 0u64 {
+        let sp_res = script_executor_run_page_sources(ScriptAppPageRequest {
+            app_id: app_id.clone(),
+            page_id: page_id.clone(),
+            allowed_servers: allowed_srvs,
+            restrict_servers: true,
+            sources: script_specs,
+        }, st.eng.db)
+        for si in 0u64..sp_res.sources.len() {
+            let sr = sp_res.sources[si].clone()
+            if !sfirst { sources_b.push_byte(44u8) }
+            sfirst = false
+            let sj = if sr.status is .Ok {
+                "{\"queryId\":${std.json.encode(sr.query_id.clone())},\"status\":\"ok\",\"data\":${sr.output_json},\"fetchedAt\":${std.json.encode(now_iso.clone())},\"cached\":false,\"stale\":false}"
+            } else {
+                "{\"queryId\":${std.json.encode(sr.query_id.clone())},\"status\":\"error\",\"error\":{\"kind\":\"broken\",\"message\":${std.json.encode(sr.error)},\"canRetry\":false,\"canFixWithHelm\":true},\"fetchedAt\":${std.json.encode(now_iso.clone())},\"cached\":false,\"stale\":false}"
+            }
+            sources_b.push_str("${std.json.encode(sr.query_id)}:${sj}")
+        }
+    }
+    sources_b.push_byte(125u8)
+
+    let out = std.bytes.Bytes.with_capacity(sources_b.len() + 512u64)
+    out.push_str("{\"appId\":${std.json.encode(app_id)},\"pageId\":${std.json.encode(page_id)},\"docHash\":${std.json.encode(doc_hash)},\"fetchedAt\":${std.json.encode(now_iso)},\"offline\":false,\"sources\":")
+    out.push_bytes(sources_b.view_of())
+    out.push_str(",\"connections\":${encode_slot_matches_json(matches)},\"warnings\":[]}")
+    helmd_oplog.bytes_to_str(out)
+}
+
+/// Find an action definition JSON inside `doc` (checking `doc.actions`, `table.rowButtons`, `detail.actions`, `form`, `widget.button`).
+priv fn find_app_action_spec(doc: view ParsedAppDoc, action_id: Option<str>, component_id: Option<str>, action_key: Option<str>) -> Option<str> {
+    if action_id.clone() is .Some(aid) {
+        if (try doc.actions.get(aid)) is .Ok(aj) { return .Some(aj) }
+    }
+    if component_id is .Some(cid) {
+        if (try doc.components.get(cid)) is .Ok(cj) {
+            let cc = std.json.Cursor.new(std.bytes.of_str(cj.clone()).view_of())
+            let ctype = match (try cc.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+            if ctype == "table" {
+                if (try cc.opt_field("rowButtons")) is .Ok(.Some(rbc)) {
+                    let it = rbc
+                    while true {
+                        match (try it.next_elem()) {
+                            .Ok(.Some(btn)) => {
+                                let bid = match (try btn.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                                let blbl = match (try btn.opt_str("label")) { .Ok(.Some(v)) => v, _ => "" }
+                                let key_ok = match action_key.clone() {
+                                    .Some(ak) => ak == bid || ak == blbl || ak.ends_with(":${bid}") || ak.ends_with(":${blbl}"),
+                                    .None => true,
+                                }
+                                if key_ok {
+                                    if (try btn.opt_field("action")) is .Ok(.Some(ac)) {
+                                        return .Some(json_cursor_to_canonical(ac))
+                                    }
+                                }
+                            },
+                            _ => break,
+                        }
+                    }
+                }
+            } else if ctype == "form" {
+                return .Some(cj)
+            } else if ctype == "widget" {
+                if (try cc.opt_field("toolAction")) is .Ok(.Some(ac)) {
+                    return .Some(json_cursor_to_canonical(ac))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Dispatch `mcp.servers.{list,register,remove}` and all 9 Apps Runtime RPCs.
+pub fn apps_runtime_rpc_dispatch(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host } {
+    let m = ctx.method
+    let id = ctx.id
+    let pc = std.json.Cursor.new(std.bytes.of_str(ctx.params_raw.clone()).view_of())
+
+    // --- MCP server registration RPCs (needed for Apps connections + Laundry MCP) ---
+    if m == "mcp.servers.list" {
+        let srvs = mcp_servers_load(st.data_dir.clone())
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str("{\"servers\":[")
+        for i in 0u64..srvs.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_str(encode_mcp_server_json(srvs[i].clone()))
+        }
+        b.push_str("]}")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(b))))
+    }
+    if m == "mcp.servers.register" {
+        let sid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let name = match (try pc.opt_str("name")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { sid.clone() }, _ => sid.clone() }
+        let transport = match (try pc.opt_str("transport")) { .Ok(.Some(v)) => v, _ => "http" }
+        let url: Option<str> = match (try pc.opt_str("url")) { .Ok(v) => v, _ => .None }
+        let command: Option<str> = match (try pc.opt_str("command")) { .Ok(v) => v, _ => .None }
+        let enabled = match (try pc.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => true }
+        let saved = mcp_server_upsert(st.data_dir.clone(), McpServerEntry { id: sid, name, transport, url, command, enabled })
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"server\":${encode_mcp_server_json(saved)}}")))
+    }
+    if m == "mcp.servers.remove" {
+        let sid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let ok = mcp_server_remove(st.data_dir.clone(), sid)
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":${if ok { "true" } else { "false" }}}")))
+    }
+
+    // 1. `apps.connections`
+    if m == "apps.connections" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let .Some((_, doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let matches = match_app_connections_data(st.eng.db, st.data_dir.clone(), doc, app.slot_bindings_json)
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"connections\":${encode_slot_matches_json(matches)}}")))
+    }
+
+    // 2. `apps.page`
+    if m == "apps.page" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let page_id = match (try pc.opt_str("pageId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "pageId is required"))),
+        }
+        let inputs_j = match (try pc.opt_field("inputs")) { .Ok(.Some(c)) => json_cursor_to_canonical(c), _ => "{}" }
+        let params_j = match (try pc.opt_field("params")) { .Ok(.Some(c)) => json_cursor_to_canonical(c), _ => "{}" }
+        let paging_j = match (try pc.opt_field("paging")) { .Ok(.Some(c)) => json_cursor_to_canonical(c), _ => "{}" }
+
+        let app_opt = app_load_row(st.eng.db, app_id.clone(), false)
+        let (doc, bindings): (ParsedAppDoc, str) = match (try pc.opt_field("draftDoc")) {
+            .Ok(.Some(dc)) => match parse_app_doc_cursor(dc, .Some(app_id.clone())) {
+                .Ok(d) => (d, match app_opt { .Some(a) => a.slot_bindings_json, .None => "{}" }),
+                .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+            },
+            _ => {
+                let .Some(app) = app_opt else {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+                }
+                if app_origin_hub_id(app.origin_json.clone()) is .Some(hid) {
+                    if app_get_whole_recall_reason(st.eng.db, hid) is .Some(r) {
+                        return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", r)))
+                    }
+                }
+                let .Some((_, d)) = app_load_head_doc(st.eng.db, app.clone()) else {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+                }
+                (d, app.slot_bindings_json)
+            },
+        }
+        if !doc.pages.contains(page_id.clone()) {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Page ${page_id} does not exist in \"${doc.name}\".")))
+        }
+        let page_res = execute_apps_page(st, app_id, page_id, doc, bindings, inputs_j, params_j, paging_j)
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, page_res)))
+    }
+
+    // 3. `apps.action`
+    if m == "apps.action" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let req_id = match (try pc.opt_str("requestId")) { .Ok(.Some(v)) => v, _ => alone_new_id("act") }
+        let action_id: Option<str> = match (try pc.opt_str("actionId")) { .Ok(v) => v, _ => .None }
+        let comp_id: Option<str> = match (try pc.opt_str("componentId")) { .Ok(v) => v, _ => .None }
+        let action_key: Option<str> = match (try pc.opt_str("actionKey")) { .Ok(v) => v, _ => .None }
+        let confirmed = match (try pc.opt_bool("confirmed")) { .Ok(.Some(v)) => v, _ => false }
+        let dry_run = match (try pc.opt_bool("dryRun")) { .Ok(.Some(v)) => v, _ => false }
+        let row_j = match (try pc.opt_field("row")) { .Ok(.Some(c)) => json_cursor_to_canonical(c), _ => "{}" }
+        let args_in = match (try pc.opt_field("args")) { .Ok(.Some(c)) => json_cursor_to_canonical(c), _ => "{}" }
+        let params_j = match (try pc.opt_field("params")) { .Ok(.Some(c)) => json_cursor_to_canonical(c), _ => "{}" }
+
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        if app_origin_hub_id(app.origin_json.clone()) is .Some(hid) {
+            if app_get_whole_recall_reason(st.eng.db, hid.clone()) is .Some(r) {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", r)))
+            }
+            let precalls = app_get_part_recalls(st.eng.db, hid)
+            for ri in 0u64..precalls.len() {
+                let (rk, rt, rr) = precalls[ri].clone()
+                if (rk == "action" && (rt == (action_id.clone() ?? "") || rt == (action_key.clone() ?? "")))
+                    || (rk == "component" && rt == (comp_id.clone() ?? ""))
+                {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"status\":\"error\",\"requestId\":${std.json.encode(req_id)},\"message\":${std.json.encode("An admin turned this off: ${rr}")}}")))
+                }
+            }
+        }
+        let .Some((_, doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let .Some(act_j) = find_app_action_spec(doc, action_id, comp_id, action_key) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"status\":\"error\",\"requestId\":${std.json.encode(req_id)},\"message\":\"Action not found in app.\"}")))
+        }
+        let ac = std.json.Cursor.new(std.bytes.of_str(act_j).view_of())
+        let conn_slot = match (try ac.opt_str("connection")) { .Ok(.Some(v)) => v, _ => "" }
+        let tool_name = match (try ac.opt_str("tool")) { .Ok(.Some(v)) => v, _ => "" }
+        if !confirmed && !dry_run {
+            if (try ac.opt_field("confirm")) is .Ok(.Some(cfc)) {
+                let cf_j = json_cursor_to_canonical(cfc)
+                if cf_j != "null" && cf_j != "false" {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"status\":\"needs_confirm\",\"requestId\":${std.json.encode(req_id)},\"confirm\":${cf_j}}")))
+                }
+            }
+        }
+        // Build resolved action arguments
+        let eff_args = if args_in != "{}" && args_in != "null" { args_in } else {
+            let ab = std.bytes.Bytes.with_capacity(256u64)
+            ab.push_byte(123u8)
+            let af = true
+            if (try ac.opt_field("input")) is .Ok(.Some(inc)) {
+                let it = inc
+                while true {
+                    match (try it.next_field()) {
+                        .Ok(.Some(fld)) => {
+                            let k = std.text.from_utf8_slice(fld.key_raw) ?? ""
+                            if resolve_app_binding(fld.value, "{}", params_j.clone(), row_j.clone()) is .Some(rv) {
+                                if !af { ab.push_byte(44u8) }
+                                af = false
+                                ab.push_str("${std.json.encode(k)}:${rv}")
+                            }
+                        },
+                        _ => break,
+                    }
+                }
+            }
+            ab.push_byte(125u8)
+            helmd_oplog.bytes_to_str(ab)
+        }
+        if dry_run {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"status\":\"dry_run\",\"requestId\":${std.json.encode(req_id)},\"tool\":${std.json.encode(tool_name)},\"args\":${eff_args}}")))
+        }
+        let matches = match_app_connections_data(st.eng.db, st.data_dir.clone(), doc, app.slot_bindings_json)
+        match resolve_slot_server_url(st.data_dir.clone(), matches, conn_slot) {
+            .Err((_, em)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"status\":\"error\",\"requestId\":${std.json.encode(req_id)},\"message\":${std.json.encode(em)}}"))),
+            .Ok(url) => match mcp_http_call_tool(url, tool_name, eff_args) {
+                .Ok((is_err, val_j)) => {
+                    if is_err {
+                        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"status\":\"error\",\"requestId\":${std.json.encode(req_id)},\"message\":${std.json.encode(val_j)}}")))
+                    }
+                    app_invalidate_cache(st.data_dir.clone(), app_id)
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"status\":\"done\",\"requestId\":${std.json.encode(req_id)},\"result\":${val_j}}")))
+                },
+                .Err(em) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"status\":\"error\",\"requestId\":${std.json.encode(req_id)},\"message\":${std.json.encode(em)}}"))),
+            },
+        }
+    }
+
+    // 4. `apps.check` (static + live)
+    if m == "apps.check" {
+        let app_id_opt: Option<str> = match (try pc.opt_str("appId")) { .Ok(v) => v, _ => .None }
+        let live = match (try pc.opt_bool("live")) { .Ok(.Some(v)) => v, _ => false }
+        let app_opt: Option<AppRowData> = match app_id_opt.clone() { .Some(aid) => app_load_row(st.eng.db, aid, false), .None => .None }
+        let doc_opt: Option<ParsedAppDoc> = match (try pc.opt_field("doc")) {
+            .Ok(.Some(dc)) => match parse_app_doc_cursor(dc, app_id_opt.clone()) { .Ok(d) => .Some(d), .Err(_) => .None },
+            _ => match app_opt.clone() {
+                .Some(a) => match app_load_head_doc(st.eng.db, a) { .Some((_, d)) => .Some(d), .None => .None },
+                .None => .None,
+            },
+        }
+        let .Some(doc) = doc_opt else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App was not found.")))
+        }
+        let issues = static_check_app_doc(doc)
+        if live {
+            let sb = match app_opt { .Some(a) => a.slot_bindings_json, .None => "{}" }
+            let matches = match_app_connections_data(st.eng.db, st.data_dir.clone(), doc, sb)
+            for mi in 0u64..matches.len() {
+                if matches[mi].state != "matched" {
+                    issues.push("Connection \"${matches[mi].name}\" is ${matches[mi].state}.")
+                }
+            }
+        }
+        let ok = issues.len() == 0u64
+        let ib = std.bytes.Bytes.with_capacity(256u64)
+        let ob = std.bytes.Bytes.with_capacity(256u64)
+        ib.push_byte(91u8)
+        ob.push_byte(91u8)
+        for i in 0u64..issues.len() {
+            if i > 0u64 { ib.push_byte(44u8); ob.push_byte(44u8) }
+            ib.push_str("{\"severity\":\"blocker\",\"code\":\"check\",\"message\":${std.json.encode(issues[i].clone())}}")
+            ob.push_str(std.json.encode(issues[i].clone()))
+        }
+        ib.push_byte(93u8)
+        ob.push_byte(93u8)
+        let res = "{\"ok\":${if ok { "true" } else { "false" }},\"releaseReady\":${if ok { "true" } else { "false" }},\"issues\":${helmd_oplog.bytes_to_str(ib)},\"oneLineIssues\":${helmd_oplog.bytes_to_str(ob)},\"liveChecked\":${if live { "true" } else { "false" }}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 5. `apps.autoPage`
+    if m == "apps.autoPage" {
+        let conn = match (try pc.opt_str("connection")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "connection is required"))) }
+        let resource = match (try pc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "resource is required"))) }
+        let kind = match (try pc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "list" }
+        let rec_id_raw: Option<str> = match (try pc.opt_field("id")) {
+            .Ok(.Some(rc)) => { let j = json_cursor_to_canonical(rc); if j != "null" { .Some(j) } else { .None } },
+            _ => .None,
+        }
+        let .Some(srv) = mcp_server_find(st.data_dir.clone(), conn.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Connection \"${conn}\" was not found.")))
+        }
+        let .Some(url) = srv.url else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Connection \"${conn}\" has no HTTP URL.")))
+        }
+        let (tname, targs) = if kind == "detail" && (rec_id_raw.clone() is .Some(rid_j)) {
+            ("records_get", "{\"resource\":${std.json.encode(resource.clone())},\"id\":${rid_j}}")
+        } else {
+            ("records_query", "{\"resource\":${std.json.encode(resource.clone())},\"page\":1,\"page_size\":25}")
+        }
+        let data_j = match mcp_http_call_tool(url, tname, targs) {
+            .Ok((_, v)) => v,
+            .Err(em) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", em))),
+        }
+        let res = "{\"connection\":${std.json.encode(conn)},\"resource\":${std.json.encode(resource)},\"kind\":${std.json.encode(kind)},\"data\":${data_j}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 6. `apps.promoteAutoPage`
+    if m == "apps.promoteAutoPage" {
+        let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))) }
+        let conn = match (try pc.opt_str("connection")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "connection is required"))) }
+        let resource = match (try pc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "resource is required"))) }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let .Some((_, cur_doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let doc = cur_doc.clone()
+        let pid = alone_new_id("pg")
+        let qid = alone_new_id("qry")
+        let cid = alone_new_id("cmp")
+        doc.queries.insert(qid.clone(), "{\"connection\":${std.json.encode(conn)},\"kind\":\"list\",\"pageId\":${std.json.encode(pid.clone())},\"pageSize\":25,\"resource\":${std.json.encode(resource.clone())}}")
+        doc.components.insert(cid.clone(), "{\"columns\":[],\"query\":${std.json.encode(qid)},\"rowIdField\":\"id\",\"title\":${std.json.encode(resource.clone())},\"type\":\"table\"}")
+        doc.pages.insert(pid.clone(), "{\"components\":[${std.json.encode(cid)}],\"name\":${std.json.encode(resource.clone())}}")
+        doc.revision = cur_doc.revision + 1i64
+        match app_store_commit_next(mut st, app, doc, "me", "Added ${resource} page", .None, .None, .None) {
+            .Ok((uapp, _, udoc)) => {
+                let res = "{\"summary\":${encode_app_summary_json(uapp, udoc.pages.len())},\"doc\":${encode_canonical_app_doc(udoc)},\"pageId\":${std.json.encode(pid)}}"
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+        }
+    }
+
+    // 7 & 8. `apps.recordHistory` and `apps.recordComments`
+    if m == "apps.recordHistory" || m == "apps.recordComments" {
+        let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))) }
+        let conn = match (try pc.opt_str("connection")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "connection is required"))) }
+        let resource = match (try pc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "resource is required"))) }
+        let rec_id_j = match (try pc.opt_field("recordId")) {
+            .Ok(.Some(rc)) => {
+                let j = json_cursor_to_canonical(rc)
+                if j != "null" { j } else { return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "recordId is required"))) }
+            },
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "recordId is required"))),
+        }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let .Some((_, doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let matches = match_app_connections_data(st.eng.db, st.data_dir.clone(), doc, app.slot_bindings_json)
+        let .Ok(url) = resolve_slot_server_url(st.data_dir.clone(), matches, conn) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Connection is not available.")))
+        }
+        let tool = if m == "apps.recordHistory" { "record_versions" } else { "record_comments" }
+        match mcp_http_call_tool(url, tool, "{\"resource\":${std.json.encode(resource)},\"id\":${rec_id_j}}") {
+            .Ok((false, val_j)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, val_j))),
+            .Ok((true, err_j)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", err_j))),
+            .Err(em) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", em))),
+        }
+    }
+
+    // 9. `apps.flagIssue`
+    if m == "apps.flagIssue" {
+        let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))) }
+        let title = match (try pc.opt_str("title")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "title is required"))) }
+        let detail: Option<str> = match (try pc.opt_str("detail")) { .Ok(v) => v, _ => .None }
+        let iid = alone_new_id("iss")
+        let at = alone_now_iso()
+        let hub_status = if hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some(_) { "waiting" } else { "no_hub" }
+        let cdir = app_cache_dir(st.data_dir.clone())
+        let _ = try std.sys.Fs.make_dir_all(cdir.clone())
+        let entry = "{\"issueId\":${std.json.encode(iid.clone())},\"appId\":${std.json.encode(app_id)},\"title\":${std.json.encode(title)},${match detail { .Some(d) => "\"detail\":${std.json.encode(d)},", .None => "" }}\"at\":${std.json.encode(at.clone())},\"queuedForHub\":${if hub_status == "waiting" { "true" } else { "false" }},\"hubStatus\":${std.json.encode(hub_status)}}"
+        let _ = write_private_atomic("${cdir}/flagged-issues.json", "[${entry}]")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, entry)))
+    }
+
+    let _ = ws_hub
+    AloneRpcDispatch.Unhandled
+}

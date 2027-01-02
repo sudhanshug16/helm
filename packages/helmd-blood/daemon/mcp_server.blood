@@ -161,6 +161,21 @@ pub fn find_core_tool(name: str) -> Option<CoreToolMeta> {
     for i in 0u64..tools.len() {
         if tools[i].name == name { return .Some(tools[i].clone()) }
     }
+    let btools = helmd_connect.connect_browser_tool_defs()
+    for i in 0u64..btools.len() {
+        if btools[i].name == name {
+            let bt = btools[i].clone()
+            return .Some(CoreToolMeta {
+                name: bt.name,
+                title: bt.title,
+                description: bt.description,
+                input_schema_json: bt.input_schema_json,
+                read_only: bt.read_only,
+                owner_only: false,
+                open_world: true,
+            })
+        }
+    }
     .None
 }
 
@@ -623,11 +638,15 @@ pub fn execute_core_tool_local(
 
 pub fn execute_core_tool(
     mut st: AloneState,
+    ws_hub: view AloneWsHub,
     events: view AloneEventPublisher,
     name: str,
     args_json: str,
     thread_ref: Option<str>,
-) -> ToolExecOutcome needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+) -> ToolExecOutcome needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
+    if name.starts_with("helm_browser_") {
+        return area_connect_call_mcp_tool(mut st, ws_hub, name, args_json, thread_ref)
+    }
     if name == "mcp_list_tools" || name == "mcp_call" {
         if execute_extended_tool(mut st, events, name.clone(), args_json, thread_ref) is .Some(ext_res) {
             return match ext_res {
@@ -668,6 +687,7 @@ priv fn mcp_ok_result_json(output_json: str) -> str {
 
 priv fn mcp_format_tools_list(db: helmd_sqlite.Db, thread_ref: Option<str>) -> str needs { helmd_sqlite.Sqlite } {
     let tools = core_helm_tools()
+    let btools = helmd_connect.connect_browser_tool_defs()
     let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("{\"tools\":[")
     let first = true
@@ -677,6 +697,13 @@ priv fn mcp_format_tools_list(db: helmd_sqlite.Db, thread_ref: Option<str>) -> s
         if !first { out.push_byte(44u8) }
         first = false
         out.push_str("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema_json},\"annotations\":{\"readOnlyHint\":${if t.read_only { "true" } else { "false" }},\"destructiveHint\":false,\"openWorldHint\":${if t.open_world { "true" } else { "false" }}}}")
+    }
+    for i in 0u64..btools.len() {
+        let bt = btools[i].clone()
+        if !is_tool_allowed_for_thread(db, thread_ref.clone(), bt.name.clone()) { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("{\"name\":${std.json.encode(bt.name)},\"title\":${std.json.encode(bt.title)},\"description\":${std.json.encode(bt.description)},\"inputSchema\":${bt.input_schema_json},\"annotations\":{\"readOnlyHint\":${if bt.read_only { "true" } else { "false" }},\"destructiveHint\":false,\"openWorldHint\":true}}")
     }
     out.push_str("]}")
     helmd_oplog.bytes_to_str(out)
@@ -688,7 +715,7 @@ priv fn mcp_dispatch_one(
     msg_cur: std.json.Cursor,
     thread_ref: Option<str>,
     mut out_session_id: Option<str>,
-) -> Option<str> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+) -> Option<str> needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
     let id_raw_opt = helmd_agents.extract_raw_json_field(msg_cur, "id")
     let is_notif = id_raw_opt is .None
     let id_raw = id_raw_opt ?? "null"
@@ -746,7 +773,7 @@ priv fn mcp_dispatch_one(
             }
         }
         let pub_h = ws_hub.publisher()
-        let res_j = match execute_core_tool(mut st, pub_h, tname, args_j, thread_ref) {
+        let res_j = match execute_core_tool(mut st, ws_hub, pub_h, tname, args_j, thread_ref) {
             .Ok { output_json } => mcp_ok_result_json(output_json),
             .Denied { reason } => "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode("Denied: ${reason}")}}],\"isError\":true}",
             .Err { message } => "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}],\"isError\":true}",
@@ -764,7 +791,7 @@ pub fn handle_mcp_http(
     ctx: AloneHttpCtx,
     req: http.Request,
     ws_hub: view AloneWsHub,
-) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
     // Reject cross-origin browser requests on `/mcp` (even with a Bearer token!)
     if ctx.origin_header.clone() is .Some(orig) {
         let low_o = std.text.ascii_lower_str(orig.trim().clone())
@@ -857,15 +884,24 @@ pub fn handle_tools_rpc(
     mut st: AloneState,
     ctx: AloneRpcCtx,
     ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
     if ctx.method == "tools.list" {
         let tools = core_helm_tools()
-        let out = std.bytes.Bytes.with_capacity(2048u64)
+        let btools = helmd_connect.connect_browser_tool_defs()
+        let out = std.bytes.Bytes.with_capacity(3072u64)
         out.push_str("{\"tools\":[")
+        let count: u64 = 0u64
         for i in 0u64..tools.len() {
-            if i > 0u64 { out.push_byte(44u8) }
+            if count > 0u64 { out.push_byte(44u8) }
+            count += 1u64
             let t = tools[i].clone()
             out.push_str("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema_json},\"readOnly\":${if t.read_only { "true" } else { "false" }},\"ownerOnly\":${if t.owner_only { "true" } else { "false" }}}")
+        }
+        for i in 0u64..btools.len() {
+            if count > 0u64 { out.push_byte(44u8) }
+            count += 1u64
+            let bt = btools[i].clone()
+            out.push_str("{\"name\":${std.json.encode(bt.name)},\"title\":${std.json.encode(bt.title)},\"description\":${std.json.encode(bt.description)},\"inputSchema\":${bt.input_schema_json},\"readOnly\":${if bt.read_only { "true" } else { "false" }},\"ownerOnly\":false}")
         }
         out.push_str("]}")
         return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, helmd_oplog.bytes_to_str(out)), event: .None }
@@ -879,7 +915,7 @@ pub fn handle_tools_rpc(
         }
         let args_j = helmd_agents.extract_raw_json_field(pc, "arguments") ?? "{}"
         let pub_h = ws_hub.publisher()
-        let body = match execute_core_tool(mut st, pub_h, name, args_j, .None) {
+        let body = match execute_core_tool(mut st, ws_hub, pub_h, name, args_j, .None) {
             .Ok { output_json } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"ok\",\"output\":${output_json}}"),
             .Denied { reason } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"denied\",\"reason\":${std.json.encode(reason)}}"),
             .Err { message } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"error\",\"error\":${std.json.encode(message)}}"),

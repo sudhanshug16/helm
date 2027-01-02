@@ -1,0 +1,979 @@
+namespace helmd_blood
+
+// ============================================================================
+// Company Apps Sync, Hub Catalogue, Sharing, 3-Way Merge & Conflict Resolution,
+// Company Setup (`setup_items`, `conflict_answers`), and Approvals —
+// All 14 remaining `apps_automations` RPCs (`apps.catalogue`, `apps.install`,
+// `apps.sharePreview`, `apps.share`, `apps.updateCheck`, `apps.resolveConflict`,
+// `company.setup.status`, `company.setup.sync`, `company.setup.goBack`,
+// `company.setup.resolveConflict`, `company.setup.give`, `company.setup.releases`,
+// `company.approvals.list`, `company.approvals.decide`).
+// ============================================================================
+
+priv const COMPANY_SETUP_STATE_KEY: str = "company.setup.state"
+priv const PENDING_SHARES_KEY: str = "local.company.pendingShares"
+
+pub struct MergeConflictItem {
+    pub id: str
+    pub field: str
+    pub kind: str
+    pub target_id: str
+    pub label: str
+    pub mine_json: str
+    pub theirs_json: str
+    pub base_json: str
+    pub mine_summary: str
+    pub theirs_summary: str
+}
+
+priv fn encode_conflict_item_json(c: MergeConflictItem) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "id", c.id, true)
+    json_push_kv_str(mut b, "field", c.field, false)
+    json_push_kv_str(mut b, "kind", c.kind, false)
+    json_push_kv_str(mut b, "targetId", c.target_id, false)
+    json_push_kv_str(mut b, "label", c.label, false)
+    json_push_kv_raw(mut b, "mine", c.mine_json, false)
+    json_push_kv_raw(mut b, "theirs", c.theirs_json, false)
+    json_push_kv_raw(mut b, "base", c.base_json, false)
+    json_push_kv_str(mut b, "mineSummary", c.mine_summary, false)
+    json_push_kv_str(mut b, "theirsSummary", c.theirs_summary, false)
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+priv fn encode_conflicts_list_json(cs: view Vec<MergeConflictItem>) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(91u8)
+    for i in 0u64..cs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(encode_conflict_item_json(cs[i].clone()))
+    }
+    b.push_byte(93u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+priv fn merge_map_3way(
+    base: view Map<str, str>,
+    mine: view Map<str, str>,
+    theirs: view Map<str, str>,
+    prefix: str,
+    kind: str,
+    mut conflicts: Vec<MergeConflictItem>,
+) -> Map<str, str> {
+    let all_keys: Vec<str> = []
+    let bks = sorted_keys(base)
+    let mks = sorted_keys(mine)
+    let tks = sorted_keys(theirs)
+    for i in 0u64..bks.len() { if !str_vec_contains(all_keys, bks[i].clone()) { all_keys.push(bks[i].clone()) } }
+    for i in 0u64..mks.len() { if !str_vec_contains(all_keys, mks[i].clone()) { all_keys.push(mks[i].clone()) } }
+    for i in 0u64..tks.len() { if !str_vec_contains(all_keys, tks[i].clone()) { all_keys.push(tks[i].clone()) } }
+
+    let out: Map<str, str> = Map.new()
+    for i in 0u64..all_keys.len() {
+        let k = all_keys[i].clone()
+        let bv: Option<str> = try base.get(k.clone())
+        let mv: Option<str> = try mine.get(k.clone())
+        let tv: Option<str> = try theirs.get(k.clone())
+        let bs = bv.clone() ?? "null"
+        let ms = mv.clone() ?? "null"
+        let ts = tv.clone() ?? "null"
+
+        if ms == ts {
+            if mv is .Some(v) { out.insert(k, v) }
+        } else if ms == bs {
+            // Unchanged locally -> take theirs cleanly
+            if tv is .Some(v) { out.insert(k, v) }
+        } else if ts == bs {
+            // Unchanged upstream -> keep mine cleanly
+            if mv is .Some(v) { out.insert(k, v) }
+        } else {
+            // Both sides modified differently -> keep mine for now and record a conflict!
+            if mv is .Some(v) { out.insert(k.clone(), v) }
+            let label = match (try std.json.Cursor.new(std.bytes.of_str(ms.clone()).view_of()).opt_str("label")) {
+                .Ok(.Some(l)) => if l.len() > 0u64 { l } else { k.clone() },
+                _ => match (try std.json.Cursor.new(std.bytes.of_str(ms.clone()).view_of()).opt_str("title")) {
+                    .Ok(.Some(t)) => if t.len() > 0u64 { t } else { k.clone() },
+                    _ => k.clone(),
+                },
+            }
+            let cid_h = app_sha256_hex("${prefix}.${k}|${ts}")
+            let cb = std.bytes.of_str(cid_h.clone())
+            let cid = "cnf_${std.text.from_utf8_slice(cb.view_of()[0u64..16u64]) ?? cid_h}"
+            conflicts.push(MergeConflictItem {
+                id: cid,
+                field: "${prefix}.${k}",
+                kind: kind.clone(),
+                target_id: k,
+                label,
+                mine_json: ms,
+                theirs_json: ts,
+                base_json: bs,
+                mine_summary: "Your version",
+                theirs_summary: "Company update",
+            })
+        }
+    }
+    out
+}
+
+/// 3-way merge of `ParsedAppDoc` (`base`, `mine`, `theirs`), preserving non-overlapping local edits
+/// and recording genuine field/part conflicts.
+pub fn merge_app_docs_3way(
+    base: view ParsedAppDoc,
+    mine: view ParsedAppDoc,
+    theirs: view ParsedAppDoc,
+) -> (ParsedAppDoc, Vec<MergeConflictItem>) {
+    let conflicts: Vec<MergeConflictItem> = []
+    let m_name = if mine.name == base.name { theirs.name.clone() } else { mine.name.clone() }
+    let m_icon = if mine.icon == base.icon { theirs.icon.clone() } else { mine.icon.clone() }
+    let m_desc = if mine.description == base.description { theirs.description.clone() } else { mine.description.clone() }
+    let m_home = if mine.home_page_id == base.home_page_id { theirs.home_page_id.clone() } else { mine.home_page_id.clone() }
+
+    let m_conns = merge_map_3way(base.connections, mine.connections, theirs.connections, "connections", "connection", mut conflicts)
+    let m_pages = merge_map_3way(base.pages, mine.pages, theirs.pages, "pages", "page", mut conflicts)
+    let m_comps = merge_map_3way(base.components, mine.components, theirs.components, "components", "component", mut conflicts)
+    let m_queries = merge_map_3way(base.queries, mine.queries, theirs.queries, "queries", "query", mut conflicts)
+    let m_actions = merge_map_3way(base.actions, mine.actions, theirs.actions, "actions", "action", mut conflicts)
+    let m_defs = merge_map_3way(base.definitions, mine.definitions, theirs.definitions, "definitions", "definition", mut conflicts)
+
+    let merged = ParsedAppDoc {
+        schema_version: mine.schema_version,
+        id: mine.id.clone(),
+        name: m_name,
+        icon: m_icon,
+        description: m_desc,
+        revision: mine.revision + 1i64,
+        home_page_id: m_home,
+        connections: m_conns,
+        pages: m_pages,
+        components: m_comps,
+        queries: m_queries,
+        actions: m_actions.clone(),
+        definitions: m_defs.clone(),
+        has_actions: m_actions.len() > 0u64,
+        has_definitions: m_defs.len() > 0u64,
+    }
+    (merged, conflicts)
+}
+
+priv fn hub_status_code_to_err(sc: u16, body: str) -> (str, str) {
+    let detail = match (try std.json.Cursor.new(std.bytes.of_str(body).view_of()).opt_str("error")) {
+        .Ok(.Some(v)) => v,
+        _ => "",
+    }
+    if sc == 401u16 || sc == 403u16 {
+        return ("forbidden", if detail.len() > 0u64 { detail } else { "You do not have permission for this in your company." })
+    }
+    if sc == 404u16 { return ("not_found", if detail.len() > 0u64 { detail } else { "Not found on your company's server." }) }
+    if sc == 400u16 || sc == 422u16 { return ("bad_request", if detail.len() > 0u64 { detail } else { "Your company's server could not accept that change." }) }
+    if sc == 409u16 { return ("conflict", if detail.len() > 0u64 { detail } else { "Someone else updated this first. Try again." }) }
+    ("unavailable", if detail.len() > 0u64 { detail } else { "Your company's server is currently unavailable." })
+}
+
+priv fn save_setting_raw(mut st: AloneState, key: str, value_json: str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let now = alone_now_iso()
+    let sf = "{\"key\":${std.json.encode(key.clone())},\"value_json\":${std.json.encode(value_json)},\"updated_at\":${std.json.encode(now)}}"
+    let _ = st.eng.commit("settings", key, "upsert", sf, false, .None, .None)
+}
+
+priv fn record_removed_notice(mut st: AloneState, hub_app_id: str, app_name: str, kind: str, reason: str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let at = alone_now_iso()
+    let h = app_sha256_hex("${hub_app_id}|${kind}|${reason}")
+    let hb = std.bytes.of_str(h.clone())
+    let nid = "notice_${std.text.from_utf8_slice(hb.view_of()[0u64..16u64]) ?? h}"
+    let cur_j = app_list_removed_notices_json(st.eng.db)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("[{\"id\":${std.json.encode(nid.clone())},\"hubAppId\":${std.json.encode(hub_app_id.clone())},\"appName\":${std.json.encode(app_name)},\"kind\":${std.json.encode(kind)},\"reason\":${std.json.encode(reason)},\"at\":${std.json.encode(at)}}")
+    let c = std.json.Cursor.new(std.bytes.of_str(cur_j).view_of())
+    let cnt: u64 = 1u64
+    while cnt < 20u64 {
+        match (try c.next_elem()) {
+            .Ok(.Some(el)) => {
+                let eh = match (try el.opt_str("hubAppId")) { .Ok(.Some(v)) => v, _ => "" }
+                let eid = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                if eid == nid || eh == hub_app_id { continue }
+                out.push_byte(44u8)
+                out.push_str(json_cursor_to_canonical(el))
+                cnt += 1u64
+            },
+            _ => break,
+        }
+    }
+    out.push_byte(93u8)
+    save_setting_raw(mut st, APP_REMOVED_NOTICES_KEY, helmd_oplog.bytes_to_str(out))
+}
+
+priv fn remember_whole_app_recall(mut st: AloneState, hub_app_id: str, name: str, reason: str, at: str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let cur_j = st.eng.db.get_setting("company.apps.recalledApps") ?? "{}"
+    let map = parse_json_obj_map(std.json.Cursor.new(std.bytes.of_str(cur_j).view_of()))
+    map.insert(hub_app_id.clone(), "{\"at\":${std.json.encode(at)},\"hubAppId\":${std.json.encode(hub_app_id)},\"name\":${std.json.encode(name)},\"reason\":${std.json.encode(reason)}}")
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    write_raw_map_json(mut b, map)
+    save_setting_raw(mut st, "company.apps.recalledApps", helmd_oplog.bytes_to_str(b))
+}
+
+/// Install or update one company app (`hub_app_id`) from Hub onto this pod.
+/// Returns `(updated, has_conflict, local_app_id)`.
+priv fn sync_one_hub_app(
+    mut st: AloneState,
+    proxy_port: u16,
+    hub_url: str,
+    api_key: str,
+    hub_app_id: str,
+) -> Result<(bool, bool, str), (str, str)> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    // 1. Fetch app detail (`GET /api/apps/:hubAppId`)
+    let det_res = hub_http_bg_text_req(proxy_port, .Get, "${hub_url}/api/apps/${hub_app_id}", .Some(api_key.clone()), .None)
+    let (sc, det_body) = match det_res {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(("unavailable", e)),
+    }
+
+    // Check if an existing local app matches this `hubAppId`
+    let existing_opt: Option<AppRowData> = .None
+    let all_apps = app_list_rows(st.eng.db, false)
+    for i in 0u64..all_apps.len() {
+        if app_origin_hub_id(all_apps[i].origin_json.clone()) == .Some(hub_app_id.clone()) {
+            existing_opt = .Some(all_apps[i].clone())
+            break
+        }
+    }
+
+    // Handle 403 recalled response or `state == "recalled"` / `recalled == true`
+    let dc = std.json.Cursor.new(std.bytes.of_str(det_body.clone()).view_of())
+    let det_state = match (try dc.opt_str("state")) { .Ok(.Some(v)) => v, _ => "" }
+    let det_recalled = match (try dc.opt_bool("recalled")) { .Ok(.Some(v)) => v, _ => false }
+    if sc == 403u16 || det_state == "recalled" || det_recalled {
+        let reason = match (try dc.opt_str("stateReason")) {
+            .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "Removed by your company." },
+            _ => match (try dc.opt_str("error")) { .Ok(.Some(v)) => v, _ => "Removed by your company." },
+        }
+        let now = alone_now_iso()
+        let app_nm = match existing_opt.clone() { .Some(a) => a.name, .None => hub_app_id.clone() }
+        remember_whole_app_recall(mut st, hub_app_id.clone(), app_nm.clone(), reason.clone(), now.clone())
+        if existing_opt is .Some(ex) {
+            let _ = st.eng.commit("apps", ex.id.clone(), "patch", "{\"deleted_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}", false, .None, .None)
+            record_removed_notice(mut st, hub_app_id.clone(), ex.name, "recalled", reason)
+            return .Ok((true, false, ex.id))
+        }
+        return .Ok((false, false, app_hub_local_id(hub_app_id)))
+    }
+    if sc < 200u16 || sc >= 300u16 {
+        return .Err(hub_status_code_to_err(sc, det_body))
+    }
+
+    let latest_rel = match (try dc.opt_i64("release")) { .Ok(.Some(v)) => v, _ => 1i64 }
+    let det_words = match (try dc.opt_str("words")) { .Ok(.Some(v)) => v, _ => "" }
+
+    // Already up to date?
+    if existing_opt.clone() is .Some(ex) {
+        let cur_rel = match ex.origin_json.clone() {
+            .Some(oj) => match (try std.json.Cursor.new(std.bytes.of_str(oj).view_of()).opt_i64("release")) { .Ok(.Some(r)) => r, _ => 0i64 },
+            .None => 0i64,
+        }
+        if cur_rel >= latest_rel {
+            return .Ok((false, false, ex.id))
+        }
+    }
+
+    // 2. Fetch release payload (`GET /api/apps/:hubAppId/releases/:release`)
+    let rel_res = hub_http_bg_text_req(proxy_port, .Get, "${hub_url}/api/apps/${hub_app_id}/releases/${std.text.show(latest_rel)}", .Some(api_key.clone()), .None)
+    let (rsc, rel_body) = match rel_res {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(("unavailable", e)),
+    }
+    if rsc < 200u16 || rsc >= 300u16 {
+        return .Err(hub_status_code_to_err(rsc, rel_body))
+    }
+    let rc = std.json.Cursor.new(std.bytes.of_str(rel_body).view_of())
+    let rel_words = match (try rc.opt_str("words")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { det_words.clone() }, _ => det_words.clone() }
+    let .Ok(.Some(doc_c)) = (try rc.opt_field("doc")) else {
+        return .Err(("unavailable", "Release response missing doc"))
+    }
+    let local_id = match existing_opt.clone() {
+        .Some(ex) => ex.id,
+        .None => app_hub_local_id(hub_app_id.clone()),
+    }
+    let .Ok(theirs_doc0) = parse_app_doc_cursor(doc_c, .Some(local_id.clone())) else {
+        return .Err(("unavailable", "Release doc could not be parsed"))
+    }
+    let theirs_doc = theirs_doc0
+    theirs_doc.id = local_id.clone()
+    let theirs_hash = hash_app_doc(theirs_doc)
+    let new_origin = "{\"baseHash\":${std.json.encode(theirs_hash)},\"hubAppId\":${std.json.encode(hub_app_id.clone())},\"release\":${std.text.show(latest_rel)}}"
+
+    // 3. Fresh install vs 3-way merge update!
+    match existing_opt {
+        .None => {
+            theirs_doc.revision = 0i64
+            match app_store_create_internal(mut st, theirs_doc, "company", if rel_words.len() > 0u64 { rel_words } else { "Installed from company" }, .Some(new_origin)) {
+                .Ok((app, _, _)) => {
+                    let req_id = "inst_${app_sha256_hex("${hub_app_id}|${std.text.show(latest_rel)}")}"
+                    let _ = hub_http_bg_text_req(proxy_port, .Post, "${hub_url}/api/apps/${hub_app_id}/install", .Some(api_key.clone()), .Some("{\"release\":${std.text.show(latest_rel)},\"requestId\":${std.json.encode(req_id)}}"))
+                    .Ok((true, false, app.id))
+                },
+                .Err(e) => .Err(("internal", e)),
+            }
+        },
+        .Some(ex) => {
+            let .Some((_, mine_doc)) = app_load_head_doc(st.eng.db, ex.clone()) else {
+                return .Err(("internal", "Existing app has no readable head version"))
+            }
+            let prev_rel = match ex.origin_json.clone() {
+                .Some(oj) => match (try std.json.Cursor.new(std.bytes.of_str(oj).view_of()).opt_i64("release")) { .Ok(.Some(r)) => r, _ => 0i64 },
+                .None => 0i64,
+            }
+            let bvid = app_base_version_id(ex.id.clone(), hub_app_id.clone(), prev_rel)
+            let base_doc = match app_load_version_row(st.eng.db, bvid) {
+                .Some(bvr) => match decode_app_doc_from_row(bvr.doc_json ?? "") {
+                    .Some(pl) => match parse_app_doc_str(pl, .Some(ex.id.clone())) { .Ok(bd) => bd, .Err(_) => mine_doc.clone() },
+                    .None => mine_doc.clone(),
+                },
+                .None => mine_doc.clone(),
+            }
+            let (merged_doc, conflicts) = merge_app_docs_3way(base_doc, mine_doc, theirs_doc.clone())
+            let conflicts_j = encode_conflicts_list_json(conflicts)
+            let now = alone_now_iso()
+            let news_words = if rel_words.len() > 0u64 { rel_words.clone() } else { "Updated to company release ${std.text.show(latest_rel)}." }
+            let news_j = "{\"at\":${std.json.encode(now.clone())},\"release\":${std.text.show(latest_rel)},\"words\":${std.json.encode(news_words.clone())}}"
+            // Store new immutable company base snapshot for `latest_rel`
+            let new_bvid = app_base_version_id(ex.id.clone(), hub_app_id.clone(), latest_rel)
+            let _ = app_commit_version_row(mut st, new_bvid, ex.id.clone(), .None, .None, now, "company", "Company release ${std.text.show(latest_rel)}", .Some(new_origin.clone()), theirs_doc, true)
+            match app_store_commit_next(mut st, ex.clone(), merged_doc, "company", news_words, .Some(new_origin), .Some(conflicts_j), .Some(news_j)) {
+                .Ok((uapp, _, _)) => .Ok((true, conflicts.len() > 0u64, uapp.id)),
+                .Err(e) => .Err(("internal", e)),
+            }
+        },
+    }
+}
+
+/// Remove company apps and company connections on Hub `401` (offboarded/revoked user) while preserving personal apps!
+priv fn cleanup_company_on_offboard(mut st: AloneState) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = alone_now_iso()
+    let apps = app_list_rows(st.eng.db, false)
+    for i in 0u64..apps.len() {
+        if app_origin_hub_id(apps[i].origin_json.clone()) is .Some(_) {
+            let _ = st.eng.commit("apps", apps[i].id.clone(), "patch", "{\"deleted_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}", false, .None, .None)
+        }
+    }
+    let co_conns = collect_company_connection_ids(st.eng.db)
+    for i in 0u64..co_conns.len() {
+        let _ = mcp_server_remove(st.data_dir.clone(), co_conns[i].clone())
+    }
+    if st.eng.db.query_rows_bin("SELECT id FROM setup_items WHERE state = 'on'", "[]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (sid, p1) = helmd_oplog.bin_str(rv, pos)
+                pos = p1
+                let _ = st.eng.commit("setup_items", sid, "patch", "{\"state\":\"removed_upstream\",\"updated_at\":${std.json.encode(now.clone())}}", false, .None, .None)
+            }
+        }
+    }
+}
+
+/// Apply one `HubSetupReleasePayload` JSON body from Hub `GET /api/setup` or `/api/setup/releases/:n`.
+priv fn apply_hub_setup_payload(
+    mut st: AloneState,
+    proxy_port: u16,
+    hub_url: str,
+    api_key: str,
+    raw_body: str,
+) -> Result<str, (str, str)> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let rc0 = std.json.Cursor.new(std.bytes.of_str(raw_body.clone()).view_of())
+    let root_c = match (try rc0.opt_field("setup")) {
+        .Ok(.Some(sc)) => {
+            let sj = json_cursor_to_canonical(sc)
+            if sj == "null" {
+                return .Ok("{\"synced\":true,\"release\":null,\"updated\":[],\"conflicts\":[],\"pendingExecutions\":[]}")
+            }
+            sc
+        },
+        _ => rc0,
+    }
+
+    let rel_num = match (try root_c.opt_i64("release")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let latest_rel = match (try root_c.opt_i64("latestRelease")) { .Ok(.Some(v)) => v, _ => rel_num }
+    let co_name: Option<str> = match (try root_c.opt_str("companyName")) { .Ok(v) => v, _ => .None }
+    let co_icon: Option<str> = match (try root_c.opt_str("companyIcon")) { .Ok(v) => v, _ => .None }
+    let my_role: Option<str> = match (try root_c.opt_str("role")) { .Ok(v) => v, _ => .None }
+    let words = match (try root_c.opt_str("words")) { .Ok(.Some(v)) => v, _ => "" }
+
+    let now = alone_now_iso()
+    let updated_keys: Vec<str> = []
+    let seen_keys: Vec<str> = []
+    let item_meta_map: Map<str, str> = Map.new()
+
+    if (try root_c.opt_field("items")) is .Ok(.Some(ic)) {
+        let it = ic
+        while true {
+            match (try it.next_elem()) {
+                .Ok(.Some(el)) => {
+                    let kind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => continue }
+                    let iid = match (try el.opt_str("itemId")) {
+                        .Ok(.Some(v)) => v,
+                        _ => match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => continue },
+                    }
+                    let label = match (try el.opt_str("label")) { .Ok(.Some(v)) => v, _ => iid.clone() }
+                    let must = match (try el.opt_bool("must")) { .Ok(.Some(v)) => v, _ => false }
+                    let locked_j = match (try el.opt_field("locked")) { .Ok(.Some(lc)) => json_cursor_to_canonical(lc), _ => "[]" }
+                    let data_j = match (try el.opt_field("data")) { .Ok(.Some(dc)) => json_cursor_to_canonical(dc), _ => "{}" }
+                    let skey = "${kind}:${iid}"
+                    seen_keys.push(skey.clone())
+                    item_meta_map.insert(skey.clone(), "{\"label\":${std.json.encode(label.clone())},\"locked\":${locked_j},\"must\":${if must { "true" } else { "false" }},\"who\":\"everybody\"}")
+
+                    // Apply item effect by kind
+                    let dc = std.json.Cursor.new(std.bytes.of_str(data_j.clone()).view_of())
+                    if kind == "app" {
+                        let hid = match (try dc.opt_str("hubAppId")) { .Ok(.Some(v)) => v, _ => iid.clone() }
+                        let _ = sync_one_hub_app(mut st, proxy_port, hub_url.clone(), api_key.clone(), hid)
+                        updated_keys.push(skey.clone())
+                    } else if kind == "connection" {
+                        let cname = match (try dc.opt_str("name")) { .Ok(.Some(v)) => v, _ => label.clone() }
+                        let ctrans = match (try dc.opt_str("transport")) { .Ok(.Some(v)) => v, _ => "http" }
+                        let curl: Option<str> = match (try dc.opt_str("url")) { .Ok(v) => v, _ => .None }
+                        let ccmd: Option<str> = match (try dc.opt_str("command")) { .Ok(v) => v, _ => .None }
+                        let _ = mcp_server_upsert(st.data_dir.clone(), McpServerEntry { id: iid.clone(), name: cname, transport: ctrans, url: curl, command: ccmd, enabled: true })
+                        updated_keys.push(skey.clone())
+                    } else if kind == "skill" {
+                        let stitle = match (try dc.opt_str("title")) { .Ok(.Some(v)) => v, _ => label.clone() }
+                        let sdesc = match (try dc.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+                        let sbody = match (try dc.opt_str("body")) { .Ok(.Some(v)) => v, _ => sdesc.clone() }
+                        let sk_id = "skl_co_${iid.clone()}"
+                        let skf = "{\"id\":${std.json.encode(sk_id.clone())},\"name\":${std.json.encode(stitle)},\"description\":${std.json.encode(sdesc)},\"content\":${std.json.encode(sbody)},\"enabled\":1,\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}"
+                        let _ = st.eng.commit("skills", sk_id, "upsert", skf, false, .None, .None)
+                        updated_keys.push(skey.clone())
+                    } else if kind == "automation" {
+                        let aname = match (try dc.opt_str("name")) { .Ok(.Some(v)) => v, _ => label.clone() }
+                        let adesc = match (try dc.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+                        let akind = match (try dc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "headless" }
+                        let aent = match (try dc.opt_str("entryFile")) { .Ok(.Some(v)) => v, _ => "index.ts" }
+                        let acode = match (try dc.opt_str("code")) { .Ok(.Some(v)) => v, _ => "" }
+                        if is_valid_automation_id(iid.clone()) {
+                            let am = AutomationManifestData {
+                                id: iid.clone(), name: aname, description: adesc, kind: akind, scope: "shared",
+                                version: "1.0.0", enabled: true, required_mcps: [], max_mcp_calls: 20i64,
+                                max_calls_per_tool: 5i64, max_duration_ms: 30000i64, max_rows_returned: 5000i64,
+                                block_on_n_plus_one: false, ui_mode: .None, entry_file: aent, ui_entry_file: .None,
+                                author: .Some("company"), tags: [], created_at: now.clone(), updated_at: now.clone(),
+                            }
+                            let _ = auto_write_and_publish(mut st, am, acode, .None)
+                        }
+                        updated_keys.push(skey.clone())
+                    } else {
+                        updated_keys.push(skey.clone())
+                    }
+
+                    // Persist `setup_items` row via op-log
+                    let sif = "{\"id\":${std.json.encode(skey.clone())},\"kind\":${std.json.encode(kind)},\"item_id\":${std.json.encode(iid)},\"base_json\":${std.json.encode(data_j)},\"release\":${std.text.show(rel_num)},\"state\":\"on\",\"conflict_json\":\"[]\",\"updated_at\":${std.json.encode(now.clone())}}"
+                    let _ = st.eng.commit("setup_items", skey, "upsert", sif, false, .None, .None)
+                },
+                _ => break,
+            }
+        }
+    }
+
+    // Handle setup recalls
+    if (try root_c.opt_field("recalls")) is .Ok(.Some(rcc)) {
+        let it = rcc
+        while true {
+            match (try it.next_elem()) {
+                .Ok(.Some(el)) => {
+                    let kind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => continue }
+                    let iid = match (try el.opt_str("itemId")) { .Ok(.Some(v)) => v, _ => continue }
+                    let reason = match (try el.opt_str("reason")) { .Ok(.Some(v)) => v, _ => "Removed by your company." }
+                    let skey = "${kind}:${iid}"
+                    let _ = st.eng.commit("setup_items", skey, "patch", "{\"state\":\"removed_upstream\",\"updated_at\":${std.json.encode(now.clone())}}", false, .None, .None)
+                    if kind == "app" {
+                        remember_whole_app_recall(mut st, iid.clone(), iid.clone(), reason.clone(), now.clone())
+                        let apps = app_list_rows(st.eng.db, false)
+                        for ai in 0u64..apps.len() {
+                            if app_origin_hub_id(apps[ai].origin_json.clone()) == .Some(iid.clone()) {
+                                let _ = st.eng.commit("apps", apps[ai].id.clone(), "patch", "{\"deleted_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}", false, .None, .None)
+                                record_removed_notice(mut st, iid.clone(), apps[ai].name, "recalled", reason.clone())
+                            }
+                        }
+                    } else if kind == "connection" {
+                        let _ = mcp_server_remove(st.data_dir.clone(), iid)
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+
+    // Save `company.setup.state` replicated setting
+    let meta_b = std.bytes.Bytes.with_capacity(256u64)
+    write_raw_map_json(mut meta_b, item_meta_map)
+    let st_b = std.bytes.Bytes.with_capacity(512u64)
+    st_b.push_byte(123u8)
+    if co_name is .Some(cn) { json_push_kv_str(mut st_b, "companyName", cn, true); st_b.push_byte(44u8) }
+    if co_icon is .Some(ci) { json_push_kv_str(mut st_b, "companyIcon", ci, true); st_b.push_byte(44u8) }
+    st_b.push_str("\"release\":${std.text.show(rel_num)},\"latestRelease\":${std.text.show(latest_rel)},\"syncedAt\":${std.json.encode(now.clone())},\"role\":${match my_role { .Some(r) => std.json.encode(r), .None => "null" }},\"news\":[${if words.len() > 0u64 { "{\"release\":${std.text.show(rel_num)},\"at\":${std.json.encode(now)},\"words\":${std.json.encode(words)}}" } else { "" }}],\"itemMeta\":")
+    st_b.push_bytes(meta_b.view_of())
+    st_b.push_byte(125u8)
+    save_setting_raw(mut st, COMPANY_SETUP_STATE_KEY, helmd_oplog.bytes_to_str(st_b))
+
+    let ub = std.bytes.Bytes.with_capacity(128u64)
+    ub.push_byte(91u8)
+    for i in 0u64..updated_keys.len() {
+        if i > 0u64 { ub.push_byte(44u8) }
+        ub.push_str(std.json.encode(updated_keys[i].clone()))
+    }
+    ub.push_byte(93u8)
+    .Ok("{\"synced\":true,\"release\":${std.text.show(rel_num)},\"updated\":${helmd_oplog.bytes_to_str(ub)},\"conflicts\":[],\"pendingExecutions\":[]}")
+}
+
+/// Dispatch all 14 Company Sync, Sharing, Catalogue, Setup & Approvals RPCs.
+pub fn apps_company_sync_rpc_dispatch(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let m = ctx.method
+    let id = ctx.id
+    let pc = std.json.Cursor.new(std.bytes.of_str(ctx.params_raw.clone()).view_of())
+    let bge = capture_bg_env()
+
+    // 1. `apps.sharePreview` (works offline too!)
+    if m == "apps.sharePreview" {
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"preview\":null,\"synthetic\":true}")))
+    }
+
+    // 2. `apps.updateCheck` (offline returns `{ checked: 0, updated: [], conflicts: [] }`)
+    if m == "apps.updateCheck" {
+        let .Some((hu, hk, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"checked\":0,\"updated\":[],\"conflicts\":[]}")))
+        }
+        let apps = app_list_rows(st.eng.db, false)
+        let checked = 0i64
+        let updated_ids: Vec<str> = []
+        let conflict_ids: Vec<str> = []
+        for i in 0u64..apps.len() {
+            let .Some(hid) = app_origin_hub_id(apps[i].origin_json.clone()) else { continue }
+            checked += 1i64
+            if sync_one_hub_app(mut st, bge.proxy_port, hu.clone(), hk.clone(), hid) is .Ok((did_up, has_cf, lid)) {
+                if did_up { updated_ids.push(lid.clone()) }
+                if has_cf { conflict_ids.push(lid) }
+            }
+        }
+        let ub = std.bytes.Bytes.with_capacity(128u64)
+        ub.push_byte(91u8)
+        for i in 0u64..updated_ids.len() { if i > 0u64 { ub.push_byte(44u8) }; ub.push_str(std.json.encode(updated_ids[i].clone())) }
+        ub.push_byte(93u8)
+        let cb = std.bytes.Bytes.with_capacity(128u64)
+        cb.push_byte(91u8)
+        for i in 0u64..conflict_ids.len() { if i > 0u64 { cb.push_byte(44u8) }; cb.push_str(std.json.encode(conflict_ids[i].clone())) }
+        cb.push_byte(93u8)
+        let res = "{\"checked\":${std.text.show(checked)},\"updated\":${helmd_oplog.bytes_to_str(ub)},\"conflicts\":${helmd_oplog.bytes_to_str(cb)}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 3. `apps.resolveConflict` (exact TS schema: `{ appId, answers: [{ conflictId, choice, customValue? }] }`)
+    if m == "apps.resolveConflict" {
+        let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))) }
+        let ans_map: Map<str, (str, Option<str>)> = Map.new()
+        if (try pc.opt_field("answers")) is .Ok(.Some(ac)) {
+            let it = ac
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        let cid = match (try el.opt_str("conflictId")) { .Ok(.Some(v)) => v, _ => continue }
+                        let ch = match (try el.opt_str("choice")) { .Ok(.Some(v)) => v, _ => "mine" }
+                        let cv: Option<str> = match (try el.opt_field("customValue")) {
+                            .Ok(.Some(vc)) => .Some(json_cursor_to_canonical(vc)),
+                            _ => match (try el.opt_field("value")) { .Ok(.Some(vc)) => .Some(json_cursor_to_canonical(vc)), _ => .None },
+                        }
+                        ans_map.insert(cid, (ch, cv))
+                    },
+                    _ => break,
+                }
+            }
+        }
+        if ans_map.len() == 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "answers must contain at least one conflict resolution")))
+        }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let .Some((_, cur_doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let next_doc = cur_doc.clone()
+        let rem_b = std.bytes.Bytes.with_capacity(256u64)
+        rem_b.push_byte(91u8)
+        let rf = true
+        let resolved_cnt: u64 = 0u64
+        let cc = std.json.Cursor.new(std.bytes.of_str(app.conflicts_json.clone()).view_of())
+        while true {
+            match (try cc.next_elem()) {
+                .Ok(.Some(el)) => {
+                    let cid = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                    if (try ans_map.get(cid.clone())) is .Ok((choice, custom_val)) {
+                        resolved_cnt += 1u64
+                        let fld = match (try el.opt_str("field")) { .Ok(.Some(v)) => v, _ => "" }
+                        let kind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
+                        let tid = match (try el.opt_str("targetId")) { .Ok(.Some(v)) => v, _ => "" }
+                        let theirs_j = match (try el.opt_field("theirs")) { .Ok(.Some(tc)) => json_cursor_to_canonical(tc), _ => "null" }
+                        let chosen_j: Option<str> = if choice == "theirs" { .Some(theirs_j.clone()) } else if choice == "custom" { custom_val } else { .None }
+                        if chosen_j is .Some(val_j) {
+                            if kind == "component" {
+                                if val_j == "null" { let _ = next_doc.components.remove(tid) } else { next_doc.components.insert(tid, val_j) }
+                            } else if kind == "query" {
+                                if val_j == "null" { let _ = next_doc.queries.remove(tid) } else { next_doc.queries.insert(tid, val_j) }
+                            } else if kind == "page" {
+                                if val_j == "null" { let _ = next_doc.pages.remove(tid) } else { next_doc.pages.insert(tid, val_j) }
+                            } else if kind == "connection" {
+                                if val_j == "null" { let _ = next_doc.connections.remove(tid) } else { next_doc.connections.insert(tid, val_j) }
+                            } else if kind == "action" {
+                                if val_j == "null" { let _ = next_doc.actions.remove(tid) } else { next_doc.has_actions = true; next_doc.actions.insert(tid, val_j) }
+                            }
+                        }
+                        // Persist remembered conflict answer in `conflict_answers` table via op-log
+                        let th_hash = app_sha256_hex(theirs_j)
+                        let ans_id_h = app_sha256_hex("app|${app_id}|${fld}|${th_hash}")
+                        let ab = std.bytes.of_str(ans_id_h.clone())
+                        let ans_id = "ans_${std.text.from_utf8_slice(ab.view_of()[0u64..24u64]) ?? ans_id_h}"
+                        let now = alone_now_iso()
+                        let af = "{\"id\":${std.json.encode(ans_id.clone())},\"item_kind\":\"app\",\"item_id\":${std.json.encode(app_id.clone())},\"field\":${std.json.encode(fld)},\"theirs_hash\":${std.json.encode(th_hash)},\"answer_json\":${std.json.encode("{\"choice\":${std.json.encode(choice)}}")},\"at\":${std.json.encode(now)}}"
+                        let _ = st.eng.commit("conflict_answers", ans_id, "upsert", af, false, .None, .None)
+                        continue
+                    }
+                    if !rf { rem_b.push_byte(44u8) }
+                    rf = false
+                    rem_b.push_str(json_cursor_to_canonical(el))
+                },
+                _ => break,
+            }
+        }
+        rem_b.push_byte(93u8)
+        let rem_j = helmd_oplog.bytes_to_str(rem_b)
+        if resolved_cnt == 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "No matching conflicts found.")))
+        }
+        next_doc.revision = cur_doc.revision + 1i64
+        match app_store_commit_next(mut st, app, next_doc, "me", "Resolved update conflict", .None, .Some(rem_j.clone()), .None) {
+            .Ok((uapp, uver, udoc)) => {
+                let res = "{\"summary\":${encode_app_summary_json(uapp, udoc.pages.len())},\"doc\":${encode_canonical_app_doc(udoc)},\"version\":${encode_version_summary_json(uver)},\"remainingConflicts\":${rem_j}}"
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+        }
+    }
+
+    // 4. `company.setup.status` (works offline cleanly!)
+    if m == "company.setup.status" {
+        let connected = hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some(_)
+        let state_j = st.eng.db.get_setting(COMPANY_SETUP_STATE_KEY) ?? "{}"
+        let sc = std.json.Cursor.new(std.bytes.of_str(state_j).view_of())
+        let co_name: Option<str> = match (try sc.opt_str("companyName")) { .Ok(v) => v, _ => .None }
+        let co_icon: Option<str> = match (try sc.opt_str("companyIcon")) { .Ok(v) => v, _ => .None }
+        let rel_o: Option<i64> = match (try sc.opt_i64("release")) { .Ok(v) => v, _ => .None }
+        let lat_o: Option<i64> = match (try sc.opt_i64("latestRelease")) { .Ok(v) => v, _ => .None }
+        let sat_o: Option<str> = match (try sc.opt_str("syncedAt")) { .Ok(v) => v, _ => .None }
+        let role_o: Option<str> = match (try sc.opt_str("role")) { .Ok(v) => v, _ => .None }
+        let news_j = match (try sc.opt_field("news")) { .Ok(.Some(nc)) => json_cursor_to_canonical(nc), _ => "[]" }
+
+        let items_b = std.bytes.Bytes.with_capacity(512u64)
+        let steps_b = std.bytes.Bytes.with_capacity(256u64)
+        items_b.push_byte(91u8)
+        steps_b.push_byte(91u8)
+        let it_f = true
+        let st_f = true
+        if st.eng.db.query_rows_bin("SELECT id, kind, item_id, base_json, release, state, conflict_json, updated_at FROM setup_items ORDER BY kind ASC, item_id ASC", "[]") is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for _r in 0u64..nrows {
+                    let (sid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (knd, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (iid, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (bj, p4) = helmd_oplog.bin_str(rv, p3)
+                    let (rel, p5) = helmd_oplog.bin_i64(rv, p4)
+                    let (ist, p6) = helmd_oplog.bin_str(rv, p5)
+                    let (cj, p7) = helmd_oplog.bin_str(rv, p6)
+                    let (uat, p8) = helmd_oplog.bin_str(rv, p7)
+                    pos = p8
+                    if !it_f { items_b.push_byte(44u8) }
+                    it_f = false
+                    items_b.push_str("{\"id\":${std.json.encode(sid)},\"kind\":${std.json.encode(knd.clone())},\"itemId\":${std.json.encode(iid.clone())},\"release\":${std.text.show(rel)},\"state\":${std.json.encode(ist.clone())},\"conflicts\":${if cj.len() > 0u64 { cj } else { "[]" }},\"updatedAt\":${std.json.encode(uat)}}")
+                    if knd == "first_step" && ist == "on" {
+                        if !st_f { steps_b.push_byte(44u8) }
+                        st_f = false
+                        steps_b.push_str(if bj.len() > 0u64 { bj } else { "{}" })
+                    }
+                }
+            }
+        }
+        items_b.push_byte(93u8)
+        steps_b.push_byte(93u8)
+
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"connected\":${if connected { "true" } else { "false" }}")
+        if co_name is .Some(cn) { out.push_str(",\"companyName\":${std.json.encode(cn)}") }
+        if co_icon is .Some(ci) { out.push_str(",\"companyIcon\":${std.json.encode(ci)}") }
+        out.push_str(",\"release\":${match rel_o { .Some(v) => std.text.show(v), .None => "null" }}")
+        out.push_str(",\"latestRelease\":${match lat_o { .Some(v) => std.text.show(v), .None => "null" }}")
+        out.push_str(",\"syncedAt\":${match sat_o { .Some(v) => std.json.encode(v), .None => "null" }}")
+        out.push_str(",\"role\":${match role_o { .Some(v) => std.json.encode(v), .None => "null" }}")
+        out.push_str(",\"items\":${helmd_oplog.bytes_to_str(items_b)},\"firstSteps\":${helmd_oplog.bytes_to_str(steps_b)},\"news\":${news_j},\"conflicts\":[],\"pendingExecutions\":[]}")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out))))
+    }
+
+    // 5. `company.setup.resolveConflict` (local)
+    if m == "company.setup.resolveConflict" {
+        if ctx.caller is .Phone {
+            if (try pc.opt_field("agreed")) is .Ok(.Some(ac)) {
+                let it = ac
+                if (try it.next_elem()) is .Ok(.Some(_)) {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", "Allowing local programs on this computer must be done from a computer.")))
+                }
+            }
+        }
+        let kind = match (try pc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "kind is required"))) }
+        let iid = match (try pc.opt_str("itemId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "itemId is required"))) }
+        let skey = "${kind}:${iid}"
+        let now = alone_now_iso()
+        let _ = st.eng.commit("setup_items", skey, "patch", "{\"state\":\"on\",\"conflict_json\":\"[]\",\"updated_at\":${std.json.encode(now)}}", false, .None, .None)
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}")))
+    }
+
+    // --- All remaining Hub-required RPCs require an active Hub connection! ---
+    let .Some((hu, hk, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Connect to your company first.")))
+    }
+
+    // 6. `apps.catalogue`
+    if m == "apps.catalogue" {
+        match hub_http_bg_text_req(bge.proxy_port, .Get, "${hu}/api/apps", .Some(hk), .None) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+                }
+                let (ec, em) = hub_status_code_to_err(sc, body)
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    // 7. `apps.install`
+    if m == "apps.install" {
+        let hid = match (try pc.opt_str("hubAppId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "hubAppId is required"))),
+        }
+        match sync_one_hub_app(mut st, bge.proxy_port, hu, hk, hid) {
+            .Ok((_, _, lid)) => {
+                let .Some(app) = app_load_row(st.eng.db, lid.clone(), false) else {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "Installed app not found")))
+                }
+                let .Some((ver, doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "Installed app has no readable version")))
+                }
+                let res = "{\"summary\":${encode_app_summary_json(app, doc.pages.len())},\"doc\":${encode_canonical_app_doc(doc)},\"version\":${encode_version_summary_json(ver)}}"
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+            },
+            .Err((ec, em)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em))),
+        }
+    }
+
+    // 8. `apps.share`
+    if m == "apps.share" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let audience = match (try pc.opt_str("audience")) { .Ok(.Some(v)) => v, _ => "opt_in" }
+        let words: Option<str> = match (try pc.opt_str("words")) { .Ok(v) => v, _ => .None }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let .Some((_, doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let canon_doc = encode_canonical_app_doc(doc)
+        let req_id = alone_new_id("shr")
+        let body_b = std.bytes.Bytes.with_capacity(canon_doc.len() + 512u64)
+        body_b.push_byte(123u8)
+        if app_origin_hub_id(app.origin_json.clone()) is .Some(hid) {
+            json_push_kv_str(mut body_b, "hubAppId", hid, true)
+            body_b.push_byte(44u8)
+        }
+        body_b.push_str("\"requestId\":${std.json.encode(req_id)},\"name\":${std.json.encode(doc.name.clone())},\"about\":${std.json.encode(doc.description.clone() ?? app.about.clone())},\"icon\":${std.json.encode(doc.icon.clone() ?? app.icon.clone())},\"audience\":${std.json.encode(audience)}")
+        if words is .Some(w) { body_b.push_str(",\"words\":${std.json.encode(w)}") }
+        body_b.push_str(",\"doc\":${canon_doc},\"screenshots\":[]}")
+        match hub_http_bg_text_req(bge.proxy_port, .Post, "${hu}/api/apps/share", .Some(hk), .Some(helmd_oplog.bytes_to_str(body_b))) {
+            .Ok((sc, resp)) => {
+                if sc < 200u16 || sc >= 300u16 {
+                    let (ec, em) = hub_status_code_to_err(sc, resp)
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+                }
+                let rc = std.json.Cursor.new(std.bytes.of_str(resp.clone()).view_of())
+                let hid = match (try rc.opt_str("hubAppId")) { .Ok(.Some(v)) => v, _ => "" }
+                let rel = match (try rc.opt_i64("release")) { .Ok(.Some(v)) => v, _ => 1i64 }
+                let rstate = match (try rc.opt_str("state")) { .Ok(.Some(v)) => v, _ => "live" }
+                if hid.len() > 0u64 && rstate == "live" {
+                    let dhash = hash_app_doc(doc)
+                    let origin_j = "{\"baseHash\":${std.json.encode(dhash)},\"hubAppId\":${std.json.encode(hid.clone())},\"release\":${std.text.show(rel)}}"
+                    let now = alone_now_iso()
+                    let bvid = app_base_version_id(app_id.clone(), hid, rel)
+                    let _ = app_commit_version_row(mut st, bvid, app.id.clone(), .None, .None, now, "company", "Company release ${std.text.show(rel)}", .Some(origin_j.clone()), doc, true)
+                    let _ = app_store_commit_next(mut st, app, doc, "me", "Shared with company (release ${std.text.show(rel)})", .Some(origin_j), .None, .None)
+                }
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, resp)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    // 9. `company.setup.sync`
+    if m == "company.setup.sync" {
+        if ctx.caller is .Phone {
+            if (try pc.opt_field("agreed")) is .Ok(.Some(ac)) {
+                let it = ac
+                if (try it.next_elem()) is .Ok(.Some(_)) {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", "Allowing local programs on this computer must be done from a computer.")))
+                }
+            }
+        }
+        match hub_http_bg_text_req(bge.proxy_port, .Get, "${hu}/api/setup", .Some(hk.clone()), .None) {
+            .Ok((sc, body)) => {
+                if sc == 401u16 {
+                    cleanup_company_on_offboard(mut st)
+                    let (ec, em) = hub_status_code_to_err(sc, body)
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+                }
+                if sc == 404u16 {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"synced\":true,\"release\":null,\"updated\":[],\"conflicts\":[],\"pendingExecutions\":[]}")))
+                }
+                if sc < 200u16 || sc >= 300u16 {
+                    let (ec, em) = hub_status_code_to_err(sc, body)
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+                }
+                match apply_hub_setup_payload(mut st, bge.proxy_port, hu, hk, body) {
+                    .Ok(res) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res))),
+                    .Err((ec, em)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em))),
+                }
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    // 10. `company.setup.goBack`
+    if m == "company.setup.goBack" {
+        if ctx.caller is .Phone {
+            if (try pc.opt_field("agreed")) is .Ok(.Some(ac)) {
+                let it = ac
+                if (try it.next_elem()) is .Ok(.Some(_)) {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", "Allowing local programs on this computer must be done from a computer.")))
+                }
+            }
+        }
+        let rel = match (try pc.opt_i64("release")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "release is required"))),
+        }
+        match hub_http_bg_text_req(bge.proxy_port, .Get, "${hu}/api/setup/releases/${std.text.show(rel)}", .Some(hk.clone()), .None) {
+            .Ok((sc, body)) => {
+                if sc < 200u16 || sc >= 300u16 {
+                    let (ec, em) = hub_status_code_to_err(sc, body)
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+                }
+                match apply_hub_setup_payload(mut st, bge.proxy_port, hu, hk, body) {
+                    .Ok(res) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res))),
+                    .Err((ec, em)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em))),
+                }
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    // 11. `company.setup.give`
+    if m == "company.setup.give" {
+        let kind = match (try pc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "kind is required"))) }
+        let iid = match (try pc.opt_str("itemId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "itemId is required"))) }
+        let label = match (try pc.opt_str("label")) { .Ok(.Some(v)) => v, _ => iid.clone() }
+        let must = match (try pc.opt_bool("must")) { .Ok(.Some(v)) => v, _ => false }
+        let words: Option<str> = match (try pc.opt_str("words")) { .Ok(v) => v, _ => .None }
+        let locked_j = match (try pc.opt_field("locked")) { .Ok(.Some(lc)) => json_cursor_to_canonical(lc), _ => "[]" }
+        let data_j = match (try pc.opt_field("data")) { .Ok(.Some(dc)) => json_cursor_to_canonical(dc), _ => "{}" }
+        let req_id = alone_new_id("giv")
+        let body = "{\"kind\":${std.json.encode(kind)},\"id\":${std.json.encode(iid)},\"label\":${std.json.encode(label)},\"who\":\"everybody\",\"must\":${if must { "true" } else { "false" }},\"locked\":${locked_j},\"data\":${data_j},\"requestId\":${std.json.encode(req_id)}${match words { .Some(w) => ",\"words\":${std.json.encode(w)}", .None => "" }}}"
+        match hub_http_bg_text_req(bge.proxy_port, .Post, "${hu}/api/setup/give", .Some(hk), .Some(body)) {
+            .Ok((sc, resp)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, resp)))
+                }
+                let (ec, em) = hub_status_code_to_err(sc, resp)
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    // 12. `company.setup.releases`
+    if m == "company.setup.releases" {
+        let lim = match (try pc.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 { v } else { 25i64 }, _ => 25i64 }
+        match hub_http_bg_text_req(bge.proxy_port, .Get, "${hu}/api/setup/releases?limit=${std.text.show(lim)}", .Some(hk), .None) {
+            .Ok((sc, resp)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, resp)))
+                }
+                let (ec, em) = hub_status_code_to_err(sc, resp)
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    // 13. `company.approvals.list`
+    if m == "company.approvals.list" {
+        match hub_http_bg_text_req(bge.proxy_port, .Get, "${hu}/api/approvals", .Some(hk), .None) {
+            .Ok((sc, resp)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, resp)))
+                }
+                let (ec, em) = hub_status_code_to_err(sc, resp)
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    // 14. `company.approvals.decide`
+    if m == "company.approvals.decide" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let approve = match (try pc.opt_bool("approve")) { .Ok(.Some(v)) => v, _ => false }
+        let word: Option<str> = match (try pc.opt_str("word")) {
+            .Ok(.Some(v)) => .Some(v),
+            _ => match (try pc.opt_str("words")) { .Ok(v) => v, _ => .None },
+        }
+        let trust_opt: Option<bool> = match (try pc.opt_bool("trustAuthor")) { .Ok(v) => v, _ => .None }
+        let body = "{\"approve\":${if approve { "true" } else { "false" }}${match word { .Some(w) => ",\"word\":${std.json.encode(w)}", .None => "" }}${match trust_opt { .Some(t) => ",\"trustAuthor\":${if t { "true" } else { "false" }}", .None => "" }}}"
+        match hub_http_bg_text_req(bge.proxy_port, .Post, "${hu}/api/approvals/${aid}/decide", .Some(hk), .Some(body)) {
+            .Ok((sc, resp)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    let st_s = match (try std.json.Cursor.new(std.bytes.of_str(resp).view_of()).opt_str("state")) {
+                        .Ok(.Some(v)) => v,
+                        _ => if approve { "live" } else { "rejected" },
+                    }
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"state\":${std.json.encode(st_s)}}")))
+                }
+                let (ec, em) = hub_status_code_to_err(sc, resp)
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, ec, em)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    let _ = ws_hub
+    AloneRpcDispatch.Unhandled
+}

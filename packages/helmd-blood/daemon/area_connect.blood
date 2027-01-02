@@ -1,0 +1,184 @@
+namespace helmd_blood
+
+// ============================================================================
+// Extension Area: The Outside World (`browser.*`, `/ws/chrome-ext`,
+// `/api/mesh/browser/action`, `helm_browser_*`, dictation, Slack & GitHub).
+//
+// Owned by Connect helper (branch `xd/blood-connect`), backed by library
+// `packages/helmd-blood/connect/` (`namespace helmd_connect`).
+// ============================================================================
+
+/// Hand an upgraded RFC 6455 `/ws/chrome-ext` socket straight to `ArdiaHub`.
+pub fn area_connect_accept_chrome_ext_ws(
+    ws_hub: view AloneWsHub,
+    raw_fd: i32,
+    prebuf: Vec<u8>,
+    origin_header: Option<str>,
+) needs { std.sys.Host, std.sys.Threads } {
+    let check = helmd_connect.ardia_check_origin(origin_header)
+    if check is .Forbidden {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        return
+    }
+    let retired = check is .RetiredExtension
+    match ws_hub.acquire_browser() {
+        .Some(bs) => {
+            bs.ardia.add_connection(raw_fd, prebuf.view_of(), retired)
+            ws_hub.put_browser(move bs)
+            return
+        },
+        .None => (),
+    }
+    let f = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Dispatch `helm_browser_*` MCP / `tools.call` invocations to `BrowserSubsystem`.
+pub fn area_connect_call_mcp_tool(
+    mut _st: AloneState,
+    ws_hub: view AloneWsHub,
+    tool_name: str,
+    args_json: str,
+    thread_ref: Option<str>,
+) -> ToolExecOutcome needs { std.sys.Host, std.sys.Threads, http.HostLookup } {
+    let .Some(bs) = ws_hub.acquire_browser() else {
+        return .Err { message: "Browser subsystem unavailable" }
+    }
+    let res = bs.call_tool(tool_name, args_json, thread_ref)
+    ws_hub.put_browser(move bs)
+    match res {
+        .Ok(out_json) => .Ok { output_json: out_json },
+        .Err(e) => .Err { message: "${e.code}: ${e.message}" },
+    }
+}
+
+pub fn area_connect_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let m = ctx.method
+    if !m.starts_with("browser.") {
+        return AloneRpcDispatch.Unhandled
+    }
+    let .Some(bs) = ws_hub.acquire_browser() else {
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(ctx.id, "unavailable", "Browser subsystem unavailable")))
+    }
+    // Sync persisted `browser.apps` from `settings` if present
+    if st.eng.db.get_setting("browser.apps") is .Some(apps_j) {
+        bs.web_apps = helmd_connect.parse_web_apps_json(apps_j)
+    }
+    let now_iso = alone_now_iso()
+    let id_suffix = alone_new_id("wa")
+    let handled = bs.handle_browser_rpc(m.clone(), ctx.params_raw, now_iso.clone(), id_suffix)
+    let apps_after_json: Option<str> = if m == "browser.apps.upsert" || m == "browser.apps.delete" {
+        .Some(helmd_connect.web_apps_list_json(bs.web_apps, false))
+    } else {
+        .None
+    }
+    ws_hub.put_browser(move bs)
+    let .Some(res) = handled else {
+        return AloneRpcDispatch.Unhandled
+    }
+    match res {
+        .Ok(res_json) => {
+            if apps_after_json is .Some(aj) {
+                let sf = "{\"key\":\"browser.apps\",\"value_json\":${std.json.encode(aj)},\"updated_at\":${std.json.encode(now_iso)}}"
+                let _ = st.eng.commit("settings", "setting:browser.apps", "upsert", sf, false, .None, .None)
+            }
+            rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(ctx.id, res_json)))
+        },
+        .Err(e) => rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(ctx.id, e.code, e.message))),
+    }
+}
+
+pub fn area_connect_http(
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+    ws_hub: view AloneWsHub,
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, crypto.Crypto } {
+    if req.method() is .Post && ctx.path == "/api/mesh/browser/action" {
+        if !auth_mesh_route(st.cfg.clone(), req.clone()) {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        if !alone_verify_mesh_sig(st.cfg.clone(), req.header("x-helm-signature"), req.body_bytes()) {
+            return .Reply(json_resp(401u16, r#"{"error":"invalid mesh signature"}"#))
+        }
+        let body_str = std.text.from_utf8_slice(req.body_bytes()) ?? "{}"
+        let .Some(bs) = ws_hub.acquire_browser() else {
+            return .Reply(json_resp(503u16, r#"{"error":"browser subsystem unavailable"}"#))
+        }
+        let (status, rj) = bs.handle_mesh_browser_action(body_str)
+        ws_hub.put_browser(move bs)
+        return .Reply(json_resp(status, rj))
+    }
+    AloneHttpDispatch.Unhandled
+}
+
+pub fn area_connect_start(
+    writer: view AloneWriter,
+    ws_hub: view AloneWsHub,
+) needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
+    let .Some(st) = writer.acquire() else { return }
+    let pod_id = st.pod_id.clone()
+    let chrome_tok = st.chrome_token.clone()
+    let owner_tok = st.cfg.owner_token.clone()
+    let mesh_tok = st.cfg.mesh_token.clone()
+    let data_dir = st.data_dir.clone()
+    let apps_opt = st.eng.db.get_setting("browser.apps")
+    writer.put(st)
+
+    let cdp_cfg = helmd_connect.CdpBrowserConfig.with_host_env(helmd_connect.CdpBrowserConfig {
+        profile_dir: "${data_dir}/browser-profile",
+        headless: true,
+        mock_keychain: true,
+        enabled: true,
+    })
+    let pub_cfg: Option<helmd_connect.CdpBrowserConfig> = match std.sys.Env.var("HELM_BLOOD_BROWSER_CDP_URL") {
+        .Some(u) => {
+            let ut = u.trim().clone()
+            if ut.len() > 0u64 {
+                .Some(helmd_connect.CdpBrowserConfig {
+                    profile_dir: "${data_dir}/blood-browser-profile",
+                    headless: true,
+                    mock_keychain: true,
+                    enabled: true,
+                    remote_url: ut,
+                    remote_token: std.sys.Env.var("HELM_BLOOD_BROWSER_CDP_TOKEN") ?? "",
+                    is_blood_browser: true,
+                })
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let bs = helmd_connect.BrowserSubsystem.new(
+        pod_id,
+        chrome_tok,
+        owner_tok,
+        mesh_tok,
+        cdp_cfg,
+        pub_cfg,
+        helmd_connect.ARDIA_KEEPALIVE_MS,
+    )
+    if apps_opt is .Some(aj) {
+        bs.web_apps = helmd_connect.parse_web_apps_json(aj)
+    }
+    ws_hub.put_browser(move bs)
+}
+
+pub fn area_connect_stop() needs { std.sys.Host } {
+    // `BrowserSubsystem.shutdown()` runs in `AloneWsHub.shutdown` immediately after `alone_stop_area_services()`.
+}
+
+pub fn area_connect_on_op(
+    _table: str,
+    _entity_id: str,
+    _kind: str,
+    _fields_json: str,
+    _is_remote: bool,
+) {
+}

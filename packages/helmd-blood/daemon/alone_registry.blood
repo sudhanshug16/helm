@@ -528,11 +528,12 @@ pub fn alone_dispatch_registered_rpc(
     mut st: AloneState,
     ctx: AloneRpcCtx,
     ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, crypto.Crypto } {
     // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
     if area_continuity_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_agents_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_apps_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_connect_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_scripts_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     // --- Core built-in areas ---
     if area_core_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
@@ -551,10 +552,11 @@ pub fn alone_dispatch_registered_http(
     ctx: AloneHttpCtx,
     req: http.Request,
     ws_hub: view AloneWsHub,
-) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, crypto.Crypto } {
     // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
     if area_continuity_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
     if area_agents_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
+    if area_connect_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
     if area_scripts_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
     // --- Core built-in areas ---
     if area_pairing_http(mut st, ctx.clone(), req.clone(), ws_hub) is .Reply(resp) { return .Reply(move resp) }
@@ -571,12 +573,14 @@ pub fn alone_start_area_services(
 ) needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
     area_continuity_start(writer, ws_hub)
     area_agents_start(writer, ws_hub)
+    area_connect_start(writer, ws_hub)
     area_scripts_start(writer, ws_hub)
 }
 
 /// Lifecycle shutdown hook: called once after HTTP server stops, before `AloneWsHub` & `AloneWriter` close.
 pub fn alone_stop_area_services() needs { std.sys.Host } {
     area_scripts_stop()
+    area_connect_stop()
     area_agents_stop()
     area_continuity_stop()
 }
@@ -585,5 +589,6 @@ pub fn alone_stop_area_services() needs { std.sys.Host } {
 pub fn alone_notify_op_committed(table: str, entity_id: str, kind: str, fields_json: str, is_remote: bool) {
     area_continuity_on_op(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), is_remote)
     area_agents_on_op(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), is_remote)
+    area_connect_on_op(table.clone(), entity_id.clone(), kind.clone(), fields_json.clone(), is_remote)
     area_scripts_on_op(table, entity_id, kind, fields_json, is_remote)
 }

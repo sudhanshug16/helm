@@ -400,7 +400,7 @@ pub fn auto_summary_json(db: helmd_sqlite.Db, src: AutomationSourceData) -> str 
     helmd_oplog.bytes_to_str(b)
 }
 
-priv fn auto_write_and_publish(
+pub fn auto_write_and_publish(
     mut st: AloneState,
     m: AutomationManifestData,
     code: str,

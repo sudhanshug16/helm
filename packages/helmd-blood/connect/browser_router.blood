@@ -1,0 +1,1116 @@
+namespace helmd_connect
+
+// ============================================================================
+// Browser Router, WebAppsStore, Agent Browser Tools (`helm_browser_*`),
+// Daemon Browser RPCs (`browser.*`), and Mesh Forwarding (`POST /api/mesh/browser/action`).
+// Mirrors:
+//   - packages/daemon/src/browser/router.ts
+//   - packages/daemon/src/browser/web-apps.ts
+//   - packages/daemon/src/agents/tools.ts (browser section)
+//   - packages/daemon/src/rpc/daemon-rpc.ts (browser.* section)
+// ============================================================================
+
+pub struct WebApp {
+    pub id: str
+    pub name: str
+    pub url: str
+    pub icon: str = ""
+    pub url_patterns: Vec<str> = []
+    pub show_in_dock: bool = false
+    pub preload_on_start: bool = false
+    pub silent_notifications: bool = false
+    pub order: i64 = 0i64
+    pub created_at: str = ""
+}
+
+pub fn web_app_to_json(a: WebApp, compact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let url = if compact { browser_clip_url(a.url.clone(), BROWSER_COMPACT_URL_CHARS) } else { a.url.clone() }
+    out.push_str("{\"id\":${std.json.encode(a.id)},\"name\":${std.json.encode(a.name)},\"url\":${std.json.encode(url)}")
+    if !compact && a.icon.len() > 0u64 {
+        out.push_str(",\"icon\":${std.json.encode(a.icon)}")
+    }
+    if !compact && a.url_patterns.len() > 0u64 {
+        out.push_str(",\"urlPatterns\":[")
+        for i in 0u64..a.url_patterns.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str(std.json.encode(a.url_patterns[i].clone()))
+        }
+        out.push_str("]")
+    }
+    if !compact {
+        out.push_str(",\"showInDock\":${if a.show_in_dock { "true" } else { "false" }}")
+        out.push_str(",\"showInTray\":${if a.show_in_dock { "true" } else { "false" }}")
+        out.push_str(",\"preloadOnStart\":${if a.preload_on_start { "true" } else { "false" }}")
+        out.push_str(",\"silentNotifications\":${if a.silent_notifications { "true" } else { "false" }}")
+        out.push_str(",\"order\":${std.json.encode(a.order)}")
+        if a.created_at.len() > 0u64 { out.push_str(",\"createdAt\":${std.json.encode(a.created_at)}") }
+    }
+    out.push_str("}")
+    std.text.from_utf8_slice(out.view_of()) ?? "{}"
+}
+
+pub fn web_apps_list_json(apps: [WebApp], compact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("[")
+    for i in 0u64..apps.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(web_app_to_json(apps[i].clone(), compact))
+    }
+    out.push_str("]")
+    std.text.from_utf8_slice(out.view_of()) ?? "[]"
+}
+
+fn slugify_app_name(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let prev_dash = true
+    for i in 0u64..low.len() {
+        if out.len() >= 64u64 { break }
+        let b = low.byte(i)
+        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if alnum {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let s = std.text.from_utf8_slice(out.view_of()) ?? ""
+    if s.ends_with("-") && s.len() > 0u64 {
+        return s[0u64..(s.len() - 1u64)].clone()
+    }
+    s
+}
+
+pub fn sort_web_apps(mut apps: Vec<WebApp>) {
+    apps.sort_by({ a, b =>
+        if a.order != b.order {
+            a.order.cmp(b.order)
+        } else {
+            std.text.cmp(a.created_at.clone(), b.created_at.clone())
+        }
+    })
+}
+
+pub fn parse_web_apps_json(raw_json: str) -> Vec<WebApp> {
+    let out: Vec<WebApp> = []
+    let b = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let arr = c
+    while true {
+        let .Ok(.Some(ec)) = (try arr.next_elem()) else { break }
+        let pats: Vec<str> = []
+        if (try ec.field("urlPatterns")) is .Ok(pc0) {
+            let pc = pc0
+            while true {
+                let .Ok(.Some(item)) = (try pc.next_elem()) else { break }
+                let s = item.as_str() ?? ""
+                if s.len() > 0u64 { pats.push(s) }
+            }
+        }
+        let dock = ec.bool_or("showInDock", ec.bool_or("showInTray", false) ?? false) ?? false
+        out.push(WebApp {
+            id: ec.str_or("id", "") ?? "",
+            name: ec.str_or("name", "") ?? "",
+            url: ec.str_or("url", "") ?? "",
+            icon: ec.str_or("icon", "") ?? "",
+            url_patterns: move pats,
+            show_in_dock: dock,
+            preload_on_start: ec.bool_or("preloadOnStart", false) ?? false,
+            silent_notifications: ec.bool_or("silentNotifications", false) ?? false,
+            order: ec.i64_or("order", 0i64) ?? 0i64,
+            created_at: ec.str_or("createdAt", "") ?? "",
+        })
+    }
+    sort_web_apps(mut out)
+    out
+}
+
+pub fn upsert_web_app_in_list(
+    mut apps: Vec<WebApp>,
+    app_json: str,
+    now_iso: str,
+    fallback_id_suffix: str,
+) -> Result<(WebApp, Vec<WebApp>), str> {
+    let b = std.bytes.of_str(app_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let name = (c.str_or("name", "") ?? "").trim().clone()
+    let raw_url = (c.str_or("url", "") ?? "").trim().clone()
+    if name.len() == 0u64 { return .Err("Web App name is required") }
+    let ulow = std.text.ascii_lower_str(raw_url.clone())
+    if !ulow.starts_with("http://") && !ulow.starts_with("https://") {
+        return .Err("Web Apps require an HTTP or HTTPS URL")
+    }
+
+    let req_id = (c.str_or("id", "") ?? "").trim().clone()
+    let id = if req_id.len() > 0u64 {
+        req_id
+    } else {
+        let slug = slugify_app_name(name.clone())
+        let taken = false
+        for a in apps { if a.id == slug { taken = true; break } }
+        if slug.len() > 0u64 && !taken { slug } else { "app_${fallback_id_suffix}" }
+    }
+
+    let prev: Option<WebApp> = .None
+    for a in apps {
+        if a.id == id { prev = .Some(a.clone()); break }
+    }
+
+    let has_icon = (try c.field("icon")) is .Ok(_)
+    let icon_null = match (try c.field("icon")) { .Ok(fc) => (fc.kind() ?? .Null) == .Null, .Err(_) => false }
+    let icon = if icon_null { "" } else if has_icon { c.str_or("icon", "") ?? "" } else { match prev { .Some(p) => p.icon.clone(), .None => "" } }
+
+    let has_dock = (try c.field("showInDock")) is .Ok(_) || (try c.field("showInTray")) is .Ok(_)
+    let show_in_dock = if has_dock {
+        c.bool_or("showInDock", c.bool_or("showInTray", false) ?? false) ?? false
+    } else {
+        match prev { .Some(p) => p.show_in_dock, .None => false }
+    }
+    let preload = if (try c.field("preloadOnStart")) is .Ok(_) {
+        c.bool_or("preloadOnStart", false) ?? false
+    } else {
+        match prev { .Some(p) => p.preload_on_start, .None => false }
+    }
+    let silent = if (try c.field("silentNotifications")) is .Ok(_) {
+        c.bool_or("silentNotifications", false) ?? false
+    } else {
+        match prev { .Some(p) => p.silent_notifications, .None => false }
+    }
+    let order = if (try c.field("order")) is .Ok(_) {
+        c.i64_or("order", 0i64) ?? 0i64
+    } else {
+        match prev { .Some(p) => p.order, .None => 0i64 }
+    }
+    let created = match prev {
+        .Some(p) => if p.created_at.len() > 0u64 { p.created_at.clone() } else { now_iso.clone() },
+        .None => now_iso.clone(),
+    }
+
+    let pats: Vec<str> = []
+    if (try c.field("urlPatterns")) is .Ok(pc0) {
+        if (pc0.kind() ?? .Null) != .Null {
+            let pc = pc0
+            while true {
+                let .Ok(.Some(item)) = (try pc.next_elem()) else { break }
+                let s = item.as_str() ?? ""
+                if s.len() > 0u64 { pats.push(s) }
+            }
+        }
+    } else if prev is .Some(p) {
+        for pat in p.url_patterns { pats.push(pat.clone()) }
+    }
+
+    let app = WebApp {
+        id: id.clone(),
+        name,
+        url: raw_url,
+        icon,
+        url_patterns: move pats,
+        show_in_dock,
+        preload_on_start: preload,
+        silent_notifications: silent,
+        order,
+        created_at: created,
+    }
+    let next: Vec<WebApp> = []
+    for a in apps {
+        if a.id != id { next.push(a.clone()) }
+    }
+    next.push(app.clone())
+    sort_web_apps(mut next)
+    .Ok((app, next))
+}
+
+// ---------------------------------------------------------------------------
+// Browser Peer directory & signed mesh forwarding (`POST /api/mesh/browser/action`)
+// ---------------------------------------------------------------------------
+
+pub struct BrowserPeer {
+    pub pod_id: str
+    pub base_url: str
+    pub browsers: Vec<str> // "chrome_extension" | "managed_playwright"
+}
+
+pub fn peer_has_cap(p: BrowserPeer, cap: str) -> bool {
+    for b in p.browsers {
+        if b == cap { return true }
+    }
+    false
+}
+
+pub fn verify_mesh_signature(mesh_token: str, sig_header: Option<str>, body: [u8]) -> bool {
+    let .Some(sig) = sig_header else { return false }
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(mesh_token).view_of(), body)
+    let expected = "sha256=${std.enc.hex_str(mac)}"
+    safe_eq_str(sig.trim().clone(), expected)
+}
+
+pub fn sign_mesh_body(mesh_token: str, body: [u8]) -> str {
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(mesh_token).view_of(), body)
+    "sha256=${std.enc.hex_str(mac)}"
+}
+
+/// Forward a browser action to a peer pod over HTTP (`POST <base_url>/api/mesh/browser/action`)
+/// authenticated with `x-helm-mesh-token` + `x-helm-signature` (HMAC-SHA256).
+pub fn forward_browser_action_to_peer(
+    peer_base_url: str,
+    mesh_token: str,
+    body_json: str,
+    timeout_ms: u64,
+) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Clock, http.HostLookup } {
+    // Parse http://host:port (peer URLs over local/mesh HTTP)
+    if !peer_base_url.starts_with("http://") {
+        return .Err("peer forwarding requires http:// baseUrl: ${peer_base_url}")
+    }
+    let rest = peer_base_url[7u64..peer_base_url.len()].clone()
+    let slash = rest.len()
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == 47u8 { slash = i; break }
+    }
+    let authority = rest[0u64..slash].clone()
+    let colon: Option<u64> = .None
+    for i in 0u64..authority.len() {
+        if authority.byte(i) == 58u8 { colon = .Some(i) }
+    }
+    let (host, port) = match colon {
+        .Some(ci) => {
+            let h = authority[0u64..ci].clone()
+            let ps = authority[(ci + 1u64)..authority.len()].clone()
+            let pn_opt: Option<i64> = try std.num.parse_i64(ps)
+            let .Some(pn) = pn_opt else { return .Err("invalid peer port") }
+            (h, pn.to_u16())
+        }
+        .None => (authority, 80u16),
+    }
+    let addr = if host == "127.0.0.1" || host == "localhost" {
+        std.sys.SocketAddr.localhost(port)
+    } else if parse_ipv4_addr(host.clone()) is .Some(ip4) {
+        std.sys.SocketAddr.V4 { ip: ip4, port }
+    } else {
+        let .Ok(ips) = (try http.HostLookup.resolve(host.clone())) else { return .Err("peer DNS failed") }
+        let chosen: Option<std.sys.SocketAddr> = .None
+        for ip_s in ips {
+            if parse_ipv4_addr(ip_s.clone()) is .Some(ip4) {
+                chosen = .Some(std.sys.SocketAddr.V4 { ip: ip4, port })
+                break
+            }
+        }
+        let .Some(sa) = chosen else { return .Err("no IPv4 for peer") }
+        sa
+    }
+
+    let fd = match (try std.sys.Net.connect(addr, .None)) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err("peer connect failed: ${std.text.show(e.kind)}"),
+    }
+    let bb = std.bytes.of_str(body_json)
+    let bv = bb.view_of()
+    let sig = sign_mesh_body(mesh_token.clone(), bv)
+    let req = std.bytes.Bytes.with_capacity(bv.len() + 320u64)
+    req.push_str("POST /api/mesh/browser/action HTTP/1.1\r\nHost: ${host}:${std.json.encode(port.to_i64())}\r\nContent-Type: application/json\r\nConnection: close\r\nx-helm-mesh-token: ${mesh_token}\r\nx-helm-signature: ${sig}\r\nContent-Length: ${std.json.encode(bv.len())}\r\n\r\n")
+    req.push_bytes(bv)
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("peer send failed: ${std.text.show(e.kind)}")
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let raw_fd = std.os.into_raw(move fd)
+    let resp = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline && resp.len() < 16u64 * 1024u64 * 1024u64 {
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        let f = std.os.from_raw(raw_fd)
+        let rres = try std.sys.Net.recv_upto(f, mut chunk, 8192u64)
+        let _ = std.os.into_raw(move f)
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                resp.push_bytes(chunk.view_of())
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let f2 = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move f2)
+
+    let rv = resp.view_of()
+    let .Some(hend) = find_header_end(rv) else {
+        return .Err("peer returned incomplete HTTP response")
+    }
+    let hdr = std.text.from_utf8_slice(rv[0u64..hend]) ?? ""
+    let first_line = hdr.split("\r\n")[0u64].clone()
+    let parts = first_line.split(" ")
+    let status: u16 = if parts.len() >= 2u64 {
+        let sc_opt: Option<i64> = try std.num.parse_i64(parts[1u64].clone())
+        match sc_opt { .Some(v) => v.to_u16(), .None => 502u16 }
+    } else {
+        502u16
+    }
+    let body = std.text.from_utf8_slice(rv[hend..rv.len()]) ?? "{}"
+    .Ok((status, body))
+}
+
+// ---------------------------------------------------------------------------
+// BrowserSubsystem — Unified BrowserRouter + ArdiaHub + CdpBrowserPod + PublicBrowser + WebApps
+// ---------------------------------------------------------------------------
+
+pub struct RouteAttempt {
+    pub pod_id: str
+    pub via: str
+    pub error: str
+}
+
+pub struct BrowserRouteOutcome {
+    pub ok: bool
+    pub status_json: str // Complete BrowserRouteResult JSON matching TS wire schema
+    pub human_takeover: bool = false
+    pub error: str = ""
+    pub error_code: str = ""
+}
+
+pub struct PodTabOpenedOutcome {
+    pub tab: PodBrowserTab
+    pub tabs: Vec<PodBrowserTab>
+    pub engine: str
+    pub note: str = ""
+}
+
+pub linear struct BrowserSubsystem {
+    pub pod_id: str
+    pub chrome_token: str
+    pub mesh_token: str
+    pub ardia: ArdiaHub
+    pub cdp: CdpBrowserPod
+    pub public_browser: Option<CdpBrowserPod>
+    pub last_opened_public: bool
+    pub web_apps: Vec<WebApp>
+    pub peers: Vec<BrowserPeer>
+    priv next_req_seq: u64
+}
+
+pub fn BrowserSubsystem.new(
+    pod_id: str,
+    chrome_token: str,
+    owner_token: str,
+    mesh_token: str,
+    cdp_cfg: CdpBrowserConfig,
+    public_cfg: Option<CdpBrowserConfig>,
+    keepalive_ms: i64,
+) -> BrowserSubsystem needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    let toks: Vec<str> = []
+    if chrome_token.len() > 0u64 { toks.push(chrome_token.clone()) }
+    if owner_token.len() > 0u64 { toks.push(owner_token.clone()) }
+    let ardia = ArdiaHub.start(pod_id.clone(), toks, keepalive_ms)
+    let cdp = CdpBrowserPod.new(cdp_cfg)
+    let pub_b: Option<CdpBrowserPod> = match public_cfg {
+        .Some(pc) => Option<CdpBrowserPod>.Some(CdpBrowserPod.new(pc)),
+        .None => .None,
+    }
+    BrowserSubsystem {
+        pod_id: pod_id.clone(),
+        chrome_token: chrome_token.clone(),
+        mesh_token: mesh_token.clone(),
+        ardia: move ardia,
+        cdp: move cdp,
+        public_browser: move pub_b,
+        last_opened_public: false,
+        web_apps: [],
+        peers: [],
+        next_req_seq: 0u64,
+    }
+}
+
+pub fn BrowserSubsystem.local_capabilities(mut bs: BrowserSubsystem) -> Vec<str> needs { std.sys.Fs } {
+    let caps: Vec<str> = []
+    if bs.ardia.connected() { caps.push("chrome_extension") }
+    let det = bs.cdp.detect()
+    if det.available || bs.public_browser is .Some(_) {
+        caps.push("managed_playwright")
+    }
+    caps
+}
+
+pub fn BrowserSubsystem.has_pod_tab(bs: view BrowserSubsystem, tab_id: i64) -> bool {
+    if bs.cdp.has_tab(.Some(tab_id)) { return true }
+    match bs.public_browser {
+        .Some(pb) => pb.has_tab(.Some(tab_id)),
+        .None => false,
+    }
+}
+
+pub fn BrowserSubsystem.close_pod_tab(
+    mut bs: BrowserSubsystem,
+    tab_id: i64,
+) -> Result<(bool, Vec<PodBrowserTab>), BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let in_pub = match bs.public_browser {
+        .Some(pb) => pb.has_tab(.Some(tab_id)),
+        .None => false,
+    }
+    if in_pub {
+        if bs.public_browser.take() is .Some(pb) {
+            let res = pb.close_tab(tab_id)
+            if std.mem.replace(mut bs.public_browser, .Some(move pb)) is .Some(old) { old.dispose() }
+            return res
+        }
+    }
+    bs.cdp.close_tab(tab_id)
+}
+
+pub fn BrowserSubsystem.find_web_app_url(bs: view BrowserSubsystem, app_id: str) -> Option<str> {
+    for a in bs.web_apps {
+        if a.id == app_id { return .Some(a.url.clone()) }
+    }
+    .None
+}
+
+/// Exact parity with `BrowserRouter.openPodTab` in `router.ts`.
+pub fn BrowserSubsystem.open_pod_tab(
+    mut bs: BrowserSubsystem,
+    url_opt: Option<str>,
+    app_id: str,
+    pinned: bool,
+    activate: bool,
+    mode: str,
+) -> Result<PodTabOpenedOutcome, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let eff_url: Option<str> = if app_id.len() > 0u64 {
+        match bs.find_web_app_url(app_id.clone()) {
+            .Some(u) => Option<str>.Some(u),
+            .None => return .Err(browser_err("failed", "Unknown Web App: ${app_id}")),
+        }
+    } else {
+        url_opt.clone()
+    }
+
+    let for_blood = mode != "managed-pod" && (eff_url is .Some(_)) && app_id.len() == 0u64 && !pinned
+    let why_opt: Option<str> = .None
+
+    if for_blood && bs.public_browser is .Some(_) {
+        if bs.public_browser.take() is .Some(pb) {
+            let opened_id: Option<i64> = .None
+            let pub_result: Option<Result<PodTabOpenedOutcome, BrowserError>> = .None
+            match pb.open_tab(eff_url.clone(), "", false, activate) {
+                .Ok(opened) => {
+                    opened_id = .Some(opened.tab.tab_id)
+                    match pb.check_public_page(opened.tab.tab_id, 4_000u64) {
+                        .Ok(.None) => {
+                            match pb.update_tab(opened.tab.tab_id, .None, .None) {
+                                .Ok(up) => {
+                                    pub_result = .Some(.Ok(PodTabOpenedOutcome {
+                                        tab: up.tab,
+                                        tabs: up.tabs,
+                                        engine: "blood",
+                                        note: BROWSER_BLOOD_NOTE,
+                                    }))
+                                }
+                                .Err(e) => { why_opt = .Some(e.message) }
+                            }
+                        }
+                        .Ok(.Some(reason)) => { why_opt = .Some(reason) }
+                        .Err(e) => {
+                            if e.code == "stopped" {
+                                pub_result = .Some(.Err(e))
+                            } else {
+                                why_opt = .Some(e.message)
+                            }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.code == "stopped" {
+                        pub_result = .Some(.Err(e))
+                    } else {
+                        why_opt = .Some(e.message)
+                    }
+                }
+            }
+            if pub_result is .None {
+                if opened_id is .Some(oid) {
+                    let _ = pb.close_tab(oid)
+                }
+            }
+            if std.mem.replace(mut bs.public_browser, .Some(move pb)) is .Some(old) { old.dispose() }
+            if pub_result is .Some(pr) {
+                if pr is .Ok(_) { bs.last_opened_public = true }
+                return pr
+            }
+        }
+    } else if mode == "public" {
+        why_opt = .Some(if bs.public_browser is .Some(_) { "Web Apps and pinned tabs don't open there" } else { "this computer doesn't have it" })
+    }
+
+    match bs.cdp.open_tab(eff_url, app_id, pinned, activate) {
+        .Ok(opened) => {
+            bs.last_opened_public = false
+            let note = match why_opt {
+                .Some(why) => "Opened in the pod's Chromium, not in Blood Browser: ${why}. This is a new tab with Chromium's own cookies; nothing was carried over.",
+                .None => "",
+            }
+            .Ok(PodTabOpenedOutcome {
+                tab: opened.tab,
+                tabs: opened.tabs,
+                engine: "chromium",
+                note,
+            })
+        }
+        .Err(e) => {
+            if e.code == "stopped" { return .Err(e) }
+            match why_opt {
+                .Some(why) => .Err(browser_err("unavailable", "${e.message}. Blood Browser didn't show the page either: ${why}")),
+                .None => .Err(e),
+            }
+        }
+    }
+}
+
+pub fn BrowserSubsystem.request_takeover(bs: view BrowserSubsystem, tab_id: i64, reason: str) -> Result<(), BrowserError> needs { std.sys.Net } {
+    let in_ardia = false
+    for t in bs.ardia.tabs() {
+        if t.tab_id == tab_id { in_ardia = true; break }
+    }
+    if !in_ardia && bs.has_pod_tab(tab_id) {
+        return .Err(browser_err("unavailable", "Tab ${std.json.encode(tab_id)} is in the pod's own browser, which the person can't see. Open the page with mode \"user-chrome\" and ask for help there."))
+    }
+    bs.ardia.request_takeover(tab_id, reason)
+}
+
+pub fn BrowserSubsystem.stop_all(mut bs: BrowserSubsystem, reason: str) -> Result<(), BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    bs.ardia.stop_all(reason.clone())
+    let cdp_res = bs.cdp.stop_all(reason.clone())
+    if bs.public_browser.take() is .Some(pb) {
+        let _ = pb.stop_all(reason)
+        if std.mem.replace(mut bs.public_browser, .Some(move pb)) is .Some(old) { old.dispose() }
+    }
+    cdp_res
+}
+
+fn attempts_to_json(attempts: [RouteAttempt]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("[")
+    for i in 0u64..attempts.len() {
+        if i > 0u64 { out.push_str(",") }
+        let a = attempts[i].clone()
+        out.push_str("{\"podId\":${std.json.encode(a.pod_id)}")
+        if a.via.len() > 0u64 { out.push_str(",\"via\":${std.json.encode(a.via)}") }
+        out.push_str(",\"error\":${std.json.encode(a.error)}}")
+    }
+    out.push_str("]")
+    std.text.from_utf8_slice(out.view_of()) ?? "[]"
+}
+
+/// Exact parity with `BrowserRouter.route` in `router.ts`.
+pub fn BrowserSubsystem.route_action(
+    mut bs: BrowserSubsystem,
+    mode: str,
+    affinity_pod_id: str,
+    tab_id_opt: Option<i64>,
+    action_json: str,
+    timeout_ms: u64,
+    run_id_opt: Option<str>,
+    no_forward: bool,
+    cap_aria: bool,
+) -> Result<BrowserRouteOutcome, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let eff_mode = if mode.len() > 0u64 { mode.clone() } else { "auto" }
+    let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { 15_000u64 }
+    let attempts: Vec<RouteAttempt> = []
+
+    // 1. Explicit remote pod affinity
+    if affinity_pod_id.len() > 0u64 && affinity_pod_id != bs.pod_id && !no_forward {
+        let target: Option<BrowserPeer> = .None
+        for p in bs.peers {
+            if p.pod_id == affinity_pod_id { target = .Some(p.clone()); break }
+        }
+        let .Some(peer) = target else {
+            return .Err(browser_err("unavailable", "pod ${affinity_pod_id} is not online"))
+        }
+        let fwd_body = "{\"mode\":${std.json.encode(eff_mode)},\"action\":${action_json},\"timeoutMs\":${std.json.encode(eff_timeout)},\"noForward\":true}"
+        match forward_browser_action_to_peer(peer.base_url, bs.mesh_token.clone(), fwd_body, eff_timeout + 10_000u64) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    return .Ok(BrowserRouteOutcome { ok: true, status_json: body })
+                }
+                let bb = std.bytes.of_str(body)
+                let bc = std.json.Cursor.new(bb.view_of())
+                let emsg = bc.str_or("error", "peer HTTP ${std.json.encode(sc.to_i64())}") ?? "peer error"
+                let ecode = bc.str_or("code", "unavailable") ?? "unavailable"
+                return .Err(browser_err(if ecode == "stopped" { "stopped" } else { "unavailable" }, emsg))
+            }
+            .Err(e) => return .Err(browser_err("unavailable", e)),
+        }
+    }
+
+    // 2. Local capabilities in preference order
+    let wanted: Vec<str> = if tab_id_opt is .Some(tid) && eff_mode == "auto" {
+        if bs.has_pod_tab(tid) { ["managed_playwright"] } else { ["chrome_extension"] }
+    } else if eff_mode == "user-chrome" {
+        ["chrome_extension"]
+    } else if eff_mode == "managed-pod" || eff_mode == "public" {
+        ["managed_playwright"]
+    } else {
+        ["chrome_extension", "managed_playwright"]
+    }
+
+    for cap in wanted {
+        if cap == "chrome_extension" {
+            if !bs.ardia.connected() {
+                attempts.push(RouteAttempt { pod_id: bs.pod_id.clone(), via: cap.clone(), error: BROWSER_NOT_CONNECTED })
+                continue
+            }
+            let .Some(tab) = bs.ardia.pick_tab(tab_id_opt) else {
+                let emsg = match tab_id_opt {
+                    .Some(tid) => "tab ${std.json.encode(tid)} is not delegated",
+                    .None => "no tab in Ardia is open to agents: open one with helm_browser_open, mode user-chrome",
+                }
+                attempts.push(RouteAttempt { pod_id: bs.pod_id.clone(), via: cap.clone(), error: emsg })
+                continue
+            }
+            if tab.paused {
+                bs.next_req_seq += 1u64
+                let rid = "ba_${std.json.encode(bs.next_req_seq)}"
+                let j = "{\"requestId\":${std.json.encode(rid)},\"ok\":false,\"error\":\"Human takeover is active on this tab\",\"podId\":${std.json.encode(bs.pod_id.clone())},\"via\":\"chrome_extension\",\"tabId\":${std.json.encode(tab.tab_id)},\"attempts\":${attempts_to_json(attempts)},\"humanTakeover\":true}"
+                return .Ok(BrowserRouteOutcome { ok: false, status_json: j, human_takeover: true, error: "Human takeover is active on this tab", error_code: "human_takeover" })
+            }
+            match bs.ardia.action(tab.tab_id, action_json.clone(), eff_timeout, run_id_opt.clone()) {
+                .Ok(ares) => {
+                    // Wrap Ardia BrowserActionResult with routing metadata (`podId`, `via`, `tabId`, `attempts`)
+                    let inner = if ares.result_json.len() >= 2u64 && ares.result_json.ends_with("}") {
+                        ares.result_json[0u64..(ares.result_json.len() - 1u64)].clone()
+                    } else {
+                        "{\"requestId\":${std.json.encode(ares.request_id)},\"ok\":${if ares.ok { "true" } else { "false" }}"
+                    }
+                    let full = "${inner},\"podId\":${std.json.encode(bs.pod_id.clone())},\"via\":\"chrome_extension\",\"tabId\":${std.json.encode(tab.tab_id)},\"attempts\":${attempts_to_json(attempts)}}"
+                    return .Ok(BrowserRouteOutcome { ok: ares.ok, status_json: full, error: ares.error, error_code: ares.error_code })
+                }
+                .Err(e) => {
+                    if e.code == "human_takeover" {
+                        bs.next_req_seq += 1u64
+                        let rid = "ba_${std.json.encode(bs.next_req_seq)}"
+                        let j = "{\"requestId\":${std.json.encode(rid)},\"ok\":false,\"error\":${std.json.encode(e.message.clone())},\"podId\":${std.json.encode(bs.pod_id.clone())},\"via\":\"chrome_extension\",\"tabId\":${std.json.encode(tab.tab_id)},\"attempts\":${attempts_to_json(attempts)},\"humanTakeover\":true}"
+                        return .Ok(BrowserRouteOutcome { ok: false, status_json: j, human_takeover: true, error: e.message, error_code: "human_takeover" })
+                    }
+                    if e.code == "stopped" { return .Err(e) }
+                    attempts.push(RouteAttempt { pod_id: bs.pod_id.clone(), via: cap.clone(), error: e.message })
+                }
+            }
+        } else {
+            // `managed_playwright`: choose Blood Browser or pod's Chromium
+            let in_blood = match tab_id_opt {
+                .Some(tid) => match bs.public_browser { .Some(pb) => pb.has_tab(.Some(tid)), .None => false },
+                .None => eff_mode == "public" || (eff_mode == "auto" && bs.last_opened_public && match bs.public_browser { .Some(pb) => pb.has_tab(.None), .None => false }),
+            }
+            bs.next_req_seq += 1u64
+            let req_id = "ba_${std.json.encode(bs.next_req_seq)}"
+            if in_blood {
+                if bs.public_browser.take() is .Some(pb) {
+                    let cdp_res = pb.action(req_id, tab_id_opt, action_json.clone(), eff_timeout)
+                    let ab = std.bytes.of_str(action_json.clone())
+                    let is_nav = (std.json.Cursor.new(ab.view_of()).str_or("kind", "") ?? "") == "navigate"
+                    let note = if cdp_res.ok && is_nav {
+                        match pb.check_public_page(cdp_res.tab_id, 4_000u64) {
+                            .Ok(.Some(why)) => "Blood Browser can't show this page: ${why}. Open it again with helm_browser_open, mode managed-pod: that is Chromium, with its own cookies.",
+                            _ => "",
+                        }
+                    } else { "" }
+                    if std.mem.replace(mut bs.public_browser, .Some(move pb)) is .Some(old) { old.dispose() }
+                    let base_j = cdp_action_result_to_json(cdp_res.clone(), cap_aria)
+                    let inner = base_j[0u64..(base_j.len() - 1u64)].clone()
+                    let note_part = if note.len() > 0u64 { ",\"note\":${std.json.encode(note)}" } else { "" }
+                    let full = "${inner},\"podId\":${std.json.encode(bs.pod_id.clone())},\"via\":\"managed_playwright\",\"engine\":\"blood\"${note_part},\"attempts\":${attempts_to_json(attempts)}}"
+                    return .Ok(BrowserRouteOutcome { ok: cdp_res.ok, status_json: full, error: cdp_res.error, error_code: cdp_res.error_code })
+                } else {
+                    attempts.push(RouteAttempt { pod_id: bs.pod_id.clone(), via: cap.clone(), error: "Blood Browser is not on this pod" })
+                }
+            } else {
+                let det = bs.cdp.detect()
+                if !det.available {
+                    attempts.push(RouteAttempt { pod_id: bs.pod_id.clone(), via: cap.clone(), error: "Managed browser unavailable on this pod" })
+                    continue
+                }
+                let cdp_res = bs.cdp.action(req_id, tab_id_opt, action_json.clone(), eff_timeout)
+                if !cdp_res.ok && cdp_res.error_code == "stopped" {
+                    return .Err(browser_err("stopped", cdp_res.error))
+                }
+                let base_j = cdp_action_result_to_json(cdp_res.clone(), cap_aria)
+                let inner = base_j[0u64..(base_j.len() - 1u64)].clone()
+                let full = "${inner},\"podId\":${std.json.encode(bs.pod_id.clone())},\"via\":\"managed_playwright\",\"engine\":\"chromium\",\"attempts\":${attempts_to_json(attempts)}}"
+                return .Ok(BrowserRouteOutcome { ok: cdp_res.ok, status_json: full, error: cdp_res.error, error_code: cdp_res.error_code })
+            }
+        }
+    }
+
+    // 3. Peer mesh failover (when noForward=false, no explicit affinityPodId, no explicit tabId)
+    if !no_forward && affinity_pod_id.len() == 0u64 && (tab_id_opt is .None) {
+        let cands: Vec<BrowserPeer> = []
+        for p in bs.peers {
+            let matches = false
+            for w in wanted {
+                if peer_has_cap(p.clone(), w.clone()) { matches = true; break }
+            }
+            if matches { cands.push(p.clone()) }
+        }
+        // Prefer peers with Ardia (`chrome_extension`) first
+        let ordered: Vec<BrowserPeer> = []
+        for p in cands { if peer_has_cap(p.clone(), "chrome_extension") { ordered.push(p.clone()) } }
+        for p in cands { if !peer_has_cap(p.clone(), "chrome_extension") { ordered.push(p.clone()) } }
+
+        for peer in ordered {
+            let fwd_body = "{\"mode\":${std.json.encode(eff_mode)},\"action\":${action_json},\"timeoutMs\":${std.json.encode(eff_timeout)},\"noForward\":true}"
+            match forward_browser_action_to_peer(peer.base_url, bs.mesh_token.clone(), fwd_body, eff_timeout + 10_000u64) {
+                .Ok((sc, body)) => {
+                    if sc >= 200u16 && sc < 300u16 {
+                        return .Ok(BrowserRouteOutcome { ok: true, status_json: body })
+                    }
+                    let bb = std.bytes.of_str(body)
+                    let bc = std.json.Cursor.new(bb.view_of())
+                    let emsg = bc.str_or("error", "peer HTTP ${std.json.encode(sc.to_i64())}") ?? "peer error"
+                    let ecode = bc.str_or("code", "unavailable") ?? "unavailable"
+                    if ecode == "stopped" { return .Err(browser_err("stopped", emsg)) }
+                    attempts.push(RouteAttempt { pod_id: peer.pod_id.clone(), via: "", error: emsg })
+                }
+                .Err(e) => {
+                    attempts.push(RouteAttempt { pod_id: peer.pod_id.clone(), via: "", error: e })
+                }
+            }
+        }
+    }
+
+    let summary = ""
+    for i in 0u64..attempts.len() {
+        if i > 0u64 { summary.push("; ") }
+        let a = attempts[i].clone()
+        if a.via.len() > 0u64 {
+            summary.push("${a.pod_id}/${a.via}: ${a.error}")
+        } else {
+            summary.push("${a.pod_id}: ${a.error}")
+        }
+    }
+    let detail = if summary.len() > 0u64 { " (${summary})" } else { "" }
+    .Err(browser_err("unavailable", "no browser available for mode ${eff_mode}${detail}"))
+}
+
+// ---------------------------------------------------------------------------
+// All 6 Agent Browser Tools (`helm_browser_*`) & All 7 Browser RPCs (`browser.*`)
+// ---------------------------------------------------------------------------
+
+pub struct BrowserToolDef {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub input_schema_json: str
+    pub read_only: bool
+}
+
+pub fn connect_browser_tool_defs() -> Vec<BrowserToolDef> {
+    [
+        BrowserToolDef {
+            name: "helm_browser_tabs",
+            title: "List browser tabs and Web Apps",
+            description: "Find the owner's saved Web Apps, the tabs of the pod's Chromium (`tabs`) and of its Blood Browser (`publicTabs`), and the tabs agents may use in the owner's browser, Ardia (`ardiaTabs`).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true,
+        },
+        BrowserToolDef {
+            name: "helm_browser_open",
+            title: "Open browser tab",
+            description: "Open a URL or saved Web App by appId in public (Blood Browser; NEVER type passwords/secrets there), managed-pod (pod Chromium), user-chrome (owner's Ardia, background by default), or auto mode.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"appId\":{\"type\":\"string\"},\"pinned\":{\"type\":\"boolean\"},\"activate\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"user-chrome\",\"managed-pod\",\"public\",\"auto\"]},\"newTab\":{\"type\":\"boolean\"}}}",
+            read_only: false,
+        },
+        BrowserToolDef {
+            name: "helm_browser_close",
+            title: "Close browser tab",
+            description: "Close a browser tab by tabId (managed-pod, public, user-chrome, or auto).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"tabId\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\",\"enum\":[\"user-chrome\",\"managed-pod\",\"public\",\"auto\"]}},\"required\":[\"tabId\"]}",
+            read_only: false,
+        },
+        BrowserToolDef {
+            name: "helm_browser_status",
+            title: "Browser status",
+            description: "What browsers this computer has: whether Ardia is connected (`ardia.connected`), delegated tabs, pod Chromium, downloads, and Blood Browser (`public`).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true,
+        },
+        BrowserToolDef {
+            name: "helm_browser_action",
+            title: "Browser action",
+            description: "Act in a browser: snapshot_aria, click, hover, type, select, press, scroll, wait, navigate, go_back, go_forward, reload, screenshot, dialog. Never type secrets in Blood Browser (`public`).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"user-chrome\",\"managed-pod\",\"public\",\"auto\"]},\"affinityPodId\":{\"type\":\"string\"},\"tabId\":{\"type\":\"integer\"},\"action\":{\"type\":\"object\"},\"timeoutMs\":{\"type\":\"integer\"}},\"required\":[\"action\"]}",
+            read_only: false,
+        },
+        BrowserToolDef {
+            name: "helm_browser_takeover",
+            title: "Request human takeover",
+            description: "Ask the human to take over a tab in their own browser (Ardia, mode user-chrome) to sign in or solve a captcha. Refused for pod-owned tabs.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"tabId\":{\"type\":\"integer\"},\"reason\":{\"type\":\"string\"}},\"required\":[\"tabId\",\"reason\"]}",
+            read_only: false,
+        },
+    ]
+}
+
+fn pod_tabs_array_json(tabs: [PodBrowserTab], compact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("[")
+    for i in 0u64..tabs.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(pod_tab_to_json(tabs[i].clone(), compact))
+    }
+    out.push_str("]")
+    std.text.from_utf8_slice(out.view_of()) ?? "[]"
+}
+
+fn ardia_tabs_array_json(tabs: [DelegatedTab], compact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("[")
+    for i in 0u64..tabs.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(delegated_tab_to_json(tabs[i].clone(), compact))
+    }
+    out.push_str("]")
+    std.text.from_utf8_slice(out.view_of()) ?? "[]"
+}
+
+fn str_vec_json(xs: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("[")
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(std.json.encode(xs[i].clone()))
+    }
+    out.push_str("]")
+    std.text.from_utf8_slice(out.view_of()) ?? "[]"
+}
+
+/// Execute any of the 6 `helm_browser_*` agent tools directly against `BrowserSubsystem`.
+pub fn BrowserSubsystem.call_tool(
+    mut bs: BrowserSubsystem,
+    tool_name: str,
+    args_json: str,
+    run_id_opt: Option<str>,
+) -> Result<str, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ab = std.bytes.of_str(if args_json.len() > 0u64 { args_json.clone() } else { "{}" })
+    let ac = std.json.Cursor.new(ab.view_of())
+
+    if tool_name == "helm_browser_tabs" {
+        let cdp_tabs = match bs.cdp.list_tabs() { .Ok(ts) => ts, .Err(_) => bs.cdp.ordered_tabs() }
+        let pub_part = if bs.public_browser.take() is .Some(pb) {
+            let pts = match pb.list_tabs() { .Ok(ts) => ts, .Err(_) => pb.ordered_tabs() }
+            if std.mem.replace(mut bs.public_browser, .Some(move pb)) is .Some(old) { old.dispose() }
+            ",\"publicTabs\":${pod_tabs_array_json(pts, true)}"
+        } else { "" }
+        let atabs = bs.ardia.tabs()
+        return .Ok("{\"apps\":${web_apps_list_json(bs.web_apps, true)},\"tabs\":${pod_tabs_array_json(cdp_tabs, true)}${pub_part},\"ardiaTabs\":${ardia_tabs_array_json(atabs, true)}}")
+    }
+
+    if tool_name == "helm_browser_status" {
+        let caps = bs.local_capabilities()
+        let has_pub = bs.public_browser is .Some(_)
+        let ast = bs.ardia.status()
+        let atabs = bs.ardia.tabs()
+        let dls = bs.cdp.list_downloads()
+        let dl_out = std.bytes.Bytes.with_capacity(64u64)
+        dl_out.push_str("[")
+        for i in 0u64..dls.len() {
+            if i > 0u64 { dl_out.push_str(",") }
+            dl_out.push_str(browser_download_to_json(dls[i].clone()))
+        }
+        dl_out.push_str("]")
+        let dl_j = std.text.from_utf8_slice(dl_out.view_of()) ?? "[]"
+        return .Ok("{\"local\":${str_vec_json(caps)},\"public\":${if has_pub { "true" } else { "false" }},\"ardia\":${ardia_status_to_json(ast)},\"tabs\":${ardia_tabs_array_json(atabs, false)},\"downloads\":${dl_j}}")
+    }
+
+    if tool_name == "helm_browser_open" {
+        let mode = ac.str_or("mode", "auto") ?? "auto"
+        let new_tab = ac.bool_or("newTab", false) ?? false
+        let url_s = (ac.str_or("url", "") ?? "").trim().clone()
+        let app_id = (ac.str_or("appId", "") ?? "").trim().clone()
+        let pinned = ac.bool_or("pinned", false) ?? false
+        let has_act = (try ac.field("activate")) is .Ok(_)
+        let user_chrome = mode == "user-chrome" || (mode == "auto" && new_tab && bs.ardia.connected())
+        if user_chrome {
+            let act = if has_act { ac.bool_or("activate", false) ?? false } else { false }
+            let eff_url: Option<str> = if url_s.len() > 0u64 {
+                .Some(url_s)
+            } else if app_id.len() > 0u64 {
+                match bs.find_web_app_url(app_id.clone()) {
+                    .Some(u) => .Some(u),
+                    .None => return .Err(browser_err("failed", "Unknown Web App ${app_id}")),
+                }
+            } else { .None }
+            let tab = bs.ardia.open_tab(eff_url, act)?
+            return .Ok("{\"tab\":${delegated_tab_to_json(tab, false)},\"via\":\"chrome_extension\",\"mode\":\"user-chrome\"}")
+        }
+        let act = if has_act { ac.bool_or("activate", true) ?? true } else { true }
+        let url_opt: Option<str> = if url_s.len() > 0u64 { .Some(url_s) } else { .None }
+        let opened = bs.open_pod_tab(url_opt, app_id, pinned, act, mode)?
+        let note_part = if opened.note.len() > 0u64 { ",\"note\":${std.json.encode(opened.note)}" } else { "" }
+        return .Ok("{\"tab\":${pod_tab_to_json(opened.tab, false)},\"tabs\":${pod_tabs_array_json(opened.tabs, false)},\"engine\":${std.json.encode(opened.engine)}${note_part}}")
+    }
+
+    if tool_name == "helm_browser_close" {
+        let tid = ac.i64_or("tabId", -1i64) ?? -1i64
+        if tid < 0i64 { return .Err(browser_err("failed", "tabId is required")) }
+        let mode = ac.str_or("mode", "auto") ?? "auto"
+        let user_chrome = mode == "user-chrome"
+        if mode == "auto" {
+            let in_ardia = false
+            for t in bs.ardia.tabs() { if t.tab_id == tid { in_ardia = true; break } }
+            if in_ardia {
+                if bs.has_pod_tab(tid) {
+                    return .Err(browser_err("failed", "tab ${std.json.encode(tid)} exists both in the pod browser and in the owner's browser; pass mode \"managed-pod\" or \"user-chrome\""))
+                }
+                user_chrome = true
+            }
+        }
+        if user_chrome {
+            bs.ardia.close_tab(tid)?
+            return .Ok("{\"ok\":true,\"tabId\":${std.json.encode(tid)},\"via\":\"chrome_extension\",\"mode\":\"user-chrome\"}")
+        }
+        let (ok, tabs) = bs.close_pod_tab(tid)?
+        return .Ok("{\"ok\":${if ok { "true" } else { "false" }},\"tabs\":${pod_tabs_array_json(tabs, false)}}")
+    }
+
+    if tool_name == "helm_browser_action" {
+        let mode = ac.str_or("mode", "auto") ?? "auto"
+        let aff = ac.str_or("affinityPodId", "") ?? ""
+        let tid_opt: Option<i64> = match (try ac.field("tabId")) {
+            .Ok(tc) => match (try tc.as_i64()) { .Ok(v) => .Some(v), .Err(_) => .None },
+            .Err(_) => .None,
+        }
+        let timeout_ms = (ac.i64_or("timeoutMs", 15_000i64) ?? 15_000i64).to_u64()
+        let act_json = match (try ac.field("action")) {
+            .Ok(act_c) => std.text.from_utf8_slice(act_c.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}"
+            .Err(_) => return .Err(browser_err("failed", "action is required")),
+        }
+        let res = bs.route_action(mode, aff, tid_opt, act_json, timeout_ms, run_id_opt, false, true)?
+        return .Ok(res.status_json)
+    }
+
+    if tool_name == "helm_browser_takeover" {
+        let tid = ac.i64_or("tabId", -1i64) ?? -1i64
+        let reason = ac.str_or("reason", "") ?? ""
+        if reason.len() == 0u64 { return .Err(browser_err("failed", "reason is required")) }
+        bs.request_takeover(tid, reason)?
+        return .Ok("{\"ok\":true,\"paused\":true}")
+    }
+
+    .Err(browser_err("failed", "Unknown browser tool: ${tool_name}"))
+}
+
+/// Dispatch all 7 `browser.*` daemon RPCs (`browser.status`, `browser.stop_all`, `browser.pairing`,
+/// `browser.apps.list`, `browser.apps.upsert`, `browser.apps.delete`, `browser.tabs.list`).
+/// Returns `Option<Result<str, BrowserError>>` (`.None` if method is not a `browser.*` RPC).
+pub fn BrowserSubsystem.handle_browser_rpc(
+    mut bs: BrowserSubsystem,
+    method: str,
+    params_json: str,
+    now_iso: str,
+    id_suffix: str,
+) -> Option<Result<str, BrowserError>> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let pb = std.bytes.of_str(if params_json.len() > 0u64 { params_json.clone() } else { "{}" })
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    if method == "browser.status" {
+        let det = bs.cdp.detect()
+        let caps = bs.local_capabilities()
+        let ast = bs.ardia.status()
+        let atabs = bs.ardia.tabs()
+        let running = bs.cdp.running()
+        let peers_j = std.bytes.Bytes.with_capacity(64u64)
+        peers_j.push_str("[")
+        for i in 0u64..bs.peers.len() {
+            if i > 0u64 { peers_j.push_str(",") }
+            let pr = bs.peers[i].clone()
+            peers_j.push_str("{\"podId\":${std.json.encode(pr.pod_id)},\"baseUrl\":${std.json.encode(pr.base_url)},\"browsers\":${str_vec_json(pr.browsers)}}")
+        }
+        peers_j.push_str("]")
+        let pj = std.text.from_utf8_slice(peers_j.view_of()) ?? "[]"
+        return .Some(.Ok("{\"podId\":${std.json.encode(bs.pod_id.clone())},\"capabilities\":${str_vec_json(caps)},\"ardia\":${ardia_status_to_json(ast)},\"tabs\":${ardia_tabs_array_json(atabs, false)},\"managed\":{\"available\":${if det.available { "true" } else { "false" }},\"running\":${if running { "true" } else { "false" }}},\"peers\":${pj}}"))
+    }
+    if method == "browser.stop_all" {
+        let reason = pc.str_or("reason", "") ?? ""
+        return .Some(match bs.stop_all(reason) {
+            .Ok(_) => .Ok("{\"ok\":true}"),
+            .Err(e) => .Err(e),
+        })
+    }
+    if method == "browser.pairing" {
+        return .Some(.Ok("{\"token\":${std.json.encode(bs.chrome_token.clone())}}"))
+    }
+    if method == "browser.apps.list" {
+        return .Some(.Ok("{\"apps\":${web_apps_list_json(bs.web_apps, false)}}"))
+    }
+    if method == "browser.apps.upsert" {
+        let app_j = match (try pc.field("app")) {
+            .Ok(ac) => std.text.from_utf8_slice(ac.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}"
+            .Err(_) => return .Some(.Err(browser_err("failed", "app is required"))),
+        }
+        let apps_copy = bs.web_apps.clone()
+        match upsert_web_app_in_list(mut apps_copy, app_j, now_iso, id_suffix) {
+            .Ok((app, next)) => {
+                bs.web_apps = next
+                return .Some(.Ok("{\"app\":${web_app_to_json(app, false)},\"apps\":${web_apps_list_json(bs.web_apps, false)}}"))
+            }
+            .Err(e) => return .Some(.Err(browser_err("failed", e))),
+        }
+    }
+    if method == "browser.apps.delete" {
+        let del_id = pc.str_or("id", "") ?? ""
+        let kept: Vec<WebApp> = []
+        let removed = false
+        for a in bs.web_apps {
+            if a.id == del_id { removed = true } else { kept.push(a.clone()) }
+        }
+        bs.web_apps = move kept
+        return .Some(.Ok("{\"ok\":${if removed { "true" } else { "false" }},\"apps\":${web_apps_list_json(bs.web_apps, false)}}"))
+    }
+    if method == "browser.tabs.list" {
+        let det = bs.cdp.detect()
+        let running = bs.cdp.running()
+        let tabs = match bs.cdp.list_tabs() { .Ok(ts) => ts, .Err(_) => bs.cdp.ordered_tabs() }
+        let err_part = if det.error.len() > 0u64 { ",\"error\":${std.json.encode(det.error)}" } else { "" }
+        let bin_part = if det.binary_path.len() > 0u64 { ",\"binaryPath\":${std.json.encode(det.binary_path)}" } else { "" }
+        return .Some(.Ok("{\"available\":${if det.available { "true" } else { "false" }},\"engine\":${std.json.encode(det.engine)}${bin_part}${err_part},\"tabs\":${pod_tabs_array_json(tabs, false)},\"running\":${if running { "true" } else { "false" }}}"))
+    }
+    .None
+}
+
+/// Handle `POST /api/mesh/browser/action` (always routes locally with `noForward: true`).
+pub fn BrowserSubsystem.handle_mesh_browser_action(
+    mut bs: BrowserSubsystem,
+    body_json: str,
+) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let bb = std.bytes.of_str(body_json)
+    let bc = std.json.Cursor.new(bb.view_of())
+    let mode = bc.str_or("mode", "auto") ?? "auto"
+    let tid_opt: Option<i64> = match (try bc.field("tabId")) {
+        .Ok(tc) => match (try tc.as_i64()) { .Ok(v) => .Some(v), .Err(_) => .None },
+        .Err(_) => .None,
+    }
+    let timeout_ms = (bc.i64_or("timeoutMs", 15_000i64) ?? 15_000i64).to_u64()
+    let act_json = match (try bc.field("action")) {
+        .Ok(ac) => std.text.from_utf8_slice(ac.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}"
+        .Err(_) => return (400u16, "{\"error\":\"missing action\"}"),
+    }
+    match bs.route_action(mode, "", tid_opt, act_json, timeout_ms, .None, true, false) {
+        .Ok(res) => (200u16, res.status_json),
+        .Err(e) => (502u16, "{\"error\":${std.json.encode(e.message)},\"code\":${std.json.encode(e.code)}}"),
+    }
+}
+
+pub fn BrowserSubsystem.shutdown(move bs: BrowserSubsystem) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    let BrowserSubsystem { pod_id: _, chrome_token: _, mesh_token: _, ardia, cdp, public_browser, last_opened_public: _, web_apps: _, peers: _, next_req_seq: _ } = move bs
+    ardia.shutdown()
+    cdp.dispose()
+    match move public_browser {
+        .Some(pb) => pb.dispose(),
+        .None => {}
+    }
+}

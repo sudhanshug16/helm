@@ -1,0 +1,540 @@
+namespace helmd_connect
+
+// ============================================================================
+// Portable RFC 6455 WebSocket Framing (Client + Server) over `std.sys.Net` TCP.
+// Used by:
+//   - `browser_cdp.blood` (CDP client over `ws://127.0.0.1:<port>/devtools/...`)
+//   - `browser_ardia.blood` (Ardia server bridge over `/ws/chrome-ext`)
+// ============================================================================
+
+pub const WS_MAX_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64 // 16 MiB (handles full-page screenshots)
+
+pub struct WsDecodedFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+/// Encode an RFC 6455 unmasked server->client WebSocket frame.
+pub fn ws_encode_server_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let n = payload.len()
+    let hdr_len: u64 = if n < 126u64 { 2u64 } else if n <= 65535u64 { 4u64 } else { 10u64 }
+    let out = std.bytes.Bytes.with_capacity(hdr_len + n)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if n < 126u64 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_byte(((n >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(127u8)
+        out.push_byte(((n >> 56u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    out.push_bytes(payload)
+    out.view_of().to_vec()
+}
+
+pub fn ws_encode_server_text(text: str) -> Vec<u8> {
+    let b = std.bytes.of_str(text)
+    ws_encode_server_frame(0x1u8, b.view_of())
+}
+
+pub fn ws_encode_server_close(code: u16, reason: str) -> Vec<u8> {
+    let rb = std.bytes.of_str(reason)
+    let rv = rb.view_of()
+    let pay = std.bytes.Bytes.with_capacity(2u64 + rv.len())
+    pay.push_byte(((code >> 8u16) & 0xFFu16).to_u8())
+    pay.push_byte((code & 0xFFu16).to_u8())
+    pay.push_bytes(rv)
+    ws_encode_server_frame(0x8u8, pay.view_of())
+}
+
+/// Encode an RFC 6455 masked client->server WebSocket frame.
+pub fn ws_encode_client_frame(opcode: u8, payload: [u8], mask: [u8; 4]) -> Vec<u8> {
+    let n = payload.len()
+    let hdr_len: u64 = if n < 126u64 { 6u64 } else if n <= 65535u64 { 8u64 } else { 14u64 }
+    let out = std.bytes.Bytes.with_capacity(hdr_len + n)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if n < 126u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_byte(((n >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_byte(((n >> 56u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    out.push_byte(mask[0u64])
+    out.push_byte(mask[1u64])
+    out.push_byte(mask[2u64])
+    out.push_byte(mask[3u64])
+    for i in 0u64..n {
+        let mk = mask[i & 3u64]
+        out.push_byte(payload[i] ^ mk)
+    }
+    out.view_of().to_vec()
+}
+
+/// Try to decode one RFC 6455 frame (masked or unmasked) starting at `buf[off..]`.
+pub fn ws_try_decode_frame(buf: [u8], off: u64) -> Option<WsDecodedFrame> {
+    let avail = if buf.len() > off { buf.len() - off } else { return .None }
+    if avail < 2u64 { return .None }
+    let b0 = buf[off]
+    let b1 = buf[off + 1u64]
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let pos = off + 2u64
+    let plen: u64 = if len7 < 126u64 {
+        len7
+    } else if len7 == 126u64 {
+        if avail < 4u64 { return .None }
+        let v = (buf[pos].to_u64() << 8u64) | buf[pos + 1u64].to_u64()
+        pos += 2u64
+        v
+    } else {
+        if avail < 10u64 { return .None }
+        let v: u64 = 0u64
+        for k in 0u64..8u64 {
+            v = (v << 8u64) | buf[pos + k].to_u64()
+        }
+        pos += 8u64
+        v
+    }
+    if plen > WS_MAX_FRAME_BYTES { return .None }
+    let mask_len: u64 = if masked { 4u64 } else { 0u64 }
+    let total = (pos - off) + mask_len + plen
+    if avail < total { return .None }
+    let out = std.bytes.Bytes.with_capacity(plen)
+    if masked {
+        let m0 = buf[pos]
+        let m1 = buf[pos + 1u64]
+        let m2 = buf[pos + 2u64]
+        let m3 = buf[pos + 3u64]
+        let dpos = pos + 4u64
+        for i in 0u64..plen {
+            let mk = if (i & 3u64) == 0u64 { m0 } else if (i & 3u64) == 1u64 { m1 } else if (i & 3u64) == 2u64 { m2 } else { m3 }
+            out.push_byte(buf[dpos + i] ^ mk)
+        }
+    } else {
+        out.push_bytes(buf[pos..(pos + plen)])
+    }
+    .Some(WsDecodedFrame { fin, opcode, payload: out.view_of().to_vec(), consumed: total })
+}
+
+pub struct ParsedWsUrl {
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+/// Parse `ws://host:port/path` (loopback or hostname).
+pub fn parse_ws_url(url: str) -> Result<ParsedWsUrl, str> {
+    if !url.starts_with("ws://") {
+        return .Err("only ws:// URLs are supported for local/remote CDP: ${url}")
+    }
+    let rest = url[5u64..url.len()].clone()
+    let slash = rest.len()
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == 47u8 { slash = i; break }
+    }
+    let authority = rest[0u64..slash].clone()
+    let path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    let colon: Option<u64> = .None
+    for i in 0u64..authority.len() {
+        if authority.byte(i) == 58u8 { colon = .Some(i) }
+    }
+    let (host, port) = match colon {
+        .Some(ci) => {
+            let h = authority[0u64..ci].clone()
+            let ps = authority[(ci + 1u64)..authority.len()].clone()
+            let pn_opt: Option<i64> = try std.num.parse_i64(ps)
+            let .Some(pn) = pn_opt else {
+                return .Err("invalid port in ws URL: ${url}")
+            }
+            if pn <= 0i64 || pn > 65535i64 { return .Err("out-of-range port in ws URL: ${url}") }
+            (h, pn.to_u16())
+        }
+        .None => (authority, 80u16),
+    }
+    if host.len() == 0u64 { return .Err("empty host in ws URL: ${url}") }
+    .Ok(ParsedWsUrl { host, port, path })
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+fn base64_encode_16(raw: [u8; 16]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b0 = raw[i].to_u64()
+        let b1 = if i + 1u64 < 16u64 { raw[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if i + 2u64 < 16u64 { raw[i + 2u64].to_u64() } else { 0u64 }
+        let trip = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(alpha.byte((trip >> 18u64) & 63u64))
+        out.push_byte(alpha.byte((trip >> 12u64) & 63u64))
+        if i + 1u64 < 16u64 { out.push_byte(alpha.byte((trip >> 6u64) & 63u64)) } else { out.push_byte(61u8) }
+        if i + 2u64 < 16u64 { out.push_byte(alpha.byte(trip & 63u64)) } else { out.push_byte(61u8) }
+        i += 3u64
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? "dGhlIHNhbXBsZSBub25jZQ=="
+}
+
+fn random_bytes_fixed_4() -> [u8; 4] needs { std.sys.Random } {
+    let v: Vec<u8> = match (try std.sys.Random.bytes(4u64)) {
+        .Ok(b) => move b,
+        .Err(_) => [0x37u8, 0xFAu8, 0x21u8, 0x3Du8],
+    }
+    if v.len() >= 4u64 { [v[0u64], v[1u64], v[2u64], v[3u64]] } else { [0x37u8, 0xFAu8, 0x21u8, 0x3Du8] }
+}
+
+fn random_bytes_fixed_16() -> [u8; 16] needs { std.sys.Random } {
+    let v: Vec<u8> = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(b) => move b,
+        .Err(_) => [],
+    }
+    let out: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    if v.len() >= 16u64 {
+        for i in 0u64..16u64 { out[i] = v[i] }
+    }
+    out
+}
+
+fn send_all_raw_fd(raw_fd: i32, data: [u8]) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let off: u64 = 0u64
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    while off < data.len() {
+        let chunk = std.bytes.Bytes.with_capacity(if data.len() - off < 65536u64 { data.len() - off } else { 65536u64 })
+        let end = if off + 65536u64 < data.len() { off + 65536u64 } else { data.len() }
+        chunk.push_bytes(data[off..end])
+        let fd = std.os.from_raw(raw_fd)
+        let sres = try std.sys.Net.send_from(fd, chunk, 0u64)
+        let _ = std.os.into_raw(move fd)
+        match sres {
+            .Ok(n) => {
+                if n == 0u64 { return .Err("socket closed during write") }
+                off += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline { return .Err("socket write timed out") }
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                return .Err("socket write failed: ${std.text.show(e.kind)}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Non-blocking RFC 6455 WebSocket client connection with exact millisecond timeouts.
+pub struct WsClientConn {
+    pub raw_fd: i32
+    priv rx_buf: Vec<u8>
+    priv rx_off: u64
+    priv frag_buf: Vec<u8>
+    priv frag_op: u8
+    pub closed_flag: bool
+}
+
+pub fn WsClientConn.from_raw_fd(raw_fd: i32, move prebuf: Vec<u8>) -> WsClientConn {
+    WsClientConn {
+        raw_fd,
+        rx_buf: move prebuf,
+        rx_off: 0u64,
+        frag_buf: [],
+        frag_op: 0u8,
+        closed_flag: raw_fd < 0i32,
+    }
+}
+
+fn parse_ipv4_addr(s: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let p_opt: Option<i64> = try std.num.parse_i64(parts[i].clone())
+        let .Some(v) = p_opt else { return .None }
+        if v < 0i64 || v > 255i64 { return .None }
+        acc = (acc << 8u32) | v.to_u32()
+    }
+    .Some(std.sys.Ipv4Addr { addr: acc })
+}
+
+pub fn WsClientConn.connect(
+    url: str,
+    bearer_token: Option<str>,
+    timeout_ms: u64,
+) -> Result<WsClientConn, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let parsed = parse_ws_url(url.clone())?
+    let addr = if parsed.host == "127.0.0.1" || parsed.host == "localhost" {
+        std.sys.SocketAddr.localhost(parsed.port)
+    } else if parse_ipv4_addr(parsed.host.clone()) is .Some(ip4) {
+        std.sys.SocketAddr.V4 { ip: ip4, port: parsed.port }
+    } else {
+        let .Ok(ips) = (try http.HostLookup.resolve(parsed.host.clone())) else {
+            return .Err("could not resolve host: ${parsed.host}")
+        }
+        let chosen: Option<std.sys.SocketAddr> = .None
+        for ip_s in ips {
+            if parse_ipv4_addr(ip_s.clone()) is .Some(ip4) {
+                chosen = .Some(std.sys.SocketAddr.V4 { ip: ip4, port: parsed.port })
+                break
+            }
+        }
+        let .Some(sa) = chosen else { return .Err("no IPv4 address for host: ${parsed.host}") }
+        sa
+    }
+    let fd = match (try std.sys.Net.connect(addr, .None)) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err("WebSocket connect failed (${url}): ${std.text.show(e.kind)}"),
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let raw_fd = std.os.into_raw(move fd)
+
+    let key_bytes = random_bytes_fixed_16()
+    let ws_key = base64_encode_16(key_bytes)
+    let expected_accept = http.websocket_accept_key(ws_key.clone())
+
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    req.push_str("GET ${parsed.path} HTTP/1.1\r\n")
+    req.push_str("Host: ${parsed.host}:${std.json.encode(parsed.port.to_i64())}\r\n")
+    req.push_str("Upgrade: websocket\r\n")
+    req.push_str("Connection: Upgrade\r\n")
+    req.push_str("Sec-WebSocket-Key: ${ws_key}\r\n")
+    req.push_str("Sec-WebSocket-Version: 13\r\n")
+    if bearer_token is .Some(tok) {
+        if tok.len() > 0u64 {
+            req.push_str("Authorization: Bearer ${tok}\r\n")
+        }
+    }
+    req.push_str("\r\n")
+
+    match send_all_raw_fd(raw_fd, req.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let f2 = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move f2)
+            return .Err(e)
+        }
+    }
+
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let buf: Vec<u8> = []
+    let hdr_end: Option<u64> = .None
+
+    while hdr_end is .None {
+        if std.sys.Clock.now() >= deadline {
+            let f2 = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move f2)
+            return .Err("WebSocket handshake timed out (${url})")
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let f = std.os.from_raw(raw_fd)
+        let rres = try std.sys.Net.recv_upto(f, mut chunk, 4096u64)
+        let _ = std.os.into_raw(move f)
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 {
+                    let f2 = std.os.from_raw(raw_fd)
+                    std.sys.Net.close_quiet(move f2)
+                    return .Err("WebSocket closed during handshake (${url})")
+                }
+                let cv = chunk.view_of()
+                for i in 0u64..cv.len() { buf.push(cv[i]) }
+                hdr_end = find_header_end(buf)
+                if buf.len() > 65536u64 && hdr_end is .None {
+                    let f2 = std.os.from_raw(raw_fd)
+                    std.sys.Net.close_quiet(move f2)
+                    return .Err("WebSocket handshake response headers too large")
+                }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    continue
+                }
+                let f2 = std.os.from_raw(raw_fd)
+                std.sys.Net.close_quiet(move f2)
+                return .Err("WebSocket handshake read error: ${std.text.show(e.kind)}")
+            }
+        }
+    }
+
+    let .Some(hend) = hdr_end else {
+        let f2 = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f2)
+        return .Err("WebSocket handshake failed")
+    }
+    let hdr_str = std.text.from_utf8_slice(buf[0u64..hend]) ?? ""
+    if !hdr_str.contains(" 101 ") {
+        let f2 = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f2)
+        let first_line = hdr_str.split("\r\n")[0u64].clone()
+        return .Err("WebSocket upgrade refused: ${first_line}")
+    }
+    if !hdr_str.contains(expected_accept) {
+        let f2 = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f2)
+        return .Err("WebSocket Sec-WebSocket-Accept mismatch")
+    }
+
+    let rem: Vec<u8> = []
+    for i in hend..buf.len() { rem.push(buf[i]) }
+    .Ok(WsClientConn {
+        raw_fd,
+        rx_buf: move rem,
+        rx_off: 0u64,
+        frag_buf: [],
+        frag_op: 0u8,
+        closed_flag: false,
+    })
+}
+
+pub fn WsClientConn.send_text(mut c: WsClientConn, text: str) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.closed_flag { return .Err("WebSocket is closed") }
+    let mask = random_bytes_fixed_4()
+    let b = std.bytes.of_str(text)
+    let frame = ws_encode_client_frame(0x1u8, b.view_of(), mask)
+    send_all_raw_fd(c.raw_fd, frame)
+}
+
+pub fn WsClientConn.send_pong(mut c: WsClientConn, payload: [u8]) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.closed_flag { return .Err("WebSocket is closed") }
+    let mask = random_bytes_fixed_4()
+    let frame = ws_encode_client_frame(0xAu8, payload, mask)
+    send_all_raw_fd(c.raw_fd, frame)
+}
+
+pub enum WsRecvResult {
+    Text(str),
+    TimedOut,
+    Closed,
+    Error(str),
+}
+
+/// Receive the next complete text message (handling fragmented frames & auto-replying to pings)
+/// up to `timeout_ms`.
+pub fn WsClientConn.recv_text(
+    mut c: WsClientConn,
+    timeout_ms: u64,
+) -> WsRecvResult needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.closed_flag { return .Closed }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+
+    while true {
+        // 1. Drain any already-buffered complete frame(s) first
+        while true {
+            match ws_try_decode_frame(c.rx_buf, c.rx_off) {
+                .Some(f) => {
+                    c.rx_off += f.consumed
+                    if c.rx_off >= c.rx_buf.len() {
+                        c.rx_buf = []
+                        c.rx_off = 0u64
+                    } else if c.rx_off > 65536u64 {
+                        let tail = c.rx_buf[c.rx_off..c.rx_buf.len()].to_vec()
+                        c.rx_buf = move tail
+                        c.rx_off = 0u64
+                    }
+                    if f.opcode == 0x8u8 {
+                        c.closed_flag = true
+                        return .Closed
+                    }
+                    if f.opcode == 0x9u8 {
+                        let _ = c.send_pong(f.payload)
+                        continue
+                    }
+                    if f.opcode == 0xAu8 {
+                        continue
+                    }
+                    if f.opcode == 0x1u8 || f.opcode == 0x2u8 {
+                        if f.fin {
+                            let s = std.text.from_utf8_slice(f.payload) ?? ""
+                            return .Text(s)
+                        }
+                        c.frag_op = f.opcode
+                        c.frag_buf = move f.payload
+                        continue
+                    }
+                    if f.opcode == 0x0u8 {
+                        for b in f.payload { c.frag_buf.push(b) }
+                        if f.fin {
+                            let s = std.text.from_utf8_slice(c.frag_buf) ?? ""
+                            c.frag_buf = []
+                            c.frag_op = 0u8
+                            return .Text(s)
+                        }
+                        continue
+                    }
+                }
+                .None => { break }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .TimedOut }
+
+        let chunk = std.bytes.Bytes.with_capacity(16384u64)
+        let f = std.os.from_raw(c.raw_fd)
+        let rres = try std.sys.Net.recv_upto(f, mut chunk, 16384u64)
+        let _ = std.os.into_raw(move f)
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 {
+                    c.closed_flag = true
+                    return .Closed
+                }
+                let cv = chunk.view_of()
+                for i in 0u64..cv.len() { c.rx_buf.push(cv[i]) }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                    continue
+                }
+                c.closed_flag = true
+                return .Error("WebSocket read error: ${std.text.show(e.kind)}")
+            }
+        }
+    }
+    .TimedOut
+}
+
+pub fn WsClientConn.close(mut c: WsClientConn) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.closed_flag { return }
+    c.closed_flag = true
+    let mask = random_bytes_fixed_4()
+    let pay: [u8; 2] = [3u8, 232u8] // 1000 normal closure
+    let frame = ws_encode_client_frame(0x8u8, pay, mask)
+    let _ = send_all_raw_fd(c.raw_fd, frame)
+    let f = std.os.from_raw(c.raw_fd)
+    std.sys.Net.close_quiet(move f)
+}

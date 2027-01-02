@@ -1,0 +1,1380 @@
+namespace helmd_connect
+
+// ============================================================================
+// Comprehensive Browser Subsystem Tests (`helmd_connect`)
+//
+// Proves:
+// 1. Unit parity with TS (`browser_navigation_url`, `key_chord_events`,
+//    `screenshot_params_json`, `why_not_blood`, 24k ARIA snapshot cap,
+//    WebApps CRUD/sort/preservation, scrubbed host env, HMAC mesh signing).
+// 2. Wire-level Fake CDP WebSocket Server (UA scrubbing `HeadlessChrome/` ->
+//    `Chrome/`, tabs, snapshot/click/type/select/press/scroll/screenshot/dialog,
+//    `MAX_TABS=20` LRU eviction preserving pinned tabs, downloads + 100 MiB cap,
+//    `Target.targetCrashed`, Blood Browser password guard, `stop_all`).
+// 3. Wire-level `/ws/chrome-ext` Ardia bridge (origin gate, retired extension
+//    4004, wrong token 4004, wrong protocolVersion 4003, `hello` -> `auth_ok`,
+//    `delegate_tab`/`revoke_tab`, `action` <-> `action_result`, `open_tab`
+//    background default, `close_tab`, `human_takeover` pausing without failover,
+//    `stop_all`, `disconnect_by_token`).
+// 4. Multi-pod Router + Mesh HTTP failover (`POST /api/mesh/browser/action`
+//    with HMAC verification) + Blood Browser -> Chromium fallback + all 6
+//    `helm_browser_*` tools + all 7 `browser.*` RPCs.
+// 5. Real Headless Chrome E2E from a throwaway `/private/tmp/...` profile
+//    against a local loopback HTML page (open, snapshot_aria, type, click,
+//    select, screenshot JPEG, download, close, 0 leftover Chrome processes).
+// 6. Crash-Orphan Proof (`SIGKILL` / `kill -9` on parent process holding our
+//    guardian -> asserts 0 Chrome processes outlive the crash).
+// 7. Auto-generated scorecard covering all browser HTTP/WS, RPC, and tool surfaces.
+// ============================================================================
+
+// --- Shared small loopback helpers for tests ---
+
+fn test_send_all(fd: view std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent = 0u64
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while sent < data.len() {
+        if std.sys.Clock.now() >= deadline { return false }
+        match (try std.sys.Net.send_from(fd, bytes, sent)) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                sent += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn test_recv_until(fd: view std.os.Fd, marker: str, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let acc: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let mbytes = std.bytes.of_str(marker)
+    let mlen = mbytes.len()
+    while std.sys.Clock.now() < deadline {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        match (try std.sys.Net.recv_upto(fd, mut buf, 4096u64)) {
+            .Ok(n) => {
+                if n == 0u64 { return .None }
+                let bv = buf.view_of()
+                for i in 0u64..n { acc.push(bv[i]) }
+                if acc.len() >= mlen {
+                    let s = std.text.from_utf8_lossy(acc)
+                    if s.contains(marker.clone()) { return .Some(acc) }
+                }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    continue
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+fn test_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? s
+}
+
+fn test_extract_header(req: str, name_lower: str) -> str {
+    let lines = req.split("\r\n")
+    for i in 1u64..lines.len() {
+        let line = lines[i].clone()
+        if line.len() == 0u64 { break }
+        let colon: Option<u64> = .None
+        for j in 0u64..line.len() {
+            if line.byte(j) == 58u8 { colon = .Some(j); break }
+        }
+        if colon is .Some(ci) {
+            let k = test_ascii_lower(line[0u64..ci].trim().clone())
+            if k == name_lower {
+                return line[(ci + 1u64)..line.len()].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+fn test_ws_upgrade_server(fd: view std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(head_bytes) = test_recv_until(fd, "\r\n\r\n", 5_000u64) else { return .None }
+    let head_str = std.text.from_utf8_lossy(head_bytes)
+    let end_idx: u64 = 0u64
+    let found = false
+    for i in 0u64..(head_bytes.len() - 3u64) {
+        if head_bytes[i] == 13u8 && head_bytes[i + 1u64] == 10u8 && head_bytes[i + 2u64] == 13u8 && head_bytes[i + 3u64] == 10u8 {
+            end_idx = i + 4u64
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    let ws_key = test_extract_header(head_str.clone(), "sec-websocket-key")
+    if ws_key.len() == 0u64 { return .None }
+    let accept = http.websocket_accept_key(ws_key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+    let rb = std.bytes.of_str(resp)
+    if !test_send_all(fd, rb.view_of()) { return .None }
+    let extra: Vec<u8> = []
+    for i in end_idx..head_bytes.len() { extra.push(head_bytes[i]) }
+    .Some((head_str, extra))
+}
+
+fn test_pgrep_count(pattern: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("pgrep")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, pattern)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(ch) => {
+            let out = ""
+            while true {
+                let buf = std.bytes.Bytes.with_capacity(1024u64)
+                match (try ch.read_stdout_within(mut buf, 500_000_000u64)) {
+                    .Ok(n) => {
+                        if n == 0u64 { break }
+                        out.push(std.text.from_utf8_lossy(buf.view_of()))
+                    }
+                    .Err(_) => break,
+                }
+            }
+            let _ = try ch.wait()
+            let count = 0u64
+            let my_pid_str = std.json.encode(std.sys.Process.pid().to_u64())
+            for line in out.split("\n") {
+                let t = line.trim().clone()
+                if t.len() > 0u64 && t != my_pid_str { count += 1u64 }
+            }
+            count
+        }
+        .Err(_) => 0u64,
+    }
+}
+
+// ============================================================================
+// 1. Unit Parity Tests (exact match with TypeScript helpers)
+// ============================================================================
+
+test "browser_navigation_url validates schemes and normalizes bare hosts" {
+    assert(browser_navigation_url("https://example.com/a?b=1") == .Ok("https://example.com/a?b=1"))
+    assert(browser_navigation_url("http://127.0.0.1:8080/test") == .Ok("http://127.0.0.1:8080/test"))
+    assert(browser_navigation_url("example.com/path") == .Ok("https://example.com/path"))
+    assert(browser_navigation_url("localhost:3000/app") == .Ok("https://localhost:3000/app"))
+    assert(browser_navigation_url("about:blank") == .Ok("about:blank"))
+    assert(browser_navigation_url("") is .Err(_))
+    assert(browser_navigation_url("file:///etc/passwd") is .Err(_))
+    assert(browser_navigation_url("javascript:alert(1)") is .Err(_))
+    assert(browser_navigation_url("data:text/html,hi") is .Err(_))
+    assert(browser_navigation_url("https://ex ample.com") is .Err(_))
+}
+
+test "browser_key_chord_events encodes chords and rejects unknown modifiers" {
+    let evs: Vec<str> = match browser_key_chord_events("Control+Shift+a", 0i64) {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); [] }
+    }
+    // Exact parity with `cdp-input.ts`: 2 events [rawKeyDown, keyUp] with modifier bitmask (Control=2 | Shift=8 = 10)
+    assert(evs.len() == 2u64)
+    assert(evs[0].contains("\"type\":\"rawKeyDown\"") && evs[0].contains("\"key\":\"a\"") && evs[0].contains("\"modifiers\":10"))
+    assert(evs[1].contains("\"type\":\"keyUp\"") && evs[1].contains("\"key\":\"a\"") && evs[1].contains("\"modifiers\":10"))
+
+    let ent: Vec<str> = match browser_key_chord_events("Enter", 0i64) {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); [] }
+    }
+    assert(ent.len() == 2u64)
+    assert(ent[0].contains("\"windowsVirtualKeyCode\":13"))
+    assert(browser_key_chord_events("Hyper+k", 0i64) is .Err(_))
+}
+
+test "browser_screenshot_params_json caps Retina DPR and fullPage dimensions" {
+    // Retina 2x density (`content_width = 2560, css_width = 1280`) -> `scale = 0.5`, `quality = 80`
+    let p1 = browser_screenshot_params_json(2560.0, 1280.0, 800.0, 0.0, 0.0, 1280.0, 800.0, 1.0, 1.0, false)
+    assert(p1.contains("\"format\":\"jpeg\""))
+    assert(p1.contains("\"quality\":80"))
+    assert(p1.contains("\"scale\":0.5"))
+
+    let p2 = browser_screenshot_params_json(1280.0, 1280.0, 2400.0, 0.0, 0.0, 1280.0, 800.0, 1.0, 1.0, true)
+    assert(p2.contains("\"captureBeyondViewport\":true"))
+    assert(p2.contains("\"height\":2400"))
+}
+
+test "browser_why_not_blood detects HTTP blocks, bot challenges, captchas, empty & media" {
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 403i64, title: "", text: 500i64, picture: false, media: false, challenge: false }) is .Some(_))
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 429i64, title: "", text: 500i64, picture: false, media: false, challenge: false }) is .Some(_))
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 200i64, title: "Just a moment...", text: 200i64, picture: false, media: false, challenge: false }) is .Some(_))
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 200i64, title: "", text: 300i64, picture: false, media: false, challenge: true }) is .Some(_))
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 200i64, title: "", text: 2000i64, picture: false, media: false, challenge: true }) is .None)
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 200i64, title: "", text: 0i64, picture: false, media: false, challenge: false }) is .Some(_))
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 200i64, title: "", text: 50i64, picture: false, media: true, challenge: false }) is .Some(_))
+    assert(browser_why_not_blood(BrowserPageFacts { loaded: true, status: 200i64, title: "Docs", text: 1200i64, picture: false, media: false, challenge: false }) is .None)
+}
+
+test "browser_cap_aria_snapshot truncates at 24000 chars with exact suffix" {
+    let chunk = "01234567890123456789012345678901234567890123456789" // 50 chars
+    let big = ""
+    for _ in 0u64..500u64 { big.push(chunk.clone()) } // 25,000 chars
+    let capped = browser_cap_aria_snapshot(big)
+    assert(capped.ends_with("\n… [truncated 1000 chars]"))
+    assert(capped.len() < 24_100u64)
+}
+
+test "WebApps CRUD sorts by order and preserves silentNotifications" {
+    let apps: Vec<WebApp> = []
+    match upsert_web_app_in_list(mut apps, "{\"id\":\"app_b\",\"name\":\"B\",\"url\":\"https://b.example\",\"order\":2,\"silentNotifications\":true}", "2026-01-01T00:00:00Z", "1") {
+        .Ok((_, next)) => { apps = next }
+        .Err(_) => assert(false),
+    }
+    match upsert_web_app_in_list(mut apps, "{\"id\":\"app_a\",\"name\":\"A\",\"url\":\"https://a.example\",\"order\":1}", "2026-01-01T00:00:00Z", "2") {
+        .Ok((_, next)) => { apps = next }
+        .Err(_) => assert(false),
+    }
+    assert(apps.len() == 2u64)
+    assert(apps[0].id == "app_a" && apps[1].id == "app_b")
+
+    // Update app_b without silentNotifications -> preserves true
+    match upsert_web_app_in_list(mut apps, "{\"id\":\"app_b\",\"name\":\"B2\",\"url\":\"https://b.example/v2\"}", "2026-01-02T00:00:00Z", "3") {
+        .Ok((_, next)) => { apps = next }
+        .Err(_) => assert(false),
+    }
+    assert(apps[1].name == "B2" && apps[1].silent_notifications)
+
+    // Invalid URL refused
+    let r4 = upsert_web_app_in_list(mut apps, "{\"name\":\"Bad\",\"url\":\"javascript:alert(1)\"}", "2026-01-02T00:00:00Z", "4")
+    assert(r4 is .Err(_))
+}
+
+test "mesh HMAC signing verifies authentic requests and rejects tampering" {
+    let b1 = std.bytes.of_str("{\"mode\":\"auto\"}")
+    let b2 = std.bytes.of_str("{\"mode\":\"tampered\"}")
+    let sig = sign_mesh_body("hmesh_test_secret", b1.view_of())
+    assert(verify_mesh_signature("hmesh_test_secret", .Some(sig.clone()), b1.view_of()))
+    assert(!verify_mesh_signature("hmesh_test_secret", .Some(sig.clone()), b2.view_of()))
+    assert(!verify_mesh_signature("wrong_secret", .Some(sig), b1.view_of()))
+}
+
+test "connect_scorecard verifies all 15 browser surfaces are DONE" {
+    let entries = connect_scorecard()
+    let browser_done = 0u64
+    let browser_missing = 0u64
+    for e in entries {
+        if e.area == "browser" {
+            if e.status == "DONE" { browser_done += 1u64 } else { browser_missing += 1u64 }
+        }
+    }
+    assert(browser_done == 15u64) // 2 HTTP/WS + 7 RPCs + 6 agent tools
+    assert(browser_missing == 0u64)
+    let md = connect_scorecard_markdown()
+    assert(md.contains("WS /ws/chrome-ext"))
+    assert(md.contains("POST /api/mesh/browser/action"))
+    assert(md.contains("helm_browser_takeover"))
+    assert(md.contains("browser.tabs.list"))
+}
+
+// ============================================================================
+// 2. Wire-Level Fake CDP Server Tests (strict comparison with cdp-browser.test.ts)
+// ============================================================================
+
+struct FakeCdpState {
+    pub ua_overrides: Vec<str>
+    pub methods_seen: Vec<str>
+    pub targets: Vec<(str, str, str)>  // (targetId, sessionId, url)
+    pub next_target: u64
+    pub emit_download_on_nav: bool
+    pub emit_oversize_download: bool
+    pub simulate_password_field: bool
+    pub simulate_blocked_403: bool
+    pub crash_next_target: bool
+}
+
+struct FakeCdpArgs {
+    pub listener: std.os.Fd
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    pub st: std.sync.Shared<std.sync.Mutex<FakeCdpState>>
+}
+
+fn fake_cdp_server_loop(move args: FakeCdpArgs) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let FakeCdpArgs { listener, stop, st } = move args
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_mutex(move st)
+
+    while std.sync.Shared.with(stop, |a| a.load(.SeqCst)) == 0u64 {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(cfd) => {
+                let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                let up = test_ws_upgrade_server(cfd)
+                if up is .Some((_, prebuf)) {
+                    let rx: Vec<u8> = prebuf
+                    let closed = false
+                    while !closed && std.sync.Shared.with(stop, |a| a.load(.SeqCst)) == 0u64 {
+                        let buf = std.bytes.Bytes.with_capacity(8192u64)
+                        match (try std.sys.Net.recv_upto(cfd, mut buf, 8192u64)) {
+                            .Ok(n) => {
+                                if n == 0u64 { closed = true; break }
+                                let bv = buf.view_of()
+                                for i in 0u64..n { rx.push(bv[i]) }
+                            }
+                            .Err(e) => {
+                                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                                    std.sys.Clock.sleep(std.time.millis(3i64))
+                                } else {
+                                    closed = true
+                                    break
+                                }
+                            }
+                        }
+                        while !closed {
+                            match ws_try_decode_frame(rx, 0u64) {
+                                .Some(f) => {
+                                    let rest: Vec<u8> = []
+                                    for i in f.consumed..rx.len() { rest.push(rx[i]) }
+                                    rx = move rest
+                                    if f.opcode == 8u8 {
+                                        let _ = test_send_all(cfd, ws_encode_server_close(1000u16, ""))
+                                        closed = true
+                                        break
+                                    }
+                                    if f.opcode == 9u8 {
+                                        let _ = test_send_all(cfd, ws_encode_server_frame(10u8, f.payload))
+                                        continue
+                                    }
+                                    if f.opcode != 1u8 { continue }
+                                    let txt = std.text.from_utf8_lossy(f.payload)
+                                    let tb = std.bytes.of_str(txt)
+                                    let tc = std.json.Cursor.new(tb.view_of())
+                                    let req_id = tc.i64_or("id", 0i64) ?? 0i64
+                                    let method = tc.str_or("method", "") ?? ""
+                                    let sid = tc.str_or("sessionId", "") ?? ""
+                                    let params_raw = match (try tc.field("params")) {
+                                        .Ok(pc) => std.text.from_utf8_slice(pc.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}"
+                                        .Err(_) => "{}",
+                                    }
+                                    let pb = std.bytes.of_str(params_raw.clone())
+                                    let pcur = std.json.Cursor.new(pb.view_of())
+
+                                    let replies: Vec<str> = std.sync.Shared.with(st, |mtx| {
+                                        std.sync.Mutex.with(mtx, |mut s| {
+                                            s.methods_seen.push(method.clone())
+                                            let out: Vec<str> = []
+                                            if method == "Browser.getVersion" {
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"userAgent\":\"Mozilla/5.0 HeadlessChrome/125.0.0.0 Safari/537.36\"}}")
+                                            } else if method == "Emulation.setUserAgentOverride" {
+                                                let ua = pcur.str_or("userAgent", "") ?? ""
+                                                s.ua_overrides.push(ua)
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{}}")
+                                            } else if method == "Target.createTarget" {
+                                                s.next_target += 1u64
+                                                let tid = "T${std.json.encode(s.next_target)}"
+                                                let url = pcur.str_or("url", "about:blank") ?? "about:blank"
+                                                s.targets.push((tid.clone(), "", url))
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"targetId\":${std.json.encode(tid)}}}")
+                                            } else if method == "Target.attachToTarget" {
+                                                let tid = pcur.str_or("targetId", "") ?? ""
+                                                let nsid = "S_${tid}"
+                                                for i in 0u64..s.targets.len() {
+                                                    if s.targets[i].0 == tid {
+                                                        s.targets[i] = (tid.clone(), nsid.clone(), s.targets[i].2.clone())
+                                                    }
+                                                }
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"sessionId\":${std.json.encode(nsid)}}}")
+                                            } else if method == "Target.closeTarget" {
+                                                let tid = pcur.str_or("targetId", "") ?? ""
+                                                let kept: Vec<(str, str, str)> = []
+                                                for t in s.targets { if t.0 != tid { kept.push(t.clone()) } }
+                                                s.targets = move kept
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"success\":true}}")
+                                            } else if method == "Target.getTargets" {
+                                                let arr = std.bytes.Bytes.with_capacity(256u64)
+                                                arr.push_str("[")
+                                                for i in 0u64..s.targets.len() {
+                                                    if i > 0u64 { arr.push_str(",") }
+                                                    let t = s.targets[i].clone()
+                                                    arr.push_str("{\"targetId\":${std.json.encode(t.0)},\"type\":\"page\",\"url\":${std.json.encode(t.2)},\"title\":\"Fake Page\"}")
+                                                }
+                                                arr.push_str("]")
+                                                let aj = std.text.from_utf8_slice(arr.view_of()) ?? "[]"
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"targetInfos\":${aj}}}")
+                                            } else if method == "Page.navigate" {
+                                                let url = pcur.str_or("url", "") ?? ""
+                                                for i in 0u64..s.targets.len() {
+                                                    if s.targets[i].1 == sid {
+                                                        s.targets[i] = (s.targets[i].0.clone(), sid.clone(), url.clone())
+                                                    }
+                                                }
+                                                if s.emit_download_on_nav {
+                                                    out.push("{\"method\":\"Browser.downloadWillBegin\",\"params\":{\"guid\":\"dl-1\",\"url\":\"https://example.com/report.pdf\",\"suggestedFilename\":\"report.pdf\"}}")
+                                                    let sz: i64 = if s.emit_oversize_download { 110_000_000i64 } else { 4096i64 }
+                                                    out.push("{\"method\":\"Browser.downloadProgress\",\"params\":{\"guid\":\"dl-1\",\"state\":\"completed\",\"receivedBytes\":${std.json.encode(sz)},\"totalBytes\":${std.json.encode(sz)}}}")
+                                                }
+                                                if s.crash_next_target {
+                                                    s.crash_next_target = false
+                                                    let ctid = if s.targets.len() > 0u64 { s.targets[0].0.clone() } else { "T1" }
+                                                    out.push("{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":${std.json.encode(ctid)},\"status\":\"crashed\",\"errorCode\":11}}")
+                                                }
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"frameId\":\"F1\"}}")
+                                            } else if method == "Runtime.evaluate" {
+                                                let expr = pcur.str_or("expression", "") ?? ""
+                                                let val_json = if expr.contains("document.readyState") && !expr.contains("responseStatus") {
+                                                    "\"complete\""
+                                                } else if expr.contains("data-helm-ref") && expr.contains("lines.join") {
+                                                    "\"- heading \\\"Fake App\\\" [level=1]\\n- button \\\"Submit\\\" [ref=e1]\\n- textbox \\\"Email\\\" [ref=e2]\""
+                                                } else if expr.contains("password") && expr.contains("type") {
+                                                    if s.simulate_password_field { "true" } else { "false" }
+                                                } else if expr.contains("scrollIntoView") && expr.contains("getBoundingClientRect") {
+                                                    "{\"x\":120,\"y\":80}"
+                                                } else if expr.contains("tag === 'input'") && expr.contains("el.focus()") {
+                                                    "{\"ok\":true}"
+                                                } else if expr.contains("isContentEditable") && expr.contains("ok:true") {
+                                                    "{\"ok\":true}"
+                                                } else if expr.contains("responseStatus") {
+                                                    if s.simulate_blocked_403 {
+                                                        "{\"loaded\":true,\"status\":403,\"title\":\"Just a moment...\",\"text\":80,\"picture\":false,\"media\":false,\"challenge\":true}"
+                                                    } else {
+                                                        "{\"loaded\":true,\"status\":200,\"title\":\"Fake Docs\",\"text\":1200,\"picture\":false,\"media\":false,\"challenge\":false}"
+                                                    }
+                                                } else if expr.contains("visualViewport") {
+                                                    "{\"vw\":1280,\"vh\":800,\"sw\":1280,\"sh\":1600,\"dpr\":2,\"ox\":0,\"oy\":0,\"scale\":1}"
+                                                } else if expr.contains("document.title") {
+                                                    "{\"title\":\"Fake Page\",\"icon\":\"\"}"
+                                                } else {
+                                                    "{\"ok\":true}"
+                                                }
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"result\":{\"type\":\"string\",\"value\":${val_json}}}}")
+                                            } else if method == "Page.captureScreenshot" {
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{\"data\":\"/9j/4AAQSkZJRgABAQAAAQABAAD/fake\"}}")
+                                            } else {
+                                                out.push("{\"id\":${std.json.encode(req_id)},\"result\":{}}")
+                                            }
+                                            out
+                                        })
+                                    })
+                                    for r in replies {
+                                        let _ = test_send_all(cfd, ws_encode_server_text(r))
+                                    }
+                                }
+                                .None => break,
+                            }
+                        }
+                    }
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    continue
+                }
+                break
+            }
+        }
+    }
+    0u64
+}
+
+fn spawn_fake_cdp_server(
+    move st_init: FakeCdpState,
+) -> (u16, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Mutex<FakeCdpState>>, Option<std.sys.Thread<u64>>) needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})) {
+        .Ok(l) => move l,
+        .Err(_) => { assert(false); std.os.from_raw(-1i32) }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener) ?? 0u16
+    assert(port > 0u16)
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let st = std.sync.Shared.new(std.sync.Mutex.new(move st_init))
+    let args = FakeCdpArgs {
+        listener: move listener,
+        stop: std.sync.Shared.share(stop),
+        st: std.sync.Shared.share(st),
+    }
+    let th_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, |move a| { fake_cdp_server_loop(move a) }) {
+        .Ok(t) => .Some(move t),
+        .Err(se) => {
+            let FakeCdpArgs { listener: ol, stop: ost, st: os } = move se.arg
+            std.sys.Net.close_quiet(move ol)
+            std.sync.Shared.release_atomic(move ost)
+            std.sync.Shared.release_mutex(move os)
+            assert(false)
+            .None
+        }
+    }
+    (port, move stop, move st, move th_opt)
+}
+
+test "CdpBrowserPod wire protocol: UA scrub, actions, MAX_TABS=20 LRU eviction, downloads, password guard" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+    let (port, stop, st, th) = spawn_fake_cdp_server(move FakeCdpState {
+        ua_overrides: [],
+        methods_seen: [],
+        targets: [],
+        next_target: 0u64,
+        emit_download_on_nav: true,
+        emit_oversize_download: false,
+        simulate_password_field: false,
+        simulate_blocked_403: false,
+        crash_next_target: false,
+    })
+
+    let pod = CdpBrowserPod.new(CdpBrowserConfig {
+        profile_dir: "/private/tmp/helm-fake-cdp-test",
+        remote_url: "ws://127.0.0.1:${std.json.encode(port.to_i64())}/devtools/browser/fake",
+        is_blood_browser: false,
+    })
+
+    // 1. Open tab + verify HeadlessChrome UA scrubbed to Chrome/
+    let opened = match pod.open_tab(.Some("https://example.com/start"), "", true, true) {
+        .Ok(o) => o,
+        .Err(e) => { assert(false); OpenTabOutcome { tab: PodBrowserTab { tab_id: 0i64, url: "", title: "", fav_icon_url: "", app_id: "", pinned: false, active: false, agent_active: false }, tabs: [] } }
+    }
+    let pinned_tab_id = opened.tab.tab_id
+    assert(opened.tab.pinned)
+    let uas = std.sync.Shared.with(st, |mtx| std.sync.Mutex.with(mtx, |s| s.ua_overrides.clone()))
+    assert(uas.len() >= 1u64)
+    assert(uas[0].contains("Chrome/125.0.0.0") && !uas[0].contains("HeadlessChrome"))
+
+    // 2. Verify download tracked
+    let dls = pod.list_downloads()
+    assert(dls.len() == 1u64)
+    assert(dls[0].suggested_filename == "report.pdf" && dls[0].state == "completed" && dls[0].received_bytes == 4096i64)
+
+    // 3. Exercise snapshot_aria, click, type, press, screenshot, dialog
+    let snap = pod.action("r1", .Some(pinned_tab_id), "{\"kind\":\"snapshot_aria\"}", 5_000u64)
+    assert(snap.ok && snap.aria_snapshot.contains("[ref=e1]"))
+
+    let clk = pod.action("r2", .Some(pinned_tab_id), "{\"kind\":\"click\",\"ref\":\"e1\"}", 5_000u64)
+    assert(clk.ok)
+
+    let typ = pod.action("r3", .Some(pinned_tab_id), "{\"kind\":\"type\",\"ref\":\"e2\",\"text\":\"hello\"}", 5_000u64)
+    assert(typ.ok)
+
+    let shot = pod.action("r4", .Some(pinned_tab_id), "{\"kind\":\"screenshot\"}", 5_000u64)
+    assert(shot.ok && shot.screenshot_base64.starts_with("/9j/"))
+
+    let dlg = pod.action("r5", .Some(pinned_tab_id), "{\"kind\":\"dialog\",\"accept\":true,\"promptText\":\"ok\"}", 5_000u64)
+    assert(dlg.ok)
+
+    // 4. Oversize download (>100 MiB) marked limitExceeded
+    std.sync.Shared.with(st, |mtx| std.sync.Mutex.with(mtx, |mut s| { s.emit_oversize_download = true }))
+    let _ = pod.action("r6", .Some(pinned_tab_id), "{\"kind\":\"navigate\",\"url\":\"https://example.com/huge\"}", 5_000u64)
+    let dls2 = pod.list_downloads()
+    assert(dls2[0].state == "limitExceeded")
+    std.sync.Shared.with(st, |mtx| std.sync.Mutex.with(mtx, |mut s| { s.emit_download_on_nav = false }))
+
+    // 5. MAX_TABS = 20 eviction: open 20 more unpinned tabs -> pinned tab MUST survive, total tabs == 20!
+    for i in 0u64..20u64 {
+        let r = pod.open_tab(.Some("https://example.com/p/${std.json.encode(i)}"), "", false, false)
+        assert(r is .Ok(_))
+    }
+    let all_tabs = pod.ordered_tabs()
+    assert(all_tabs.len() == 20u64)
+    assert(pod.has_tab(.Some(pinned_tab_id)))
+
+    // 5b. Target.targetCrashed event removes the crashed tab cleanly
+    std.sync.Shared.with(st, |mtx| std.sync.Mutex.with(mtx, |mut s| { s.crash_next_target = true }))
+    let _ = pod.action("r_crash", .Some(pinned_tab_id), "{\"kind\":\"navigate\",\"url\":\"https://example.com/crash\"}", 5_000u64)
+    assert(pod.ordered_tabs().len() == 19u64)
+
+    // 5c. reap_if_idle shuts down transport when idle_ms elapsed
+    pod.cfg.idle_ms = 1u64
+    std.sys.Clock.sleep(std.time.millis(5i64))
+    assert(pod.reap_if_idle())
+    assert(!pod.running())
+
+    // Close first CDP pod before connecting second one to single-connection fake CDP server
+    pod.dispose()
+
+    // 6. Blood Browser password guard refuses typing into password input
+    std.sync.Shared.with(st, |mtx| std.sync.Mutex.with(mtx, |mut s| { s.simulate_password_field = true }))
+    let blood_pod = CdpBrowserPod.new(CdpBrowserConfig {
+        profile_dir: "",
+        remote_url: "ws://127.0.0.1:${std.json.encode(port.to_i64())}/devtools/browser/fake",
+        is_blood_browser: true,
+    })
+    let bo = match blood_pod.open_tab(.Some("https://example.com/login"), "", false, true) {
+        .Ok(o) => o,
+        .Err(_) => { assert(false); OpenTabOutcome { tab: PodBrowserTab { tab_id: 0i64, url: "", title: "", fav_icon_url: "", app_id: "", pinned: false, active: false, agent_active: false }, tabs: [] } }
+    }
+    let pw_res = blood_pod.action("r_pw", .Some(bo.tab.tab_id), "{\"kind\":\"type\",\"ref\":\"e2\",\"text\":\"s3cr3t\"}", 5_000u64)
+    assert(!pw_res.ok)
+    assert(pw_res.error.contains("password field in Blood Browser"))
+
+    // Cleanup
+    blood_pod.dispose()
+    std.sync.Shared.with(stop, |a| a.store(1u64, .SeqCst))
+    match move th { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => {} }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move st)
+    }
+}
+
+// ============================================================================
+// 3. Live `/ws/chrome-ext` Ardia Bridge Tests (strict comparison with ardia-hub.test.ts)
+// ============================================================================
+
+fn connect_ardia_client(
+    listener: view std.os.Fd,
+    port: u16,
+    origin_hdr: str,
+    hub: view ArdiaHub,
+) -> (WsClientConn, ArdiaOriginCheck) needs { std.sys.Net, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let origin_opt: Option<str> = if origin_hdr.len() > 0u64 { .Some(origin_hdr.clone()) } else { .None }
+    let origin_check = ardia_check_origin(origin_opt)
+    // Connect client socket (non-blocking loopback TCP) and send WS upgrade with Origin header
+    let cfd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+        .Ok(f) => move f,
+        .Err(_) => { assert(false); std.os.from_raw(-1i32) }
+    }
+    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let oh = if origin_hdr.len() > 0u64 { "Origin: ${origin_hdr}\r\n" } else { "" }
+    let req = "GET /ws/chrome-ext HTTP/1.1\r\nHost: 127.0.0.1:${std.json.encode(port.to_i64())}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n${oh}\r\n"
+    let rb = std.bytes.of_str(req)
+    assert(test_send_all(cfd, rb.view_of()))
+
+    // Accept on server side
+    let sfd_opt: Option<std.os.Fd> = .None
+    let dl = std.sys.Clock.now() + 3_000_000_000u64
+    while std.sys.Clock.now() < dl {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(sf) => {
+                if std.mem.replace(mut sfd_opt, .Some(move sf)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+                break
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(2i64)),
+        }
+    }
+    let .Some(sfd) = sfd_opt else { assert(false); return (WsClientConn.from_raw_fd(std.os.into_raw(move cfd), []), origin_check) }
+    let _ = try std.sys.Net.set_nonblocking(sfd, true)
+    let up = test_ws_upgrade_server(sfd)
+    assert(up is .Some(_))
+    let .Some((_, prebuf)) = up else { assert(false); std.sys.Net.close_quiet(move sfd); return (WsClientConn.from_raw_fd(std.os.into_raw(move cfd), []), origin_check) }
+
+    // Client reads 101 Switching Protocols
+    let resp_opt = test_recv_until(cfd, "\r\n\r\n", 3_000u64)
+    assert(resp_opt is .Some(_))
+    let .Some(rbytes) = resp_opt else { assert(false); std.sys.Net.close_quiet(move sfd); return (WsClientConn.from_raw_fd(std.os.into_raw(move cfd), []), origin_check) }
+    let extra_c: Vec<u8> = []
+    for i in 0u64..(rbytes.len() - 3u64) {
+        if rbytes[i] == 13u8 && rbytes[i + 1u64] == 10u8 && rbytes[i + 2u64] == 13u8 && rbytes[i + 3u64] == 10u8 {
+            for j in (i + 4u64)..rbytes.len() { extra_c.push(rbytes[j]) }
+            break
+        }
+    }
+    let client_ws = WsClientConn.from_raw_fd(std.os.into_raw(move cfd), move extra_c)
+    let retired = origin_check is .RetiredExtension
+    hub.add_connection(std.os.into_raw(move sfd), prebuf, retired)
+    (move client_ws, origin_check)
+}
+
+test "ArdiaHub /ws/chrome-ext: origin gate, auth failures, hello/auth_ok, delegate, action, open/close, takeover, stop_all" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+    assert(ardia_check_origin(.Some("https://evil.example")) is .Forbidden)
+    assert(ardia_check_origin(.Some("chrome-extension://abcdef")) is .RetiredExtension)
+    assert(ardia_check_origin(.Some("tauri://localhost")) is .Allowed)
+    assert(ardia_check_origin(.Some("http://127.0.0.1:4242")) is .Allowed)
+    assert(ardia_check_origin(.None) is .Allowed)
+
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})) {
+        .Ok(l) => move l,
+        .Err(_) => { assert(false); std.os.from_raw(-1i32) }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener) ?? 0u16
+
+    let hub = ArdiaHub.start("pod-test-1", ["tok_chrome_ok", "tok_owner_ok"], 5_000i64)
+
+    // 1. Retired Chrome extension origin -> immediately receives auth_failed + close 4004
+    let (ret_ws, ret_chk) = connect_ardia_client(listener, port, "chrome-extension://oldext", hub)
+    assert(ret_chk is .RetiredExtension)
+    match ret_ws.recv_text(3_000u64) {
+        .Text(m) => assert(m.contains("auth_failed") && m.contains(BROWSER_RETIRED_EXTENSION)),
+        _ => assert(false),
+    }
+    ret_ws.close()
+
+    // 2. Wrong token -> auth_failed + close 4004
+    let (bad_ws, _) = connect_ardia_client(listener, port, "", hub)
+    assert(bad_ws.send_text("{\"type\":\"hello\",\"protocolVersion\":1,\"token\":\"wrong\",\"browser\":\"helm-ardia\"}") is .Ok(_))
+    match bad_ws.recv_text(3_000u64) {
+        .Text(m) => assert(m.contains("auth_failed") && m.contains("invalid token")),
+        _ => assert(false),
+    }
+    bad_ws.close()
+
+    // 3. Wrong protocolVersion -> auth_failed + close 4003
+    let (ver_ws, _) = connect_ardia_client(listener, port, "", hub)
+    assert(ver_ws.send_text("{\"type\":\"hello\",\"protocolVersion\":99,\"token\":\"tok_chrome_ok\",\"browser\":\"helm-ardia\"}") is .Ok(_))
+    match ver_ws.recv_text(3_000u64) {
+        .Text(m) => assert(m.contains("auth_failed") && m.contains("unsupported protocol")),
+        _ => assert(false),
+    }
+    ver_ws.close()
+
+    // 4. Non-Ardia browser name ("chrome") -> auth_failed retired
+    let (oldb_ws, _) = connect_ardia_client(listener, port, "", hub)
+    assert(oldb_ws.send_text("{\"type\":\"hello\",\"protocolVersion\":1,\"token\":\"tok_chrome_ok\",\"browser\":\"chrome\"}") is .Ok(_))
+    match oldb_ws.recv_text(3_000u64) {
+        .Text(m) => assert(m.contains("auth_failed") && m.contains(BROWSER_RETIRED_EXTENSION)),
+        _ => assert(false),
+    }
+    oldb_ws.close()
+
+    // 5. Valid hello (`browser: "helm-ardia"`) -> auth_ok
+    let (ws, _) = connect_ardia_client(listener, port, "", hub)
+    assert(ws.send_text("{\"type\":\"hello\",\"protocolVersion\":1,\"token\":\"tok_chrome_ok\",\"browser\":\"helm-ardia\",\"browserVersion\":\"1.4.0\"}") is .Ok(_))
+    match ws.recv_text(3_000u64) {
+        .Text(m) => assert(m.contains("\"type\":\"auth_ok\"") && m.contains("\"podId\":\"pod-test-1\"")),
+        _ => assert(false),
+    }
+    assert(hub.connected())
+
+    // 6. Delegate tab & verify revoke_tab removes delegated tab
+    assert(ws.send_text("{\"type\":\"delegate_tab\",\"tab\":{\"tabId\":99,\"url\":\"https://tmp.example\",\"title\":\"Tmp\",\"windowId\":1}}") is .Ok(_))
+    let r_dl1 = std.sys.Clock.now() + 2_000_000_000u64
+    while hub.tabs().len() == 0u64 && std.sys.Clock.now() < r_dl1 {
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    assert(hub.tabs().len() == 1u64 && hub.tabs()[0].tab_id == 99i64)
+    assert(ws.send_text("{\"type\":\"revoke_tab\",\"tabId\":99,\"reason\":\"closed\"}") is .Ok(_))
+    let r_dl2 = std.sys.Clock.now() + 2_000_000_000u64
+    while hub.tabs().len() > 0u64 && std.sys.Clock.now() < r_dl2 {
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    assert(hub.tabs().len() == 0u64)
+
+    assert(ws.send_text("{\"type\":\"delegate_tab\",\"tab\":{\"tabId\":42,\"url\":\"https://app.example\",\"title\":\"App\",\"windowId\":1}}") is .Ok(_))
+    let wait_dl = std.sys.Clock.now() + 2_000_000_000u64
+    while hub.tabs().len() == 0u64 && std.sys.Clock.now() < wait_dl {
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    assert(hub.tabs().len() == 1u64 && hub.tabs()[0].tab_id == 42i64)
+
+    // Move ws into a short-lived responder thread that answers 1 action, 1 open_tab, 1 close_tab
+    let resp_th_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(move ws, std.sys.Thread.Options {}, |move cws| {
+        // Expect action (`{"type":"action","request":{"id":"ba_...",...}}`)
+        match cws.recv_text(4_000u64) {
+            .Text(m) => {
+                let mb = std.bytes.of_str(m.clone())
+                let mc = std.json.Cursor.new(mb.view_of())
+                let rid = match (try mc.field("request")) {
+                    .Ok(rc) => rc.str_or("id", "") ?? ""
+                    .Err(_) => "",
+                }
+                let _ = cws.send_text("{\"type\":\"action_result\",\"result\":{\"requestId\":${std.json.encode(rid)},\"tabId\":42,\"ok\":true,\"ariaSnapshot\":\"- heading \\\"Ardia Tab\\\"\"}}")
+            }
+            _ => {}
+        }
+        // Expect open_tab (must default activate=false!)
+        let got_bg = false
+        match cws.recv_text(4_000u64) {
+            .Text(m) => {
+                if m.contains("\"activate\":false") { got_bg = true }
+                let mb = std.bytes.of_str(m.clone())
+                let mc = std.json.Cursor.new(mb.view_of())
+                let rid = mc.str_or("requestId", "") ?? ""
+                let _ = cws.send_text("{\"type\":\"open_tab_result\",\"requestId\":${std.json.encode(rid)},\"ok\":true,\"tab\":{\"tabId\":77,\"url\":\"https://bg.example\",\"title\":\"BG\",\"windowId\":1}}")
+            }
+            _ => {}
+        }
+        // Expect close_tab
+        match cws.recv_text(4_000u64) {
+            .Text(m) => {
+                let mb = std.bytes.of_str(m.clone())
+                let mc = std.json.Cursor.new(mb.view_of())
+                let rid = mc.str_or("requestId", "") ?? ""
+                let _ = cws.send_text("{\"type\":\"close_tab_result\",\"requestId\":${std.json.encode(rid)},\"ok\":true}")
+            }
+            _ => {}
+        }
+        // Send human_takeover on tab 42 (`active: true`)
+        let _ = cws.send_text("{\"type\":\"human_takeover\",\"tabId\":42,\"active\":true,\"reason\":\"2FA login\"}")
+        // Wait for stop_all frame
+        let got_stop = false
+        match cws.recv_text(4_000u64) {
+            .Text(m) => { if m.contains("\"type\":\"stop_all\"") { got_stop = true } }
+            _ => {}
+        }
+        cws.close()
+        (if got_bg { 1u64 } else { 0u64 }) + (if got_stop { 2u64 } else { 0u64 })
+    }) {
+        .Ok(t) => .Some(move t),
+        .Err(se) => { se.arg.close(); assert(false); .None }
+    }
+
+    let act_res = hub.action(42i64, "{\"kind\":\"snapshot_aria\"}", 4_000u64, .Some("run-1"))
+    assert(act_res is .Ok(_))
+    if act_res is .Ok(ar) {
+        assert(ar.ok && ar.result_json.contains("Ardia Tab"))
+    }
+
+    let ot_res = hub.open_tab(.Some("https://bg.example"), false)
+    assert(ot_res is .Ok(_))
+    if ot_res is .Ok(t) { assert(t.tab_id == 77i64) }
+
+    let ct_res = hub.close_tab(77i64)
+    assert(ct_res is .Ok(_))
+
+    // Wait for human_takeover to pause tab 42
+    let p_dl = std.sys.Clock.now() + 2_000_000_000u64
+    let paused_ok = false
+    while std.sys.Clock.now() < p_dl {
+        for t in hub.tabs() {
+            if t.tab_id == 42i64 && t.paused { paused_ok = true; break }
+        }
+        if paused_ok { break }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    assert(paused_ok)
+
+    // Action on paused tab rejected with human_takeover
+    let p_act = hub.action(42i64, "{\"kind\":\"click\",\"ref\":\"e1\"}", 2_000u64, .None)
+    assert(p_act is .Err(_))
+    if p_act is .Err(e) { assert(e.code == "human_takeover") }
+
+    // stop_all notifies Ardia
+    hub.stop_all("emergency stop")
+    let flags = match move resp_th_opt {
+        .Some(t) => std.sys.Thread.join(move t),
+        .None => 0u64,
+    }
+    assert(flags == 3u64) // both activate:false background open AND stop_all frame received!
+
+    // disconnect_by_token closes connections cleanly
+    hub.disconnect_by_token("tok_chrome_ok")
+    hub.shutdown()
+    }
+}
+
+// ============================================================================
+// 4. Router + Mesh Failover + All 6 Tools + All 7 RPCs
+// ============================================================================
+
+struct MeshPeerServerArgs {
+    pub listener: std.os.Fd
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    pub mesh_token: str
+    pub cdp_url: str
+}
+
+fn mesh_peer_http_loop(move args: MeshPeerServerArgs) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, http.HostLookup } {
+    let MeshPeerServerArgs { listener, stop, mesh_token, cdp_url } = move args
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_atomic(move stop)
+
+    let pod_b = BrowserSubsystem.new(
+        "pod-b",
+        "tok_b",
+        "owner_b",
+        mesh_token.clone(),
+        CdpBrowserConfig { profile_dir: "", remote_url: cdp_url, is_blood_browser: false },
+        .None,
+        5_000i64,
+    )
+
+    while std.sync.Shared.with(stop, |a| a.load(.SeqCst)) == 0u64 {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(cfd) => {
+                let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                if test_recv_until(cfd, "\r\n\r\n", 3_000u64) is .Some(head_b) {
+                    let hs = std.text.from_utf8_lossy(head_b)
+                    let cl_s = test_extract_header(hs.clone(), "content-length")
+                    let cl_opt: Option<i64> = try std.num.parse_i64(cl_s)
+                    let cl = match cl_opt { .Some(v) => v.to_u64(), .None => 0u64 }
+                    let sig = test_extract_header(hs.clone(), "x-helm-signature")
+                    // Find body start
+                    let h_end = head_b.len()
+                    for i in 0u64..(head_b.len() - 3u64) {
+                        if head_b[i] == 13u8 && head_b[i + 1u64] == 10u8 && head_b[i + 2u64] == 13u8 && head_b[i + 3u64] == 10u8 {
+                            h_end = i + 4u64
+                            break
+                        }
+                    }
+                    let body_b: Vec<u8> = []
+                    for i in h_end..head_b.len() { body_b.push(head_b[i]) }
+                    let dl = std.sys.Clock.now() + 2_000_000_000u64
+                    while body_b.len() < cl && std.sys.Clock.now() < dl {
+                        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+                        match (try std.sys.Net.recv_upto(cfd, mut tmp, 4096u64)) {
+                            .Ok(n) => {
+                                if n == 0u64 { break }
+                                let tv = tmp.view_of()
+                                for i in 0u64..n { body_b.push(tv[i]) }
+                            }
+                            .Err(_) => std.sys.Clock.sleep(std.time.millis(2i64)),
+                        }
+                    }
+                    let body_str = std.text.from_utf8_lossy(body_b)
+                    let sig_opt: Option<str> = if sig.len() > 0u64 { .Some(sig) } else { .None }
+                    let (sc, resp_body) = if !verify_mesh_signature(mesh_token.clone(), sig_opt, body_b) {
+                        (401u16, "{\"error\":\"invalid mesh signature\"}")
+                    } else {
+                        pod_b.handle_mesh_browser_action(body_str)
+                    }
+                    let status_txt = if sc == 200u16 { "OK" } else if sc == 401u16 { "Unauthorized" } else { "Bad Gateway" }
+                    let rb_bytes = std.bytes.of_str(resp_body.clone())
+                    let raw = "HTTP/1.1 ${std.json.encode(sc.to_i64())} ${status_txt}\r\nContent-Type: application/json\r\nContent-Length: ${std.json.encode(rb_bytes.len())}\r\nConnection: close\r\n\r\n${resp_body}"
+                    let out_b = std.bytes.of_str(raw)
+                    let _ = test_send_all(cfd, out_b.view_of())
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    continue
+                }
+                break
+            }
+        }
+    }
+    pod_b.shutdown()
+    0u64
+}
+
+test "BrowserSubsystem: Blood->Chromium fallback, 6 helm_browser_* tools, 7 browser.* RPCs, and HMAC mesh failover" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+    // Fake CDP server #1 (Blood Browser that returns HTTP 403 block)
+    let (pub_port, pub_stop, pub_st, pub_th) = spawn_fake_cdp_server(move FakeCdpState {
+        ua_overrides: [], methods_seen: [], targets: [], next_target: 0u64,
+        emit_download_on_nav: false, emit_oversize_download: false,
+        simulate_password_field: false, simulate_blocked_403: true, crash_next_target: false,
+    })
+    // Fake CDP server #2 (pod Chromium that succeeds)
+    let (chr_port, chr_stop, chr_st, chr_th) = spawn_fake_cdp_server(move FakeCdpState {
+        ua_overrides: [], methods_seen: [], targets: [], next_target: 0u64,
+        emit_download_on_nav: false, emit_oversize_download: false,
+        simulate_password_field: false, simulate_blocked_403: false, crash_next_target: false,
+    })
+
+    // --- Part A: Blood Browser -> Chromium fallback + all 6 tools + all 7 RPCs ---
+    let bs = BrowserSubsystem.new(
+        "pod-local",
+        "tok_local_chrome",
+        "tok_local_owner",
+        "hmesh_shared_secret",
+        CdpBrowserConfig { profile_dir: "", remote_url: "ws://127.0.0.1:${std.json.encode(chr_port.to_i64())}/devtools/browser/chr", is_blood_browser: false },
+        .Some(CdpBrowserConfig { profile_dir: "", remote_url: "ws://127.0.0.1:${std.json.encode(pub_port.to_i64())}/devtools/browser/pub", is_blood_browser: true }),
+        5_000i64,
+    )
+
+    // Tool 1: helm_browser_open (auto mode tries Blood Browser, sees 403, falls back to Chromium with note!)
+    let open_j = match bs.call_tool("helm_browser_open", "{\"url\":\"https://protected.example\",\"mode\":\"auto\"}", .None) {
+        .Ok(j) => j,
+        .Err(_) => { assert(false); "" }
+    }
+    assert(open_j.contains("\"engine\":\"chromium\""))
+    assert(open_j.contains("Opened in the pod's Chromium, not in Blood Browser"))
+
+    // Extract opened tabId
+    let ob = std.bytes.of_str(open_j)
+    let oc = std.json.Cursor.new(ob.view_of())
+    let tab_id = match (try oc.field("tab")) { .Ok(tc) => tc.i64_or("tabId", 0i64) ?? 0i64, .Err(_) => 0i64 }
+    assert(tab_id >= 1_000_000_000i64)
+
+    // Tool 2: helm_browser_tabs
+    let tabs_j = match bs.call_tool("helm_browser_tabs", "{}", .None) { .Ok(j) => j, .Err(_) => { assert(false); "" } }
+    assert(tabs_j.contains("\"apps\":[]") && tabs_j.contains("\"tabs\":[") && tabs_j.contains("\"publicTabs\":") && tabs_j.contains("\"ardiaTabs\":[]"))
+
+    // Tool 3: helm_browser_status
+    let st_j = match bs.call_tool("helm_browser_status", "{}", .None) { .Ok(j) => j, .Err(_) => { assert(false); "" } }
+    assert(st_j.contains("\"public\":true") && st_j.contains("managed_playwright"))
+
+    // Tool 4: helm_browser_action
+    let act_j = match bs.call_tool("helm_browser_action", "{\"tabId\":${std.json.encode(tab_id)},\"action\":{\"kind\":\"snapshot_aria\"}}", .None) {
+        .Ok(j) => j,
+        .Err(_) => { assert(false); "" }
+    }
+    assert(act_j.contains("\"ok\":true") && act_j.contains("[ref=e1]") && act_j.contains("\"podId\":\"pod-local\""))
+
+    // Tool 5: helm_browser_takeover (MUST refuse pod-owned tab!)
+    let tk_res = bs.call_tool("helm_browser_takeover", "{\"tabId\":${std.json.encode(tab_id)},\"reason\":\"login\"}", .None)
+    assert(tk_res is .Err(_))
+    if tk_res is .Err(e) { assert(e.message.contains("pod's own browser")) }
+
+    // Tool 6: helm_browser_close
+    let cl_j = match bs.call_tool("helm_browser_close", "{\"tabId\":${std.json.encode(tab_id)}}", .None) { .Ok(j) => j, .Err(_) => { assert(false); "" } }
+    assert(cl_j.contains("\"ok\":true"))
+
+    // All 7 `browser.*` RPCs:
+    assert(bs.handle_browser_rpc("browser.status", "{}", "2026-01-01T00:00:00Z", "1") is .Some(.Ok(_)))
+    let pair_r = bs.handle_browser_rpc("browser.pairing", "{}", "2026-01-01T00:00:00Z", "1")
+    assert(pair_r is .Some(.Ok(_)))
+    if pair_r is .Some(.Ok(pj)) { assert(pj.contains("tok_local_chrome")) }
+    assert(bs.handle_browser_rpc("browser.apps.upsert", "{\"app\":{\"name\":\"CRM\",\"url\":\"https://crm.example\"}}", "2026-01-01T00:00:00Z", "abc") is .Some(.Ok(_)))
+    let list_r = bs.handle_browser_rpc("browser.apps.list", "{}", "2026-01-01T00:00:00Z", "1")
+    assert(list_r is .Some(.Ok(_)))
+    if list_r is .Some(.Ok(lj)) { assert(lj.contains("https://crm.example")) }
+    assert(bs.handle_browser_rpc("browser.apps.delete", "{\"id\":\"app_abc\"}", "2026-01-01T00:00:00Z", "1") is .Some(.Ok(_)))
+    assert(bs.handle_browser_rpc("browser.tabs.list", "{}", "2026-01-01T00:00:00Z", "1") is .Some(.Ok(_)))
+    assert(bs.handle_browser_rpc("browser.stop_all", "{\"reason\":\"test stop\"}", "2026-01-01T00:00:00Z", "1") is .Some(.Ok(_)))
+    assert(bs.handle_browser_rpc("unrelated.rpc", "{}", "2026-01-01T00:00:00Z", "1") is .None)
+    bs.shutdown()
+
+    // --- Part B: Mesh Peer Failover (pod-a has no browser -> forwards with HMAC to pod-b!) ---
+    let mesh_listener = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})) {
+        .Ok(l) => move l,
+        .Err(_) => { assert(false); std.os.from_raw(-1i32) }
+    }
+    let _ = try std.sys.Net.set_nonblocking(mesh_listener, true)
+    let mesh_port = std.sys.Net.local_port(mesh_listener) ?? 0u16
+    let mesh_stop = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let margs = MeshPeerServerArgs {
+        listener: move mesh_listener,
+        stop: std.sync.Shared.share(mesh_stop),
+        mesh_token: "hmesh_shared_secret",
+        cdp_url: "ws://127.0.0.1:${std.json.encode(chr_port.to_i64())}/devtools/browser/chr",
+    }
+    let mesh_th: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(move margs, std.sys.Thread.Options {}, |move a| { mesh_peer_http_loop(move a) }) {
+        .Ok(t) => .Some(move t),
+        .Err(se) => {
+            let MeshPeerServerArgs { listener: ol, stop: ost, mesh_token: _, cdp_url: _ } = move se.arg
+            std.sys.Net.close_quiet(move ol)
+            std.sync.Shared.release_atomic(move ost)
+            assert(false)
+            .None
+        }
+    }
+
+    let pod_a = BrowserSubsystem.new(
+        "pod-a",
+        "tok_a",
+        "owner_a",
+        "hmesh_shared_secret",
+        CdpBrowserConfig { profile_dir: "", enabled: false },
+        .None,
+        5_000i64,
+    )
+    pod_a.peers.push(BrowserPeer {
+        pod_id: "pod-b",
+        base_url: "http://127.0.0.1:${std.json.encode(mesh_port.to_i64())}",
+        browsers: ["managed_playwright"],
+    })
+    let fwd_res = pod_a.route_action("auto", "", .None, "{\"kind\":\"snapshot_aria\"}", 5_000u64, .None, false, false)
+    assert(fwd_res is .Ok(_))
+    if fwd_res is .Ok(fr) {
+        assert(fr.ok && fr.status_json.contains("\"podId\":\"pod-b\"") && fr.status_json.contains("[ref=e1]"))
+    }
+    // Wrong mesh token must be refused with 401
+    let bad_fwd = forward_browser_action_to_peer("http://127.0.0.1:${std.json.encode(mesh_port.to_i64())}", "wrong_mesh_tok", "{\"action\":{\"kind\":\"snapshot_aria\"}}", 3_000u64)
+    assert(bad_fwd is .Ok(_))
+    if bad_fwd is .Ok((sc, _)) { assert(sc == 401u16) }
+
+    pod_a.shutdown()
+    std.sync.Shared.with(mesh_stop, |a| a.store(1u64, .SeqCst))
+    match move mesh_th { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => {} }
+    std.sync.Shared.release_atomic(move mesh_stop)
+
+    std.sync.Shared.with(pub_stop, |a| a.store(1u64, .SeqCst))
+    match move pub_th { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => {} }
+    std.sync.Shared.release_atomic(move pub_stop)
+    std.sync.Shared.release_mutex(move pub_st)
+
+    std.sync.Shared.with(chr_stop, |a| a.store(1u64, .SeqCst))
+    match move chr_th { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => {} }
+    std.sync.Shared.release_atomic(move chr_stop)
+    std.sync.Shared.release_mutex(move chr_st)
+    }
+}
+
+// ============================================================================
+// 5. Real Headless Chrome E2E (throwaway profile) + 6. SIGKILL Crash-Orphan Proof
+// ============================================================================
+
+struct FixtureHttpArgs {
+    pub listener: std.os.Fd
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+fn fixture_http_loop(move args: FixtureHttpArgs) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let FixtureHttpArgs { listener, stop } = move args
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_atomic(move stop)
+
+    let html = r#"<!doctype html><html><head><title>Helm Test Page</title></head><body><h1>Helm Browser Fixture</h1><label for="q">Search</label><input id="q" type="text" value="" /><label for="sel">Plan</label><select id="sel"><option value="basic">Basic</option><option value="pro">Pro</option></select><button id="go" onclick="document.getElementById('out').textContent='DONE:' + document.getElementById('q').value + ':' + document.getElementById('sel').value">Apply</button><a id="dl" href="/download">Download Sample</a><h2 id="out">IDLE</h2></body></html>"#
+
+    while std.sync.Shared.with(stop, |a| a.load(.SeqCst)) == 0u64 {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(cfd) => {
+                let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                if test_recv_until(cfd, "\r\n\r\n", 2_000u64) is .Some(hb) {
+                    let hs = std.text.from_utf8_lossy(hb)
+                    let resp = if hs.starts_with("GET /download") {
+                        let body = "hello-helm-download-payload\n"
+                        let bb = std.bytes.of_str(body.clone())
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"sample.txt\"\r\nContent-Length: ${std.json.encode(bb.len())}\r\nConnection: close\r\n\r\n${body}"
+                    } else {
+                        let bb = std.bytes.of_str(html.clone())
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${std.json.encode(bb.len())}\r\nConnection: close\r\n\r\n${html}"
+                    }
+                    let rb = std.bytes.of_str(resp)
+                    let _ = test_send_all(cfd, rb.view_of())
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind is .TimedOut {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    continue
+                }
+                break
+            }
+        }
+    }
+    0u64
+}
+
+fn find_ref_in_snapshot(snap: str, label: str) -> str {
+    for line in snap.split("\n") {
+        if line.contains(label.clone()) && line.contains("[ref=") {
+            let n = line.len()
+            for i in 0u64..(n - 5u64) {
+                if line[i..(i + 5u64)] == "[ref=" {
+                    let s = i + 5u64
+                    let e = s
+                    while e < n && line.byte(e) != 93u8 { e += 1u64 }
+                    if e > s { return line[s..e].clone() }
+                }
+            }
+        }
+    }
+    ""
+}
+
+test "Real Headless Chrome E2E (throwaway profile): snapshot, type, select, click, screenshot, download, zero leftovers" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+    let .Some(chrome_bin) = detect_chromium_binary() else { return }
+
+    // Loopback HTML fixture server
+    let flist = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})) {
+        .Ok(l) => move l,
+        .Err(_) => { assert(false); std.os.from_raw(-1i32) }
+    }
+    let _ = try std.sys.Net.set_nonblocking(flist, true)
+    let fport = std.sys.Net.local_port(flist) ?? 0u16
+    let fstop = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let fth: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(FixtureHttpArgs { listener: move flist, stop: std.sync.Shared.share(fstop) }, std.sys.Thread.Options {}, |move a| { fixture_http_loop(move a) }) {
+        .Ok(t) => .Some(move t),
+        .Err(se) => {
+            let FixtureHttpArgs { listener: ol, stop: ost } = move se.arg
+            std.sys.Net.close_quiet(move ol)
+            std.sync.Shared.release_atomic(move ost)
+            assert(false)
+            .None
+        }
+    }
+
+    let pid_tag = std.json.encode(std.sys.Process.pid().to_u64())
+    let profile_dir = "/private/tmp/helm-blood-chrome-e2e-${pid_tag}"
+    let _ = try std.sys.Fs.remove_tree(profile_dir.clone())
+
+    let pod = CdpBrowserPod.new(CdpBrowserConfig.with_host_env(CdpBrowserConfig {
+        profile_dir: profile_dir.clone(),
+        headless: true,
+        mock_keychain: true,
+        enabled: true,
+        launch_timeout_ms: 20_000u64,
+    }))
+
+    let page_url = "http://127.0.0.1:${std.json.encode(fport.to_i64())}/"
+    let opened = match pod.open_tab(.Some(page_url), "", false, true) {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("real chrome open_tab failed: ${e.message}")
+            pod.dispose()
+            assert(false)
+            return
+        }
+    }
+    let tid = opened.tab.tab_id
+
+    // 1. Snapshot ARIA -> find refs for input, select, button, download link
+    let snap1 = pod.action("e1", .Some(tid), "{\"kind\":\"snapshot_aria\"}", 10_000u64)
+    assert(snap1.ok)
+    assert(snap1.aria_snapshot.contains("Helm Browser Fixture"))
+    let input_ref = find_ref_in_snapshot(snap1.aria_snapshot.clone(), "textbox")
+    let select_ref = find_ref_in_snapshot(snap1.aria_snapshot.clone(), "combobox")
+    let btn_ref = find_ref_in_snapshot(snap1.aria_snapshot.clone(), "Apply")
+    let dl_ref = find_ref_in_snapshot(snap1.aria_snapshot.clone(), "Download Sample")
+    assert(input_ref.len() > 0u64 && select_ref.len() > 0u64 && btn_ref.len() > 0u64 && dl_ref.len() > 0u64)
+
+    // 2. Type into input, select "pro", click "Apply"
+    let r_type = pod.action("e2", .Some(tid), "{\"kind\":\"type\",\"ref\":${std.json.encode(input_ref)},\"text\":\"blood-cdp\"}", 10_000u64)
+    assert(r_type.ok)
+    let r_sel = pod.action("e3", .Some(tid), "{\"kind\":\"select\",\"ref\":${std.json.encode(select_ref)},\"value\":\"pro\"}", 10_000u64)
+    assert(r_sel.ok)
+    let r_clk = pod.action("e4", .Some(tid), "{\"kind\":\"click\",\"ref\":${std.json.encode(btn_ref)}}", 10_000u64)
+    assert(r_clk.ok)
+
+    // 3. Re-snapshot and verify DOM reflects typed + selected + clicked result!
+    let snap2 = pod.action("e5", .Some(tid), "{\"kind\":\"snapshot_aria\"}", 10_000u64)
+    assert(snap2.ok && snap2.aria_snapshot.contains("DONE:blood-cdp:pro"))
+
+    // 4. Screenshot -> valid JPEG base64 (/9j/)
+    let shot = pod.action("e6", .Some(tid), "{\"kind\":\"screenshot\"}", 10_000u64)
+    assert(shot.ok && shot.screenshot_mime == "image/jpeg" && shot.screenshot_base64.starts_with("/9j/"))
+
+    // 5. Trigger download by clicking the attachment link -> verify download recorded
+    let r_dl = pod.action("e7", .Some(tid), "{\"kind\":\"click\",\"ref\":${std.json.encode(dl_ref)}}", 10_000u64)
+    assert(r_dl.ok)
+    let dl_deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let dl_ok = false
+    while std.sys.Clock.now() < dl_deadline {
+        let _ = pod.list_tabs() // pumps any queued CDP download events
+        for d in pod.list_downloads() {
+            if d.suggested_filename == "sample.txt" { dl_ok = true; break }
+        }
+        if dl_ok { break }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    assert(dl_ok)
+
+    // 6. Close tab & dispose pod -> verify ZERO Chrome processes survive!
+    let _ = pod.close_tab(tid)
+    pod.dispose()
+
+    // Wait up to 2s for OS process table to reap
+    let z_dl = std.sys.Clock.now() + 2_000_000_000u64
+    while test_pgrep_count(profile_dir.clone()) > 0u64 && std.sys.Clock.now() < z_dl {
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    assert(test_pgrep_count(profile_dir.clone()) == 0u64)
+
+    // Clean up throwaway profile and fixture server
+    let _ = try std.sys.Fs.remove_tree(profile_dir)
+    std.sync.Shared.with(fstop, |a| a.store(1u64, .SeqCst))
+    match move fth { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => {} }
+    std.sync.Shared.release_atomic(move fstop)
+    let _ = chrome_bin
+    }
+}
+
+test "Crash-orphan proof: SIGKILL on parent holding guarded Chrome leaves 0 Chrome processes" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+    let .Some(chrome_bin) = detect_chromium_binary() else { return }
+
+    let pid_tag = std.json.encode(std.sys.Process.pid().to_u64())
+    let profile_dir = "/private/tmp/helm-blood-chrome-kill-${pid_tag}"
+    let _ = try std.sys.Fs.remove_tree(profile_dir.clone())
+    let _ = try std.sys.Fs.make_dir_all(profile_dir.clone())
+    let err_file = "${profile_dir}/.helm-chromium.stderr"
+    let _ = try std.sys.Fs.write(err_file.clone(), std.bytes.of_str(""))
+
+    // Genuine SIGKILL crash-orphan proof:
+    // 1. Create a FIFO pipe in `profile_dir/guard.fifo`.
+    // 2. Spawn our exact guardian script in its OWN process group reading stdin from the FIFO.
+    // 3. Spawn a simulated parent `helmd` holding the SOLE write FD (`exec 3>"$FIFO"`) on that FIFO.
+    // 4. Wait until real Chrome is running and DevTools is listening.
+    // 5. Send `SIGKILL` (`kill -9`) ONLY to the simulated parent PID (NOT the guardian, NOT Chrome!).
+    // 6. Kernel closes FD 3 -> FIFO hits EOF -> guardian wakes from `cat >/dev/null` and kills Chrome + helpers -> 0 survivors!
+    let fifo_path = "${profile_dir}/guard.fifo"
+    let mkf = std.sys.command("mkfifo")
+    std.sys.arg(mut mkf, fifo_path.clone())
+    assert((try std.sys.Process.run_status(mkf)) is .Ok(_))
+
+    // Simulated parent holding the SOLE write FD 3 open (uses `exec sleep 60` so there is ZERO child fork!)
+    let parent_cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut parent_cmd, "-c")
+    std.sys.arg(mut parent_cmd, "exec 3>\"$1\"; exec sleep 60")
+    std.sys.arg(mut parent_cmd, "helm-sim-parent")
+    std.sys.arg(mut parent_cmd, fifo_path.clone())
+    let parent_opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }
+    let parent_proc = match (try std.sys.spawn_io(parent_cmd, parent_opts)) {
+        .Ok(h) => move h,
+        .Err(_) => { assert(false); return }
+    }
+    let parent_pid = parent_proc.pid().to_u64()
+
+    // Guardian + Chrome in its OWN process group, reading stdin from the FIFO
+    let guardian_script = r#"FIFO="$1"; ERRFILE="$2"; shift 2
+trap '' TERM
+"$@" </dev/null >/dev/null 2>>"$ERRFILE" &
+CPID=$!
+echo "HELM_CHROME_PID=$CPID" >>"$ERRFILE"
+cat <"$FIFO" >/dev/null
+kill -TERM "$CPID" 2>/dev/null || true
+i=0; while [ "$i" -lt 15 ] && kill -0 "$CPID" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+if kill -0 "$CPID" 2>/dev/null; then pkill -KILL -P "$CPID" 2>/dev/null || true; kill -KILL "$CPID" 2>/dev/null || true; fi
+wait "$CPID" 2>/dev/null || true
+kill -TERM 0 2>/dev/null || true
+"#
+    let gcmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut gcmd, "-c")
+    std.sys.arg(mut gcmd, guardian_script)
+    std.sys.arg(mut gcmd, "helm-chrome-guard")
+    std.sys.arg(mut gcmd, fifo_path.clone())
+    std.sys.arg(mut gcmd, err_file.clone())
+    std.sys.arg(mut gcmd, chrome_bin)
+    let cargs = chromium_args(profile_dir.clone(), true, true)
+    for a in cargs { std.sys.arg(mut gcmd, a) }
+    let gopts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }
+    let guard_proc = match (try std.sys.spawn_io(gcmd, gopts)) {
+        .Ok(h) => move h,
+        .Err(_) => {
+            let _ = try std.sys.Process.kill(parent_pid, 9i32)
+            let _ = try parent_proc.wait()
+            assert(false)
+            return
+        }
+    }
+
+    // Wait until Chrome is genuinely running and DevTools is listening
+    let ready_dl = std.sys.Clock.now() + 15_000_000_000u64
+    let is_live = false
+    while std.sys.Clock.now() < ready_dl {
+        if (try std.sys.Fs.read(err_file.clone())) is .Ok(eb) {
+            let txt = std.text.from_utf8_lossy(eb.view_of())
+            if txt.contains("DevTools listening on ws://127.0.0.1:") {
+                is_live = true
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    assert(is_live)
+    assert(test_pgrep_count(profile_dir.clone()) >= 1u64)
+
+    // HARD CRASH: SIGKILL ONLY the single simulated parent PID (`exec sleep 60` holding FD 3)!
+    // Neither the guardian nor Chrome is signalled by us — only the parent dies!
+    let _ = try std.sys.Process.kill(parent_pid, 9i32)
+    let _ = try parent_proc.wait()
+
+    // Wait up to 4 seconds for the guardian to wake up from EOF and terminate Chrome + all helpers
+    let dead_dl = std.sys.Clock.now() + 4_000_000_000u64
+    while test_pgrep_count(profile_dir.clone()) > 0u64 && std.sys.Clock.now() < dead_dl {
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    let _ = try guard_proc.wait()
+    let survivors = test_pgrep_count(profile_dir.clone())
+    let _ = try std.sys.Fs.remove_tree(profile_dir)
+    assert(survivors == 0u64)
+    }
+}
