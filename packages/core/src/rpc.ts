@@ -125,6 +125,16 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       core.markThreadRead(p.threadId);
       return { ok: true as const };
     },
+    "threads.markUnread": async (p) => {
+      core.threads.requireVisible(p.threadId);
+      core.markThreadUnread(p.threadId);
+      return { ok: true as const };
+    },
+    "threads.rename": async (p) => {
+      core.threads.requireVisible(p.threadId);
+      const thread = core.retitleThread(p.threadId, p.title) ?? core.threads.requireVisible(p.threadId);
+      return { thread };
+    },
     "threads.archive": async (p) => {
       core.threads.requireVisible(p.threadId);
       core.archiveThread(p.threadId);
