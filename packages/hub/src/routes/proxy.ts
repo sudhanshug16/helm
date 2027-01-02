@@ -88,6 +88,7 @@ const STRIPPED_REQUEST_HEADERS = [
   "x-goog-api-key",
   "api-subscription-key",
   "x-management-key",
+  "x-helm-chat",
   "host",
   "connection",
   "content-length",
@@ -329,7 +330,7 @@ export function sseUsageTap(onData: (value: unknown) => void): { push: (text: st
 export function meteredStream(
   source: ReadableStream<Uint8Array>,
   acc: UsageAccumulator,
-  opts: { finishAnswersMs: number; hideUsage?: boolean | undefined; onFirstByte: () => void; onEnd: () => void },
+  opts: { finishAnswersMs: number; hideUsage?: boolean | undefined; onFirstByte: () => void; onEnd: () => void; onCancel?: () => void },
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const tap = sseUsageTap((v) => accumulateUsage(acc, v));
@@ -361,6 +362,7 @@ export function meteredStream(
     start(controller) { client = controller; },
     cancel() {
       client = null;
+      opts.onCancel?.();
       hangUp = setTimeout(() => void reader.cancel().catch(() => undefined), opts.finishAnswersMs);
     },
   });

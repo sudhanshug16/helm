@@ -300,6 +300,7 @@ export const STRIPPED_REQUEST_HEADERS: readonly string[] = [
   "x-goog-api-key",
   "api-subscription-key",
   "x-management-key",
+  "x-helm-chat",
   "host",
   "connection",
   "content-length",

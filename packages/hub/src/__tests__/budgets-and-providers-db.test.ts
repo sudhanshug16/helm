@@ -172,13 +172,13 @@ describe("provider CRUD, account upsert, quota updates, and secret sanitization"
   test("provider lifecycle, slug validation, secret-free configSummary, and cascade delete", () => {
     const store = openMemoryStore();
 
-    expect(() => store.createProvider({ slug: "Bad Slug!", name: "Bad", type: "claude" })).toThrow();
+    expect(() => store.createProvider({ slug: "Bad Slug!", name: "Bad", type: "openai_compatible" })).toThrow();
 
-    const claude = store.createProvider({ slug: "claude-team", name: "Claude Team", type: "claude" });
+    const claude = store.createProvider({ slug: "claude", name: "Claude", type: "claude" });
     expect(claude.id.startsWith("prv_")).toBe(true);
-    expect(store.getProvider(claude.id)?.slug).toBe("claude-team");
-    expect(store.getProvider("claude-team")?.id).toBe(claude.id);
-    expect(store.getProviderBySlug("claude-team")?.id).toBe(claude.id);
+    expect(store.getProvider(claude.id)?.slug).toBe("claude");
+    expect(store.getProvider("claude")?.id).toBe(claude.id);
+    expect(store.getProviderBySlug("claude")?.id).toBe(claude.id);
 
     const compat = store.createProvider({
       slug: "openrouter-compat",
@@ -193,13 +193,13 @@ describe("provider CRUD, account upsert, quota updates, and secret sanitization"
     });
     expect(compat.id.startsWith("prv_")).toBe(true);
     const agy = store.createProvider({
-      slug: "antigravity-main",
+      slug: "antigravity",
       name: "Antigravity",
       type: "antigravity",
       config: { clientVariant: "unified" },
     });
 
-    expect(store.listProviders().map((p) => p.slug).sort()).toEqual(["antigravity-main", "claude-team", "openrouter-compat"]);
+    expect(store.listProviders().map((p) => p.slug).sort()).toEqual(["antigravity", "claude", "openrouter-compat"]);
 
     // Updating models/name preserves existing apiKey when omitted.
     const updatedCompat = store.updateProvider("openrouter-compat", {
@@ -233,7 +233,7 @@ describe("provider CRUD, account upsert, quota updates, and secret sanitization"
 
     const agySummary = HubProviderSummarySchema.parse(store.summarizeProvider(agy, "https://hub.test"));
     expect(agySummary).toMatchObject({
-      endpointUrl: "https://hub.test/p/antigravity-main",
+      endpointUrl: "https://hub.test/p/antigravity",
       protocol: "gemini",
       configSummary: { clientVariant: "unified" },
     });
@@ -247,7 +247,7 @@ describe("provider CRUD, account upsert, quota updates, and secret sanitization"
       accessToken: "at_secret",
     });
     expect(store.getProviderAccount(acc.id)).not.toBeNull();
-    expect(store.deleteProvider("claude-team")).toBe(true);
+    expect(store.deleteProvider("claude")).toBe(true);
     expect(store.getProvider("claude-team")).toBeNull();
     expect(store.getProviderAccount(acc.id)).toBeNull();
     expect(store.deleteProvider("missing")).toBe(false);

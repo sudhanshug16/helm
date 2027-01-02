@@ -1,5 +1,6 @@
 import type { HubAccountAccess, HubAccountKind, HubProviderAccess, HubProviderType } from "@helm/protocol";
 import { monthStart, nextMonthStart, type HubProvider, type HubStore, type HubUser, type RollingBudgetCheckResult } from "../db";
+import { earliestReadyAtForModel } from "./pool";
 
 /**
  * Whether a user may use a provider right now, and why not in words a chat can show. The proxy refuses with it and
@@ -32,8 +33,8 @@ export function userBudgetAccess(store: HubStore, user: HubUser, check: RollingB
   return READY;
 }
 
-/** The provider itself, apart from the user's budget. */
-export function providerAccess(store: HubStore, user: HubUser, provider: HubProvider, now = new Date()): HubProviderAccess {
+/** The provider itself, apart from the user's budget. Checks per-model-group limits when `model` is given. */
+export function providerAccess(store: HubStore, user: HubUser, provider: HubProvider, now = new Date(), model?: string): HubProviderAccess {
   const label = providerLabel(provider);
   if (!provider.enabled) return { state: "paused", message: `${label} is paused on your Hub.`, resetAt: null };
 
@@ -48,8 +49,8 @@ export function providerAccess(store: HubStore, user: HubUser, provider: HubProv
   if (!mine.length) return noAccount(`${label} on your Hub has no ${user.accountAccess === "api_key" ? "API key" : "subscription"} for you.`);
   const enabled = mine.filter((a) => !a.disabled);
   if (!enabled.length) return { state: "paused", message: `Every ${label} account on your Hub is paused.`, resetAt: null };
-  const waits = enabled.map((a) => (a.cooldownUntil ? Date.parse(a.cooldownUntil) : 0));
-  const soonest = Math.min(...waits.map((t) => (Number.isNaN(t) ? 0 : t)));
-  if (soonest > now.getTime()) return { state: "busy", message: `Every ${label} account on your Hub has reached its limit.`, resetAt: new Date(soonest).toISOString() };
+  const limitsByAccount = store.listProviderAccountLimits(provider.id, now);
+  const earliest = earliestReadyAtForModel(enabled, limitsByAccount, provider.type, user.accountAccess, model, now.getTime());
+  if (earliest) return { state: "busy", message: `Every ${label} account on your Hub has reached its limit.`, resetAt: earliest };
   return READY;
 }

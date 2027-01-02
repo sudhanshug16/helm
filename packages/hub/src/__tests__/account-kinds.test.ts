@@ -54,7 +54,7 @@ describe("API keys next to subscriptions", () => {
     const { hub, provider, addKey } = setup();
     provider("claude");
     provider("codex");
-    hub.store.createProvider({ slug: "agy", name: "Agy", type: "antigravity" });
+    hub.store.createProvider({ slug: "antigravity", name: "Antigravity", type: "antigravity" });
 
     const added = await addKey("claude", ANTHROPIC_KEY, "Company");
     expect(added.status).toBe(201);
@@ -64,7 +64,7 @@ describe("API keys next to subscriptions", () => {
     expect((await addKey("claude", "sk-ant-oat01-a-login-token")).status).toBe(400);
     expect((await addKey("codex", ANTHROPIC_KEY)).status).toBe(400);
     expect((await addKey("codex", OPENAI_KEY)).status).toBe(201);
-    expect((await addKey("agy", OPENAI_KEY)).status).toBe(400);
+    expect((await addKey("antigravity", OPENAI_KEY)).status).toBe(400);
     const member = await createUser(hub, "m@example.com");
     expect((await call(hub, "POST", "/api/admin/providers/claude/accounts", { key: member.key, body: { apiKey: ANTHROPIC_KEY } })).status).toBe(403);
 
@@ -309,7 +309,8 @@ describe("API keys next to subscriptions", () => {
     const turn = (session: string, input: Json[]) =>
       call(hub, "POST", "/p/codex/v1/responses", { key: user.key, headers: { "session-id": session }, body: { model: "gpt-6.3-astra", stream: true, input } });
     const said = { type: "message", role: "user", content: "hi" };
-    const used = () => seen.at(-1)!.headers.get("chatgpt-account-id");
+    const modelCalls = () => seen.filter((s) => !s.url.includes("/wham/usage"));
+    const used = () => modelCalls().at(-1)!.headers.get("chatgpt-account-id");
 
     await turn("s1", [said]);
     expect(used()).toBe("acct_a");
@@ -317,12 +318,12 @@ describe("API keys next to subscriptions", () => {
     expect(used()).toBe("acct_b");
     await turn("s1", [said, { type: "reasoning", encrypted_content: "acct_a" }]);
     expect(used()).toBe("acct_a");
-    expect(seen).toHaveLength(3);
+    expect(modelCalls()).toHaveLength(3);
 
     hub.store.updateProviderAccount(a.id, { disabled: true });
     expect((await turn("s1", [said, { type: "reasoning", encrypted_content: "acct_a" }])).status).toBe(200);
     expect(used()).toBe("acct_b");
-    expect(seen.at(-1)!.body.input).toEqual([said]);
+    expect(modelCalls().at(-1)!.body.input).toEqual([said]);
     expect(b.id).not.toBe(a.id);
   });
 });

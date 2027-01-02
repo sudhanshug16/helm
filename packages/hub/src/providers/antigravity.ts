@@ -846,6 +846,63 @@ export function buildAntigravityForwardRequest(params: AntigravityForwardRequest
   };
 }
 
+/** Gemini / Antigravity refused a thought signature created by another account or project after a chat moved. */
+export const isForeignThoughtSignatureError = (text: string): boolean =>
+  /thought[_ ]?signature.*(?:invalid|corrupt|verif|mismatch|expired|decrypt)|invalid.*thought[_ ]?signature|unable to verify.*thought[_ ]?signature/i.test(
+    text,
+  );
+
+/** Strip `thoughtSignature`/`thought_signature` and signed `thought` parts from Gemini `contents` so a moved chat can continue. */
+export function withoutThoughtSignatures(body: Uint8Array): Uint8Array | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  let changed = false;
+
+  const stripContents = (contents: unknown): unknown => {
+    if (!Array.isArray(contents)) return contents;
+    return contents.map((entry) => {
+      if (!isRecord(entry) || !Array.isArray(entry.parts)) return entry;
+      const nextParts: unknown[] = [];
+      for (const part of entry.parts) {
+        if (!isRecord(part)) {
+          nextParts.push(part);
+          continue;
+        }
+        const hasSig = "thoughtSignature" in part || "thought_signature" in part;
+        if (part.thought === true) {
+          changed = true;
+          continue;
+        }
+        if (hasSig) {
+          changed = true;
+          const copy: Record<string, unknown> = { ...part };
+          delete copy.thoughtSignature;
+          delete copy.thought_signature;
+          nextParts.push(copy);
+        } else {
+          nextParts.push(part);
+        }
+      }
+      if (nextParts.length === 0) return { ...entry, parts: [{ text: "" }] };
+      return { ...entry, parts: nextParts };
+    });
+  };
+
+  const out: Record<string, unknown> = { ...parsed };
+  if (Array.isArray(out.contents)) {
+    out.contents = stripContents(out.contents);
+  }
+  if (isRecord(out.request) && Array.isArray(out.request.contents)) {
+    out.request = { ...out.request, contents: stripContents(out.request.contents) };
+  }
+  return changed ? new TextEncoder().encode(JSON.stringify(out)) : null;
+}
+
 /**
  * Unwrap an Antigravity `v1internal` JSON envelope (`{ response: { candidates, usageMetadata, ... } }`)
  * back into standard Gemini JSON. Non-enveloped payloads (errors, countTokens, etc.) pass through unchanged.
