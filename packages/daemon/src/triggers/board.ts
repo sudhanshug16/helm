@@ -19,6 +19,7 @@ export function dispatchTask(
   }
   const { runId } = core.sendToThread(threadId, {
     id, authorType: "owner", authorId: "owner", authorName: "Owner", delivery: "followup", fromPhone: from === "phone",
+    ...(task.fromOutside ? { fromOutside: true } : {}),
     content: `[work ${(task.projectId && core.getProject(task.projectId)?.slug) || "global"}] ${body || task.description || task.title}`.trim(),
   });
   return { task: core.getTask({ id: taskId }).task, threadId, runId };

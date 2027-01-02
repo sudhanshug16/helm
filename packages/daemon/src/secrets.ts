@@ -182,12 +182,24 @@ export class SecretStore {
     const meta = { ...this.meta() };
     const now = Date.now();
     for (const [name] of entries) {
+      const keepLocalOnly = opts?.localOnly !== undefined ? opts.localOnly : Boolean(meta[name]?.localOnly);
       meta[name] = {
         updatedAt: Math.max(now, (meta[name]?.updatedAt ?? 0) + 1),
-        ...(opts?.localOnly ? { localOnly: true } : {}),
+        ...(keepLocalOnly ? { localOnly: true } : {}),
       };
     }
     this.persist(all, meta);
+  }
+
+  /** True when `name` is marked "only on this computer" (built-in or user-selected). */
+  isLocalOnly(name: string): boolean {
+    if (LOCAL_ONLY.has(name)) return true;
+    return Boolean(this.meta()[name]?.localOnly);
+  }
+
+  /** True when a paired phone may not overwrite this secret or change its local-only mark. */
+  isProtectedFromPhone(name: string): boolean {
+    return NOT_SYNCED.has(name) || this.isLocalOnly(name);
   }
 
   delete(name: string): void {

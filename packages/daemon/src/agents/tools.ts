@@ -209,7 +209,7 @@ export function threadPeek(core: HelmCore, threadId: string) {
 }
 
 const authorOf = (core: HelmCore, ctx: ToolContext) => {
-  if (!ctx.roleId) return { authorType: "owner" as const, authorId: "owner", authorName: "Owner" };
+  if (!ctx.roleId) return { authorType: "owner" as const, authorId: "owner", authorName: "Owner", ...(ctx.runId ? { runId: ctx.runId } : {}) };
   const role = core.getRole(ctx.roleId);
   return { authorType: "agent" as const, authorId: ctx.roleId as string, authorName: role?.name ?? "Agent", ...(ctx.runId ? { runId: ctx.runId } : {}) };
 };
@@ -491,7 +491,10 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       const explicitProjectId = projectIdOf(core, project);
       const inheritedProjectId = caller?.projectId ?? caller?.handoff?.projectId;
       const projectId = explicitProjectId === undefined ? inheritedProjectId : (explicitProjectId ?? undefined);
-      const created = core.createTask({ ...rest, projectId } as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) });
+      const created = core.createTask(
+        { ...rest, projectId } as Parameters<HelmCore["createTask"]>[0],
+        { actor: actorOf(ctx), ...(ctx.runId ? { byRunId: ctx.runId } : {}) },
+      );
       // Never link or take over a project chat when spinning off a tracked task from it.
       if (caller?.kind === "side_chat" && !caller.projectId && (linkCurrentThread === true || (linkCurrentThread !== false && !caller.taskId))) {
         const { task } = core.linkThreadToTask(caller.id, created.id);
@@ -578,7 +581,13 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Comment on task",
     description: "Append a comment breadcrumb to a task's timeline.",
     input: z.object({ task: TaskRef, text: z.string().min(1) }),
-    run: async (i, ctx) => core.commentOnTask(i.task, i.text, actorOf(ctx)),
+    run: async (i, ctx) => {
+      const res = core.commentOnTask(i.task, i.text, actorOf(ctx));
+      if (ctx.runId && core.startedByOutsideEvent(ctx.runId)) {
+        core.tasks.setFromOutside(res.breadcrumb.taskId, true);
+      }
+      return res;
+    },
   });
 
   t({

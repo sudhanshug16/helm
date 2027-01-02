@@ -11,6 +11,7 @@ import {
   type AgentId,
   type Breadcrumb,
   type ProjectId,
+  type RunId,
   type BreadcrumbId,
   type BreadcrumbKind,
   type TaskDomain,
@@ -42,6 +43,7 @@ export interface TaskRow {
   source: string;
   source_ref: string | null;
   origin_json: string | null;
+  from_outside?: number;
   reporter: string;
   created_by: string;
   assigned_role_id: string | null;
@@ -84,6 +86,7 @@ export const taskFromRow = (r: TaskRow): Task =>
     domain: r.domain as TaskDomain,
     priority: r.priority as TaskPriority,
     origin: r.origin_json ? parseJson<TaskOrigin | undefined>(r.origin_json, undefined) : undefined,
+    ...(r.from_outside === 1 ? { fromOutside: true } : {}),
     projectId: opt(r.project_id) as ProjectId | undefined,
     ownerRoleId: opt(r.assigned_role_id) as AgentId | undefined,
     assigneeRoleIds: parseJson<AgentId[]>(r.assignee_role_ids_json, []),
@@ -144,6 +147,10 @@ export interface CreateTaskOptions {
   source?: string;
   sourceRef?: string;
   reporter?: string;
+  /** The run that created this task (propagates outside-event taint). */
+  byRunId?: RunId;
+  /** Explicitly mark whether this task originated from an outside event. */
+  fromOutside?: boolean;
 }
 
 /** Low-level insert: status and timestamps as given. */
@@ -156,6 +163,7 @@ export interface InsertTaskRaw {
   priority: TaskPriority;
   projectId?: string;
   origin?: TaskOrigin;
+  fromOutside?: boolean;
   ownerRoleId?: string;
   labels?: string[];
   createdBy: string;
@@ -357,6 +365,7 @@ export class TaskRepository {
         priority: p.priority,
         projectId: p.projectId,
         origin: p.origin,
+        fromOutside: opts.fromOutside,
         ownerRoleId: p.ownerRoleId,
         labels: p.labels,
         createdBy: actor,
@@ -393,6 +402,7 @@ export class TaskRepository {
         source: raw.source ?? "helm",
         source_ref: raw.sourceRef ?? null,
         origin_json: raw.origin ? toJson(raw.origin) : null,
+        ...(raw.fromOutside ? { from_outside: 1 } : {}),
         reporter: raw.reporter ?? "",
         created_by: raw.createdBy,
         assigned_role_id: raw.ownerRoleId ?? null,
@@ -414,6 +424,11 @@ export class TaskRepository {
   }
 
   /** `tasks.update`. Status changes go through `moveStatus` (validated transitions + breadcrumbs). */
+  setFromOutside(id: string, value: boolean): void {
+    const t = this.require(id);
+    this.ctx.oplog.commit("tasks", t.id, "patch", { from_outside: value ? 1 : 0, updated_at: nowOf(this.ctx) });
+  }
+
   update(id: string, patch: TaskUpdateInput, actor = "owner", routing = false): Task {
     const p = TaskUpdateInput.parse(patch);
     return this.ctx.db.tx(() => {

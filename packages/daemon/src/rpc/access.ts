@@ -1,5 +1,5 @@
 import type { RpcMethod } from "@helm/protocol";
-import type { CallerKind } from "../auth";
+import type { CallerKind, OwnerAuthResult } from "../auth";
 import type { DaemonMethodName } from "./daemon-rpc";
 
 export type CallerScope = readonly CallerKind[];
@@ -354,4 +354,25 @@ export function isCallerAllowedForRoute(route: DeclaredRouteKey, callerKind: Cal
   const policy = HTTP_ROUTE_SCOPES[route];
   if (policy.kind !== "caller") return false;
   return policy.allowed.includes(callerKind);
+}
+
+/**
+ * Single enforcement function checking any caller-scoped HTTP or WebSocket route
+ * against its declared policy in `HTTP_ROUTE_SCOPES`.
+ */
+export function checkCallerRouteAccess(
+  route: DeclaredRouteKey,
+  auth: OwnerAuthResult,
+): { ok: true; auth: OwnerAuthResult } | { ok: false; status: 401 | 403; error: string } {
+  if (!auth.ok || !auth.callerKind) {
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+  if (!isCallerAllowedForRoute(route, auth.callerKind)) {
+    return {
+      ok: false,
+      status: 403,
+      error: auth.callerKind === "phone" ? "A paired phone cannot do this." : "Only from this computer.",
+    };
+  }
+  return { ok: true, auth };
 }

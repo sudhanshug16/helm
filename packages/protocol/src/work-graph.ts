@@ -115,6 +115,8 @@ export type TaskOrigin = z.infer<typeof TaskOrigin>;
 export const Task = z.object({
   id: TaskId,
   origin: TaskOrigin.optional(),
+  /** True when created or modified by an outside-event turn, until the owner writes or confirms. */
+  fromOutside: z.boolean().optional(),
   key: TaskKey,
   title: z.string().min(1).max(300),
   description: z.string().default(""),

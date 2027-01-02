@@ -249,8 +249,15 @@ export const DaemonMethods = {
     return { request };
   }),
   "secrets.requests.cancel": system(DaemonSystemMethods["secrets.requests.cancel"], (p, d) => ({ request: d.secretRequests.cancel(p.id, p.reason) })),
-  "secrets.set": system(DaemonSystemMethods["secrets.set"], (p, d) => {
-    d.secrets.set(p.name, p.value, p.localOnly ? { localOnly: true } : undefined);
+  "secrets.set": system(DaemonSystemMethods["secrets.set"], (p, d, ctx) => {
+    if (ctx.callerKind === "phone" && d.secrets.isProtectedFromPhone(p.name)) {
+      throw new HelmError(
+        "forbidden",
+        "A phone cannot change the company sign-in key or secrets kept only on this computer.",
+      );
+    }
+    const opts = p.localOnly !== undefined ? { localOnly: p.localOnly } : undefined;
+    d.secrets.set(p.name, p.value, opts);
     d.reloadConnectors();
     return { ref: `secret:${p.name}` };
   }),
@@ -446,8 +453,18 @@ export const DaemonMethods = {
     }
     return d.apps.sync.setupSync(p, ctx.signal);
   }),
-  "company.setup.goBack": system(DaemonSystemMethods["company.setup.goBack"], (p, d, ctx) => d.apps.sync.setupGoBack(p, ctx.signal)),
-  "company.setup.resolveConflict": system(DaemonSystemMethods["company.setup.resolveConflict"], (p, d) => d.apps.sync.setupResolveConflict(p)),
+  "company.setup.goBack": system(DaemonSystemMethods["company.setup.goBack"], (p, d, ctx) => {
+    if (ctx.callerKind === "phone" && p.agreed && p.agreed.length > 0) {
+      throw new HelmError("forbidden", "Allowing local programs on this computer must be done from a computer.");
+    }
+    return d.apps.sync.setupGoBack(p, ctx.signal);
+  }),
+  "company.setup.resolveConflict": system(DaemonSystemMethods["company.setup.resolveConflict"], (p, d, ctx) => {
+    if (ctx.callerKind === "phone" && p.agreed && p.agreed.length > 0) {
+      throw new HelmError("forbidden", "Allowing local programs on this computer must be done from a computer.");
+    }
+    return d.apps.sync.setupResolveConflict(p);
+  }),
   "company.setup.give": system(DaemonSystemMethods["company.setup.give"], (p, d, ctx) => d.apps.sync.setupGive(p, ctx.signal)),
   "company.setup.releases": system(DaemonSystemMethods["company.setup.releases"], (p, d, ctx) => d.apps.sync.setupReleases(p, ctx.signal)),
   "company.approvals.list": system(DaemonSystemMethods["company.approvals.list"], (_p, d, ctx) => d.apps.sync.approvalsList(ctx.signal)),

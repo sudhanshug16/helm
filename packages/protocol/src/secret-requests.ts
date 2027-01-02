@@ -33,6 +33,8 @@ export const SecretRequest = SecretRequestInput.extend({
   threadId: ThreadId.optional(),
   taskId: TaskId.optional(),
   runId: RunId.optional(),
+  /** Content hash of the exact proposed change shown on this card; refuses to apply if mutated before confirm. */
+  contentHash: z.string().min(1).optional(),
   status: SecretRequestStatus.default("pending"),
   createdAt: Timestamp,
   expiresAt: Timestamp.optional(),

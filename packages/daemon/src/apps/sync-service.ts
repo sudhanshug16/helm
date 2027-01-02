@@ -1547,7 +1547,7 @@ export class AppSyncService {
   }
 
   async setupGoBack(
-    input: { kind: SetupItemKind; itemId: string; release?: number },
+    input: { kind: SetupItemKind; itemId: string; release?: number; agreed?: readonly string[] },
     signal?: AbortSignal,
   ): Promise<{ ok: true; status: CompanySetupStatus }> {
     const { setup } = this.requireAttached();
@@ -1558,6 +1558,7 @@ export class AppSyncService {
     kind: SetupItemKind;
     itemId: string;
     answers: ConflictResolutionAnswer[];
+    agreed?: readonly string[];
   }): Promise<{ ok: true; remainingConflicts: Conflict[]; status: CompanySetupStatus }> {
     const { setup } = this.requireAttached();
     return setup.resolveConflict(input);

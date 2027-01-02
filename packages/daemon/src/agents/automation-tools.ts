@@ -17,7 +17,7 @@ import type { McpClientManager } from "../tools/mcp-client";
 import { promptToolNames } from "./mcp-compact";
 import { mcpAccessDeniedMessage, mcpServerInventory, roleAllowsMcpServer, type McpOAuthStatusFn, type McpServerAccessInfo } from "./mcp-access";
 import type { SecretRequestManager } from "../secrets/secret-requests";
-import { isOutsideEventTurn, runOrProposeLastingChange } from "./external-event-guard";
+import { hashCardContent, isOutsideEventTurn, runOrProposeLastingChange } from "./external-event-guard";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface AutomationToolDeps {
@@ -232,14 +232,25 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     input: Id.extend({ message: z.string().trim().min(1).optional() }),
     run: async (i, ctx) => {
       const source = store.require(i.id);
+      const describePublish = () => {
+        const latest = store.get(i.id);
+        if (!latest) return null;
+        return {
+          contentHash: hashCardContent({ manifest: latest.manifest, code: latest.code, message: i.message ?? "" }),
+          title: `Share "${latest.manifest.name}" with your company?`,
+          summary: `Would publish your personal automation "${latest.manifest.id}" to your company's shared repo on Helm Hub.`,
+        };
+      };
+      const snapshot = describePublish()!;
       if (isOutsideEventTurn(core, ctx)) {
         return runOrProposeLastingChange(
           { core, secretRequests: deps.secretRequests },
           ctx,
           {
-            title: `Share "${source.manifest.name}" with your company?`,
-            summary: `Would publish your personal automation "${source.manifest.id}" to your company's shared repo on Helm Hub.`,
+            title: snapshot.title,
+            summary: snapshot.summary,
             confirmWord: "publish",
+            describeCurrent: describePublish,
           },
           async () => {
             const res = await store.publishToShared(i.id, hub.gitSync(), i.message);
@@ -262,6 +273,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
           threadId: ctx.threadId,
           taskId: ctx.taskId,
           runId: ctx.runId,
+          contentHash: snapshot.contentHash,
           title: `Share "${source.manifest.name}" with your company?`,
           reason: `This publishes your personal automation "${source.manifest.id}" to your company's shared repo on Helm Hub. Type "publish" to confirm, or cancel to keep it private.`,
           delivery: "secretRef",
@@ -283,6 +295,15 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
       const typed = answer.results.confirm?.kind === "value" ? answer.results.confirm.value.trim().toLowerCase() : "";
       if (typed !== "publish" && typed !== "yes") {
         return { ok: false, cancelled: true, message: 'Publishing was not confirmed (expected "publish").' };
+      }
+      const afterConfirm = describePublish();
+      if (!afterConfirm || afterConfirm.contentHash !== snapshot.contentHash) {
+        return {
+          ok: false,
+          cancelled: true,
+          changedSinceCard: true,
+          message: "The automation changed after the confirmation card was shown. Nothing was published; ask again to confirm the updated automation.",
+        };
       }
       const res = await store.publishToShared(i.id, hub.gitSync(), i.message);
       return { manifest: res.manifest, commitSha: res.commitSha, pushed: res.pushed, ...(res.error ? { error: res.error } : {}) };

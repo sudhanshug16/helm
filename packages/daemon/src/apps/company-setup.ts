@@ -106,9 +106,8 @@ interface CompanySetupPodState {
   lastSyncedRelease: number | null;
   /** Maps `<kind>:<itemId>` -> local store id when matched to a pre-existing local record. */
   localIds: Record<string, string>;
-  /** Commands (`stdio` binaries) the person explicitly agreed to run on this computer. */
-  agreedCommands: string[];
-  agreedSpecs?: Record<string, SetupExecutionSpec>;
+  /** Per-item execution specs the person explicitly agreed to run on this computer, keyed by `kind:itemId`. */
+  agreedSpecs: Record<string, SetupExecutionSpec>;
   /** Per-item snapshots for offline go-back & recall archiving. */
   history: Record<string, ItemHistorySnapshot[]>;
   /** Deduplication map for failed updates: `${key}:${release}:${errHash}` -> iso timestamp. */
@@ -199,7 +198,6 @@ function defaultPodState(): CompanySetupPodState {
     seededFromTemplate: false,
     lastSyncedRelease: null,
     localIds: {},
-    agreedCommands: [],
     agreedSpecs: {},
     history: {},
     reportedErrors: {},
@@ -348,7 +346,6 @@ export class CompanySetupEngine {
       seededFromTemplate: Boolean(raw.seededFromTemplate),
       lastSyncedRelease: typeof raw.lastSyncedRelease === "number" ? raw.lastSyncedRelease : null,
       localIds: isObj(raw.localIds) ? (raw.localIds as Record<string, string>) : {},
-      agreedCommands: Array.isArray(raw.agreedCommands) ? raw.agreedCommands.filter((x): x is string => typeof x === "string") : [],
       agreedSpecs: isObj(raw.agreedSpecs) ? (raw.agreedSpecs as Record<string, SetupExecutionSpec>) : {},
       history: isObj(raw.history) ? (raw.history as Record<string, ItemHistorySnapshot[]>) : {},
       reportedErrors: isObj(raw.reportedErrors) ? (raw.reportedErrors as Record<string, string>) : {},
@@ -458,8 +455,14 @@ export class CompanySetupEngine {
         const existing = this.deps.mcp.get(id);
         if (existing && !core.setupItems.get("connection", id)) {
           core.setupItems.upsert({ kind: "connection", itemId: id, base: this.connectionToCanonical(existing), release: 0, state: "on" });
-          if (existing.transport === "stdio" && existing.command && !pod.agreedCommands.includes(existing.command)) {
-            pod.agreedCommands.push(existing.command);
+          if (existing.transport === "stdio" && existing.command) {
+            pod.agreedSpecs[itemKey("connection", id)] = {
+              kind: "stdio",
+              command: existing.command.trim(),
+              args: Array.isArray(existing.args) ? existing.args.map((a) => String(a)) : [],
+              cwd: typeof existing.cwd === "string" ? existing.cwd.trim() : "",
+              env: normalizeSetupEnv(existing.env),
+            };
           }
         }
       } else if (prefix === "skill") {
@@ -698,6 +701,98 @@ export class CompanySetupEngine {
     return this.applyRelease(releasePayload, opts);
   }
 
+  /**
+   * Check whole-spec per-item execution consent for a local `stdio` connection or script `automation`.
+   * Agreement belongs strictly to one `(kind, itemId)` — never reused across items.
+   */
+  private checkExecutionConsent(
+    kind: SetupItemKind,
+    itemId: string,
+    label: string,
+    data: unknown,
+    pod: CompanySetupPodState,
+    callAgreedSet: ReadonlySet<string>,
+    opts: { requireFreshAgreement?: boolean } = {},
+  ): { ok: true } | { ok: false; prompt: string } {
+    const key = itemKey(kind, itemId);
+    if (kind === "connection" && isObj(data) && data.transport === "stdio") {
+      const rawCmd = typeof data.command === "string" ? data.command.trim() : "";
+      if (!rawCmd) return { ok: true };
+      const rawArgs = Array.isArray(data.args) ? data.args.map((a) => String(a)) : [];
+      const rawCwd = typeof data.cwd === "string" ? data.cwd.trim() : "";
+      const rawEnv = normalizeSetupEnv(data.env);
+      const nextSpec: SetupExecutionSpec = { kind: "stdio", command: rawCmd, args: rawArgs, cwd: rawCwd, env: rawEnv };
+      const formatted = formatSetupCommand(label, rawCmd, rawArgs, { cwd: rawCwd, env: rawEnv });
+      const existingLocal = this.readLocalItem("connection", itemId, pod);
+      const localSpec: SetupExecutionSpec | undefined =
+        isObj(existingLocal) && existingLocal.transport === "stdio" && typeof existingLocal.command === "string" && existingLocal.command.trim()
+          ? {
+              kind: "stdio",
+              command: existingLocal.command.trim(),
+              args: Array.isArray(existingLocal.args) ? existingLocal.args.map((a) => String(a)) : [],
+              cwd: typeof existingLocal.cwd === "string" ? existingLocal.cwd.trim() : "",
+              env: normalizeSetupEnv(existingLocal.env),
+            }
+          : undefined;
+      const agreedSpec = pod.agreedSpecs[key];
+      const prevSpec = opts.requireFreshAgreement ? (localSpec ?? agreedSpec) : (agreedSpec ?? localSpec);
+      const changeWords = prevSpec ? describeSetupExecutionChange(prevSpec, nextSpec) : "";
+      const baseDisplay = `${formatted.name} (${formatted.command})`;
+      const displayLine = changeWords ? `${baseDisplay} — ${changeWords}` : baseDisplay;
+      const alreadyExactLocal = localSpec !== undefined && describeSetupExecutionChange(localSpec, nextSpec) === "";
+      const alreadyAgreedForItem =
+        !opts.requireFreshAgreement &&
+        agreedSpec !== undefined &&
+        describeSetupExecutionChange(agreedSpec, nextSpec) === "";
+      const explicitlyAgreed =
+        callAgreedSet.has(formatted.command) ||
+        callAgreedSet.has(baseDisplay) ||
+        callAgreedSet.has(displayLine);
+      if (!alreadyExactLocal && !alreadyAgreedForItem && !explicitlyAgreed) {
+        return { ok: false, prompt: displayLine };
+      }
+      if (explicitlyAgreed || alreadyExactLocal) {
+        pod.agreedSpecs[key] = nextSpec;
+        this.writePodState(pod);
+      }
+      return { ok: true };
+    }
+    if (kind === "automation" && isObj(data)) {
+      const scriptCmds = setupCommandsFromItems([{ kind: "automation", id: itemId, label, data }]);
+      if (!scriptCmds[0]) return { ok: true };
+      const scriptId = (typeof data.id === "string" && data.id.trim()) || itemId;
+      const { codeHash, connections } = hashSetupScript(data);
+      const nextSpec: SetupExecutionSpec = { kind: "script", scriptId, codeHash, connections };
+      const formatted = formatSetupScript(label, scriptId, data);
+      const existingLocal = this.readLocalItem("automation", itemId, pod);
+      const localSpec: SetupExecutionSpec | undefined =
+        isObj(existingLocal) ? { kind: "script", scriptId, ...hashSetupScript(existingLocal) } : undefined;
+      const agreedSpec = pod.agreedSpecs[key];
+      const prevSpec = opts.requireFreshAgreement ? (localSpec ?? agreedSpec) : (agreedSpec ?? localSpec);
+      const changeWords = prevSpec ? describeSetupExecutionChange(prevSpec, nextSpec) : "";
+      const baseDisplay = `${formatted.name} (${formatted.command})`;
+      const displayLine = changeWords ? `${baseDisplay} — ${changeWords}` : baseDisplay;
+      const alreadyExactLocal = localSpec !== undefined && describeSetupExecutionChange(localSpec, nextSpec) === "";
+      const alreadyAgreedForItem =
+        !opts.requireFreshAgreement &&
+        agreedSpec !== undefined &&
+        describeSetupExecutionChange(agreedSpec, nextSpec) === "";
+      const explicitlyAgreed =
+        callAgreedSet.has(formatted.command) ||
+        callAgreedSet.has(baseDisplay) ||
+        callAgreedSet.has(displayLine);
+      if (!alreadyExactLocal && !alreadyAgreedForItem && !explicitlyAgreed) {
+        return { ok: false, prompt: displayLine };
+      }
+      if (explicitlyAgreed || alreadyExactLocal) {
+        pod.agreedSpecs[key] = nextSpec;
+        this.writePodState(pod);
+      }
+      return { ok: true };
+    }
+    return { ok: true };
+  }
+
   async applyRelease(
     payload: HubSetupReleasePayload,
     opts: { agreed?: readonly string[]; signal?: AbortSignal } = {},
@@ -712,14 +807,7 @@ export class CompanySetupEngine {
     const userRole = normalizeHubRole(payload.role) ?? this.deps.hubApps.role ?? shared.role;
     if (payload.companyName?.trim()) shared.companyName = payload.companyName.trim();
     if (payload.companyIcon?.trim()) shared.companyIcon = payload.companyIcon.trim();
-    const agreedSet = new Set([...pod.agreedCommands, ...(opts.agreed ?? [])]);
-    // Persist newly agreed commands immediately so future syncs don't re-ask.
-    if (opts.agreed && opts.agreed.length > 0) {
-      for (const cmd of opts.agreed) {
-        if (cmd.trim() && !pod.agreedCommands.includes(cmd.trim())) pod.agreedCommands.push(cmd.trim());
-      }
-      this.writePodState(pod);
-    }
+    const agreedSet = new Set((opts.agreed ?? []).map((cmd) => cmd.trim()).filter(Boolean));
 
     const applicableItems = payload.items.filter((spec) => roleMatches(spec, userRole));
     const recallMap = new Map<string, string>();
@@ -808,80 +896,11 @@ export class CompanySetupEngine {
         ...(spec.role ? { role: spec.role } : {}),
       };
 
-      // Check local command & script consent BEFORE registering/updating a stdio connection or script automation.
-      if (spec.kind === "connection" && isObj(spec.data) && spec.data.transport === "stdio") {
-        const rawCmd = typeof spec.data.command === "string" ? spec.data.command.trim() : "";
-        const rawArgs = Array.isArray(spec.data.args) ? spec.data.args.map((a) => String(a)) : [];
-        const rawCwd = typeof spec.data.cwd === "string" ? spec.data.cwd.trim() : "";
-        const rawEnv = normalizeSetupEnv(spec.data.env);
-        if (rawCmd) {
-          const nextSpec: SetupExecutionSpec = { kind: "stdio", command: rawCmd, args: rawArgs, cwd: rawCwd, env: rawEnv };
-          const formatted = formatSetupCommand(label, rawCmd, rawArgs, { cwd: rawCwd, env: rawEnv });
-          const existingLocal = this.readLocalItem("connection", spec.itemId, pod);
-          const localSpec: SetupExecutionSpec | undefined =
-            isObj(existingLocal) && typeof existingLocal.command === "string" && existingLocal.command.trim()
-              ? {
-                  kind: "stdio",
-                  command: existingLocal.command.trim(),
-                  args: Array.isArray(existingLocal.args) ? existingLocal.args.map((a) => String(a)) : [],
-                  cwd: typeof existingLocal.cwd === "string" ? existingLocal.cwd.trim() : "",
-                  env: normalizeSetupEnv(existingLocal.env),
-                }
-              : undefined;
-          const prevSpec = pod.agreedSpecs?.[key] ?? localSpec;
-          const changeWords = prevSpec ? describeSetupExecutionChange(prevSpec, nextSpec) : "";
-          const baseDisplay = `${formatted.name} (${formatted.command})`;
-          const displayLine = changeWords ? `${baseDisplay} — ${changeWords}` : baseDisplay;
-          const alreadyExactLocal = localSpec !== undefined && describeSetupExecutionChange(localSpec, nextSpec) === "";
-          const explicitlyAgreed =
-            agreedSet.has(formatted.command) ||
-            agreedSet.has(baseDisplay) ||
-            agreedSet.has(displayLine);
-          if (!alreadyExactLocal && !explicitlyAgreed) {
-            needsAgreement.push(displayLine);
-            continue;
-          }
-          if (explicitlyAgreed) {
-            if (!pod.agreedCommands.includes(formatted.command)) pod.agreedCommands.push(formatted.command);
-            pod.agreedSpecs = { ...(pod.agreedSpecs ?? {}), [key]: nextSpec };
-            this.writePodState(pod);
-          }
-        }
-      }
-      if (spec.kind === "automation" && isObj(spec.data)) {
-        const scriptCmds = setupCommandsFromItems([{ kind: "automation", id: spec.itemId, label, data: spec.data }]);
-        const scriptCmd = scriptCmds[0];
-        if (scriptCmd) {
-          const scriptId =
-            (typeof spec.data.id === "string" && spec.data.id.trim()) ||
-            spec.itemId;
-          const { codeHash, connections } = hashSetupScript(spec.data);
-          const nextSpec: SetupExecutionSpec = { kind: "script", scriptId, codeHash, connections };
-          const formatted = formatSetupScript(label, scriptId, spec.data);
-          const existingLocal = this.readLocalItem("automation", spec.itemId, pod);
-          const localSpec: SetupExecutionSpec | undefined =
-            isObj(existingLocal)
-              ? { kind: "script", scriptId, ...hashSetupScript(existingLocal) }
-              : undefined;
-          const prevSpec = pod.agreedSpecs?.[key] ?? localSpec;
-          const changeWords = prevSpec ? describeSetupExecutionChange(prevSpec, nextSpec) : "";
-          const baseDisplay = `${formatted.name} (${formatted.command})`;
-          const displayLine = changeWords ? `${baseDisplay} — ${changeWords}` : baseDisplay;
-          const alreadyExactLocal = localSpec !== undefined && describeSetupExecutionChange(localSpec, nextSpec) === "";
-          const explicitlyAgreed =
-            agreedSet.has(formatted.command) ||
-            agreedSet.has(baseDisplay) ||
-            agreedSet.has(displayLine);
-          if (!alreadyExactLocal && !explicitlyAgreed) {
-            needsAgreement.push(displayLine);
-            continue;
-          }
-          if (explicitlyAgreed) {
-            if (!pod.agreedCommands.includes(formatted.command)) pod.agreedCommands.push(formatted.command);
-            pod.agreedSpecs = { ...(pod.agreedSpecs ?? {}), [key]: nextSpec };
-            this.writePodState(pod);
-          }
-        }
+      // Check whole-spec per-item execution consent BEFORE registering/updating a stdio connection or script automation.
+      const consent = this.checkExecutionConsent(spec.kind, spec.itemId, label, spec.data, pod, agreedSet);
+      if (!consent.ok) {
+        needsAgreement.push(consent.prompt);
+        continue;
       }
 
       try {
@@ -1217,12 +1236,16 @@ export class CompanySetupEngine {
     kind: SetupItemKind;
     itemId: string;
     answers: ConflictResolutionAnswer[];
+    agreed?: readonly string[];
   }): Promise<{ ok: true; remainingConflicts: Conflict[]; status: CompanySetupStatus }> {
     const { core } = this.deps;
     const rec = core.setupItems.get(input.kind, input.itemId);
     if (!rec) throw new HelmError("not_found", `Company item ${input.itemId} was not found.`);
     const pod = this.readPodState();
+    const shared = this.readSharedState();
     const key = itemKey(input.kind, input.itemId);
+    const label = shared.itemMeta[key]?.label ?? inferItemLabel(input.kind, input.itemId, rec.base);
+    const agreedSet = new Set((input.agreed ?? []).map((cmd) => cmd.trim()).filter(Boolean));
     const byConflictId = new Map(rec.conflicts.map((c) => [c.id, c]));
 
     const protocolAnswers: ConflictAnswer[] = [];
@@ -1243,12 +1266,19 @@ export class CompanySetupEngine {
     if (wholeItem) {
       const ans = protocolAnswers.find((a) => a.field === "item" && a.theirsHash === wholeItem.theirsHash);
       if (ans) {
-        core.conflictAnswers.put(ans);
         if (ans.answer === "theirs" && wholeItem.theirs !== undefined) {
+          const consent = this.checkExecutionConsent(input.kind, input.itemId, label, wholeItem.theirs, pod, agreedSet, {
+            requireFreshAgreement: true,
+          });
+          if (!consent.ok) {
+            throw new HelmError("forbidden", `Agreement required before running local program: ${consent.prompt}`);
+          }
+          core.conflictAnswers.put(ans);
           this.writeLocalItem(input.kind, input.itemId, wholeItem.theirs, pod);
           this.pushHistory(pod, key, rec.release, wholeItem.theirs, "Brought back after choice");
           core.setupItems.setState(input.kind, input.itemId, "on", []);
         } else {
+          core.conflictAnswers.put(ans);
           core.setupItems.setState(input.kind, input.itemId, "removed_here", []);
         }
         this.writePodState(pod);
@@ -1259,12 +1289,20 @@ export class CompanySetupEngine {
 
     const currentLocal = this.readLocalItem(input.kind, input.itemId, pod) ?? rec.base;
     const applied = apply(currentLocal, protocolAnswers, rec.conflicts);
-    for (const a of applied.applied) core.conflictAnswers.put(a);
 
     if (!eq(currentLocal, applied.result)) {
+      const consent = this.checkExecutionConsent(input.kind, input.itemId, label, applied.result, pod, agreedSet, {
+        requireFreshAgreement: true,
+      });
+      if (!consent.ok) {
+        throw new HelmError("forbidden", `Agreement required before running local program: ${consent.prompt}`);
+      }
+      for (const a of applied.applied) core.conflictAnswers.put(a);
       this.pushHistory(pod, key, rec.release, currentLocal, "Before resolving question");
       this.writeLocalItem(input.kind, input.itemId, applied.result, pod);
       this.pushHistory(pod, key, rec.release, applied.result, "After your choice");
+    } else {
+      for (const a of applied.applied) core.conflictAnswers.put(a);
     }
 
     core.setupItems.setState(
@@ -1280,7 +1318,7 @@ export class CompanySetupEngine {
   }
 
   async goBack(
-    input: { kind: SetupItemKind; itemId: string; release?: number },
+    input: { kind: SetupItemKind; itemId: string; release?: number; agreed?: readonly string[] },
     signal?: AbortSignal,
   ): Promise<{ ok: true; status: CompanySetupStatus }> {
     const { core } = this.deps;
@@ -1330,6 +1368,21 @@ export class CompanySetupEngine {
         targetData = enforced.result;
         this.recordCompanyNews(rec.release, describeLockedStayNotice(enforced.reverted));
       }
+    }
+
+    // Going back to a different local command or script asks like any change.
+    const label = itemMeta?.label ?? inferItemLabel(input.kind, input.itemId, targetData);
+    const consent = this.checkExecutionConsent(
+      input.kind,
+      input.itemId,
+      label,
+      targetData,
+      pod,
+      new Set((input.agreed ?? []).map((cmd) => cmd.trim()).filter(Boolean)),
+      { requireFreshAgreement: true },
+    );
+    if (!consent.ok) {
+      throw new HelmError("forbidden", `Agreement required before running local program: ${consent.prompt}`);
     }
 
     const currentBefore = this.readLocalItem(input.kind, input.itemId, pod);

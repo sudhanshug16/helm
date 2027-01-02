@@ -13,6 +13,7 @@ interface TriggerRow {
   thread_id: string;
   home_pod_id: string;
   since: string;
+  from_outside?: number;
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
@@ -28,6 +29,7 @@ const triggerFromRow = (r: TriggerRow): Trigger =>
     threadId: r.thread_id as ThreadId,
     homePodId: r.home_pod_id as PodId,
     since: r.since,
+    ...(r.from_outside === 1 ? { fromOutside: true } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     deletedAt: opt(r.deleted_at),
@@ -102,6 +104,6 @@ export class TriggerRepository {
   private columns(t: TriggerFields): Fields {
     // No chat is at home nowhere.
     const home = t.homePodId === NOBODY ? this.ctx.podId : t.homePodId;
-    return { name: t.name, enabled: t.enabled ? 1 : 0, when_json: canonicalJson(t.when), say: t.say, thread_id: t.threadId, home_pod_id: home, since: t.since };
+    return { name: t.name, enabled: t.enabled ? 1 : 0, when_json: canonicalJson(t.when), say: t.say, thread_id: t.threadId, home_pod_id: home, since: t.since, ...(t.fromOutside ? { from_outside: 1 } : { from_outside: 0 }) };
   }
 }
