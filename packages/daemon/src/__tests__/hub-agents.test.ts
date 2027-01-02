@@ -1332,12 +1332,12 @@ describe("provider pools: x-helm-chat, busy time, and one-time CLI config addres
     expect(codexText).toContain(`base_url = "${hubUrl}/p/codex/v1"`);
     expect(codexText).not.toContain("/p/codex-old");
 
-    // Antigravity: symlinked zshrc updated through symlink, comments and permissions preserved.
+    // Antigravity: symlinked zshrc updated through symlink, comments preserved, and key-bearing file tightened to 0600.
     const zshText = readFileSync(realZshrc, "utf8");
     expect(zshText).toContain("# My zsh config");
     expect(zshText).toContain(`export GOOGLE_GEMINI_BASE_URL="${hubUrl}/p/antigravity"`);
     expect(zshText).not.toContain("/p/agy-old");
-    if (process.platform !== "win32") expect(statSync(realZshrc).mode & 0o777).toBe(0o640);
+    if (process.platform !== "win32") expect(statSync(realZshrc).mode & 0o777).toBe(0o600);
 
     // Running again is a no-op (corrected once).
     changed.length = 0;

@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { resolveHomeDir } from "../util/home-dir";
 import { dirname, join } from "node:path";
-import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
+import { beforeHubSetup, stripHelmChatHeaders, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
 import { stripHelmSecretsEnv } from "./bare-session";
@@ -428,7 +428,7 @@ export class HarnessAccess {
 
   /** The computer's own login, also where a CLI's settings name the Hub. */
   private own(harness?: AcpPreset): HarnessLaunch {
-    const launch: HarnessLaunch = { via: "own", login: "own", env: stripHelmSecretsEnv(this.opts.env), args: [] };
+    const launch: HarnessLaunch = { via: "own", login: "own", env: stripHelmChatHeaders(stripHelmSecretsEnv(this.opts.env)), args: [] };
     if (!harness || harness === "custom" || !HUB_TYPE[harness] || this.mode() === "never") return launch;
     launch.env = withoutHubExports(launch.env);
     if ((harness === "gemini-acp" || harness === "antigravity-acp") && launch.env.GEMINI_API_KEY && isHubKey(launch.env.GEMINI_API_KEY)) {
@@ -454,7 +454,7 @@ export class HarnessAccess {
     { url, apiKey }: Extract<HubAgentProvider, { ready: true }>,
     opts: HarnessLaunchOptions = {},
   ): HarnessLaunch {
-    const env = scrubHubKeyFromEnv(stripHelmSecretsEnv(this.opts.env), apiKey);
+    const env = stripHelmChatHeaders(scrubHubKeyFromEnv(stripHelmSecretsEnv(this.opts.env), apiKey));
     const chat = normalizeHubChatHeader(opts.chatId);
     const launch: HarnessLaunch = { via: "hub", login: `hub:${url}`, key: apiKey, ...(chat ? { chatId: chat } : {}), env, args: [] };
     switch (type) {

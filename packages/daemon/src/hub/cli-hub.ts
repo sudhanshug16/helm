@@ -693,7 +693,7 @@ export async function renewHubKey(
   for (const { tool, file, key } of toolKeys) {
     if (unknown.has(key)) failed(file, new Error(`the Hub does not say whose key stands there. To use the new one for ${tool}, run: helm hub setup ${tool}`));
   }
-  const files = replaceToolKeys(toolKeys.filter(({ key }) => old.has(key)), joined.key, failed);
+  const files = replaceToolKeys(toolKeys.filter(({ key }) => old.has(key)), joined.key, failed, deps);
   if (stored && cliKey && cliKey !== joined.key && old.has(cliKey)) {
     const { hubId, email, key: apiKey } = joined;
     try {
