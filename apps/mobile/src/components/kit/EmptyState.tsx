@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import { space, useThemeColors } from "../../lib/theme";
 import { Button } from "./Button";
 import { Icon, type IconName } from "./Icon";
@@ -37,7 +37,7 @@ export function EmptyState({
       ) : (
         icon ?? null
       )}
-      <Text variant="empty" weight="semibold" align="center">
+      <Text variant="empty" weight="semibold" align="center" style={styles.title}>
         {title}
       </Text>
       {body ? (
@@ -67,8 +67,13 @@ const styles = StyleSheet.create({
   icon: {
     marginBottom: space.xxs,
   },
+  title: {
+    maxWidth: 264,
+    ...(Platform.OS === "web" ? ({ textWrap: "balance" } as object) : null),
+  },
   body: {
     maxWidth: 256,
+    ...(Platform.OS === "web" ? ({ textWrap: "balance" } as object) : null),
   },
   action: {
     marginTop: space.md,

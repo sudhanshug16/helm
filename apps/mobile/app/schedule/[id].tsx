@@ -376,12 +376,12 @@ export default function ScheduleScreen() {
       style={({ pressed }) => [
         styles.togglePill,
         {
-          backgroundColor: selected ? c.primary : pressed ? c.press : c.surface,
+          backgroundColor: selected ? c.accentSoft : pressed ? c.press : c.surface,
           borderRadius: radius.sm,
         },
       ]}
     >
-      <Text variant="meta" weight="medium" tone={selected ? "primaryInk" : "muted"}>
+      <Text variant="meta" weight={selected ? "semibold" : "medium"} tone={selected ? "accent" : "muted"}>
         {label}
       </Text>
     </Pressable>
@@ -455,7 +455,7 @@ export default function ScheduleScreen() {
                   }
                 />
                 <View style={styles.actionRow}>
-                  <Button size="sm" tone="primary" label="Run now" icon="play" loading={busy === "run"} disabled={!online || Boolean(busy)} onPress={() => void runNow()} />
+                  <Button size="sm" tone="secondary" label="Run now" icon="play" loading={busy === "run"} disabled={!online || Boolean(busy)} onPress={() => void runNow()} />
                   <Button size="sm" tone="secondary" label="Open chat" icon="chats" onPress={() => router.push(`/thread/${trigger.threadId}` as Href)} />
                   <Button
                     size="sm"

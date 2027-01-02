@@ -73,10 +73,10 @@ export function ScreenHeader({
 
 const styles = StyleSheet.create({
   bar: {
-    height: layout.headerHeight,
     minHeight: layout.headerHeight,
     flexDirection: "row",
     alignItems: "center",
+    paddingVertical: space.xs,
     gap: space.xs,
   },
   titleWrap: {

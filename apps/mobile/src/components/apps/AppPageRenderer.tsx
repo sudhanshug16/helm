@@ -180,8 +180,26 @@ function StatStrip({
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   const innerWidth = Math.max(280, Math.min(width, layout.maxContentWidth) - space.gutter * 2);
   const gap = space.sm;
-  const minTileWidth = Math.ceil((items.length <= 2 ? 124 : 96) * Math.min(scale, 1.3));
-  const fitsSideBySide = items.length <= 3 && (items.length * minTileWidth + (items.length - 1) * gap) <= innerWidth;
+
+  const errored: { cid: ComponentId; widget: StatWidget; query: QueryId; state: NonNullable<NonNullable<MobileAppHost["pageData"]>["sources"][QueryId]> }[] = [];
+  const healthy: { cid: ComponentId; widget: StatWidget }[] = [];
+  for (const item of items) {
+    const query = item.widget.query;
+    const state = query ? host.pageData?.sources[query] : undefined;
+    const rows = sourceRows(state);
+    const queryDef = query ? host.doc.queries[query] : undefined;
+    const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
+    const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
+    const waitingForConn = Boolean(connMatch && connMatch.state !== "matched");
+    if (query && !rows && !waitingForConn && state && state.status !== "ok") {
+      errored.push({ cid: item.cid, widget: item.widget, query, state });
+    } else {
+      healthy.push(item);
+    }
+  }
+
+  const minTileWidth = Math.ceil((healthy.length <= 2 ? 124 : 96) * Math.min(scale, 1.3));
+  const fitsSideBySide = healthy.length <= 3 && (healthy.length * minTileWidth + Math.max(0, healthy.length - 1) * gap) <= innerWidth;
 
   const renderTile = ({ cid, widget }: { cid: ComponentId; widget: StatWidget }) => {
     const query = widget.query;
@@ -201,14 +219,6 @@ function StatStrip({
     const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
     const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
     const waitingForConn = Boolean(connMatch && connMatch.state !== "matched");
-
-    if (query && !rows && !waitingForConn && state && state.status !== "ok") {
-      return (
-        <View key={cid} style={{ width: fitsSideBySide ? undefined : Math.max(220, innerWidth * 0.78), flex: fitsSideBySide ? 1 : undefined, minWidth: 0 }}>
-          <PartErrorCard host={host} state={state} queryId={query} componentId={cid} noun={widget.label} />
-        </View>
-      );
-    }
 
     const raw = waitingForConn
       ? undefined
@@ -284,22 +294,29 @@ function StatStrip({
     );
   };
 
-  if (fitsSideBySide) {
-    return (
-      <View style={[styles.statRow, { gap }]}>
-        {items.map(renderTile)}
-      </View>
-    );
-  }
-
-  return (
+  const healthyNode = healthy.length === 0 ? null : fitsSideBySide ? (
+    <View style={[styles.statRow, { gap }]}>
+      {healthy.map(renderTile)}
+    </View>
+  ) : (
     <ScrollView
       horizontal
       showsHorizontalScrollIndicator={false}
       contentContainerStyle={[styles.statScroll, { gap }]}
     >
-      {items.map(renderTile)}
+      {healthy.map(renderTile)}
     </ScrollView>
+  );
+
+  if (errored.length === 0) return healthyNode;
+
+  return (
+    <View style={styles.smallGap}>
+      {healthyNode}
+      {errored.map(({ cid, widget, query, state }) => (
+        <PartErrorCard key={cid} host={host} state={state} queryId={query} componentId={cid} noun={widget.label} />
+      ))}
+    </View>
   );
 }
 

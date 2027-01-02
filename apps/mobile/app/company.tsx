@@ -334,8 +334,8 @@ export default function CompanySettingsScreen() {
           ) : !status ? (
             <EmptyState
               icon="company"
-              title="No company info saved yet"
-              body={online ? "Tap Check updates to load your company setup." : "Connect to your computer once to load your company setup."}
+              title="No company info yet"
+              body={online ? "Tap refresh above to load your company setup." : "Connect to your computer once to load your company setup."}
             />
           ) : !status.connected ? (
             <EmptyState

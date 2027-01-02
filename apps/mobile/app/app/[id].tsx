@@ -802,13 +802,13 @@ export default function AppInUseScreen() {
       {/* Compact header: NEVER hides or clips the app title even at 360–390px */}
       <View
         style={{
-          height: layout.headerHeight,
           minHeight: layout.headerHeight,
           flexDirection: "row",
           alignItems: "center",
           gap: space.xxs,
           paddingLeft: space.xs,
           paddingRight: space.xs,
+          paddingVertical: space.xs,
           borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: c.line,
           backgroundColor: c.canvas,
