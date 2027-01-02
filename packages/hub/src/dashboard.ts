@@ -332,7 +332,7 @@ const SCRIPT = `
   // Resolved human names by userId so runs and issues never display raw ULIDs.
   var userNames = {};
   // Company setup tab state.
-  var setup = { loading: false, error: "", offline: false, release: 0, at: null, author: null, words: "", saved: [], draft: [], peopleCounts: { everybody: 0, byRole: {} }, canEdit: false, canLock: false, releases: [], releasesLoading: false, candidates: [], candidatesLoading: false, candidatesError: "", pickerOpen: false, pickerTab: "mine", pickerSearch: "", pickerKind: "all", newItemKind: "site", reviewOpen: false, confirmRemovals: false, releaseWords: "", releaseError: "", releasing: false, previewOpen: false, previewRole: "person", search: "", groupFilter: "all", whoFilter: "all", editOpen: {}, expandedGroups: {}, rollbackConfirm: null, step2Visited: false, notice: "", loaded: false };
+  var setup = { loading: false, error: "", offline: false, release: 0, at: null, author: null, words: "", saved: [], draft: [], providers: null, peopleCounts: { everybody: 0, byRole: {} }, canEdit: false, canLock: false, releases: [], releasesLoading: false, candidates: [], candidatesLoading: false, candidatesError: "", pickerOpen: false, pickerTab: "mine", pickerSearch: "", pickerKind: "all", newItemKind: "site", reviewOpen: false, confirmRemovals: false, releaseWords: "", releaseError: "", releasing: false, previewOpen: false, previewRole: "person", search: "", groupFilter: "all", whoFilter: "all", editOpen: {}, expandedGroups: {}, rollbackConfirm: null, step2Visited: false, notice: "", loaded: false };
   // Company apps & approvals tab state.
   var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], shotData: {}, isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
   // People tab state (filter, offboarding panel, cached users/people/apps/providers).
@@ -1759,6 +1759,12 @@ const SCRIPT = `
       setup.offline = false;
       setup.loaded = true;
       setup.releasesLoading = true;
+      api("GET", state.session && state.session.isAdmin ? "/api/admin/providers" : "/api/providers").then(function (pData) {
+        setup.providers = Array.isArray(pData && pData.items) ? pData.items : null;
+        paintSetup();
+      }).catch(function () {
+        setup.providers = null;
+      });
       api("GET", "/api/setup/releases?limit=25").then(function (rData) {
         setup.releases = rData.releases || [];
         setup.releasesLoading = false;
@@ -2833,7 +2839,7 @@ const SCRIPT = `
         wh = { kind: "github", name: "" }; webhooks = [];
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         userNames = {};
-        setup.saved = []; setup.draft = []; setup.releases = []; setup.candidates = []; setup.loaded = false; setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; setup.notice = "";
+        setup.saved = []; setup.draft = []; setup.providers = null; setup.releases = []; setup.candidates = []; setup.loaded = false; setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; setup.notice = "";
         appsSt.apps = []; appsSt.approvals = []; appsSt.shotData = {}; appsSt.openDrawer = {}; appsSt.releasesByApp = {}; appsSt.decisionDraft = {}; appsSt.lightbox = null;
         peopleSt.users = []; peopleSt.people = []; peopleSt.apps = []; peopleSt.providers = []; peopleSt.offboardOpen = {};
         return renderLogin();
