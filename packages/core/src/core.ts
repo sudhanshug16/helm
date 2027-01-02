@@ -1122,7 +1122,7 @@ export class HelmCore {
    * The run is queued there and `run.started` says so on that pod; for everyone else it is the same run, updated.
    * `before` writes what the run did so far, in the same transaction: whoever sees the move sees that too.
    */
-  moveRun(runId: string, to: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean }, before?: () => void): AgentRun {
+  moveRun(runId: string, to: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean; tried?: readonly string[] }, before?: () => void): AgentRun {
     return this.atomically(() => {
       before?.();
       const run = this.runs.move(runId, to);

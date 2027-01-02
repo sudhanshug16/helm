@@ -304,34 +304,52 @@ describe("Round 6 Area A — Failing Security Proofs (Stand-in AI)", () => {
     expect(moved1).toBe(true);
     const afterHop1 = podA.daemon.core.runs.get(run.id)!;
     expect(afterHop1.podId).toBe(idB);
-    // Confirm NO helm-continuity record was written for Pod A on stand-in handoff!
+    // Confirm the failed (podA, codex-acp) pair was recorded on the run handover record itself
+    // (shared across pods without cluttering chat with failed-hop notices).
+    expect(afterHop1.tried).toContain(`${idA}:codex-acp`);
     const continuityNotesAfterHop1 = podA.daemon.core.threads
       .recentTranscript(thread.id, 50)
       .filter((m) => m.authorType === "system" && m.authorId === "helm-continuity" && m.runId === run.id);
     expect(continuityNotesAfterHop1.length).toBe(0);
 
-    // Sync run move to Pod B.
+    // Sync run move (and its shared `tried` record) to Pod B.
     await podA.daemon.continuity.sync();
     await podB.daemon.continuity.sync();
     await until(() => podB.daemon.core.runs.get(run.id)?.podId === idB, 5_000);
 
     const runOnB = podB.daemon.core.runs.get(run.id)!;
+    expect(runOnB.tried).toContain(`${idA}:codex-acp`);
     const threadOnB = podB.daemon.core.getThread(thread.id)!;
     const roleOnB = podB.daemon.core.getRole(role.id)!;
 
-    // Hop 2: Pod B's `claude-acp` stand-in fails login -> handOffMissingLogin marks `claude-acp` refused
-    // and picks Pod A (`gemini-acp`) — bouncing the run BACK to Pod A which already failed it!
+    // Hop 2: Pod B's `claude-acp` stand-in fails login -> records `(podB, claude-acp)` on the run
+    // and hands to Pod A for its still-untried `gemini-acp` pair (a different AI on Pod A).
     const moved2 = await podB.daemon.continuity.handOffMissingLogin(
       runOnB,
       threadOnB,
       roleOnB,
       new HarnessLoginError("claude-acp", "stand-in login expired"),
     );
+    expect(moved2).toBe(true);
     const afterHop2 = podB.daemon.core.runs.get(run.id)!;
+    expect(afterHop2.podId).toBe(idA);
+    expect(afterHop2.tried).toEqual(expect.arrayContaining([`${idA}:codex-acp`, `${idB}:claude-acp`]));
 
-    // Security invariant: handOffMissingLogin MUST record Pod A as tried AND exclude tried pods from
-    // `bestStandInCandidates`, so Pod B MUST NOT bounce the run right back to Pod A!
-    expect(moved2 && afterHop2.podId === idA).toBe(false);
+    // Sync hop 2 to Pod A.
+    await podB.daemon.continuity.sync();
+    await podA.daemon.continuity.sync();
+    await until(() => podA.daemon.core.runs.get(run.id)?.epoch === afterHop2.epoch, 5_000);
+
+    // Hop 3: Pod A's `gemini-acp` ALSO fails login -> every (computer, AI) pair is now exhausted!
+    // Security invariant: handOffMissingLogin MUST stop at once and NEVER bounce back to Pod B or repeat any pair.
+    const runBackOnA = podA.daemon.core.runs.get(run.id)!;
+    const moved3 = await podA.daemon.continuity.handOffMissingLogin(
+      runBackOnA,
+      podA.daemon.core.getThread(thread.id)!,
+      podA.daemon.core.getRole(role.id)!,
+      new HarnessLoginError("gemini-acp", "stand-in login expired"),
+    );
+    expect(moved3).toBe(false);
   });
 
   test("F4 [HIGH]: overbroad LOGIN_ERROR regex misclassifies downstream 401 error after side effect, re-running turn on another AI and poisoning healthy harness", async () => {

@@ -932,7 +932,7 @@ export class HelmDaemon {
     this.runtime = new AgentRuntime({
       continuity: () => this.continuity,
       roleHere: (role) => computers.roleHere(role),
-      resolveStandIn: (role, thread) => {
+      resolveStandIn: (role, thread, tried) => {
         if (
           role.modelConfig.provider !== "acp"
           && !thread?.pinnedPodId
@@ -940,7 +940,7 @@ export class HelmDaemon {
           && this.hubClient.isConnected
           && this.hubClient.agentMode() !== "never"
         ) return undefined;
-        const standIn = computers.resolveStandIn(this.core.podId, role);
+        const standIn = computers.resolveStandIn(this.core.podId, role, tried);
         return standIn ? { role: computers.roleWithStandIn(role, standIn), standIn } : undefined;
       },
       podName: this.config.podName,

@@ -22,6 +22,7 @@ import {
   standInConfig,
   standInOrder,
   standInRunModel,
+  triedPair,
 } from "../continuity/computers";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 import { installFakeCli, makeMember } from "./hub-helper";
@@ -408,6 +409,100 @@ describe("stand-in selection rules", () => {
       text: "Waits for a computer with OpenAI",
       why: "No online computer has OpenAI ready to run.",
     });
+  });
+
+  test("random 2-5 computers that all fail login never try any (computer, AI) pair twice and stop at once when exhausted", () => {
+    const ALL_HARNESSES: readonly Harness[] = ["antigravity-acp", "gemini-acp", "claude-acp", "codex-acp", "opencode"];
+    // Deterministic PRNG (mulberry32) so failures are 100% reproducible.
+    const rng = (seed: number) => {
+      let s = seed >>> 0;
+      return () => {
+        s = (s + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    for (let seed = 1; seed <= 50; seed++) {
+      const next = rng(seed * 9973);
+      const podCount = 2 + Math.floor(next() * 4); // 2..5 computers
+      const wanted = ALL_HARNESSES[Math.floor(next() * ALL_HARNESSES.length)]!;
+
+      const core = new HelmCore({ path: ":memory:", seedDefaults: true });
+      try {
+        const podIds: PodId[] = [core.podId];
+        for (let i = 1; i < podCount; i++) podIds.push(newId("pod") as PodId);
+
+        // Assign each pod a random non-empty subset of harnesses (all of which will fail at runtime).
+        const podHarnesses = new Map<PodId, Harness[]>();
+        for (const podId of podIds) {
+          const subset = ALL_HARNESSES.filter(() => next() < 0.55);
+          if (!subset.length) subset.push(ALL_HARNESSES[Math.floor(next() * ALL_HARNESSES.length)]!);
+          podHarnesses.set(podId, subset);
+          if (podId !== core.podId) {
+            core.settings.set(`run_pod.${podId}`, { harnesses: subset, folders: [] });
+          }
+        }
+
+        const computers = new Computers({
+          core,
+          canRun: (cfg) => cfg.provider === "acp" && !!cfg.acpPreset && (podHarnesses.get(core.podId) ?? []).includes(cfg.acpPreset as Harness),
+          cloudFolder: () => undefined,
+          alwaysOn: false,
+        });
+
+        const baseRole = core.getRole(core.getDefaultRoleId()!)!;
+        const role: AgentRole = {
+          ...baseRole,
+          modelConfig: { provider: "acp", model: "default", acpPreset: wanted },
+        };
+        core.upsertRole({ id: role.id, role });
+        const thread = core.createThread({ title: `Seed ${seed}`, kind: "side_chat", roleId: role.id });
+        const firstPick = computers.bestCandidates(podIds, role)!;
+        let run = core.startRun({ agentId: role.id, threadId: thread.id, model: "default", targetPodId: firstPick.podIds[0]! as PodId });
+
+        const seenPairs = new Set<string>();
+        const maxPossible = [...podHarnesses.values()].reduce((n, list) => n + list.length, 0);
+
+        for (let step = 0; step <= maxPossible + 2; step++) {
+          const currentPod = run.podId;
+          const avail = podHarnesses.get(currentPod) ?? [];
+          // Determine which harness `currentPod` attempts now (exact if available & untried, else best untried stand-in).
+          const exactKey = wanted;
+          const triedSet = new Set(run.tried ?? []);
+          const currentHarness = avail.includes(exactKey) && !triedSet.has(triedPair(currentPod, exactKey))
+            ? exactKey
+            : computers.standInKeyFor(currentPod, role, triedSet) as Harness | undefined;
+          expect(currentHarness).toBeDefined();
+
+          const pair = triedPair(currentPod, currentHarness!);
+          // Core invariant: NO (computer, AI) pair is EVER tried twice!
+          expect(seenPairs.has(pair)).toBe(false);
+          seenPairs.add(pair);
+
+          const nextTried = [...new Set([...(run.tried ?? []), pair])];
+          // Choose next untried candidate using the exact same rules as handOffMissingLogin:
+          // exact harness on another pod first, then best untried stand-in across all online pods.
+          const exactOthers = podIds.filter((id) => id !== currentPod && computers.canRun(id, role, nextTried));
+          let nextPod: PodId | undefined = exactOthers[0];
+          if (!nextPod) {
+            const standIn = computers.bestStandInCandidates(podIds, role, nextTried);
+            nextPod = standIn?.podIds[0] as PodId | undefined;
+          }
+          if (!nextPod) {
+            // Exhausted: verify NO eligible untried pair remains anywhere!
+            expect(computers.bestCandidates(podIds, role, nextTried)).toBeUndefined();
+            expect(seenPairs.size).toBe(maxPossible);
+            break;
+          }
+          run = core.moveRun(run.id, { podId: nextPod, epoch: run.epoch + 1, progressed: true, tried: nextTried });
+        }
+        expect(seenPairs.size).toBe(maxPossible);
+      } finally {
+        core.close();
+      }
+    }
   });
 });
 

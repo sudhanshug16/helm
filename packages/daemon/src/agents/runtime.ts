@@ -408,7 +408,7 @@ export class AgentRuntime {
       /** `role` with its folder as it is called on this pod. */
       roleHere: (role: AgentRole) => AgentRole;
       /** Stand-in role when this pod lacks the role's exact harness (for one turn only; the saved role is unchanged). */
-      resolveStandIn?: (role: AgentRole, thread?: Thread) => { role: AgentRole; standIn: StandIn } | undefined;
+      resolveStandIn?: (role: AgentRole, thread?: Thread, tried?: readonly string[]) => { role: AgentRole; standIn: StandIn } | undefined;
       /** Display name of this computer for stand-in notes when not yet in the pod registry. */
       podName?: string;
     },
@@ -1392,7 +1392,7 @@ export class AgentRuntime {
           core.setRunWaiting(run.id, [...new Set([...run.waiting ?? [], ...open])]);
         }
         const baseRole = { ...saved, modelConfig };
-        const fallback = this.deps.resolveStandIn?.(baseRole, thread);
+        const fallback = this.deps.resolveStandIn?.(baseRole, thread, run.tried);
         const role = fallback
           ? routeChat(fallback.role, thread, latest)
           : this.deps.roleHere(routeChat(baseRole, thread, latest));

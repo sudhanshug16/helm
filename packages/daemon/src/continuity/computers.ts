@@ -40,6 +40,15 @@ type Computer = z.infer<typeof Computer>;
 export const harnessKey = (config: ModelConfig): string =>
   config.provider !== "acp" ? `api:${config.provider}` : config.acpCommand ? `command:${config.acpCommand}` : (config.acpPreset ?? "custom");
 
+/** Canonical key for one `(computer, AI)` attempt recorded on `AgentRun.tried`. */
+export const triedPair = (podId: string, key: string): string => `${podId}:${key}`;
+
+const toTriedSet = (tried?: Iterable<string>): ReadonlySet<string> | undefined => {
+  if (!tried) return undefined;
+  const set = tried instanceof Set ? tried : new Set(tried);
+  return set.size ? set : undefined;
+};
+
 /** Model family shared between harnesses and direct APIs, so stand-ins stay in the same family first. */
 const FAMILY: Readonly<Record<string, "gemini" | "anthropic" | "openai">> = {
   "antigravity-acp": "gemini",
@@ -266,54 +275,59 @@ export class Computers {
     return ids.filter((podId) => this.computer(podId)?.alwaysOn);
   }
 
-  /** The owner lets the pod run agents, and it has the exact harness of `role` and its folder. */
-  canRun(podId: string, role: AgentRole): boolean {
+  /** The owner lets the pod run agents, and it has the exact harness of `role` and its folder (and has not already failed this pair). */
+  canRun(podId: string, role: AgentRole, tried?: Iterable<string>): boolean {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return false;
     const config = configOn(podId, role);
+    const triedSet = toTriedSet(tried);
+    if (triedSet?.has(triedPair(podId, harnessKey(config)))) return false;
     return this.hasFolder(podId, config) && this.podHasExact(podId, config);
   }
 
-  /** The best stand-in harness key `podId` can run for `role`, or `undefined` when off, missing its folder, disallowed, or no signed-in AI. */
-  standInKeyFor(podId: string, role: AgentRole): string | undefined {
+  /** The best untried stand-in harness key `podId` can run for `role`, or `undefined` when off, missing its folder, disallowed, or no signed-in AI. */
+  standInKeyFor(podId: string, role: AgentRole, tried?: Iterable<string>): string | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
     const folderAvailable = this.hasFolder(podId, config);
     if (!allowsStandIn(config) || !folderAvailable) return undefined;
+    const triedSet = toTriedSet(tried);
     const effective = { ...role, modelConfig: config };
     return standInOrder(config, { folderAvailable }).find(
-      (key) => canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+      (key) => !triedSet?.has(triedPair(podId, key)) && canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
     );
   }
 
   /**
-   * How well `podId` matches `role`: `0` for the exact harness, `1..N` for its best stand-in in preference order,
-   * or `undefined` when it cannot run `role` at all (off, missing folder, custom command without exact binary, or no signed-in AI).
+   * How well `podId` matches `role`: `0` for the exact harness, `1..N` for its best untried stand-in in preference order,
+   * or `undefined` when it cannot run `role` at all (off, missing folder, custom command without exact binary, all pairs tried, or no signed-in AI).
    */
-  tierOf(podId: string, role: AgentRole): number | undefined {
+  tierOf(podId: string, role: AgentRole, tried?: Iterable<string>): number | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
     const folderAvailable = this.hasFolder(podId, config);
     if (!folderAvailable) return undefined;
-    if (this.podHasExact(podId, config)) return 0;
+    const triedSet = toTriedSet(tried);
+    if (!triedSet?.has(triedPair(podId, harnessKey(config))) && this.podHasExact(podId, config)) return 0;
     if (!allowsStandIn(config)) return undefined;
     const effective = { ...role, modelConfig: config };
     const idx = standInOrder(config, { folderAvailable }).findIndex(
-      (key) => canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+      (key) => !triedSet?.has(triedPair(podId, key)) && canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
     );
     return idx >= 0 ? idx + 1 : undefined;
   }
 
   /** True when `podId` can run `role` either directly or through a stand-in. */
-  canRunAny(podId: string, role: AgentRole): boolean {
-    return this.tierOf(podId, role) !== undefined;
+  canRunAny(podId: string, role: AgentRole, tried?: Iterable<string>): boolean {
+    return this.tierOf(podId, role, tried) !== undefined;
   }
 
   /** Among `podIds`, all pods achieving the best (lowest) tier for `role`. */
-  bestCandidates(podIds: readonly string[], role: AgentRole): { tier: number; podIds: string[] } | undefined {
+  bestCandidates(podIds: readonly string[], role: AgentRole, tried?: Iterable<string>): { tier: number; podIds: string[] } | undefined {
+    const triedSet = toTriedSet(tried);
     let bestTier: number | undefined;
     let best: string[] = [];
     for (const podId of podIds) {
-      const tier = this.tierOf(podId, role);
+      const tier = this.tierOf(podId, role, triedSet);
       if (tier === undefined) continue;
       if (bestTier === undefined || tier < bestTier) {
         bestTier = tier;
@@ -325,8 +339,9 @@ export class Computers {
     return bestTier === undefined ? undefined : { tier: bestTier, podIds: best };
   }
 
-  /** Among `podIds`, all pods achieving the best stand-in tier for `role` (ignoring the exact harness). */
-  bestStandInCandidates(podIds: readonly string[], role: AgentRole): { tier: number; podIds: string[] } | undefined {
+  /** Among `podIds`, all pods achieving the best untried stand-in tier for `role` (ignoring the exact harness). */
+  bestStandInCandidates(podIds: readonly string[], role: AgentRole, tried?: Iterable<string>): { tier: number; podIds: string[] } | undefined {
+    const triedSet = toTriedSet(tried);
     let bestTier: number | undefined;
     let best: string[] = [];
     for (const podId of podIds) {
@@ -336,7 +351,7 @@ export class Computers {
       if (!allowsStandIn(config) || !folderAvailable) continue;
       const effective = { ...role, modelConfig: config };
       const idx = standInOrder(config, { folderAvailable }).findIndex(
-        (key) => canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+        (key) => !triedSet?.has(triedPair(podId, key)) && canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
       );
       if (idx < 0) continue;
       const tier = idx + 1;
@@ -351,12 +366,13 @@ export class Computers {
   }
 
   /**
-   * Stand-in config for running `role` on `podId` when `podId` lacks the exact harness.
+   * Stand-in config for running `role` on `podId` when `podId` lacks the exact harness (or already failed it for this turn).
    * Re-verifies {@link canStandInFor} independently on the taking computer with its own folder check.
    */
-  resolveStandIn(podId: string, role: AgentRole): StandIn | undefined {
-    if (this.canRun(podId, role)) return undefined;
-    const key = this.standInKeyFor(podId, role);
+  resolveStandIn(podId: string, role: AgentRole, tried?: Iterable<string>): StandIn | undefined {
+    const triedSet = toTriedSet(tried);
+    if (this.canRun(podId, role, triedSet)) return undefined;
+    const key = this.standInKeyFor(podId, role, triedSet);
     if (!key) return undefined;
     const base = configOn(podId, role);
     const cwd = base.acpCwd && podId === this.deps.core.podId ? this.folderHere(base.acpCwd) : base.acpCwd;
