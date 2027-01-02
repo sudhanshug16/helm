@@ -261,9 +261,9 @@ describe("API keys next to subscriptions", () => {
   test("a key without credit fails over like one at its limit", async () => {
     const { hub, seen, provider, subscription, addKey } = setup((s) =>
       s.headers.get("x-api-key") === ANTHROPIC_KEY
-        ? Response.json({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." } }, { status: 400 })
+        ? Response.json({ type: "error", error: { type: "credit_balance_too_low", message: "Out of credit" } }, { status: 402 })
         : s.headers.get("x-api-key") === "sk-ant-api03-capped-key"
-          ? Response.json({ type: "error", error: { type: "invalid_request_error", message: "You have reached your specified API usage limits. You will regain access on 2027-02-01 at 00:00 UTC." } }, { status: 400 })
+          ? Response.json({ type: "error", error: { type: "insufficient_quota", message: "Quota exhausted" } }, { status: 429 })
           : undefined);
     const p = provider("claude", "api_key");
     const broke = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
@@ -284,14 +284,17 @@ describe("API keys next to subscriptions", () => {
   });
 
   test("a request the vendor finds wrong is not blamed on the key", async () => {
-    const wrong = { type: "error", error: { type: "invalid_request_error", message: "max_tokens: Field required" } };
+    const wrong = { type: "error", error: { type: "invalid_request_error", message: "max_tokens: Field required (org_internal_leak)" } };
     const { hub, seen, provider, addKey } = setup(() => Response.json(wrong, { status: 400 }));
     provider("claude");
     const id = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
     await addKey("claude", "sk-ant-api03-second-key");
     const user = await createUser(hub, "m@example.com");
     const res = await call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
-    expect([res.status, res.json]).toEqual([400, wrong]);
+    expect(res.status).toBe(400);
+    // Preserves Anthropic error shape with plain Hub wording and never leaks raw vendor body.
+    expect(res.json).toMatchObject({ type: "error", error: { type: "invalid_request_error" } });
+    expect(res.text).not.toContain("org_internal_leak");
     expect(seen).toHaveLength(1);
     expect(hub.store.getProviderAccount(id)?.cooldownUntil).toBeNull();
   });
