@@ -20,14 +20,14 @@ describe("friendlyPhoneName", () => {
     expect(friendlyPhoneName({ deviceName: "Work Pixel", brand: "google", modelName: "Pixel 9" })).toBe("Work Pixel");
   });
 
-  test("replaces bare model codes like CPH2745 or SM-S928B with maker and model in words", () => {
-    expect(looksLikeModelCode("CPH2745")).toBe(true);
+  test("replaces bare model codes like CPH2581 or SM-S928B with maker and model in words", () => {
+    expect(looksLikeModelCode("CPH2581")).toBe(true);
     expect(looksLikeModelCode("SM-S928B")).toBe(true);
     expect(looksLikeModelCode("iPhone17,1")).toBe(true);
     expect(looksLikeModelCode("Pixel 9")).toBe(false);
 
-    expect(friendlyPhoneName({ deviceName: "CPH2745", brand: "OnePlus", modelName: "OnePlus 13" })).toBe("OnePlus 13");
-    expect(friendlyPhoneName({ deviceName: "CPH2745", manufacturer: "OnePlus", modelName: "CPH2745" })).toBe("OnePlus CPH2745");
+    expect(friendlyPhoneName({ deviceName: "CPH2581", brand: "OnePlus", modelName: "OnePlus 13" })).toBe("OnePlus 13");
+    expect(friendlyPhoneName({ deviceName: "CPH2581", manufacturer: "OnePlus", modelName: "CPH2581" })).toBe("OnePlus CPH2581");
     expect(friendlyPhoneName({ deviceName: "SM-S928B", manufacturer: "samsung", modelName: "Galaxy S24 Ultra" })).toBe("Samsung Galaxy S24 Ultra");
   });
 
@@ -60,7 +60,7 @@ describe("HubJoin and startup self-report for previously joined phones", () => {
 
   test("previously Hub-joined phone reports kind: 'phone' and recognisable name on its next start", async () => {
     setDeviceInfoForTests(() => ({
-      deviceName: "CPH2745",
+      deviceName: "CPH2581",
       brand: "OnePlus",
       manufacturer: "OnePlus",
       modelName: "OnePlus 13",

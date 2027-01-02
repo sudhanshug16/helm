@@ -85,7 +85,7 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
       { id: "key_studio", label: "Mac Studio", kind: "device", deviceKind: "computer", podId: POD_STUDIO, prefix: "hk_stu", createdAt: "2027-01-01T00:00:00.000Z", lastUsedAt: new Date().toISOString() },
       { id: "key_cloud", label: "cloud-pod-us-east-1", kind: "cloud", prefix: "hk_cld", createdAt: "2027-01-01T00:00:00.000Z", lastUsedAt: new Date().toISOString() },
       { id: "key_phone", label: "OnePlus 13", kind: "device", deviceKind: "phone", clientId: "mob_1", prefix: "hk_phn", createdAt: "2027-01-01T00:00:00.000Z", lastUsedAt: new Date(Date.now() - 4 * 60_000).toISOString() },
-      { id: "key_legacy", label: "CPH2745", kind: "device", deviceKind: null, podId: null, prefix: "hk_old", createdAt: "2026-12-15T00:00:00.000Z", lastUsedAt: new Date(Date.now() - 3 * 86_400_000).toISOString() },
+      { id: "key_legacy", label: "CPH2581", kind: "device", deviceKind: null, podId: null, prefix: "hk_old", createdAt: "2026-12-15T00:00:00.000Z", lastUsedAt: new Date(Date.now() - 3 * 86_400_000).toISOString() },
     ];
 
     useHelmStore.setState({
@@ -155,9 +155,9 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
     // Legacy unclassified key stays under Other sign-ins (never guessed to be a phone).
     const otherSection = container.querySelector("[data-other-signins-list]")!;
     expect(otherSection).not.toBeNull();
-    expect(otherSection.textContent).toContain("CPH2745");
+    expect(otherSection.textContent).toContain("CPH2581");
     expect(otherSection.textContent).toContain("through hub.acme.test");
-    expect(phonesSection.textContent).not.toContain("CPH2745");
+    expect(phonesSection.textContent).not.toContain("CPH2581");
   });
 
   test("deduplicates same phone in two ways, signs out both, explains offline computer plainly, and marks old full-key pairings", async () => {
