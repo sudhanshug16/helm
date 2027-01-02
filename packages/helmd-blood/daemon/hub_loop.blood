@@ -448,7 +448,7 @@ pub struct HubSyncRoundStats {
 }
 
 /// Sync a local directory (`attachments` or `workspace`) against Hub `/api/sync/files/*`.
-priv fn hub_sync_namespace_dir(
+pub fn hub_sync_namespace_dir(
     proxy_port: u16,
     hub_url: str,
     api_key: str,

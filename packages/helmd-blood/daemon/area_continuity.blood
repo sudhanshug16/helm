@@ -19,19 +19,47 @@ priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlit
     let timing = parse_run_timing_json(bg_env.run_timing_raw.clone())
     let desk = std.sync.Shared.new_mutex(desk_mem_new())
 
-    // Startup crash recovery: kill any leftover agent PIDs from a prior `SIGKILL`, reset asleep flag
+    // Startup crash recovery: kill any leftover agent PIDs from a prior `SIGKILL`, snapshot
+    // pre-existing `running` runs with on-disk checkpoints into `startup_orphans`, reset asleep/held flags
     let stale_pids = read_active_pids_file(writer.data_dir.clone())
     for i in 0u64..stale_pids.len() {
         let (_, pid) = stale_pids[i].clone()
         kill_pid_tree(pid)
     }
     let _ = try std.sys.Fs.remove("${writer.data_dir}/continuity/active_pids.json")
+    let init_orphans: Vec<(str, i64)> = []
+    if writer.open_readonly_db() is .Ok(ro) {
+        if ro.query_rows_bin(
+            "SELECT id, epoch FROM agent_runs WHERE pod_id = ? AND status = 'running'",
+            "[${std.json.encode(writer.pod_id.clone())}]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for _r in 0u64..nrows {
+                    let (rid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (ep, p2) = helmd_oplog.bin_i64(rv, p1)
+                    pos = p2
+                    if cp_load_own(writer.data_dir.clone(), rid.clone()) is .Some(cp) {
+                        if cp.epoch == ep { init_orphans.push((rid, ep)) }
+                    }
+                }
+            }
+        }
+        helmd_sqlite.Db.close(ro)
+    }
+    if init_orphans.len() > 0u64 {
+        std.sync.Shared.with(desk, |m| {
+            std.sync.Mutex.with(m) { mut dm => dm.startup_orphans = init_orphans.clone() }
+        })
+    }
     if writer.acquire() is .Some(st) {
         let _ = st.eng.db.exec("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.asleep', '0')")
+        let _ = st.eng.db.exec("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.held', '0')")
         writer.put(st)
     }
 
-    let worker_threads: Vec<std.sys.Thread<u64>> = []
     let last_sync_ms: i64 = 0i64
     let last_beat_ms: i64 = 0i64
     let last_clock_ms: i64 = 0i64
@@ -40,7 +68,6 @@ priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlit
     while std.sync.Shared.with(stop, |a| a.load(.Acquire)) == 0u64 {
         let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
         if !bg_env.disable_bg {
-            // Load Hub config from RO handle
             let (hub_opt, sync_iv_ms): (Option<(str, str)>, i64) = match writer.open_readonly_db() {
                 .Ok(ro) => {
                     let r = match hub_load_bg_config(ro, writer.data_dir.clone(), bg_env.sync_interval_override_ms) {
@@ -53,22 +80,24 @@ priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlit
                 .Err(_) => (.None, 5_000i64),
             }
 
-            // Sync asleep state from `local_meta` BEFORE deciding whether to send a beat
-            // (so `power.sleeping` is never overwritten by a trailing non-leaving beat!).
-            let meta_asleep_now = match writer.open_readonly_db() {
+            // Sync asleep & held state from `local_meta` BEFORE deciding whether to beat
+            let (meta_asleep_now, meta_held_now): (bool, bool) = match writer.open_readonly_db() {
                 .Ok(ro) => {
-                    let v = (ro.get_local_meta("continuity.asleep") ?? "0") == "1"
+                    let a = (ro.get_local_meta("continuity.asleep") ?? "0") == "1"
+                    let h = (ro.get_local_meta("continuity.held") ?? "0") == "1"
                     helmd_sqlite.Db.close(ro)
-                    v
+                    (a, h)
                 },
-                .Err(_) => false,
+                .Err(_) => (false, false),
             }
-            let (has_busy, asleep_now, _last_ok_ms) = std.sync.Shared.with(desk, |m| {
+            let has_local_working = read_active_pids_file(writer.data_dir.clone()).len() > 0u64
+                || continuity_take_ended_runs(writer.data_dir.clone(), false).len() > 0u64
+            let (has_busy, asleep_now) = std.sync.Shared.with(desk, |m| {
                 std.sync.Mutex.with(m) { mut dm =>
                     let pa = dm.asleep
                     dm.asleep = meta_asleep_now
-                    if pa && !meta_asleep_now { dm.held_all = true }
-                    (dm.active.len() > 0u64 || dm.ended.len() > 0u64 || dm.claims.len() > 0u64 || dm.held_all, dm.asleep, dm.last_beat_ok_ms)
+                    if meta_held_now || (pa && !meta_asleep_now) { dm.held_all = true }
+                    (has_local_working || dm.claims.len() > 0u64 || dm.held_all, dm.asleep)
                 }
             })
             let beat_iv = if has_busy { timing.beat_ms } else { timing.idle_beat_ms }
@@ -86,8 +115,8 @@ priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlit
             })
             let hub_online = (hub_opt is .Some(_)) && cur_ok_ms > 0i64 && ((now_ms - cur_ok_ms) < timing.silent_ms)
 
-            // 2. Desk tick: sleep-gap freeze, owner-stops freeze, cancel killer, crash recovery, claims, dispatch
-            desk_tick_round(bg_env.clone(), writer, events, desk, timing.clone(), hub_opt.clone(), hub_online, prev_tick_ms, mut worker_threads)
+            // 2. Desk tick: sleep-gap freeze, owner-stops freeze, cancel killer, crash recovery, claims -> wakes AgentRuntime!
+            desk_tick_round(bg_env.clone(), writer, events, desk, timing.clone(), hub_opt.clone(), hub_online, prev_tick_ms)
 
             // 3. TriggerClock tick (missed schedules up to `lateMs` / 2h run once!)
             let clock_iv = if timing.beat_ms < 500i64 { timing.beat_ms } else { 500i64 }
@@ -96,6 +125,9 @@ priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlit
                 if created > 0i64 {
                     if hub_opt is .Some(_) {
                         let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, false)
+                    } else if writer.open_readonly_db() is .Ok(ro) {
+                        wake_agents_coordinator(ro)
+                        helmd_sqlite.Db.close(ro)
                     }
                 }
                 last_clock_ms = std.sys.Clock.wall().ns / 1_000_000i64
@@ -111,22 +143,11 @@ priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlit
         std.sys.Clock.sleep(std.time.millis(60))
     }
 
-    // Graceful shutdown: kill any running agent trees, join worker threads, and send `leaving: "shutdown"` beat
-    let live_pids: Vec<u64> = std.sync.Shared.with(desk, |m| {
-        std.sync.Mutex.with(m) { mut dm =>
-            let out: Vec<u64> = []
-            let ks = dm.active.keys()
-            for i in 0u64..ks.len() {
-                if (try dm.active.get(ks[i].clone())) is .Ok(e) {
-                    if e.pid > 1u64 { out.push(e.pid) }
-                }
-            }
-            out
-        }
-    })
-    for i in 0u64..live_pids.len() { kill_pid_tree(live_pids[i]) }
-    for wt in move worker_threads {
-        let _ = std.sys.Thread.join(move wt)
+    // Graceful shutdown: kill any running agent trees and send `leaving: "shutdown"` beat
+    let live_pids = read_active_pids_file(writer.data_dir.clone())
+    for i in 0u64..live_pids.len() {
+        let (_, pid) = live_pids[i].clone()
+        kill_pid_tree(pid)
     }
     let _ = try std.sys.Fs.remove("${writer.data_dir}/continuity/active_pids.json")
 
@@ -164,7 +185,8 @@ pub fn area_continuity_rpc(
     ws_hub: view AloneWsHub,
 ) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
     let m = ctx.method.clone()
-    if m.starts_with("secrets.") {
+    // `secrets.requests.*` goes to `area_agents` so runs can pause/resume on secret requests!
+    if m == "secrets.set" || m == "secrets.list" || m == "secrets.delete" {
         return alone_secrets_rpc(mut st, ctx)
     }
     if m == "hub.configure" || m == "hub.account" || m.starts_with("hub.webhooks.")
@@ -193,9 +215,6 @@ pub fn area_continuity_rpc(
     if m == "agents.list" {
         return rpc_reply_plain(continuity_agents_list_json(st.eng.db, ctx.id))
     }
-    if m == "agents.upsert" {
-        return rpc_reply_plain(continuity_agents_upsert_rpc(mut st, ctx.id, ctx.params_raw))
-    }
     if m == "agents.stand_in" {
         return rpc_reply_plain(continuity_agents_stand_in_rpc(st, ctx.id, ctx.params_raw))
     }
@@ -203,12 +222,12 @@ pub fn area_continuity_rpc(
         return rpc_reply_opt_ev(continuity_triggers_save_rpc(mut st, ctx.id, ctx.params_raw))
     }
     if m == "triggers.runNow" || m == "triggers.draft" {
-        return rpc_reply_opt_ev(continuity_triggers_extra_rpc(mut st, ctx.id, m, ctx.params_raw))
+        let r = continuity_triggers_extra_rpc(mut st, ctx.id, m, ctx.params_raw)
+        wake_agents_coordinator(st.eng.db)
+        return rpc_reply_opt_ev(r)
     }
     if m == "power.sleeping" || m == "power.woke" || m == "runs.continue_here"
-        || m == "run.dispatch" || m == "board.dispatch"
-        || m == "threads.create" || m == "threads.send"
-        || m == "runs.get" || m == "runs.list" || m == "runs.cancel" || m == "mesh.pods.list"
+        || m == "board.dispatch" || m == "threads.create" || m == "mesh.pods.list"
     {
         return continuity_desk_rpc(mut st, ctx, ws_hub)
     }

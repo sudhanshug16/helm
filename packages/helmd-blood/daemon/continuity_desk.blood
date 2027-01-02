@@ -2,9 +2,9 @@ namespace helmd_blood
 
 // ============================================================================
 // Continuity Desk: Hub Beats, Claims & Handover, Sleep/Cut-Off Freeze & Thaw,
-// Crash Recovery, `power.sleeping`/`woke`, `runs.continue_here`, `run.dispatch`,
-// `board.dispatch`, and Upgraded `threads.create`/`send`, `runs.list`/`cancel`,
-// `mesh.pods.list`.
+// Crash Recovery, `power.sleeping`/`woke`, `runs.continue_here`, `board.dispatch`,
+// `threads.create` (with `pinnedPodId`), and `mesh.pods.list` (with live `computers`).
+// All actual agent execution runs through the canonical `AgentRuntime` (`agents_runtime.blood`).
 // ============================================================================
 
 priv struct ScanRunRow {
@@ -42,7 +42,6 @@ priv fn is_pod_gone_for_claim(pods: view Vec<HubPodWord>, listening_ms: i64, tar
             return pods[i].leaving || pods[i].silent_ms >= silent_ms
         }
     }
-    // Pod not in Hub's list at all -> only considered gone once Hub has listened for `silent_ms` (Rule 1)
     listening_ms >= silent_ms
 }
 
@@ -70,38 +69,58 @@ priv fn encode_hub_pods_meta(pods: view Vec<HubPodWord>, silent_ms: i64) -> str 
     helmd_oplog.bytes_to_str(b)
 }
 
-/// Freeze all active worker PIDs in `DeskMem` (Rule 2: stop before Hub silence / sleep).
+/// Freeze all active AgentRuntime worker PIDs (Rule 2: stop before Hub silence / sleep).
 priv fn desk_freeze_all_active(
+    writer: view AloneWriter,
     desk: view std.sync.Shared<std.sync.Mutex<DeskMem>>,
-    now_ms: i64,
-) needs { std.sys.Fs, std.sys.Process } {
-    let pids: Vec<u64> = std.sync.Shared.with(desk, |m| {
-        std.sync.Mutex.with(m) { mut dm =>
-            dm.held_all = true
-            let out: Vec<u64> = []
-            let ks = dm.active.keys()
-            for i in 0u64..ks.len() {
-                let k = ks[i].clone()
-                if (try dm.active.get(k.clone())) is .Ok(e) {
-                    let upd = e.clone()
-                    if !upd.frozen && upd.pid > 1u64 {
-                        out.push(upd.pid)
-                    }
-                    upd.frozen = true
-                    if upd.held_since_ms == 0i64 { upd.held_since_ms = now_ms }
-                    dm.active.insert(k, upd)
-                }
-            }
-            out
-        }
+) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    std.sync.Shared.with(desk, |m| {
+        std.sync.Mutex.with(m) { mut dm => dm.held_all = true }
     })
+    let _ = writer.exec_local_sql("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.held', '1')", "[]")
+    let pids = read_active_pids_file(writer.data_dir.clone())
     for i in 0u64..pids.len() {
-        freeze_pid_tree(pids[i])
+        let (_, pid) = pids[i].clone()
+        freeze_pid_tree(pid)
     }
 }
 
+/// Query currently working `(runId, epoch)` rows owned by this pod from DB + active PIDs.
+priv fn collect_local_working_runs(writer: view AloneWriter) -> Vec<(str, i64)> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    let out: Vec<(str, i64)> = []
+    let pids = read_active_pids_full(writer.data_dir.clone())
+    for i in 0u64..pids.len() {
+        let (rid, _, ep) = pids[i].clone()
+        out.push((rid, ep))
+    }
+    if writer.open_readonly_db() is .Ok(ro) {
+        if ro.query_rows_bin(
+            "SELECT id, epoch FROM agent_runs WHERE pod_id = ? AND status = 'running'",
+            "[${std.json.encode(writer.pod_id.clone())}]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for _r in 0u64..nrows {
+                    let (rid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (ep, p2) = helmd_oplog.bin_i64(rv, p1)
+                    pos = p2
+                    let dup = false
+                    for j in 0u64..out.len() {
+                        let (er, _) = out[j].clone()
+                        if er == rid { dup = true; break }
+                    }
+                    if !dup { out.push((rid, ep)) }
+                }
+            }
+        }
+        helmd_sqlite.Db.close(ro)
+    }
+    out
+}
+
 /// Build and send `POST /api/sync/runs/beat` to the Hub, then apply `RunBeatResponse`.
-/// Returns `true` if Hub answered `200`, `false` otherwise.
 pub fn desk_send_beat(
     bg_env: BgEnvSnapshot,
     writer: view AloneWriter,
@@ -115,8 +134,20 @@ pub fn desk_send_beat(
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     let pod_id = writer.pod_id.clone()
     let pod_name = writer.pod_name.clone()
+    let data_dir = writer.data_dir.clone()
 
-    // Snapshot beat payload under DeskMem lock
+    let working = collect_local_working_runs(writer)
+    let ended = continuity_take_ended_runs(data_dir.clone(), false)
+
+    // Preload own checkpoints from disk for each working run
+    let own_cps: Vec<RunCheckpointData> = []
+    for i in 0u64..working.len() {
+        let (rid, ep) = working[i].clone()
+        if cp_load_own(data_dir.clone(), rid) is .Some(cp) {
+            if cp.epoch == ep { own_cps.push(cp) }
+        }
+    }
+
     let body_str = std.sync.Shared.with(desk, |m| {
         std.sync.Mutex.with(m) { mut dm =>
             let b = std.bytes.Bytes.with_capacity(1024u64)
@@ -129,31 +160,22 @@ pub fn desk_send_beat(
                 json_push_kv_str(mut b, "leaving", lv, false)
             }
 
-            // working: active runs
             b.push_str(",\"working\":[")
-            let aks = dm.active.keys()
-            let wf = true
-            for i in 0u64..aks.len() {
-                if (try dm.active.get(aks[i].clone())) is .Ok(e) {
-                    if !e.lost_decided {
-                        if !wf { b.push_byte(44u8) }
-                        wf = false
-                        b.push_str("{\"runId\":${std.json.encode(e.run_id)},\"epoch\":${std.text.show(e.epoch)}}")
-                    }
-                }
+            for i in 0u64..working.len() {
+                if i > 0u64 { b.push_byte(44u8) }
+                let (rid, ep) = working[i].clone()
+                b.push_str("{\"runId\":${std.json.encode(rid)},\"epoch\":${std.text.show(ep)}}")
             }
             b.push_byte(93u8)
 
-            // ended: recently completed/cancelled/failed runs
             b.push_str(",\"ended\":[")
-            for i in 0u64..dm.ended.len() {
+            for i in 0u64..ended.len() {
                 if i > 0u64 { b.push_byte(44u8) }
-                let er = dm.ended[i].clone()
+                let er = ended[i].clone()
                 b.push_str("{\"runId\":${std.json.encode(er.run_id)},\"epoch\":${std.text.show(er.epoch)},\"status\":${std.json.encode(er.status)}}")
             }
             b.push_byte(93u8)
 
-            // claims
             b.push_str(",\"claims\":[")
             for i in 0u64..dm.claims.len() {
                 if i > 0u64 { b.push_byte(44u8) }
@@ -161,30 +183,25 @@ pub fn desk_send_beat(
             }
             b.push_byte(93u8)
 
-            // checkpoints: deltas newer than `sent_revs`
             b.push_str(",\"checkpoints\":[")
             let cf = true
-            for i in 0u64..aks.len() {
-                if (try dm.active.get(aks[i].clone())) is .Ok(e) {
-                    if !e.lost_decided {
-                        let hk = continuity_hold_key(e.run_id.clone(), e.epoch, pod_id.clone())
-                        let sent_r: Option<i64> = try dm.sent_revs.get(hk)
-                        let should_send = match sent_r {
-                            .Some(sr) => e.cp.rev > sr,
-                            .None => true,
-                        }
-                        if should_send {
-                            let delta = checkpoint_after(e.cp.clone(), sent_r)
-                            if !cf { b.push_byte(44u8) }
-                            cf = false
-                            b.push_str(encode_checkpoint_json(delta))
-                        }
-                    }
+            for i in 0u64..own_cps.len() {
+                let cp = own_cps[i].clone()
+                let hk = continuity_hold_key(cp.run_id.clone(), cp.epoch, pod_id.clone())
+                let sent_r: Option<i64> = try dm.sent_revs.get(hk)
+                let should_send = match sent_r {
+                    .Some(sr) => cp.rev > sr,
+                    .None => true,
+                }
+                if should_send {
+                    let delta = checkpoint_after(cp, sent_r)
+                    if !cf { b.push_byte(44u8) }
+                    cf = false
+                    b.push_str(encode_checkpoint_json(delta))
                 }
             }
             b.push_byte(93u8)
 
-            // have: ALWAYS present (`{}` or known revs) so Hub includes other pods' checkpoints!
             b.push_str(",\"have\":{")
             let tks = dm.theirs.keys()
             let hf = true
@@ -212,9 +229,12 @@ pub fn desk_send_beat(
     }
     if sc != 200u16 { return false }
 
-    // Parse `RunBeatResponse`
+    // Clear ended queue now that Hub acknowledged the beat
+    if ended.len() > 0u64 {
+        let _ = continuity_take_ended_runs(data_dir.clone(), true)
+    }
+
     let rc = std.json.Cursor.new(std.bytes.of_str(resp_body.clone()).view_of())
-    // Ignore late-beat rejections (`{ late: ... }`)
     if (try rc.opt_i64("late")) is .Ok(.Some(_)) { return true }
 
     let new_pods: Vec<HubPodWord> = []
@@ -236,7 +256,6 @@ pub fn desk_send_beat(
     let others = match (try rc.opt_bool("others")) { .Ok(.Some(v)) => v, _ => false }
     let listening_ms = json_opt_num_i64(rc, "listeningMs")
 
-    // Parse `got` map
     let got_pairs: Vec<(str, i64)> = []
     if (try rc.opt_field("got")) is .Ok(.Some(gc)) {
         let cur = gc
@@ -252,23 +271,19 @@ pub fn desk_send_beat(
         }
     }
 
-    // Parse incoming `checkpoints` from other pods
     let inc_cps: Vec<RunCheckpointData> = []
     if (try rc.opt_field("checkpoints")) is .Ok(.Some(cpc)) {
         let cur = cpc
         while true {
             match (try cur.next_elem()) {
                 .Ok(.Some(el)) => {
-                    if decode_checkpoint_cursor(el) is .Some(cp) {
-                        inc_cps.push(cp)
-                    }
+                    if decode_checkpoint_cursor(el) is .Some(cp) { inc_cps.push(cp) }
                 },
                 _ => break,
             }
         }
     }
 
-    // Parse `lost` array (`runId`, `decided`)
     let lost_decided_ids: Vec<str> = []
     let lost_waiting_ids: Vec<str> = []
     if (try rc.opt_field("lost")) is .Ok(.Some(lc)) {
@@ -285,7 +300,6 @@ pub fn desk_send_beat(
         }
     }
 
-    // Check if `opsCursor` from Hub differs from our local cursor
     let need_op_sync = false
     if (try rc.opt_field("opsCursor")) is .Ok(.Some(oc)) {
         let ob = std.bytes.Bytes.with_capacity(128u64)
@@ -300,17 +314,35 @@ pub fn desk_send_beat(
         }
     }
 
-    // Save incoming checkpoints to disk & update DeskMem
-    let data_dir = writer.data_dir.clone()
     for i in 0u64..inc_cps.len() {
         cp_save_theirs(data_dir.clone(), inc_cps[i].clone())
     }
 
-    let pids_to_kill: Vec<u64> = []
-    let pids_to_freeze: Vec<u64> = []
-    let cps_to_lost: Vec<RunCheckpointData> = []
-    let was_held_all = false
+    // Handle `lost` runs from Hub immediately on active AgentRuntime PIDs
+    let active_pids = read_active_pids_full(data_dir.clone())
+    for i in 0u64..lost_decided_ids.len() {
+        let rid = lost_decided_ids[i].clone()
+        for j in 0u64..active_pids.len() {
+            let (prid, ppid, _) = active_pids[j].clone()
+            if prid == rid { kill_pid_tree(ppid) }
+        }
+        if cp_load_own(data_dir.clone(), rid.clone()) is .Some(cp) {
+            cp_move_lost(data_dir.clone(), cp)
+        }
+        if writer.open_readonly_db() is .Ok(ro) {
+            enqueue_agent_signal(ro, "cancel", rid, "", "{}")
+            helmd_sqlite.Db.close(ro)
+        }
+    }
+    for i in 0u64..lost_waiting_ids.len() {
+        let rid = lost_waiting_ids[i].clone()
+        for j in 0u64..active_pids.len() {
+            let (prid, ppid, _) = active_pids[j].clone()
+            if prid == rid { freeze_pid_tree(ppid) }
+        }
+    }
 
+    let was_held_all = false
     std.sync.Shared.with(desk, |m| {
         std.sync.Mutex.with(m) { mut dm =>
             dm.pods = new_pods.clone()
@@ -318,7 +350,6 @@ pub fn desk_send_beat(
             dm.listening_ms = listening_ms
             dm.hub_answers_ever = true
             dm.last_beat_ok_ms = now_ms
-            dm.ended = []
             for i in 0u64..got_pairs.len() {
                 let (gk, gv) = got_pairs[i].clone()
                 dm.sent_revs.insert(gk, gv)
@@ -330,102 +361,64 @@ pub fn desk_send_beat(
                     dm.theirs.insert(merged.run_id.clone(), merged)
                 }
             }
-            for i in 0u64..lost_decided_ids.len() {
-                let rid = lost_decided_ids[i].clone()
-                if (try dm.active.get(rid.clone())) is .Ok(e) {
-                    let upd = e.clone()
-                    upd.lost_decided = true
-                    if upd.pid > 1u64 { pids_to_kill.push(upd.pid) }
-                    cps_to_lost.push(upd.cp.clone())
-                    dm.active.insert(rid, upd)
-                }
-            }
-            for i in 0u64..lost_waiting_ids.len() {
-                let rid = lost_waiting_ids[i].clone()
-                if (try dm.active.get(rid.clone())) is .Ok(e) {
-                    let upd = e.clone()
-                    if !upd.frozen && upd.pid > 1u64 { pids_to_freeze.push(upd.pid) }
-                    upd.frozen = true
-                    dm.active.insert(rid, upd)
-                }
-            }
             was_held_all = dm.held_all
         }
     })
 
-    for i in 0u64..pids_to_kill.len() { kill_pid_tree(pids_to_kill[i]) }
-    for i in 0u64..pids_to_freeze.len() { freeze_pid_tree(pids_to_freeze[i]) }
-    for i in 0u64..cps_to_lost.len() { cp_move_lost(data_dir.clone(), cps_to_lost[i].clone()) }
-
-    // Persist live Hub pod words into `local_meta` for `mesh.pods.list`
     let pods_meta = encode_hub_pods_meta(new_pods, timing.silent_ms)
-    if writer.acquire() is .Some(st) {
-        let _ = st.eng.db.exec_params("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.hub_pods', ?)", "[${std.json.encode(pods_meta)}]")
-        writer.put(st)
-    }
+    let _ = writer.exec_local_sql("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.hub_pods', ?)", "[${std.json.encode(pods_meta)}]")
 
-    // Sync ops immediately if Hub cursor differs OR we just came back from hold/sleep!
     if need_op_sync || was_held_all {
         let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, false)
     }
 
-    // If we were held and are now awake, verify each frozen run against fresh DB state -> thaw or kill!
+    // If we were held and are now awake: check every frozen active PID against fresh DB -> thaw or kill!
     if was_held_all && leaving_opt is .None {
         let asleep_now = std.sync.Shared.with(desk, |m| {
             std.sync.Mutex.with(m) { mut dm => dm.asleep }
         })
         if !asleep_now {
-            let pids_thaw: Vec<u64> = []
-            let pids_kill_stale: Vec<u64> = []
-            if writer.acquire() is .Some(st) {
-                std.sync.Shared.with(desk, |m| {
-                    std.sync.Mutex.with(m) { mut dm =>
-                        let ks = dm.active.keys()
-                        for i in 0u64..ks.len() {
-                            let rid = ks[i].clone()
-                            if (try dm.active.get(rid.clone())) is .Ok(e) {
-                                if e.lost_decided || str_vec_contains(lost_waiting_ids, rid.clone()) { continue }
-                                // Verify DB row is still ours at this exact epoch and non-terminal!
-                                let still_ours = false
-                                if st.eng.db.query_rows_bin("SELECT pod_id, epoch, status FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(rid.clone())}]") is .Some(rb) {
-                                    let rv = rb.view_of()
-                                    if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                                        let (rp, p1) = helmd_oplog.bin_str(rv, 8u64)
-                                        let (rep, p2) = helmd_oplog.bin_i64(rv, p1)
-                                        let (rst, _) = helmd_oplog.bin_str(rv, p2)
-                                        if rp == st.pod_id && rep == e.epoch && (rst == "running" || rst == "queued") {
-                                            still_ours = true
-                                        }
-                                    }
-                                }
-                                let upd = e.clone()
-                                if still_ours {
-                                    if upd.frozen && upd.pid > 1u64 { pids_thaw.push(upd.pid) }
-                                    upd.frozen = false
-                                    upd.held_since_ms = 0i64
-                                } else {
-                                    upd.lost_decided = true
-                                    if upd.pid > 1u64 { pids_kill_stale.push(upd.pid) }
-                                }
-                                dm.active.insert(rid, upd)
+            let pids_now = read_active_pids_full(data_dir.clone())
+            if writer.open_readonly_db() is .Ok(ro) {
+                for i in 0u64..pids_now.len() {
+                    let (rid, ppid, pep) = pids_now[i].clone()
+                    if str_vec_contains(lost_decided_ids, rid.clone()) || str_vec_contains(lost_waiting_ids, rid.clone()) { continue }
+                    let still_ours = false
+                    if ro.query_rows_bin("SELECT pod_id, epoch, status FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(rid.clone())}]") is .Some(rb) {
+                        let rv = rb.view_of()
+                        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                            let (rp, p1) = helmd_oplog.bin_str(rv, 8u64)
+                            let (rep, p2) = helmd_oplog.bin_i64(rv, p1)
+                            let (rst, _) = helmd_oplog.bin_str(rv, p2)
+                            if rp == pod_id && rep == pep && (rst == "running" || rst == "queued") {
+                                still_ours = true
                             }
                         }
-                        dm.held_all = false
                     }
-                })
-                writer.put(st)
+                    if still_ours {
+                        thaw_pid_tree(ppid)
+                    } else {
+                        kill_pid_tree(ppid)
+                        enqueue_agent_signal(ro, "cancel", rid, "", "{}")
+                    }
+                }
+                helmd_sqlite.Db.close(ro)
             }
-            for i in 0u64..pids_kill_stale.len() { kill_pid_tree(pids_kill_stale[i]) }
-            for i in 0u64..pids_thaw.len() { thaw_pid_tree(pids_thaw[i]) }
+            std.sync.Shared.with(desk, |m| {
+                std.sync.Mutex.with(m) { mut dm => dm.held_all = false }
+            })
+            let _ = writer.exec_local_sql("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.held', '0')", "[]")
+            if writer.open_readonly_db() is .Ok(ro) {
+                wake_agents_coordinator(ro)
+                helmd_sqlite.Db.close(ro)
+            }
         }
     }
     true
 }
 
 /// Ask Hub to claim `(run_id, from_epoch, from_pod_id)` at `from_epoch + CLAIM_EPOCHS`.
-/// If Hub replies `{ ok: false, holder }` where `holder.epoch > from_epoch` (e.g. a prior claimer was cut off
-/// before its op reached us, as in `S9b`) and `holder.podId` is gone/silent, automatically retries once
-/// claiming from `holder` at `holder.epoch + CLAIM_EPOCHS`.
+/// Automatically retries once from `holder` if Hub names a gone higher holder (`S9b`).
 pub fn desk_claim_run_from_hub(
     proxy_port: u16,
     hub_url: str,
@@ -444,14 +437,11 @@ pub fn desk_claim_run_from_hub(
     let .Ok((sc, resp)) = hub_http_bg_text_req(proxy_port, .Post, "${hub_url}/api/sync/runs/claim", .Some(api_key.clone()), .Some(body)) else {
         return .None
     }
-    if sc != 200u16 {
-        return .None
-    }
+    if sc != 200u16 { return .None }
     let c = std.json.Cursor.new(std.bytes.of_str(resp).view_of())
     let ok = match (try c.opt_bool("ok")) { .Ok(.Some(v)) => v, _ => false }
     if ok { return .Some(new_epoch) }
 
-    // Check if Hub told us about a higher holder whose computer is now gone (`S9b`!)
     if (try c.opt_field("holder")) is .Ok(.Some(hc)) {
         let h_ep = match (try hc.opt_i64("epoch")) { .Ok(.Some(v)) => v, _ => 0i64 }
         let h_pod = match (try hc.opt_str("podId")) { .Ok(.Some(v)) => v, _ => "" }
@@ -471,8 +461,8 @@ pub fn desk_claim_run_from_hub(
     .None
 }
 
-/// Core Desk tick: sleep/cut-off watchdog, cancelled-run killer, crash recovery, takeover claims,
-/// and local queued run dispatch!
+/// Core Desk tick: sleep/cut-off watchdog, cancelled-run killer, crash recovery, and Hub claims.
+/// Never spawns its own runner — always wakes the canonical `AgentRuntime` coordinator!
 pub fn desk_tick_round(
     bg_env: BgEnvSnapshot,
     writer: view AloneWriter,
@@ -482,91 +472,53 @@ pub fn desk_tick_round(
     hub_opt: Option<(str, str)>,
     hub_online: bool,
     prev_tick_ms: i64,
-    mut worker_threads: Vec<std.sys.Thread<u64>>,
-) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Threads, crypto.Crypto } {
+) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, crypto.Crypto } {
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     let own_pod_id = writer.pod_id.clone()
     let data_dir = writer.data_dir.clone()
 
-    // 1. Check `local_meta['continuity.asleep']` set by `power.sleeping` / `power.woke` RPCs
-    let meta_asleep = match writer.open_readonly_db() {
-        .Ok(ro) => {
-            let v = (ro.get_local_meta("continuity.asleep") ?? "0") == "1"
-            helmd_sqlite.Db.close(ro)
-            v
-        },
-        .Err(_) => false,
-    }
-    let prev_asleep = std.sync.Shared.with(desk, |m| {
-        std.sync.Mutex.with(m) { mut dm =>
-            let pa = dm.asleep
-            dm.asleep = meta_asleep
-            if pa && !meta_asleep { dm.held_all = true }
-            pa
-        }
-    })
-    if meta_asleep && !prev_asleep {
-        desk_freeze_all_active(desk, now_ms)
-    }
-
-    // 2. Sleep-gap detection: timer jumped by > `gap_ms` -> freeze all active runs immediately!
+    // 1. Sleep-gap detection: timer jumped by > `gap_ms` -> freeze all active runs immediately!
     if prev_tick_ms > 0i64 && (now_ms - prev_tick_ms) > timing.gap_ms {
-        desk_freeze_all_active(desk, now_ms)
+        desk_freeze_all_active(writer, desk)
     }
 
-    // 3. Owner-stops watchdog (Rule 2 & 3): if other computers exist and Hub has not answered
-    //    for `OWNER_STOPS_MS = silent_ms * 2 / 3`, freeze all active runs!
+    // 2. Owner-stops watchdog (Rule 2 & 3): if other computers exist and Hub silent > 2/3 * silentMs, freeze!
     let owner_stops_ms = (timing.silent_ms * 2i64) / 3i64
+    let has_active_pids = read_active_pids_file(data_dir.clone()).len() > 0u64
     let should_freeze_cut = std.sync.Shared.with(desk, |m| {
         std.sync.Mutex.with(m) { mut dm =>
             if !dm.others || dm.held_all || dm.last_beat_ok_ms == 0i64 { false }
-            else if (now_ms - dm.last_beat_ok_ms) > owner_stops_ms {
-                dm.active.len() > 0u64
-            } else { false }
+            else if (now_ms - dm.last_beat_ok_ms) > owner_stops_ms { has_active_pids }
+            else { false }
         }
     })
     if should_freeze_cut {
-        desk_freeze_all_active(desk, now_ms)
+        desk_freeze_all_active(writer, desk)
     }
 
-    // 4. Kill any locally running/frozen agent whose DB row became terminal (`cancelled` / `completed` / `failed`) or moved!
-    let kill_pids: Vec<u64> = []
-    if writer.open_readonly_db() is .Ok(ro) {
-        std.sync.Shared.with(desk, |m| {
-            std.sync.Mutex.with(m) { mut dm =>
-                let ks = dm.active.keys()
-                for i in 0u64..ks.len() {
-                    let rid = ks[i].clone()
-                    if (try dm.active.get(rid.clone())) is .Ok(e) {
-                        if e.lost_decided || e.cancel_requested { continue }
-                        if ro.query_rows_bin("SELECT pod_id, epoch, status FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(rid.clone())}]") is .Some(rb) {
-                            let rv = rb.view_of()
-                            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                                let (rp, p1) = helmd_oplog.bin_str(rv, 8u64)
-                                let (rep, p2) = helmd_oplog.bin_i64(rv, p1)
-                                let (rst, _) = helmd_oplog.bin_str(rv, p2)
-                                if rst == "cancelled" {
-                                    let upd = e.clone()
-                                    upd.cancel_requested = true
-                                    if upd.pid > 1u64 { kill_pids.push(upd.pid) }
-                                    dm.active.insert(rid, upd)
-                                } else if rp != own_pod_id || rep > e.epoch || rst == "completed" || rst == "failed" || rst == "skipped" {
-                                    let upd = e.clone()
-                                    upd.lost_decided = true
-                                    if upd.pid > 1u64 { kill_pids.push(upd.pid) }
-                                    dm.active.insert(rid, upd)
-                                }
-                            }
+    // 3. Kill any locally running/frozen agent PID whose DB row became terminal or moved to another pod/epoch!
+    let active_pids = read_active_pids_full(data_dir.clone())
+    if active_pids.len() > 0u64 {
+        if writer.open_readonly_db() is .Ok(ro) {
+            for i in 0u64..active_pids.len() {
+                let (rid, ppid, pep) = active_pids[i].clone()
+                if ro.query_rows_bin("SELECT pod_id, epoch, status FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(rid.clone())}]") is .Some(rb) {
+                    let rv = rb.view_of()
+                    if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                        let (rp, p1) = helmd_oplog.bin_str(rv, 8u64)
+                        let (rep, p2) = helmd_oplog.bin_i64(rv, p1)
+                        let (rst, _) = helmd_oplog.bin_str(rv, p2)
+                        if rst == "cancelled" || rst == "completed" || rst == "failed" || rst == "skipped" || rp != own_pod_id || rep > pep {
+                            kill_pid_tree(ppid)
+                            enqueue_agent_signal(ro, "cancel", rid, "", "{}")
                         }
                     }
                 }
             }
-        })
-        helmd_sqlite.Db.close(ro)
+            helmd_sqlite.Db.close(ro)
+        }
     }
-    for i in 0u64..kill_pids.len() { kill_pid_tree(kill_pids[i]) }
 
-    // Don't claim or start new runs while asleep or held waiting for Hub!
     let (asleep_now, held_now, hub_pods, listening_ms) = std.sync.Shared.with(desk, |m| {
         std.sync.Mutex.with(m) { mut dm =>
             (dm.asleep, dm.held_all, dm.pods.clone(), dm.listening_ms)
@@ -574,11 +526,7 @@ pub fn desk_tick_round(
     })
     if asleep_now || held_now { return }
 
-    // 5. Scan active runs (`queued` / `running`) for:
-    //    (a) Crash recovery (ours, `status = 'running'`, NOT in `DeskMem.active`)
-    //    (b) Starting our own queued runs
-    //    (c) Claiming `NOBODY` runs (triggers / phone queue)
-    //    (d) Taking over runs from leaving / silent pods
+    // 4. Scan active runs for crash recovery, `NOBODY` claims, and dead-pod takeovers
     let .Ok(ro) = writer.open_readonly_db() else { return }
     let (order, off) = load_run_placement(ro)
     let online_pods = build_online_pod_list(hub_pods, own_pod_id.clone(), timing.silent_ms)
@@ -588,7 +536,6 @@ pub fn desk_tick_round(
         if ranked[i] == own_pod_id { my_rank = i.to_i64(); break }
     }
 
-    // Collect active runs ordered oldest-first so thread ordering (`S14`) is preserved
     let rows: Vec<ScanRunRow> = []
     if ro.query_rows_bin(
         "SELECT r.id, r.agent_id, r.thread_id, r.pod_id, r.epoch, r.status, r.created_at, r.due_at, r.waiting_json, t.pinned_pod_id FROM agent_runs r LEFT JOIN threads t ON t.id = r.thread_id WHERE r.status IN ('queued', 'running') ORDER BY r.created_at ASC, r.id ASC",
@@ -616,17 +563,19 @@ pub fn desk_tick_round(
     }
     helmd_sqlite.Db.close(ro)
 
-    // Track threads that already have an earlier blocking active run (`S14` serial order, `S12` exception)
     let busy_threads: Map<str, bool> = Map.new()
 
     for i in 0u64..rows.len() {
         let row = rows[i].clone()
         let thread_blocked = busy_threads.contains(row.thread_id.clone())
-        let is_active_here = std.sync.Shared.with(desk, |m| {
-            std.sync.Mutex.with(m) { mut dm => dm.active.contains(row.id.clone()) }
-        })
 
-        // Mark thread busy for later runs UNLESS this run is a waiting `NOBODY` run pinned to an offline pod (`S12`!)
+        // Check whether an active AgentRuntime worker is currently executing this run
+        let running_here = false
+        for j in 0u64..active_pids.len() {
+            let (prid, _, _) = active_pids[j].clone()
+            if prid == row.id { running_here = true; break }
+        }
+
         let blocks_later = true
         if row.pod_id == NOBODY_POD_ID {
             if row.pinned_pod_opt.clone() is .Some(pp) {
@@ -637,20 +586,25 @@ pub fn desk_tick_round(
         }
         if blocks_later { busy_threads.insert(row.thread_id.clone(), true) }
 
-        if is_active_here { continue }
+        if running_here { continue }
 
-        // (a) Crash recovery: our own run stuck in `running` after `kill -9` + restart (`killed` scenario!)
+        // (a) Crash recovery: ONLY runs that were already `running` from a PREVIOUS process (`startup_orphans`)!
+        //     Fresh workers started by THIS process are NEVER mistaken for crashed runs.
         if row.pod_id == own_pod_id && row.status == "running" {
+            let is_orphan = std.sync.Shared.with(desk, |m| {
+                std.sync.Mutex.with(m) { mut dm =>
+                    let hit = false
+                    for oi in 0u64..dm.startup_orphans.len() {
+                        let (orid, oep) = dm.startup_orphans[oi].clone()
+                        if orid == row.id && oep == row.epoch { hit = true; break }
+                    }
+                    hit
+                }
+            })
+            if !is_orphan { continue }
             let own_cp = cp_load_own(data_dir.clone(), row.id.clone())
             let cp_matches = match own_cp.clone() { .Some(c) => c.epoch == row.epoch, .None => false }
-            if !cp_matches {
-                if writer.acquire() is .Some(st) {
-                    let now = alone_now_iso()
-                    let _ = st.eng.commit("agent_runs", row.id.clone(), "patch", "{\"status\":\"failed\",\"error\":\"Helm was restarted in the middle of this turn.\",\"finished_at\":${std.json.encode(now)}}", false, .None, .None)
-                    writer.put(st)
-                }
-                continue
-            }
+            if !cp_matches { continue }
             let next_epoch_opt: Option<i64> = match hub_opt.clone() {
                 .Some((hu, hk)) => {
                     if !hub_online { .None }
@@ -659,28 +613,31 @@ pub fn desk_tick_round(
                 .None => .Some(row.epoch + 1i64),
             }
             if next_epoch_opt is .Some(new_ep) {
+                std.sync.Shared.with(desk, |m| {
+                    std.sync.Mutex.with(m) { mut dm =>
+                        let kept: Vec<(str, i64)> = []
+                        for oi in 0u64..dm.startup_orphans.len() {
+                            let (orid, oep) = dm.startup_orphans[oi].clone()
+                            if !(orid == row.id && oep == row.epoch) { kept.push((orid, oep)) }
+                        }
+                        dm.startup_orphans = kept
+                    }
+                })
                 if writer.acquire() is .Some(st) {
                     continuity_post_earlier_part(mut st, row.id.clone(), row.thread_id.clone(), row.agent_id.clone(), own_cp.clone())
                     let patch = "{\"pod_id\":${std.json.encode(own_pod_id.clone())},\"epoch\":${std.text.show(new_ep)},\"status\":\"queued\",\"started_at\":null}"
                     let _ = st.eng.commit("agent_runs", row.id.clone(), "patch", patch, false, .None, .None)
+                    wake_agents_coordinator(st.eng.db)
                     writer.put(st)
                 }
                 if hub_opt is .Some(_) {
                     let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, false)
                 }
-                desk_launch_worker_for_row(bg_env.clone(), writer, desk, row.id, row.thread_id, row.agent_id, new_ep, row.due_at_opt, row.waiting_json_opt, mut worker_threads)
             }
             continue
         }
 
-        // (b) Our own `queued` run -> start it (respecting thread order unless `S12` unblocked)
-        if row.pod_id == own_pod_id && row.status == "queued" {
-            if thread_blocked { continue }
-            desk_launch_worker_for_row(bg_env.clone(), writer, desk, row.id, row.thread_id, row.agent_id, row.epoch, row.due_at_opt, row.waiting_json_opt, mut worker_threads)
-            continue
-        }
-
-        // (c) `NOBODY` queued run (triggers, webhooks, phone queue `S14`)
+        // (b) `NOBODY` queued run (triggers, webhooks, phone queue `S14`)
         if row.pod_id == NOBODY_POD_ID && row.status == "queued" {
             if thread_blocked { continue }
             let .Some((hu, hk)) = hub_opt.clone() else { continue }
@@ -697,18 +654,17 @@ pub fn desk_tick_round(
                 let cre_ms = parse_iso_ms_pub(row.created_at.clone()) ?? now_ms
                 if (now_ms - cre_ms) < (eff_rank * timing.beat_ms * 3i64) { continue }
             }
-            // Register in `dm.claims` BEFORE claiming so Hub never gives the claim back on an intervening beat (Rule 4)!
             desk_add_claim(desk, row.id.clone())
             if desk_claim_run_from_hub(bg_env.proxy_port, hu.clone(), hk.clone(), own_pod_id.clone(), row.id.clone(), row.epoch, NOBODY_POD_ID, hub_pods, listening_ms, timing.silent_ms) is .Some(new_ep) {
                 let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, false)
                 let moved = if writer.acquire() is .Some(st) {
                     let patch = "{\"pod_id\":${std.json.encode(own_pod_id.clone())},\"epoch\":${std.text.show(new_ep)},\"status\":\"queued\",\"started_at\":null}"
                     let ok = st.eng.commit("agent_runs", row.id.clone(), "patch", patch, false, .None, .None) is .Ok(_)
+                    if ok { wake_agents_coordinator(st.eng.db) }
                     writer.put(st)
                     ok
                 } else { false }
                 if moved {
-                    desk_launch_worker_for_row(bg_env.clone(), writer, desk, row.id.clone(), row.thread_id, row.agent_id, new_ep, row.due_at_opt, row.waiting_json_opt, mut worker_threads)
                     let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, false)
                 }
             }
@@ -716,7 +672,7 @@ pub fn desk_tick_round(
             continue
         }
 
-        // (d) Takeover of ANOTHER pod's run when that pod is leaving or silent >= `silent_ms`!
+        // (c) Takeover of ANOTHER pod's run when that pod is leaving or silent >= `silent_ms`!
         if row.pod_id != own_pod_id && row.pod_id != NOBODY_POD_ID {
             let .Some((hu, hk)) = hub_opt.clone() else { continue }
             if !hub_online || my_rank < 0i64 { continue }
@@ -755,11 +711,11 @@ pub fn desk_tick_round(
                     continuity_post_earlier_part(mut st, row.id.clone(), row.thread_id.clone(), row.agent_id.clone(), their_cp.clone())
                     let patch = "{\"pod_id\":${std.json.encode(own_pod_id.clone())},\"epoch\":${std.text.show(new_ep)},\"status\":\"queued\",\"started_at\":null}"
                     let ok = st.eng.commit("agent_runs", row.id.clone(), "patch", patch, false, .None, .None) is .Ok(_)
+                    if ok { wake_agents_coordinator(st.eng.db) }
                     writer.put(st)
                     ok
                 } else { false }
                 if moved {
-                    desk_launch_worker_for_row(bg_env.clone(), writer, desk, row.id.clone(), row.thread_id, row.agent_id, new_ep, row.due_at_opt, row.waiting_json_opt, mut worker_threads)
                     let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, false)
                 }
             }
@@ -790,69 +746,9 @@ priv fn desk_remove_claim(desk: view std.sync.Shared<std.sync.Mutex<DeskMem>>, r
     })
 }
 
-priv fn desk_launch_worker_for_row(
-    bg_env: BgEnvSnapshot,
-    writer: view AloneWriter,
-    desk: view std.sync.Shared<std.sync.Mutex<DeskMem>>,
-    run_id: str,
-    thread_id: str,
-    agent_id: str,
-    epoch: i64,
-    due_at_opt: Option<str>,
-    waiting_json_opt: Option<str>,
-    mut worker_threads: Vec<std.sys.Thread<u64>>,
-) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Threads, crypto.Crypto } {
-    let cmd_opt: Option<(str, Vec<str>)> = match writer.open_readonly_db() {
-        .Ok(ro) => {
-            let c = resolve_role_acp_command(ro, agent_id.clone(), writer.pod_id.clone())
-            helmd_sqlite.Db.close(ro)
-            c
-        },
-        .Err(_) => .None,
-    }
-    if cmd_opt is .None && !bg_env.fake_runner {
-        return
-    }
-    let init_cp = RunCheckpointData {
-        run_id: run_id.clone(), thread_id: thread_id.clone(), pod_id: writer.pod_id.clone(),
-        epoch, rev: 0i64, base: 0i64, after: 0i64, steps: [],
-    }
-    let registered = std.sync.Shared.with(desk, |m| {
-        std.sync.Mutex.with(m) { mut dm =>
-            if dm.active.contains(run_id.clone()) { false }
-            else {
-                dm.active.insert(run_id.clone(), ActiveRunEntry {
-                    run_id: run_id.clone(), thread_id: thread_id.clone(), agent_id: agent_id.clone(),
-                    epoch, pid: 0u64, frozen: false, cancel_requested: false, lost_decided: false,
-                    held_since_ms: 0i64, cp: init_cp.clone(),
-                })
-                true
-            }
-        }
-    })
-    if !registered { return }
-    let wargs = RunWorkerArgs {
-        writer: writer.share(),
-        desk: std.sync.Shared.share(desk),
-        bg_env: bg_env.clone(),
-        run_id: run_id.clone(),
-        thread_id: thread_id.clone(),
-        agent_id: agent_id.clone(),
-        epoch,
-        due_at_opt: due_at_opt.clone(),
-        waiting_json_opt: waiting_json_opt.clone(),
-        cmd_opt,
-    }
-    match continuity_spawn_run_worker(move wargs) {
-        .Some(wt) => worker_threads.push(move wt),
-        .None => worker_cleanup(desk, writer.data_dir.clone(), run_id),
-    }
-}
-
 // ============================================================================
 // Continuity RPCs (`power.sleeping`, `power.woke`, `runs.continue_here`,
-// `run.dispatch`, `board.dispatch`, upgraded `threads.create`/`send`,
-// `runs.list`/`cancel`, `mesh.pods.list`)
+// `board.dispatch`, `threads.create` with `pinnedPodId`, `mesh.pods.list`)
 // ============================================================================
 
 pub fn continuity_desk_rpc(
@@ -865,7 +761,7 @@ pub fn continuity_desk_rpc(
     let pb = std.bytes.of_str(ctx.params_raw.clone())
     let pc = std.json.Cursor.new(pb.view_of())
 
-    // 1. `power.sleeping`: freeze active PIDs immediately, mark asleep, send `leaving: "sleep"` beat to Hub!
+    // 1. `power.sleeping`: freeze active PIDs immediately, mark asleep + held, send `leaving: "sleep"` beat!
     if m == "power.sleeping" {
         let pids = read_active_pids_file(st.data_dir.clone())
         for i in 0u64..pids.len() {
@@ -873,8 +769,8 @@ pub fn continuity_desk_rpc(
             freeze_pid_tree(pid)
         }
         let _ = st.eng.db.exec("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.asleep', '1')")
+        let _ = st.eng.db.exec("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.held', '1')")
 
-        // Send immediate `leaving: "sleep"` beat to Hub + push ops before returning!
         if hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some((hu, hk, _, _, _)) {
             let now_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + 1i64
             let b = std.bytes.Bytes.with_capacity(512u64)
@@ -897,7 +793,6 @@ pub fn continuity_desk_rpc(
             b.push_bytes(cps_b.view_of())
             b.push_str("],\"have\":{}}")
             let _ = hub_http_text_req(.Post, "${hu}/api/sync/runs/beat", .Some(hk.clone()), .Some(helmd_oplog.bytes_to_str(b)))
-            // Push any unpushed local ops so Hub has our latest messages before lid closes!
             let bge = capture_bg_env()
             let cur_res = hub_http_bg_text_req(bge.proxy_port, .Get, "${hu}/api/sync/cursor", .Some(hk.clone()), .None)
             if cur_res is .Ok((200u16, cbody)) {
@@ -922,13 +817,13 @@ pub fn continuity_desk_rpc(
         return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}")))
     }
 
-    // 2. `power.woke`: clear asleep flag (Desk loop will beat Hub, sync ops, and thaw or kill held runs!)
+    // 2. `power.woke`: clear asleep flag (Desk loop beats Hub, syncs ops, and thaws or kills held runs!)
     if m == "power.woke" {
         let _ = st.eng.db.exec("INSERT OR REPLACE INTO local_meta (key, value) VALUES ('continuity.asleep', '0')")
         return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}")))
     }
 
-    // 3. `runs.continue_here`: take over a run (even a pinned one!) on THIS pod
+    // 3. `runs.continue_here`: take over a run (even a pinned one!) on THIS pod and wake AgentRuntime!
     if m == "runs.continue_here" {
         let rid = match (try pc.opt_str("runId")) {
             .Ok(.Some(v)) => v,
@@ -970,16 +865,16 @@ pub fn continuity_desk_rpc(
         if st.eng.commit("agent_runs", rid.clone(), "patch", patch, false, .None, .None) is .Err(e) {
             return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", e)))
         }
+        wake_agents_coordinator(st.eng.db)
         let ev = "{\"type\":\"run.updated\",\"runId\":${std.json.encode(rid.clone())},\"status\":\"queued\"}"
         return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"runId\":${std.json.encode(rid)},\"epoch\":${std.text.show(next_ep)}}"), .Some(("runs", "run.updated", ev))))
     }
 
-    // 4. `run.dispatch` & `board.dispatch`
-    if m == "run.dispatch" || m == "board.dispatch" {
+    // 4. `board.dispatch`: queue run on task's thread and wake AgentRuntime!
+    if m == "board.dispatch" {
         let tid = match (try pc.opt_str("threadId")) {
             .Ok(.Some(v)) => v,
             _ => {
-                // For `board.dispatch`, accept `taskId` and find/create its thread
                 let tk = match (try pc.opt_str("taskId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "threadId or taskId is required"))) }
                 let existing_tid = ""
                 if st.eng.db.query_rows_bin("SELECT id FROM threads WHERE task_id = ? LIMIT 1", "[${std.json.encode(tk.clone())}]") is .Some(trb) {
@@ -1001,7 +896,7 @@ pub fn continuity_desk_rpc(
         if st.eng.commit("agent_runs", rid.clone(), "upsert", rf, false, .None, .None) is .Err(e) {
             return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", e)))
         }
-        let _ = run_executor_start(RunStartRequest { run_id: rid.clone(), thread_id: tid, role_id: aid, task_id: .None, trigger_id: .None, prompt: "", reason: m.clone() })
+        wake_agents_coordinator(st.eng.db)
         let ev = "{\"type\":\"run.updated\",\"runId\":${std.json.encode(rid.clone())},\"status\":\"queued\"}"
         return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, "{\"runId\":${std.json.encode(rid)},\"status\":\"queued\"}"), .Some(("runs", "run.updated", ev))))
     }
@@ -1038,285 +933,7 @@ pub fn continuity_desk_rpc(
         }
     }
 
-    // 6. Upgraded `threads.send`: persists message AND creates queued `agent_runs` row when `wake != false`,
-    //    returning `{ message, runId }`! Respects `targetPodId`, `from: "phone"`, `pinned_pod_id`, `runPlacement.off`.
-    if m == "threads.send" {
-        let tid = match (try pc.opt_str("threadId")) {
-            .Ok(.Some(v)) => v,
-            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "threadId is required"))),
-        }
-        let content = match (try pc.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
-        let author_type = match (try pc.opt_str("authorType")) { .Ok(.Some(v)) => v, _ => "owner" }
-        let author_id = match (try pc.opt_str("authorId")) { .Ok(.Some(v)) => v, _ => "owner" }
-        let author_name = match (try pc.opt_str("authorName")) { .Ok(.Some(v)) => v, _ => "Owner" }
-        let wake = match (try pc.opt_bool("wake")) { .Ok(.Some(v)) => v, _ => true }
-        let from_s = match (try pc.opt_str("from")) { .Ok(.Some(v)) => v, _ => "" }
-        let target_pod_opt: Option<str> = match (try pc.opt_str("targetPodId")) { .Ok(v) => v, _ => .None }
-        let att_json = "[]"
-        if (try pc.opt_field("attachments")) is .Ok(.Some(ac)) {
-            let ab = std.bytes.Bytes.with_capacity(64u64)
-            if helmd_oplog.write_canonical_cursor(ac, mut ab) { att_json = helmd_oplog.bytes_to_str(ab) }
-        }
-
-        let .Some(trb) = st.eng.db.query_rows_bin("SELECT kind, task_id, role_id, pinned_pod_id FROM threads WHERE id = ? LIMIT 1", "[${std.json.encode(tid.clone())}]") else {
-            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found")))
-        }
-        let trv = trb.view_of()
-        if trv.len() < 8u64 || helmd_oplog.bin_u32(trv, 0u64) == 0u32 {
-            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "thread not found")))
-        }
-        let (tkind, tp1) = helmd_oplog.bin_str(trv, 8u64)
-        let (ttask_opt, tp2) = helmd_oplog.bin_opt_str(trv, tp1)
-        let (trole, tp3) = helmd_oplog.bin_str(trv, tp2)
-        let (tpinned_opt, _) = helmd_oplog.bin_opt_str(trv, tp3)
-
-        let mid = alone_new_id("msg")
-        let now = alone_now_iso()
-        let is_task_msg = tkind == "task_thread" && (ttask_opt is .Some(_))
-        let tbl = if is_task_msg { "task_messages" } else { "thread_messages" }
-
-        let mf = std.bytes.Bytes.with_capacity(content.len() + att_json.len() + 256u64)
-        mf.push_byte(123u8)
-        json_push_kv_str(mut mf, "id", mid.clone(), true)
-        if is_task_msg {
-            if ttask_opt.clone() is .Some(tk) { json_push_kv_str(mut mf, "task_id", tk, false) }
-        }
-        json_push_kv_str(mut mf, "thread_id", tid.clone(), false)
-        json_push_kv_str(mut mf, "author_type", author_type.clone(), false)
-        json_push_kv_str(mut mf, "author_id", author_id.clone(), false)
-        json_push_kv_str(mut mf, "author_name", author_name.clone(), false)
-        json_push_kv_str(mut mf, "content", content.clone(), false)
-        json_push_kv_str(mut mf, "attachments_json", att_json.clone(), false)
-        json_push_kv_str(mut mf, "tool_calls_json", "[]", false)
-        json_push_kv_str(mut mf, "pod_id", st.pod_id.clone(), false)
-        json_push_kv_str(mut mf, "created_at", now.clone(), false)
-        mf.push_byte(125u8)
-        if st.eng.commit(tbl, mid.clone(), "upsert", helmd_oplog.bytes_to_str(mf), false, .None, .None) is .Err(e) {
-            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", e)))
-        }
-        let _ = st.eng.commit("threads", tid.clone(), "patch", "{\"updated_at\":${std.json.encode(now.clone())}}", false, .None, .None)
-
-        // Create queued `agent_runs` row if `wake == true` and an ACP command / runner is configured or Hub is active!
-        let run_id_opt: Option<str> = .None
-        if wake {
-            let role_id = if trole.len() > 0u64 { trole } else { helmd_oplog.DEFAULT_MAIN_AGENT_ID }
-            let has_runner = resolve_role_acp_command(st.eng.db, role_id.clone(), st.pod_id.clone()) is .Some(_)
-                || (std.sys.Env.var("HELM_FAKE_RUNNER") ?? "") == "1"
-            let hub_cfg = hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some(_)
-            let (order, off) = load_run_placement(st.eng.db)
-            let own_off = str_vec_contains(off, st.pod_id.clone())
-
-            // Determine `pod_id` for the new run
-            let chosen_pod = match target_pod_opt {
-                .Some(tp) => if tp.len() > 0u64 { tp } else { st.pod_id.clone() },
-                .None => {
-                    if tpinned_opt.clone() is .Some(pp) {
-                        if pp.len() > 0u64 { pp } else { st.pod_id.clone() }
-                    } else if (from_s == "phone" || own_off) && hub_cfg {
-                        // Pick best online pod from Hub pods; if none online, queue as `NOBODY` (`S14`!)
-                        let online_list = load_online_pods_from_meta(st.eng.db, st.pod_id.clone())
-                        let here_arg: Option<str> = if from_s == "phone" { .None } else { .Some(st.pod_id.clone()) }
-                        pick_preferred_pod(order, off, online_list, here_arg) ?? NOBODY_POD_ID
-                    } else {
-                        st.pod_id.clone()
-                    }
-                },
-            }
-
-            if has_runner || chosen_pod == NOBODY_POD_ID || hub_cfg {
-                let rid = alone_new_id("run")
-                let rf = std.bytes.Bytes.with_capacity(384u64)
-                rf.push_byte(123u8)
-                json_push_kv_str(mut rf, "id", rid.clone(), true)
-                json_push_kv_str(mut rf, "agent_id", role_id.clone(), false)
-                json_push_kv_str(mut rf, "thread_id", tid.clone(), false)
-                if ttask_opt is .Some(tk) { json_push_kv_str(mut rf, "task_id", tk, false) }
-                json_push_kv_str(mut rf, "pod_id", chosen_pod.clone(), false)
-                json_push_kv_i64(mut rf, "epoch", 1i64, false)
-                json_push_kv_str(mut rf, "status", "queued", false)
-                json_push_kv_str(mut rf, "model", "default", false)
-                json_push_kv_str(mut rf, "waiting_json", "[${std.json.encode(mid.clone())}]", false)
-                json_push_kv_str(mut rf, "created_at", now.clone(), false)
-                rf.push_byte(125u8)
-                if st.eng.commit("agent_runs", rid.clone(), "upsert", helmd_oplog.bytes_to_str(rf), false, .None, .None) is .Ok(_) {
-                    run_id_opt = .Some(rid.clone())
-                    if chosen_pod == st.pod_id {
-                        let _ = run_executor_start(RunStartRequest { run_id: rid, thread_id: tid.clone(), role_id, task_id: ttask_opt.clone(), trigger_id: .None, prompt: content.clone(), reason: "threads.send" })
-                    }
-                }
-            }
-        }
-
-        let msg_out = std.bytes.Bytes.with_capacity(content.len() + 256u64)
-        msg_out.push_byte(123u8)
-        json_push_kv_str(mut msg_out, "id", mid, true)
-        json_push_kv_str(mut msg_out, "threadId", tid.clone(), false)
-        json_push_kv_str(mut msg_out, "authorType", author_type, false)
-        json_push_kv_str(mut msg_out, "authorId", author_id, false)
-        json_push_kv_str(mut msg_out, "authorName", author_name, false)
-        json_push_kv_str(mut msg_out, "content", content, false)
-        json_push_kv_raw(mut msg_out, "attachments", att_json, false)
-        json_push_kv_raw(mut msg_out, "toolCalls", "[]", false)
-        json_push_kv_str(mut msg_out, "podId", st.pod_id.clone(), false)
-        json_push_kv_str(mut msg_out, "createdAt", now, false)
-        msg_out.push_byte(125u8)
-        let ms = helmd_oplog.bytes_to_str(msg_out)
-        let res_j = match run_id_opt {
-            .Some(rid) => "{\"message\":${ms.clone()},\"runId\":${std.json.encode(rid)}}",
-            .None => "{\"message\":${ms.clone()}}",
-        }
-        let ev = "{\"type\":\"message.created\",\"threadId\":${std.json.encode(tid)},\"message\":${ms}}"
-        return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, res_j), .Some(("threads", "message.created", ev))))
-    }
-
-    // 7. Upgraded `runs.get` (returns full run object!), `runs.list` (adds `triggerId` filter!) & `runs.cancel`
-    if m == "runs.get" {
-        let rid = match (try pc.opt_str("runId")) {
-            .Ok(.Some(v)) => v,
-            _ => match (try pc.opt_str("id")) {
-                .Ok(.Some(v)) => v,
-                _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "runId is required"))),
-            },
-        }
-        let .Some(rb) = st.eng.db.query_rows_bin(
-            "SELECT id, agent_id, thread_id, task_id, pod_id, epoch, status, model, summary, error, trigger_id, due_at, created_at, started_at, finished_at FROM agent_runs WHERE id = ? LIMIT 1",
-            "[${std.json.encode(rid)}]",
-        ) else {
-            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "run not found")))
-        }
-        let rv = rb.view_of()
-        if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 {
-            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "run not found")))
-        }
-        let (r_id, p1) = helmd_oplog.bin_str(rv, 8u64)
-        let (aid, p2) = helmd_oplog.bin_str(rv, p1)
-        let (tid, p3) = helmd_oplog.bin_str(rv, p2)
-        let (tkid, p4) = helmd_oplog.bin_opt_str(rv, p3)
-        let (pid, p5) = helmd_oplog.bin_str(rv, p4)
-        let (ep, p6) = helmd_oplog.bin_i64(rv, p5)
-        let (stat, p7) = helmd_oplog.bin_str(rv, p6)
-        let (mdl, p8) = helmd_oplog.bin_str(rv, p7)
-        let (sum, p9) = helmd_oplog.bin_opt_str(rv, p8)
-        let (err, p10) = helmd_oplog.bin_opt_str(rv, p9)
-        let (trid, p11) = helmd_oplog.bin_opt_str(rv, p10)
-        let (dat, p12) = helmd_oplog.bin_opt_str(rv, p11)
-        let (cre, p13) = helmd_oplog.bin_str(rv, p12)
-        let (sta, p14) = helmd_oplog.bin_opt_str(rv, p13)
-        let (fin, _) = helmd_oplog.bin_opt_str(rv, p14)
-        let out = std.bytes.Bytes.with_capacity(384u64)
-        out.push_str("{\"run\":{")
-        json_push_kv_str(mut out, "id", r_id, true)
-        json_push_kv_str(mut out, "agentId", aid, false)
-        json_push_kv_str(mut out, "threadId", tid, false)
-        if tkid is .Some(tk) { json_push_kv_str(mut out, "taskId", tk, false) }
-        json_push_kv_str(mut out, "podId", pid, false)
-        json_push_kv_i64(mut out, "epoch", ep, false)
-        json_push_kv_str(mut out, "status", stat, false)
-        json_push_kv_str(mut out, "model", mdl, false)
-        if sum is .Some(sm) { json_push_kv_str(mut out, "summary", sm, false) }
-        if err is .Some(er) { json_push_kv_str(mut out, "error", er, false) }
-        if trid is .Some(tr) { json_push_kv_str(mut out, "triggerId", tr, false) }
-        if dat is .Some(da) { json_push_kv_str(mut out, "dueAt", da, false) }
-        json_push_kv_str(mut out, "createdAt", cre, false)
-        if sta is .Some(s) { json_push_kv_str(mut out, "startedAt", s, false) }
-        if fin is .Some(fn_) { json_push_kv_str(mut out, "finishedAt", fn_, false) }
-        out.push_str("}}")
-        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out))))
-    }
-
-    if m == "runs.list" {
-        let tid_opt: Option<str> = match (try pc.opt_str("threadId")) { .Ok(v) => v, _ => .None }
-        let trg_opt: Option<str> = match (try pc.opt_str("triggerId")) { .Ok(v) => v, _ => .None }
-        let (sql, sp) = match trg_opt {
-            .Some(tr) => ("SELECT id, agent_id, thread_id, task_id, pod_id, epoch, status, model, summary, error, trigger_id, due_at, created_at, started_at, finished_at FROM agent_runs WHERE trigger_id = ? ORDER BY created_at DESC LIMIT 100", "[${std.json.encode(tr)}]"),
-            .None => match tid_opt {
-                .Some(t) => ("SELECT id, agent_id, thread_id, task_id, pod_id, epoch, status, model, summary, error, trigger_id, due_at, created_at, started_at, finished_at FROM agent_runs WHERE thread_id = ? ORDER BY created_at DESC LIMIT 100", "[${std.json.encode(t)}]"),
-                .None => ("SELECT id, agent_id, thread_id, task_id, pod_id, epoch, status, model, summary, error, trigger_id, due_at, created_at, started_at, finished_at FROM agent_runs ORDER BY created_at DESC LIMIT 100", "[]"),
-            },
-        }
-        let out = std.bytes.Bytes.with_capacity(512u64)
-        out.push_str("{\"items\":[")
-        if st.eng.db.query_rows_bin(sql, sp) is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 {
-                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
-                let pos: u64 = 8u64
-                for r in 0u64..nrows {
-                    let (rid, p1) = helmd_oplog.bin_str(rv, pos)
-                    let (aid, p2) = helmd_oplog.bin_str(rv, p1)
-                    let (tid, p3) = helmd_oplog.bin_str(rv, p2)
-                    let (tkid, p4) = helmd_oplog.bin_opt_str(rv, p3)
-                    let (pid, p5) = helmd_oplog.bin_str(rv, p4)
-                    let (ep, p6) = helmd_oplog.bin_i64(rv, p5)
-                    let (stat, p7) = helmd_oplog.bin_str(rv, p6)
-                    let (mdl, p8) = helmd_oplog.bin_str(rv, p7)
-                    let (sum, p9) = helmd_oplog.bin_opt_str(rv, p8)
-                    let (err, p10) = helmd_oplog.bin_opt_str(rv, p9)
-                    let (trid, p11) = helmd_oplog.bin_opt_str(rv, p10)
-                    let (dat, p12) = helmd_oplog.bin_opt_str(rv, p11)
-                    let (cre, p13) = helmd_oplog.bin_str(rv, p12)
-                    let (sta, p14) = helmd_oplog.bin_opt_str(rv, p13)
-                    let (fin, p15) = helmd_oplog.bin_opt_str(rv, p14)
-                    pos = p15
-                    if r > 0u64 { out.push_byte(44u8) }
-                    out.push_byte(123u8)
-                    json_push_kv_str(mut out, "id", rid, true)
-                    json_push_kv_str(mut out, "agentId", aid, false)
-                    json_push_kv_str(mut out, "threadId", tid, false)
-                    if tkid is .Some(tk) { json_push_kv_str(mut out, "taskId", tk, false) }
-                    json_push_kv_str(mut out, "podId", pid, false)
-                    json_push_kv_i64(mut out, "epoch", ep, false)
-                    json_push_kv_str(mut out, "status", stat, false)
-                    json_push_kv_str(mut out, "model", mdl, false)
-                    if sum is .Some(sm) { json_push_kv_str(mut out, "summary", sm, false) }
-                    if err is .Some(er) { json_push_kv_str(mut out, "error", er, false) }
-                    if trid is .Some(tr) { json_push_kv_str(mut out, "triggerId", tr, false) }
-                    if dat is .Some(da) { json_push_kv_str(mut out, "dueAt", da, false) }
-                    json_push_kv_str(mut out, "createdAt", cre, false)
-                    if sta is .Some(s) { json_push_kv_str(mut out, "startedAt", s, false) }
-                    if fin is .Some(fn_) { json_push_kv_str(mut out, "finishedAt", fn_, false) }
-                    out.push_byte(125u8)
-                }
-            }
-        }
-        out.push_str("]}")
-        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out))))
-    }
-
-    if m == "runs.cancel" {
-        let rid = match (try pc.opt_str("runId")) {
-            .Ok(.Some(v)) => v,
-            _ => match (try pc.opt_str("id")) {
-                .Ok(.Some(v)) => v,
-                _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "runId is required"))),
-            },
-        }
-        // Kill local process tree immediately if running on this pod
-        let pids = read_active_pids_file(st.data_dir.clone())
-        for i in 0u64..pids.len() {
-            let (prid, ppid) = pids[i].clone()
-            if prid == rid { kill_pid_tree(ppid) }
-        }
-        // Look up current `pod_id` and `epoch` so `merge_run` applies `cancelled` cleanly at any epoch!
-        let cur_pod = st.pod_id.clone()
-        let cur_ep: i64 = 1i64
-        if st.eng.db.query_rows_bin("SELECT pod_id, epoch FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(rid.clone())}]") is .Some(crb) {
-            let crv = crb.view_of()
-            if crv.len() >= 8u64 && helmd_oplog.bin_u32(crv, 0u64) > 0u32 {
-                let (cp, p1) = helmd_oplog.bin_str(crv, 8u64)
-                let (ce, _) = helmd_oplog.bin_i64(crv, p1)
-                cur_pod = cp
-                cur_ep = ce
-            }
-        }
-        let now = alone_now_iso()
-        let patch = "{\"pod_id\":${std.json.encode(cur_pod)},\"epoch\":${std.text.show(cur_ep)},\"status\":\"cancelled\",\"finished_at\":${std.json.encode(now)}}"
-        let _ = st.eng.commit("agent_runs", rid.clone(), "patch", patch, false, .None, .None)
-        let ev = "{\"type\":\"run.updated\",\"runId\":${std.json.encode(rid.clone())},\"status\":\"cancelled\"}"
-        return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"cancelled\":true,\"runId\":${std.json.encode(rid)}}"), .Some(("runs", "run.updated", ev))))
-    }
-
-    // 8. Upgraded `mesh.pods.list`: includes live `computers: [{ podId, online, off? }]` from Hub beats!
+    // 6. Upgraded `mesh.pods.list`: includes live `computers: [{ podId, online, off? }]` from Hub beats!
     if m == "mesh.pods.list" {
         let (_, off) = load_run_placement(st.eng.db)
         let out = std.bytes.Bytes.with_capacity(512u64)
@@ -1354,7 +971,7 @@ pub fn continuity_desk_rpc(
     AloneRpcDispatch.Unhandled
 }
 
-priv fn load_online_pods_from_meta(db: helmd_sqlite.Db, own_pod_id: str) -> Vec<str> needs { helmd_sqlite.Sqlite } {
+pub fn load_online_pods_from_meta(db: helmd_sqlite.Db, own_pod_id: str) -> Vec<str> needs { helmd_sqlite.Sqlite } {
     let out: Vec<str> = [own_pod_id.clone()]
     let hub_meta = db.get_local_meta("continuity.hub_pods") ?? "[]"
     let hc = std.json.Cursor.new(std.bytes.of_str(hub_meta).view_of())

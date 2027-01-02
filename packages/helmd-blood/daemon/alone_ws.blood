@@ -553,7 +553,7 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
 pub linear struct AloneWsHub {
     pub ch: std.sync.Channel<WsHubCmd>
     pub tx: std.sync.Sink<WsHubCmd>
-    pub waker: std.sys.Waker
+    pub waker: std.sync.Shared<std.sync.Mutex<std.sys.Waker>>
     pub stop: std.sync.Shared<std.sync.Atomic<u64>>
     pub bus: std.sync.Shared<std.sync.Mutex<EventBusCore>>
     pub thread: std.sys.Thread<u64>
@@ -567,10 +567,11 @@ pub fn AloneWsHub.start(
     let .Ok(poller) = (try std.sys.Poll.open()) else {
         return .None
     }
-    let .Ok(waker) = (try poller.waker(std.sys.Token { raw: ALONE_WS_WAKE_TOKEN })) else {
+    let .Ok(waker_raw) = (try poller.waker(std.sys.Token { raw: ALONE_WS_WAKE_TOKEN })) else {
         let _ = try std.sys.Poll.close(mut poller)
         return .None
     }
+    let waker = std.sync.Shared.new(std.sync.Mutex.new(move waker_raw))
     let ch = std.sync.Channel.unbounded<WsHubCmd>()
     let tx = ch.sink()
     let rx = std.sync.Channel.with_receiver(ch) { r => r.share() }
@@ -610,7 +611,7 @@ pub fn AloneWsHub.start(
             std.sync.Shared.release_mutex(move ob)
             std.sync.Shared.release_mutex(move bus)
             std.sync.Shared.release_atomic(move stop)
-            std.sys.Waker.release(move waker)
+            release_shared_waker(move waker)
             std.sync.Sink.release(move tx)
             std.sync.Channel.release(move ch)
             .None
@@ -644,7 +645,7 @@ pub fn AloneWsHub.publish(hub: view AloneWsHub, topic: str, event_type: str, eve
         }
     })
     let ok = hub.tx.send(WsHubCmd.Broadcast { topic: topic.clone(), event_type: event_type.clone(), wire_json }) is .Ok(_)
-    if ok { hub.waker.wake() }
+    if ok { wake_shared_waker(hub.waker) }
     seq
 }
 
@@ -662,19 +663,31 @@ pub fn AloneWsHub.add_client(hub: view AloneWsHub, raw_fd: i32, init_bytes: Vec<
         token: token.clone(),
         device_id: device_id.clone(),
     }) is .Ok(_)
-    if ok { hub.waker.wake() }
+    if ok { wake_shared_waker(hub.waker) }
     ok
 }
 
 pub fn AloneWsHub.disconnect_token(hub: view AloneWsHub, token: str, code: u16, reason: str) {
     if hub.tx.send(WsHubCmd.DisconnectToken { token: token.clone(), code, reason: reason.clone() }) is .Ok(_) {
-        hub.waker.wake()
+        wake_shared_waker(hub.waker)
     }
 }
 
 pub fn AloneWsHub.disconnect_device(hub: view AloneWsHub, device_id: str, code: u16, reason: str) {
     if hub.tx.send(WsHubCmd.DisconnectDevice { device_id: device_id.clone(), code, reason: reason.clone() }) is .Ok(_) {
-        hub.waker.wake()
+        wake_shared_waker(hub.waker)
+    }
+}
+
+priv fn wake_shared_waker(w: view std.sync.Shared<std.sync.Mutex<std.sys.Waker>>) {
+    std.sync.Shared.with(w, |m| {
+        std.sync.Mutex.with(m) { wk => wk.wake() }
+    })
+}
+
+priv fn release_shared_waker(move w: std.sync.Shared<std.sync.Mutex<std.sys.Waker>>) {
+    std.sync.Shared.release_mutex_with(move w) { move wk =>
+        std.sys.Waker.release(move wk)
     }
 }
 
@@ -684,12 +697,14 @@ pub fn AloneWsHub.disconnect_device(hub: view AloneWsHub, device_id: str, code: 
 pub linear struct AloneEventPublisher {
     pub tx: std.sync.Sink<WsHubCmd>
     pub bus: std.sync.Shared<std.sync.Mutex<EventBusCore>>
+    pub waker: std.sync.Shared<std.sync.Mutex<std.sys.Waker>>
 }
 
 pub fn AloneWsHub.publisher(hub: view AloneWsHub) -> AloneEventPublisher {
     AloneEventPublisher {
         tx: hub.ch.sink(),
         bus: std.sync.Shared.share(hub.bus),
+        waker: std.sync.Shared.share(hub.waker),
     }
 }
 
@@ -718,7 +733,9 @@ pub fn AloneEventPublisher.publish(pub_h: view AloneEventPublisher, topic: str, 
             (s, wj)
         }
     })
-    let _ = pub_h.tx.send(WsHubCmd.Broadcast { topic: topic.clone(), event_type: event_type.clone(), wire_json })
+    if pub_h.tx.send(WsHubCmd.Broadcast { topic: topic.clone(), event_type: event_type.clone(), wire_json }) is .Ok(_) {
+        wake_shared_waker(pub_h.waker)
+    }
     seq
 }
 
@@ -729,15 +746,20 @@ pub fn AloneEventPublisher.last_seq(pub_h: view AloneEventPublisher) -> i64 {
 }
 
 pub fn AloneEventPublisher.disconnect_token(pub_h: view AloneEventPublisher, token: str, code: u16, reason: str) {
-    let _ = pub_h.tx.send(WsHubCmd.DisconnectToken { token: token.clone(), code, reason: reason.clone() })
+    if pub_h.tx.send(WsHubCmd.DisconnectToken { token: token.clone(), code, reason: reason.clone() }) is .Ok(_) {
+        wake_shared_waker(pub_h.waker)
+    }
 }
 
 pub fn AloneEventPublisher.disconnect_device(pub_h: view AloneEventPublisher, device_id: str, code: u16, reason: str) {
-    let _ = pub_h.tx.send(WsHubCmd.DisconnectDevice { device_id: device_id.clone(), code, reason: reason.clone() })
+    if pub_h.tx.send(WsHubCmd.DisconnectDevice { device_id: device_id.clone(), code, reason: reason.clone() }) is .Ok(_) {
+        wake_shared_waker(pub_h.waker)
+    }
 }
 
 pub fn AloneEventPublisher.release(move pub_h: AloneEventPublisher) {
-    let AloneEventPublisher { tx, bus } = move pub_h
+    let AloneEventPublisher { tx, bus, waker } = move pub_h
+    release_shared_waker(move waker)
     std.sync.Shared.release_mutex(move bus)
     std.sync.Sink.release(move tx)
 }
@@ -746,11 +768,11 @@ pub fn AloneWsHub.shutdown(move hub: AloneWsHub) {
     let AloneWsHub { ch, tx, waker, stop, bus, thread } = move hub
     std.sync.Shared.with(stop, |a| a.store(1u64, .Release))
     tx.close()
-    waker.wake()
+    wake_shared_waker(waker)
     let _ = std.sys.Thread.join(move thread)
     std.sync.Shared.release_mutex(move bus)
     std.sync.Shared.release_atomic(move stop)
-    std.sys.Waker.release(move waker)
+    release_shared_waker(move waker)
     std.sync.Sink.release(move tx)
     std.sync.Channel.release(move ch)
 }
