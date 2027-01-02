@@ -330,7 +330,8 @@ priv struct AlonePendingWs {
     caller_kind: i32
     token: str
     device_id: str
-    is_desktop: bool
+    ws_kind: i32 // 0=/ws, 1=/ws/desktop, 2=/ws/chrome-ext
+    origin: Option<str>
 }
 
 priv struct AlonePendingWsTable {
@@ -348,7 +349,7 @@ pub fn dispatch_alone_rpc_core(
     auth_h: Option<str>,
     body: [u8],
     ws_hub: view AloneWsHub,
-) -> (u16, str, Option<AloneEvent>) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+) -> (u16, str, Option<AloneEvent>) needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, crypto.Crypto } {
     let parsed = helmd_protocol.parse_rpc_envelope_strict(body)
     let (id, method, params_is_obj, params_raw) = match parsed {
         .Ok { id, method, params_is_obj, params_raw } => (id, method, params_is_obj, params_raw),
@@ -389,7 +390,7 @@ priv fn handle_alone_http(
     req: http.Request,
     path: str,
     ws_hub: view AloneWsHub,
-) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, crypto.Crypto } {
     let auth_h = req.header("authorization")
     let host_h = req.header("host")
     let orig_h = req.header("origin")
@@ -433,20 +434,6 @@ priv fn handle_alone_http(
     if path.starts_with("/api/internal/antigravity-proxy/") {
         return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-helm-status", "not_in_blood_yet")
     }
-    if req.method() is .Get && path == "/ws/chrome-ext" {
-        if orig_h is .Some(orig) {
-            let lo = std.text.ascii_lower_str(orig.trim())
-            let ok_orig = lo.starts_with("http://127.0.0.1:") || lo.starts_with("http://localhost:")
-                || lo == "tauri://localhost" || lo == "http://tauri.localhost" || lo == "https://tauri.localhost"
-            if !ok_orig {
-                return json_resp(403u16, r#"{"error":"forbidden origin"}"#)
-            }
-        }
-        if req.head().upgrade {
-            return alone_not_implemented_http(path)
-        }
-        return http.Response.text(426u16, "Upgrade Required").with_header("x-helm-status", "not_in_blood_yet")
-    }
     if path.starts_with("/api/desktop/") {
         let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h.clone(), orig_h.clone(), sfs_h) else {
             return json_resp(401u16, r#"{"error":"unauthorized"}"#)
@@ -488,7 +475,7 @@ priv layer AloneExchange(
     ws_hub: view AloneWsHub,
     pending_ws: view std.sync.Mutex<AlonePendingWsTable>,
     started_ns: i64,
-): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+): http.Exchange needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let pol = http.RoutePolicy { max_body: .Some(64u64 * 1024u64 * 1024u64) }
         b.add(.Get, "/", 1u32, pol)?
@@ -532,7 +519,33 @@ priv layer AloneExchange(
             let fid = std.sync.Mutex.with(pending_ws) { mut pt =>
                 pt.next_fid += 1u64
                 let f = pt.next_fid + 100u64
-                pt.map.insert(f, AlonePendingWs { caller_kind: 0i32, token: "", device_id: "", is_desktop: true })
+                pt.map.insert(f, AlonePendingWs { caller_kind: 0i32, token: "", device_id: "", ws_kind: 1i32, origin: orig_h.clone() })
+                f
+            }
+            return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
+        }
+
+        // Native RFC 6455 WebSocket upgrade on `/ws/chrome-ext` -> ArdiaHub in `area_connect`
+        if req.method() is .Get && path == "/ws/chrome-ext" {
+            let orig_h = req.header("origin")
+            if helmd_connect.ardia_check_origin(orig_h.clone()) is .Forbidden {
+                return http.Outcome.Reply(json_resp(403u16, r#"{"error":"forbidden origin"}"#))
+            }
+            if !req.head().upgrade {
+                return http.Outcome.Reply(http.Response.text(426u16, "Upgrade Required"))
+            }
+            let .Some(ws_key) = req.header("sec-websocket-key") else {
+                return http.Outcome.Reply(json_resp(400u16, r#"{"error":"missing sec-websocket-key"}"#))
+            }
+            let accept = http.websocket_accept_key(ws_key.trim().clone())
+            let rhead = http.ResponseHead.new(101u16)
+            let _ = try rhead.headers.append("upgrade", "websocket")
+            let _ = try rhead.headers.append("connection", "Upgrade")
+            let _ = try rhead.headers.append("sec-websocket-accept", accept)
+            let fid = std.sync.Mutex.with(pending_ws) { mut pt =>
+                pt.next_fid += 1u64
+                let f = pt.next_fid + 100u64
+                pt.map.insert(f, AlonePendingWs { caller_kind: 0i32, token: "", device_id: "", ws_kind: 2i32, origin: orig_h.clone() })
                 f
             }
             return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
@@ -570,7 +583,7 @@ priv layer AloneExchange(
             let fid = std.sync.Mutex.with(pending_ws) { mut pt =>
                 pt.next_fid += 1u64
                 let f = pt.next_fid + 100u64
-                pt.map.insert(f, AlonePendingWs { caller_kind: ck, token: tok, device_id: dev_id, is_desktop: false })
+                pt.map.insert(f, AlonePendingWs { caller_kind: ck, token: tok, device_id: dev_id, ws_kind: 0i32, origin: .None })
                 f
             }
             return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
@@ -601,7 +614,11 @@ priv layer AloneExchange(
         let (cfd, cbuf) = http.DetachedConn.into_fd(move detached)
         let _ = try std.sys.Net.set_nonblocking(cfd, true)
         let raw_fd = std.os.into_raw(move cfd)
-        if !ws_hub.add_client(raw_fd, cbuf.view_of().to_vec(), p.caller_kind, p.token, p.device_id, p.is_desktop) {
+        if p.ws_kind == 2i32 {
+            area_connect_accept_chrome_ext_ws(ws_hub, raw_fd, cbuf.view_of().to_vec(), p.origin)
+            return .None
+        }
+        if !ws_hub.add_client(raw_fd, cbuf.view_of().to_vec(), p.caller_kind, p.token, p.device_id, p.ws_kind == 1i32) {
             let fd2 = std.os.from_raw(raw_fd)
             std.sys.Net.close_quiet(move fd2)
         }
@@ -616,7 +633,7 @@ priv fn run_alone_bound(
     started_ns: i64,
     port: u16,
     pod_id: str,
-) needs { std.sys.Host, helmd_sqlite.Sqlite, http.HostLookup, tls.Tls, crypto.Crypto } {
+) needs { std.sys.Host, std.sys.Threads, helmd_sqlite.Sqlite, http.HostLookup, tls.Tls, crypto.Crypto } {
     let sigs = match (try std.sys.Signals.open([.Int, .Term])) {
         .Ok(s) => move s,
         .Err(_) => return,

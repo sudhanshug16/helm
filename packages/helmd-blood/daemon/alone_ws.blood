@@ -959,6 +959,7 @@ pub linear struct AloneWsHub {
     pub waker: std.sync.Shared<std.sync.Mutex<std.sys.Waker>>
     pub stop: std.sync.Shared<std.sync.Atomic<u64>>
     pub bus: std.sync.Shared<std.sync.Mutex<EventBusCore>>
+    pub browser: std.sync.Shared<std.sync.Mutex<Vec<helmd_connect.BrowserSubsystem>>>
     pub thread: std.sys.Thread<u64>
 }
 
@@ -1006,14 +1007,19 @@ pub fn AloneWsHub.start(
         run_alone_ws_loop(move a)
     })
     match move sres {
-        .Ok(thread) => .Some(AloneWsHub {
-            ch: move ch,
-            tx: move tx,
-            waker: move waker,
-            stop: move stop,
-            bus: move bus,
-            thread: move thread,
-        }),
+        .Ok(thread) => {
+            let empty_bs: Vec<helmd_connect.BrowserSubsystem> = []
+            let browser = std.sync.Shared.new(std.sync.Mutex.new(move empty_bs))
+            .Some(AloneWsHub {
+                ch: move ch,
+                tx: move tx,
+                waker: move waker,
+                stop: move stop,
+                bus: move bus,
+                browser: move browser,
+                thread: move thread,
+            })
+        },
         .Err(se) => {
             let AloneWsThreadArgs { poller: op, rx: orx, stop: ost, bus: ob, local_port: _ } = move se.arg
             let _ = try std.sys.Poll.close(mut op)
@@ -1276,8 +1282,48 @@ pub fn AloneEventPublisher.release(move pub_h: AloneEventPublisher) {
     std.sync.Sink.release(move tx)
 }
 
-pub fn AloneWsHub.shutdown(move hub: AloneWsHub) {
-    let AloneWsHub { ch, tx, waker, stop, bus, thread } = move hub
+pub fn AloneWsHub.acquire_browser(hub: view AloneWsHub) -> Option<helmd_connect.BrowserSubsystem> needs { std.sys.Clock } {
+    for _attempt in 0u64..10_000u64 {
+        let taken = std.sync.Shared.with(hub.browser, |m| {
+            std.sync.Mutex.with(m) { mut v =>
+                match (try v.pop()) {
+                    .Ok(b) => Option<helmd_connect.BrowserSubsystem>.Some(move b),
+                    .Err(_) => Option<helmd_connect.BrowserSubsystem>.None,
+                }
+            }
+        })
+        match move taken {
+            .Some(bs) => return .Some(move bs),
+            .None => (),
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+pub fn AloneWsHub.put_browser(hub: view AloneWsHub, move bs: helmd_connect.BrowserSubsystem) needs { std.sys.Host, std.sys.Threads } {
+    let slot: Vec<helmd_connect.BrowserSubsystem> = []
+    slot.push(move bs)
+    std.sync.Shared.with(hub.browser, |m| {
+        std.sync.Mutex.with(m) { mut v =>
+            match (try slot.pop()) {
+                .Ok(b) => v.push(move b),
+                .Err(_) => (),
+            }
+        }
+    })
+    for rem in move slot {
+        rem.shutdown()
+    }
+}
+
+pub fn AloneWsHub.shutdown(move hub: AloneWsHub) needs { std.sys.Host, std.sys.Threads } {
+    let AloneWsHub { ch, tx, waker, stop, bus, browser, thread } = move hub
+    std.sync.Shared.release_mutex_with(move browser, { move v =>
+        for bs in move v {
+            bs.shutdown()
+        }
+    })
     std.sync.Shared.with(stop, |a| a.store(1u64, .Release))
     tx.close()
     wake_shared_waker(waker)

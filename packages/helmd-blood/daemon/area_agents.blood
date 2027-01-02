@@ -390,7 +390,7 @@ pub fn area_agents_rpc(
     mut st: AloneState,
     ctx: AloneRpcCtx,
     ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
     if ctx.method == "agents.upsert" {
         return handle_agents_upsert_rpc(mut st, ctx)
     }
@@ -500,7 +500,7 @@ pub fn area_agents_http(
     ctx: AloneHttpCtx,
     req: http.Request,
     ws_hub: view AloneWsHub,
-) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
     if ctx.path == "/mcp" || ctx.path.starts_with("/mcp/") {
         return AloneHttpDispatch.Reply(handle_mcp_http(mut st, ctx, req, ws_hub))
     }
