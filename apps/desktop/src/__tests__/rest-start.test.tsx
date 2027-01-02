@@ -200,12 +200,15 @@ describe("xd/rest-start repairs", () => {
 
     const card = container.querySelector('[data-connect-ai-card="failed_turn"]');
     expect(card).not.toBeNull();
+    expect(card!.className).toContain("border-l-bad");
     expect(card!.textContent).toContain("Sign in to Anthropic again");
     expect(card!.textContent).toContain("Sign in again");
     expect(card!.textContent).toContain("Use another AI for this message");
     expect(card!.textContent).toContain("Try again");
-    // Raw 401 hidden behind Details by default
+    // Raw 401 hidden behind Details by default, and full AI setup stays folded until requested.
     expect(card!.textContent).not.toContain("401 Unauthorized");
+    expect(card!.textContent).not.toContain("Or paste an API key");
+    expect(card!.textContent).not.toContain("Claude Code");
 
     // Pick another AI for this message -> switches to OpenAI and retries
     const switchBtn = [...card!.querySelectorAll("button")].find((b) => b.textContent?.includes("Use another AI for this message"))!;
@@ -254,13 +257,23 @@ describe("xd/rest-start repairs", () => {
     expect(nav!.textContent).toContain("Memory");
     expect(nav!.textContent).toContain("Settings");
 
-    // Cmd/Ctrl+K opens Quick Search
+    // Cmd/Ctrl+K opens Quick Search and gives each Helm place its own icon (not the Settings gear for every place)
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
       await Bun.sleep(20);
     });
-    expect(document.querySelector("[data-quick-search]")).not.toBeNull();
-    expect(document.querySelector("[data-quick-search]")!.textContent).toContain("Ship quarterly billing");
+    const quickSearch = document.querySelector("[data-quick-search]");
+    expect(quickSearch).not.toBeNull();
+    expect(quickSearch!.textContent).toContain("Ship quarterly billing");
+    const chatSvg = quickSearch!.querySelector('[data-quick-search-item="place:new-chat"] svg')?.innerHTML;
+    const workSvg = quickSearch!.querySelector('[data-quick-search-item="place:board"] svg')?.innerHTML;
+    const appsSvg = quickSearch!.querySelector('[data-quick-search-item="place:apps"] svg')?.innerHTML;
+    const settingsSvg = quickSearch!.querySelector('[data-quick-search-item="place:settings"] svg')?.innerHTML;
+    expect(chatSvg).toBeTruthy();
+    expect(workSvg).toBeTruthy();
+    expect(appsSvg).toBeTruthy();
+    expect(settingsSvg).toBeTruthy();
+    expect(new Set([chatSvg, workSvg, appsSvg, settingsSvg]).size).toBe(4);
 
     // Board #task=<id> hash navigation works on already-mounted tab
     await act(async () => {

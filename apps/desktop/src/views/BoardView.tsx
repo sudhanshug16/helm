@@ -401,7 +401,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
               <Kbd><CornerDownLeft size={10} /></Kbd> {addMode === "dispatch" ? `create & dispatch${!roles.length ? " (no agents yet)" : ""}` : "add to backlog"}
             </span>
           )}
-          <div className="flex h-6 shrink-0 items-center"><Segmented label="When created" size="sm" value={addMode} onChange={(mode) => { setAddMode(mode); quick.current?.focus(); }} options={[
+          <div className="flex h-7 shrink-0 items-center"><Segmented label="When created" value={addMode} onChange={(mode) => { setAddMode(mode); quick.current?.focus(); }} options={[
             { value: "dispatch", label: "Dispatch", title: "Create in Working and wake the owner agent" },
             { value: "backlog", label: "Backlog", title: "File in Backlog without waking an agent" },
           ]} /></div>
@@ -421,24 +421,24 @@ export function BoardView({ addFocus }: { addFocus: number }) {
       {facetCount > 0 && (
         <div data-board-active-filters className="flex flex-wrap items-center gap-1.5 text-xs">
           {projectFilter && (
-            <button type="button" className="pill h-6 gap-1 pr-1 hover:bg-hover" onClick={() => setProjectFilter("")}>
+            <button type="button" className="pill h-7 gap-1 pr-1.5 hover:bg-hover" onClick={() => setProjectFilter("")}>
               Project: {projectFilter === "__none__" ? "No project" : activeProjectOptions.find((p) => p.id === projectFilter)?.name ?? projectFilter}
               <X size={10} />
             </button>
           )}
           {priorityFilter && (
-            <button type="button" className="pill h-6 gap-1 pr-1 hover:bg-hover" onClick={() => setPriorityFilter("")}>
+            <button type="button" className="pill h-7 gap-1 pr-1.5 hover:bg-hover" onClick={() => setPriorityFilter("")}>
               Priority: {textLabel(priorityFilter)}
               <X size={10} />
             </button>
           )}
           {labelFilter && (
-            <button type="button" className="pill h-6 gap-1 pr-1 hover:bg-hover" onClick={() => setLabelFilter("")}>
+            <button type="button" className="pill h-7 gap-1 pr-1.5 hover:bg-hover" onClick={() => setLabelFilter("")}>
               Label: {labelFilter}
               <X size={10} />
             </button>
           )}
-          <button type="button" className="btn btn-ghost h-6 px-1.5 text-2xs text-fg-3" onClick={clearFilters}>Clear all</button>
+          <button type="button" className="btn btn-ghost h-7 px-2 text-2xs text-fg-3" onClick={clearFilters}>Clear all</button>
         </div>
       )}
 
@@ -516,8 +516,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
                   <header className="flex h-10 shrink-0 items-center gap-1.5 px-2.5">
                     <StatusIcon status={status} /><h2 className="min-w-0 truncate text-[13px] font-medium text-fg">{taskStatuses[status]}</h2>
                     <span className="shrink-0 text-xs text-fg-3 tnum">{visible.length}</span>
-                    {status === "backlog" && <button className="icon-btn ml-auto size-6" title="Add to Backlog (no agent is woken)" aria-label="Add a task to Backlog" onClick={() => startAdd("backlog")}><Plus size={13} /></button>}
-                    {visible.length === 0 && status !== "backlog" && <button type="button" className="icon-btn ml-auto size-6" title="Collapse empty column" aria-label={`Collapse ${taskStatuses[status]}`} onClick={() => toggleCollapsedColumn(status)}><X size={12} /></button>}
+                    {status === "backlog" && <button className="icon-btn ml-auto size-7" title="Add to Backlog (no agent is woken)" aria-label="Add a task to Backlog" onClick={() => startAdd("backlog")}><Plus size={13} /></button>}
+                    {visible.length === 0 && status !== "backlog" && <button type="button" className="icon-btn ml-auto size-7" title="Collapse empty column" aria-label={`Collapse ${taskStatuses[status]}`} onClick={() => toggleCollapsedColumn(status)}><X size={12} /></button>}
                   </header>
                   <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
                     {visible.map((task) => <TaskCard key={task.id} task={task} updated={age(task.updatedAt)} onOpen={open} />)}

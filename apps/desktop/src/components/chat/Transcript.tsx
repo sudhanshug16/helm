@@ -34,7 +34,7 @@ import { TranscriptResized, usePodMachineLabel } from "./shared";
 import { backgroundCommands, RunningCommands, ToolGroup, toolCallUnsettled } from "./ToolGroup";
 import { UiPart } from "./UiPart";
 
-const actionButton = "inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-40";
+const actionButton = "inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-40";
 
 /** Small identity line above agent prose: avatar + name, no bold header noise. */
 function AuthorLine({ slug, name, system = false, live = false }: { slug?: string; name: string; system?: boolean; live?: boolean }) {
@@ -77,7 +77,7 @@ export function MessageActions({ copyText, createdAt, machine, onEdit, onFork, f
     <div
       data-message-actions
       className={cx(
-        "flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
+        "flex h-7 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
         align === "end" ? "justify-end" : "-ml-1.5",
         copied && "opacity-100",
         className,

@@ -1,26 +1,54 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Brain, CalendarClock, CornerDownLeft, FolderOpen, LayoutGrid, MessageSquare, Search, Settings, SquareKanban, Video,
+  BookOpen, Bot, Brain, Building2, CalendarClock, CornerDownLeft, Download, FolderOpen, KeyRound, Laptop, LayoutGrid, Lock, MessageSquare, Mic, MoonStar, Plug, Repeat, Search, Settings, SlidersHorizontal, SquareKanban, Video, Workflow,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import type { HelmPlace } from "../lib/places-url";
 import {
-  buildQuickSearchItems, filterQuickSearchItems, type QuickSearchExtras, type QuickSearchGroup, type QuickSearchItem,
+  buildQuickSearchItems, filterQuickSearchItems, type QuickSearchExtras, type QuickSearchItem,
 } from "../lib/quick-search";
 import { useHelmStore } from "../store/useHelmStore";
 import { cx, Modal, Spinner } from "./ui";
 
-function groupIcon(group: QuickSearchGroup) {
-  switch (group) {
-    case "Chats": return MessageSquare;
-    case "Work": return SquareKanban;
-    case "Projects": return FolderOpen;
-    case "Apps": return LayoutGrid;
-    case "Schedules": return CalendarClock;
-    case "Memory": return Brain;
-    case "Clips": return Video;
-    default: return Settings;
+/** Page-matched icon for every Quick Search result (never a generic gear for places). */
+export function itemIcon(item: QuickSearchItem) {
+  switch (item.place.place) {
+    case "new-chat":
+    case "chats":
+    case "chat":
+      return MessageSquare;
+    case "board":
+      return SquareKanban;
+    case "apps":
+    case "scripted":
+      return LayoutGrid;
+    case "automations":
+      return Workflow;
+    case "schedules":
+      return CalendarClock;
+    case "memory":
+      return Brain;
+    case "clips":
+      return Video;
+    case "settings":
+      switch (item.place.tab) {
+        case "general": return SlidersHorizontal;
+        case "habits": return Repeat;
+        case "memory": return Brain;
+        case "quiet": return MoonStar;
+        case "permissions": return Lock;
+        case "dictation": return Mic;
+        case "pods": return Laptop;
+        case "hub": return Building2;
+        case "integrations": return Plug;
+        case "automations": return Workflow;
+        case "skills": return BookOpen;
+        case "harnesses": return Bot;
+        case "secrets": return KeyRound;
+        case "updates": return Download;
+        default: return Settings;
+      }
   }
 }
 
@@ -120,7 +148,7 @@ export function QuickSearchModal({ onSelect, onClose }: {
   return (
     <Modal bare title="Search Helm" width={580} onClose={onClose}>
       <div data-quick-search className="flex max-h-[min(560px,calc(100vh-80px))] flex-col">
-        <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-4">
+        <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-4 transition-colors focus-within:border-line-2">
           <Search size={15} className="shrink-0 text-fg-3" />
           <input
             ref={inputRef}
@@ -141,7 +169,7 @@ export function QuickSearchModal({ onSelect, onClose }: {
             }}
             aria-label="Search Helm"
             placeholder="Jump to a chat, task, app, schedule, memory, or setting…"
-            className="min-w-0 flex-1 bg-transparent text-sm text-fg outline-none placeholder:text-fg-3"
+            className="h-full min-w-0 flex-1 bg-transparent text-sm text-fg outline-none placeholder:text-fg-3"
           />
           {searching && <Spinner size={13} />}
         </div>
@@ -151,7 +179,7 @@ export function QuickSearchModal({ onSelect, onClose }: {
             <p className="px-3 py-8 text-center text-sm text-fg-3">Nothing matches “{query.trim()}”.</p>
           ) : (
             results.map((item, idx) => {
-              const Icon = groupIcon(item.group);
+              const Icon = item.group === "Projects" ? FolderOpen : itemIcon(item);
               const selected = idx === activeIndex;
               return (
                 <button
@@ -170,7 +198,7 @@ export function QuickSearchModal({ onSelect, onClose }: {
                   <Icon size={14} className="shrink-0 text-fg-3" />
                   <span className="min-w-0 flex-1 truncate font-medium">{item.title}</span>
                   {item.detail && <span className="max-w-[220px] shrink-0 truncate text-xs text-fg-3">{item.detail}</span>}
-                  <span className="shrink-0 rounded border border-line px-1.5 py-0.5 text-2xs text-fg-3">{item.group}</span>
+                  <span className={cx("shrink-0 rounded border border-line px-1.5 py-0.5 text-2xs", selected ? "text-fg-2" : "text-fg-3")}>{item.group}</span>
                 </button>
               );
             })

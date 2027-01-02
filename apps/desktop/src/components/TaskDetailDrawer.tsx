@@ -60,7 +60,7 @@ function CopyKey({ taskKey }: { taskKey?: string }) {
   const { copied, copy } = useCopy(1400);
   if (!taskKey) return <span className="font-mono text-sm text-fg-2">Task</span>;
   return <button type="button" title={`Copy ${taskKey}`} aria-label={`Copy ${taskKey}`}
-    className="group/key -mx-1 flex items-center gap-1 rounded px-1 font-mono text-sm text-fg-2 transition-colors hover:bg-hover hover:text-fg"
+    className="group/key -mx-1 inline-flex h-7 items-center gap-1 rounded px-1.5 font-mono text-sm text-fg-2 transition-colors hover:bg-hover hover:text-fg"
     onClick={() => copy(taskKey)}>
     {taskKey}
     {copied ? <Check size={12} className="text-ok" /> : <Copy size={11} className="text-fg-3 opacity-0 transition-opacity group-hover/key:opacity-100 group-focus-visible/key:opacity-100" />}
@@ -79,7 +79,7 @@ function LabelEditor({ taskId, labels, disabled, onChange }: { taskId: Task["id"
     {labels.map((label) => <span key={label} className="pill gap-0.5 pr-0.5">{label}
       <button type="button" className="grid size-4 place-items-center rounded hover:bg-hover hover:text-fg" aria-label={`Remove label ${label}`} disabled={disabled}
         onClick={() => onChange(labels.filter((item) => item !== label))}><X size={10} /></button></span>)}
-    <input className="h-5 min-w-[64px] flex-1 bg-transparent px-0.5 text-xs text-fg outline-none placeholder:text-fg-3" value={draft} disabled={disabled}
+    <input className="h-7 min-w-[64px] flex-1 bg-transparent px-0.5 text-xs text-fg outline-none placeholder:text-fg-3" value={draft} disabled={disabled}
       aria-label="Add label" placeholder={labels.length ? "+ label" : "Add label"} maxLength={40}
       onChange={(e) => setDraft(e.target.value)} onBlur={() => { if (draft.trim()) add(); }}
       onKeyDown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); add(); } else if (e.key === "Escape" && draft) { e.stopPropagation(); setDraft(""); } }} />
@@ -180,7 +180,7 @@ function TaskTitle({ editor, compact = false }: { editor: TaskEditor; compact?: 
       : <h1 className={cx("-mx-1.5 font-semibold tracking-[-0.02em] text-fg", type)}>
         <button type="button" onClick={() => startEdit("title")} title="Edit title (Enter / F2)"
           onKeyDown={(e) => { if (isTitleEditKey(e.key)) { e.preventDefault(); startEdit("title"); } }}
-          className="group/title flex w-full cursor-text items-start gap-2 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-hover">
+          className="group/title flex min-h-7 w-full cursor-text items-start gap-2 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-hover">
           <span className="min-w-0 flex-1">{task.title}</span>
           <Pencil size={compact ? 12 : 14} aria-hidden className={cx("shrink-0 text-fg-3 opacity-0 transition-opacity group-hover/title:opacity-100 group-focus-visible/title:opacity-100", compact ? "mt-1.5" : "mt-2")} />
         </button></h1>}
@@ -202,7 +202,7 @@ function TaskDescription({ editor }: { editor: TaskEditor }) {
         <button className="btn btn-primary" disabled={action.busy} onClick={saveEdit}>Save</button></div>
     </div> : task.description
       ? <div className="relative"><Markdown content={task.description} />
-        <button className="btn btn-ghost absolute -top-1 right-0 h-6 px-1.5 opacity-0 transition-opacity group-hover/desc:opacity-100 focus-visible:opacity-100" onClick={() => startEdit("description")}><Pencil size={12} /> Edit</button></div>
+        <button className="btn btn-ghost absolute -top-1 right-0 h-7 px-2 opacity-0 transition-opacity group-hover/desc:opacity-100 focus-visible:opacity-100" onClick={() => startEdit("description")}><Pencil size={12} /> Edit</button></div>
       : <button onClick={() => startEdit("description")} className="text-sm text-fg-3 hover:text-fg-2">Add a description…</button>}
   </section>;
 }
@@ -259,7 +259,7 @@ function TaskProperties({ editor, strip = false }: {
           const next = value ? new Date(value).toISOString() : null;
           if (next !== (task.dueAt ?? null) && (!value || !Number.isNaN(new Date(value).getTime()))) void action.run(() => update({ dueAt: next }));
         }} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} />
-      {task.dueAt && <button type="button" className="icon-btn size-6" aria-label="Clear due date" title="Clear due date" disabled={action.busy}
+      {task.dueAt && <button type="button" className="icon-btn size-7" aria-label="Clear due date" title="Clear due date" disabled={action.busy}
         onClick={() => void action.run(() => update({ dueAt: null }))}><X size={12} /></button>}
     </div></Row>
     <Row label="Labels"><LabelEditor taskId={task.id} labels={task.labels} disabled={action.busy} onChange={(labels) => void action.run(() => update({ labels }))} /></Row>
@@ -463,7 +463,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
                 <TaskDescription editor={editor} />
               </div>}
               <div className="flex items-center gap-3">
-                <Segmented label="Task pane" size="sm" value={pane} onChange={setPane} options={[
+                <Segmented label="Task pane" value={pane} onChange={setPane} options={[
                   { value: "thread", label: <><MessageSquare size={12} /> Chat</>, count: messageCount },
                   { value: "activity", label: <><Activity size={12} /> Activity</>, count: crumbs.length },
                 ]} />

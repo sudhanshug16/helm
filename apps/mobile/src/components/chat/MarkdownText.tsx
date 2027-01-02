@@ -587,12 +587,12 @@ function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: b
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={copied ? "Copied code" : "Copy code"}
-          hitSlop={8}
           onPress={() => void copyText(code).then((ok) => {
             if (!ok) return;
             setCopied(true);
             setTimeout(() => setCopied(false), 1500);
           })}
+          style={{ minWidth: 44, minHeight: 44, marginVertical: -12, marginRight: -10, alignItems: "center", justifyContent: "center" }}
         >
           <Text style={{ color: copied ? c.green : c.accent, fontSize: 12, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
         </Pressable>

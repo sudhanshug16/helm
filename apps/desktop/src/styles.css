@@ -29,7 +29,7 @@
   --c-scrim: rgb(4 5 7 / 0.62);
   --c-ok: #34d399;
   --c-warn: #fbbf24;
-  --c-bad: #ff8598;
+  --c-bad: #ff99a8;
   --c-info: #38bdf8;
   --c-ok-soft: rgb(52 211 153 / 0.11);
   --c-warn-soft: rgb(251 191 36 / 0.11);
@@ -68,7 +68,7 @@
   --c-scrim: rgb(240 241 244 / 0.6);
   --c-ok: #047857;
   --c-warn: #92400e;
-  --c-bad: #be123c;
+  --c-bad: #a61036;
   --c-info: #025e91;
   --c-ok-soft: rgb(4 120 87 / 0.09);
   --c-warn-soft: rgb(146 64 14 / 0.09);
@@ -93,8 +93,8 @@
   --c-rail: #20252a;
   --c-surface: #252a30;
   --c-raised: #2b3138;
-  --c-hover: #333a42;
-  --c-active: #404953;
+  --c-hover: #313840;
+  --c-active: #343c45;
   --c-code: #171b1f;
   --c-fg-2: #c1c9d2;
   --c-fg-3: #98a4b1;
@@ -136,6 +136,9 @@
     gap: 10px;
     justify-content: flex-end;
     padding-block: 16px 24px;
+  }
+  & [data-connect-ai-card="setup"] {
+    margin-top: clamp(32px, 8vh, 88px);
   }
   & [data-draft-chat] {
     margin-top: 0;
@@ -279,9 +282,14 @@
     outline: 2px solid var(--c-info) !important;
     outline-offset: 1px;
   }
-  :is(input, textarea, select):focus-visible {
-    outline: 2px solid var(--c-info) !important;
-    outline-offset: -1px;
+  /* Text fields inside a container box (composer, search bars) show focus on the outer box — no inner blue rectangle. */
+  :is(input.field, textarea.field, select.field):focus-visible {
+    outline: none !important;
+    border-color: color-mix(in srgb, var(--c-fg) 30%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--c-info) 35%, transparent);
+  }
+  :is(input, textarea, select):not(.field):focus-visible {
+    outline: none !important;
   }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: var(--c-line-2); border-radius: 99px; border: 3px solid transparent; background-clip: content-box; }

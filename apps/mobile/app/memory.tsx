@@ -4,6 +4,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { DiagnosticIssue, Matter, MatterDetail } from "@helm/protocol";
+import { CloseIcon, SearchIcon } from "../src/components/Icons";
 import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, OfflineBanner, SectionHeader,
   StatusDot, useUi,
@@ -172,15 +173,20 @@ export default function MemoryScreen() {
           {online ? (
             <>
               <View style={[s.row, { backgroundColor: c.panel, borderColor: c.line, borderWidth: 1, borderRadius: 12, paddingHorizontal: 12 }]}>
-                <Text style={{ color: c.muted, fontSize: 16 }}>⌕</Text>
+                <SearchIcon size={16} color={c.muted} />
                 <TextInput
                   value={query} onChangeText={setQuery} placeholder="Search memory" placeholderTextColor={c.muted}
                   autoCapitalize="none" autoCorrect={false} returnKeyType="search" accessibilityLabel="Search memory"
                   style={{ flex: 1, minHeight: 44, color: c.text, fontSize: 15 }}
                 />
                 {searching ? <ActivityIndicator size="small" color={c.muted} /> : query ? (
-                  <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={10} onPress={() => setQuery("")}>
-                    <Text style={{ color: c.muted, fontSize: 16, fontWeight: "700" }}>✕</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear search"
+                    onPress={() => setQuery("")}
+                    style={{ minWidth: 44, minHeight: 44, marginRight: -10, alignItems: "center", justifyContent: "center" }}
+                  >
+                    <CloseIcon size={14} color={c.muted} />
                   </Pressable>
                 ) : null}
               </View>

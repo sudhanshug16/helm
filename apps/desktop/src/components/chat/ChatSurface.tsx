@@ -460,8 +460,8 @@ export function ChatSurface({
       onClick={(event) => { if (clickFocusesComposer(event)) focusComposer(); }}
     >
       {isCenteredWelcome ? (
-        <div data-centered-welcome data-browser-welcome={!!belowWelcome || undefined} className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-3 pt-4 pb-10 sm:px-4">
-          <div className="flex w-full max-w-[740px] flex-col items-center">
+        <div data-centered-welcome data-browser-welcome={!!belowWelcome || undefined} className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-3 pt-10 pb-10 sm:px-4">
+          <div className="my-auto flex w-full max-w-[740px] flex-col items-center">
             {emptyState}
             <div {...composerDataAttrs} data-chat-pane-footer className="-mt-4 w-full shrink-0">
               {composerSlot}
@@ -475,7 +475,7 @@ export function ChatSurface({
             role="search"
             aria-label="Find in this chat"
             data-chat-find-bar
-            className="absolute top-2.5 right-4 z-30 flex items-center gap-1.5 rounded-xl border border-line-2 bg-raised px-2.5 py-1.5 shadow-pop animate-pop-in"
+            className="absolute top-2.5 right-4 z-30 flex items-center gap-1.5 rounded-xl border border-line-2 bg-raised px-2.5 py-1.5 shadow-pop animate-pop-in transition-colors focus-within:border-[color-mix(in_srgb,var(--c-fg)_28%,transparent)]"
           >
             <Search size={13} className="shrink-0 text-fg-3" />
             <input

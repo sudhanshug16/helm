@@ -448,7 +448,7 @@ export function ConnectAiCard({
       role="alert"
       data-connect-ai-card="failed_turn"
       data-failed-run={failedRun?.id}
-      className="flex flex-col gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-bad)_30%,transparent)] bg-bad-soft px-4 py-3.5 text-left shadow-card"
+      className="flex flex-col gap-3 rounded-xl border border-line border-l-[3px] border-l-bad bg-surface px-4 py-3.5 text-left shadow-card"
     >
       <div className="flex items-start gap-3">
         <AlertTriangle size={15} className="mt-0.5 shrink-0 text-bad" />
@@ -466,7 +466,7 @@ export function ConnectAiCard({
                   type="button"
                   onClick={() => setShowDetails((v) => !v)}
                   aria-expanded={showDetails}
-                  className="inline-flex items-center gap-0.5 text-fg-3 hover:text-fg"
+                  className="inline-flex h-7 items-center gap-0.5 rounded px-1 text-fg-3 hover:bg-hover hover:text-fg"
                 >
                   {showDetails ? <ChevronDown size={11} /> : <ChevronRight size={11} />} Details
                 </button>
@@ -631,7 +631,7 @@ export function ConnectAiCard({
       {/* Use another AI for this message */}
       {panel === "switch" && (
         <div className="ml-6 rounded-xl border border-line bg-raised p-3.5">
-          {otherWorkingOptions.length > 0 ? (
+          {otherWorkingOptions.length > 0 && (
             <div className="flex flex-col gap-1.5">
               <p className="text-xs font-medium text-fg">Pick another AI ready on this computer:</p>
               <div className="flex flex-wrap gap-2 pt-1">
@@ -649,19 +649,17 @@ export function ConnectAiCard({
                 ))}
               </div>
             </div>
-          ) : (
-            <div>
-              <p className="text-xs text-fg-2">No other AI is connected yet on this computer. Connect one below:</p>
+          )}
+          {(otherWorkingOptions.length === 0 || showFullSetup) && (
+            <div className={otherWorkingOptions.length > 0 ? "mt-3 border-t border-line pt-3" : undefined}>
+              <p className="text-xs text-fg-2">
+                {otherWorkingOptions.length === 0
+                  ? "No other AI is connected yet on this computer. Connect one below:"
+                  : "Or connect another AI:"}
+              </p>
               {renderSetupRows()}
             </div>
           )}
-        </div>
-      )}
-
-      {/* If nothing at all is connected on this computer and user hasn't opened another sub-panel, show setup right away */}
-      {showFullSetup && panel === "none" && (
-        <div className="ml-6">
-          {renderSetupRows()}
         </div>
       )}
     </div>

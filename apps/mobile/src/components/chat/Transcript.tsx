@@ -252,7 +252,12 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
         <Text style={{ color: c.muted, fontSize: 11 }}>{formatTime(row.message.createdAt)}</Text>
         {machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 140 }}>· {machineLabel}</Text> : null}
         {copyBody ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Copy message" hitSlop={8} onPress={copy}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Copy message"
+            onPress={copy}
+            style={{ minWidth: 44, minHeight: 44, marginVertical: -14, alignItems: "center", justifyContent: "center" }}
+          >
             <Text style={{ color: copied ? c.green : c.muted, fontSize: 11, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
           </Pressable>
         ) : null}
@@ -313,7 +318,12 @@ const AgentMessageRow = memo(function AgentMessageRow({
         <Text style={{ color: c.muted, fontSize: 11 }}>{formatTime(row.message.createdAt)}</Text>
         {machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 160 }}>· {machineLabel}</Text> : null}
         {copyBody ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Copy message" hitSlop={8} onPress={copy}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Copy message"
+            onPress={copy}
+            style={{ minWidth: 44, minHeight: 44, marginVertical: -14, alignItems: "center", justifyContent: "center" }}
+          >
             <Text style={{ color: copied ? c.green : c.muted, fontSize: 11, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
           </Pressable>
         ) : null}

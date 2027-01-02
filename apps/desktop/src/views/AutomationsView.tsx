@@ -702,22 +702,26 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
     ...(render && { telemetry: render.telemetry, attach: { telemetry: true } }),
   });
 
+  const hasItems = Boolean(automations && automations.some(inScope));
+
   return <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-    <AutomationList automations={automations} kind={kind} search={search} setSearch={setSearch} selectedId={selectedId}
-      onSelect={select} onCreate={() => setCreating(true)} width={listPane.size} />
-    <ResizeHandle
-      orientation="vertical"
-      edge="end"
-      size={listPane.size}
-      min={200}
-      max={440}
-      defaultSize={280}
-      onResize={listPane.setSize}
-      onReset={listPane.reset}
-      onDraggingChange={listPane.setDragging}
-      label={`Resize ${noun.many} list`}
-      className="hidden md:block"
-    />
+    {hasItems && <>
+      <AutomationList automations={automations} kind={kind} search={search} setSearch={setSearch} selectedId={selectedId}
+        onSelect={select} onCreate={() => setCreating(true)} width={listPane.size} />
+      <ResizeHandle
+        orientation="vertical"
+        edge="end"
+        size={listPane.size}
+        min={200}
+        max={440}
+        defaultSize={280}
+        onResize={listPane.setSize}
+        onReset={listPane.reset}
+        onDraggingChange={listPane.setDragging}
+        label={`Resize ${noun.many} list`}
+        className="hidden md:block"
+      />
+    </>}
     <section className="min-h-0 min-w-0 flex-1 overflow-y-auto" aria-label={manifest ? manifest.name : noun.title}>
       {loadError && <div className="p-5"><AlertBlock tone="danger" title={`Couldn't load ${noun.many}`} message={loadError} /></div>}
       {!manifest ? !automations ? null : <EmptyState icon={kind === "headless" ? Zap : LayoutDashboard}
