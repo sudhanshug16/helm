@@ -701,6 +701,8 @@ export class PairingStore {
     }
     for (const rec of this.readReplicatedDevices()) {
       if (rec.revokedAt || revokedLocally.has(rec.id) || byId.has(rec.id)) continue;
+      // Replicated rows from other computers can NEVER fabricate a legacy full-access pairing for THIS computer.
+      if (rec.legacyFullAccess && (!rec.podId || rec.podId === this.podId)) continue;
       const isRevoked = this.isRevokedReplicated(rec.id);
       if (isRevoked) {
         // Show a pending sign-out row only while waiting for another offline computer to confirm revocation.
@@ -759,6 +761,14 @@ export class PairingStore {
       }
     }
     return { found: false, local: false, legacyFullAccess: false };
+  }
+
+  /** True when at least one active (unrevoked) legacy full-access pairing exists in this computer's own SQLite DB. */
+  hasLocalUnrevokedLegacyDevice(): boolean {
+    const row = this.db
+      .query(`SELECT 1 FROM paired_devices WHERE legacy_full_access = 1 AND revoked_at IS NULL LIMIT 1`)
+      .get();
+    return row !== null;
   }
 
   /** True when `id` is an active local old full-access pairing on this computer (needs main-key rotation to sign out). */
@@ -845,6 +855,10 @@ export class PairingStore {
       const rep = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null);
       if (rep) {
         const podId = rep.podId as PodId | undefined;
+        // A replicated legacy record claiming THIS computer (with no local SQLite row) is ignored and never treated as a removal.
+        if (rep.legacyFullAccess && (!podId || podId === this.podId)) {
+          return { removed: false, local: false, ...(podId ? { podId } : {}), legacyFullAccess: true };
+        }
         const alreadyRevoked = this.isRevokedReplicated(id);
         if (!alreadyRevoked) {
           this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });

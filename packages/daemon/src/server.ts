@@ -1641,8 +1641,11 @@ export class HelmDaemon {
    *   and clears every stale old-pairing row automatically.
    * Never leaves the computer with no working key.
    */
-  rotateOwnerTokenForLegacySignOut(excludeController?: AbortController): { rotated: true; revokedIds: string[] } {
+  rotateOwnerTokenForLegacySignOut(excludeController?: AbortController): { rotated: boolean; revokedIds: string[] } {
     if (this.config.ownerTokenPinned) throw new HelmError("conflict", "This computer's key is set from outside (HELM_TOKEN). Change it there.");
+    if (!this.pairingStore.hasLocalUnrevokedLegacyDevice()) {
+      return { rotated: false, revokedIds: [] };
+    }
     const oldToken = this.config.ownerToken;
     const newToken = randomToken();
     storeOwnerToken(this.config.dataDir, newToken, {
@@ -1674,18 +1677,26 @@ export class HelmDaemon {
     return { rotated: true, revokedIds };
   }
 
-  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it (rotating the main key for old full-access pairings, and forwarding to the owning computer when remote). */
+  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it (rotating the main key only when an unrevoked local legacy pairing exists in this computer's own pairing.sqlite, and forwarding to the owning computer when remote). */
   async removePairedDevice(
     id: string,
     excludeController?: AbortController,
   ): Promise<{ ok: true; removed: boolean; pending?: boolean; pendingPodId?: PodId; revokedIds?: string[]; devices: PairedDevice[] }> {
-    const meta = this.pairingStore.getDeviceMeta(id);
-    if (meta.found && meta.legacyFullAccess && meta.local) {
+    if (this.pairingStore.isLocalUnrevokedLegacyDevice(id)) {
       const { revokedIds } = this.rotateOwnerTokenForLegacySignOut(excludeController);
       return {
         ok: true as const,
         removed: revokedIds.length > 0,
         revokedIds,
+        devices: this.listPairedDevices(),
+      };
+    }
+    const meta = this.pairingStore.getDeviceMeta(id);
+    if (meta.legacyFullAccess && (!meta.podId || meta.podId === this.core.podId)) {
+      // Already revoked local legacy pairing, or forged/stale replicated legacy row claiming this pod: harmless no-op.
+      return {
+        ok: true as const,
+        removed: false,
         devices: this.listPairedDevices(),
       };
     }
