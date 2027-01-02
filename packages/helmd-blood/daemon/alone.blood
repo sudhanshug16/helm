@@ -610,7 +610,7 @@ priv fn run_alone_bound(
 }
 
 /// Entry point for `helmd-blood --alone`: Blood stands completely alone with NO TypeScript child!
-pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, helmd_sqlite.Sqlite, http.HostLookup, tls.Tls, crypto.Crypto } {
+pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, helmd_sqlite.Sqlite, http.HostLookup, tls.Tls, tls.awslc.Sys, crypto.Crypto } {
     if opts.parent_pid > 1i32 {
         let _ = helmd_sqlite.watch_parent_death(opts.parent_pid)
     }
