@@ -217,37 +217,72 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .tpl-msg { font-size: 13px; margin-top: 10px; min-height: 18px; white-space: pre-wrap; }
 .tpl-msg.ok { color: var(--ok); }
 .tpl-msg.bad { color: var(--danger); }
-.prov-banner { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 11px 16px; margin-bottom: 14px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; color: var(--text-2); font-size: 13px; }
-.prov-banner code { font-family: var(--mono); font-size: 12px; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 6px; }
+button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.prov-head { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
+.prov-head h2 { margin: 0 0 3px; font-size: 19px; font-weight: 600; }
+.prov-head p { margin: 0; color: var(--text-2); font-size: 13.5px; }
 .prov-form { display: grid; gap: 10px; }
 .prov-preview { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
 .prov-preview code { font-family: var(--mono); color: var(--accent); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 7px; padding: 3px 8px; overflow-wrap: anywhere; }
 .prov-cond { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-top: 6px; border-top: 1px dashed var(--line); }
 .prov-cond .field { flex: 1 1 200px; }
 .prov-list { display: grid; gap: 14px; }
+.prov-section-head { display: flex; align-items: center; gap: 10px; margin: 22px 0 10px; flex-wrap: wrap; }
+.prov-section-head h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+.prov-section-head span { font-size: 12.5px; color: var(--text-3); }
 .prov-card > h3 { flex-wrap: wrap; row-gap: 8px; }
-.prov-card-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.prov-endpoint { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
-.prov-endpoint .copyline { margin: 4px 0; }
-.prov-endpoint .copyline:first-child code { border-color: rgba(143,179,255,0.4); color: var(--text); }
-.prov-config { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.prov-card.is-paused { opacity: 0.88; }
+.prov-card-title { font-size: 15px; font-weight: 600; color: var(--text); }
+.prov-card-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.prov-switch { display: inline-flex; align-items: center; gap: 7px; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 999px; padding: 3px 10px 3px 5px; cursor: pointer; font-size: 12px; font-weight: 500; color: var(--text-2); min-height: 28px; }
+.prov-switch:hover { border-color: var(--accent); color: var(--text); }
+.prov-switch-track { width: 28px; height: 16px; border-radius: 999px; background: var(--line-strong); position: relative; transition: background 0.15s; flex-shrink: 0; }
+.prov-switch-thumb { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 999px; background: var(--text-2); transition: transform 0.15s, background 0.15s; }
+.prov-switch[aria-checked="true"] .prov-switch-track { background: var(--ok-soft); box-shadow: inset 0 0 0 1px var(--ok); }
+.prov-switch[aria-checked="true"] .prov-switch-thumb { transform: translateX(12px); background: var(--ok); }
+.prov-switch[aria-checked="true"] { color: var(--text); }
+.prov-pool-note { margin: 0 0 12px; color: var(--text-2); font-size: 13px; }
+.prov-card-notice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-radius: 9px; padding: 9px 12px; margin-bottom: 12px; font-size: 13px; border: 1px solid var(--line-strong); background: var(--bg-raised); }
+.prov-card-notice.ok { border-color: var(--ok); background: var(--ok-soft); color: var(--text); }
+.prov-card-notice.warn { border-color: var(--warn); background: var(--warn-soft); color: var(--text); }
+.prov-card-notice.danger { border-color: var(--danger); background: var(--danger-soft); color: var(--text); }
+.prov-order-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; font-size: 12.5px; color: var(--text-2); }
+.prov-order-row select.field { padding: 4px 26px 4px 9px; font-size: 12.5px; }
+.prov-config { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; padding: 4px 0 8px; font-size: 13px; }
 .prov-edit { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; margin-bottom: 12px; display: grid; gap: 8px; }
-.prov-accts { display: grid; gap: 10px; margin-top: 8px; }
-.prov-acct { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; display: grid; gap: 8px; }
+.prov-accts { display: grid; gap: 10px; margin-top: 4px; }
+.prov-acct { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 8px; }
+.prov-acct.is-off { opacity: 0.72; }
+.prov-acct.is-reauth { border-color: var(--danger); }
 .prov-acct-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.prov-acct-id { display: flex; gap: 7px; align-items: baseline; flex-wrap: wrap; min-width: 0; }
+.prov-acct-name { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.prov-acct-email { font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
 .prov-acct-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.prov-acct-err { color: var(--danger); font-size: 12px; background: var(--danger-soft); border-radius: 7px; padding: 5px 9px; overflow-wrap: anywhere; }
+.prov-acct-activity { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.prov-live-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--ok); display: inline-block; flex-shrink: 0; }
+.prov-acct-err { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--danger); font-size: 12.5px; background: var(--danger-soft); border-radius: 8px; padding: 7px 10px; overflow-wrap: anywhere; }
+.prov-confirm { display: grid; gap: 8px; background: var(--danger-soft); border: 1px solid var(--danger); border-radius: 9px; padding: 10px 12px; font-size: 13px; }
+.prov-confirm strong { color: var(--danger); }
 .prov-quotas { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; }
 .prov-qbar { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; }
 .prov-qbar-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-2); }
 .prov-qbar-val { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); }
 .prov-qmeta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--text-3); }
-.prov-oauth { margin-top: 10px; background: var(--bg-raised); border: 1px solid rgba(143,179,255,0.38); border-radius: 10px; padding: 12px 14px; display: grid; gap: 10px; }
-.prov-oauth h4 { margin: 0; font-size: 13px; color: var(--accent); display: flex; align-items: center; gap: 8px; }
-.prov-oauth-step { font-size: 12.5px; color: var(--text-2); display: grid; gap: 6px; }
+.prov-add-panel { margin-top: 12px; background: var(--bg-raised); border: 1px solid var(--accent); border-radius: 10px; padding: 12px 14px; display: grid; gap: 10px; }
+.prov-add-panel h4 { margin: 0; font-size: 13.5px; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.prov-subchoice { display: inline-flex; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 9px; padding: 2px; gap: 2px; flex-wrap: wrap; }
+.prov-subchoice button { background: none; border: 0; color: var(--text-2); padding: 5px 12px; border-radius: 7px; cursor: pointer; font-size: 12.5px; font-weight: 500; }
+.prov-subchoice button:hover { color: var(--text); }
+.prov-subchoice button.on { background: var(--panel-2); color: var(--text); box-shadow: 0 0 0 1px var(--line-strong); }
+.prov-oauth-step { font-size: 13px; color: var(--text-2); display: grid; gap: 7px; }
 .prov-oauth-tip { font-size: 12px; color: var(--text-3); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--line); }
 .prov-oauth-tip code { font-family: var(--mono); color: var(--text-2); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
-.prov-foot { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.prov-foot { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.prov-empty-card { background: var(--bg-raised); border: 1px dashed var(--line-strong); border-radius: 10px; padding: 14px 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; color: var(--text-2); font-size: 13px; }
+.prov-details { margin-top: 10px; }
+.prov-details summary { font-size: 12px; color: var(--text-3); }
+.prov-details .prov-endpoint { margin-top: 8px; background: var(--bg-raised); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; }
 .usr-limits-summary { font-size: 12px; color: var(--titanium); margin-bottom: 6px; font-variant-numeric: tabular-nums; }
 .usr-limits-grid { display: grid; grid-template-columns: repeat(2, minmax(92px, 118px)); gap: 5px; align-items: center; }
 .usr-lim-field { display: grid; gap: 2px; }
@@ -271,7 +306,9 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
   .usr-limits-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   th, td { padding: 8px 10px; }
   .who .who-email { display: none; }
-  .brand, .btn, .btn.small, nav.tabs > button, nav.tabs .more-btn, .st-pill, input.field, select.field, details summary { min-height: 44px; }
+  .brand, .btn, .btn.small, nav.tabs > button, nav.tabs .more-btn, .st-pill, .prov-switch, .prov-subchoice button, input.field, select.field, details summary { min-height: 44px; }
+  .prov-acct-actions { width: 100%; }
+  .prov-card-actions { margin-left: auto; }
   .btn.small { padding: 8px 12px; font-size: 13px; }
   .theme-btn { min-width: 44px; min-height: 44px; padding: 8px; }
 }
@@ -284,8 +321,8 @@ const SCRIPT = `
   var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookSecret: null, webhookDeleted: null, moreOpen: false, companyEditOpen: false, companyIconDraft: null };
   var HU = HelmUsage;
   var esc = HU.esc, usd = HU.usd, ago = HU.ago, resetIn = HU.resetIn;
-  // Providers tab state: cached providers, active inline OAuth flows, inline edit drawers, stats refresh flags.
-  var prov = { items: null, statsById: {}, oauth: {}, editOpen: {}, loadingStats: {}, loadingAllStats: false, addType: "claude", addSlug: "" };
+  // Providers tab state: cached providers, add-account drawers, inline OAuth flows, notices, remove confirmations.
+  var prov = { items: null, statsById: {}, addOpen: {}, addMode: {}, oauth: {}, keyErr: {}, agyOpts: {}, notice: {}, confirmRemove: {}, editOpen: {}, serverFormOpen: false, addSlug: "", loadingStats: {}, loadingAllStats: false, refreshingAcct: {} };
   // The person's own devices: what was loaded, and which inline forms are open.
   var devices = { list: null, renameOpen: {}, addOpen: false, addErr: "" };
   // What the form for a new webhook starts with.
@@ -765,58 +802,151 @@ const SCRIPT = `
       "</div>" + card("Recent runs", runs.runs.length, runsTable(runs.runs));
   }
 
-  // ---- Built-in Providers & OAuth Accounts ----------------------------------
+  // ---- Pooled AI Providers & Other Servers ----------------------------------
 
+  var POOLED_TYPES = ["claude", "codex", "antigravity"];
   var PROVIDER_META = {
     claude: { label: "Claude", badge: "accent", protocol: "anthropic", sub: true, placeholder: "claude" },
     codex: { label: "Codex", badge: "ok", protocol: "openai-responses", sub: true, placeholder: "codex" },
     antigravity: { label: "Antigravity", badge: "warn", protocol: "gemini", sub: true, placeholder: "antigravity" },
-    openai_compatible: { label: "OpenAI-Compatible", badge: "", protocol: "openai", sub: false, placeholder: "openrouter" },
+    openai_compatible: { label: "Other server", badge: "", protocol: "openai", sub: false, placeholder: "openrouter" },
   };
+  function isPooledType(type) { return POOLED_TYPES.indexOf(type) >= 0; }
   function provMeta(type) { return PROVIDER_META[type] || { label: String(type || "Provider"), badge: "", protocol: "openai", sub: false, placeholder: "provider" }; }
   function provOrigin() { try { return location.origin && location.origin !== "null" ? location.origin : ""; } catch (e) { return ""; } }
   function provEndpoint(p) { return p.endpointUrl || (provOrigin() + "/p/" + p.slug); }
   function provCliHint(p) {
-    if (p.type === "claude") return "helm hub setup claude --provider " + p.slug;
-    if (p.type === "codex") return "helm hub setup codex --provider " + p.slug;
-    if (p.type === "antigravity") return "helm hub setup antigravity --provider " + p.slug;
+    if (isPooledType(p.type)) return "helm hub setup " + p.type;
     return "OPENAI_BASE_URL=" + provEndpoint(p) + "/v1 OPENAI_API_KEY=<your-hub-key>";
+  }
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function clockTime(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+  function resetInPlain(iso, nowMs) {
+    if (!iso) return "";
+    var diff = Date.parse(iso) - (nowMs == null ? Date.now() : nowMs);
+    if (!isFinite(diff)) return "";
+    if (diff <= 0) return "now";
+    var mins = Math.ceil(diff / 60000);
+    if (mins < 60) return mins + " min";
+    var hrs = Math.floor(mins / 60), remM = mins % 60;
+    if (hrs < 24) return hrs + " h" + (remM ? " " + remM + " min" : "");
+    var days = Math.floor(hrs / 24), remH = hrs % 24;
+    return days + " d" + (remH ? " " + remH + " h" : "");
+  }
+  function modelGroupLabel(group) {
+    var raw = String(group || "").trim();
+    var g = raw.toLowerCase();
+    if (!g || g === "*" || g === "all" || g === "account") return "";
+    if (g === "claude") return "Claude models";
+    if (g === "gemini") return "Gemini models";
+    if (g === "gemini_pro" || g === "gemini-pro") return "Gemini Pro models";
+    if (g === "gemini_flash" || g === "gemini-flash") return "Gemini Flash models";
+    if (g === "codex" || g === "openai" || g === "gpt") return "Codex models";
+    var clean = raw.replace(/[_-]+/g, " ").trim();
+    clean = clean.charAt(0).toUpperCase() + clean.slice(1);
+    return /\\bmodels?$/i.test(clean) ? clean : clean + " models";
+  }
+  function isExpiredSignInError(msg) {
+    if (!msg) return false;
+    return /401|expired|invalid_grant|revoked|refresh failed|refused|sign in|unauthorized|no refresh token/i.test(String(msg));
+  }
+  function accountState(a, nowMs) {
+    var t = nowMs == null ? Date.now() : nowMs;
+    if (a.disabled) return { tone: "", label: "Off", needsSignIn: false, resting: false, detail: "" };
+    if (a.needsReauth === true || isExpiredSignInError(a.lastError)) {
+      var isKey = a.kind === "api_key";
+      return {
+        tone: "danger",
+        label: isKey ? "Key refused" : "Sign in again",
+        needsSignIn: !isKey,
+        keyRefused: isKey,
+        resting: false,
+        detail: a.lastError || (isKey ? "This API key was refused." : "This sign-in expired."),
+      };
+    }
+    var activeLimits = (Array.isArray(a.limits) ? a.limits : []).filter(function (l) {
+      return l && l.until && Date.parse(l.until) > t;
+    });
+    var wholeUntil = null;
+    var groupLimits = [];
+    activeLimits.forEach(function (l) {
+      var lbl = modelGroupLabel(l.group);
+      if (!lbl) {
+        if (!wholeUntil || Date.parse(l.until) > Date.parse(wholeUntil)) wholeUntil = l.until;
+      } else {
+        groupLimits.push({ label: lbl, until: l.until });
+      }
+    });
+    if (a.cooldownUntil && Date.parse(a.cooldownUntil) > t) {
+      if (!groupLimits.length && (!wholeUntil || Date.parse(a.cooldownUntil) > Date.parse(wholeUntil))) {
+        wholeUntil = a.cooldownUntil;
+      }
+    }
+    if (wholeUntil) {
+      var wt = clockTime(wholeUntil);
+      return { tone: "warn", label: wt ? "Resting until " + wt : "Resting", needsSignIn: false, resting: true, detail: "" };
+    }
+    if (groupLimits.length) {
+      var parts = groupLimits.map(function (gl) {
+        var gt = clockTime(gl.until);
+        return gl.label + (gt ? " rest until " + gt : " rest");
+      });
+      return { tone: "warn", label: parts.join(" \u00b7 "), needsSignIn: false, resting: true, detail: "" };
+    }
+    if (a.lastError) {
+      return { tone: "danger", label: "Problem", needsSignIn: false, resting: false, detail: a.lastError };
+    }
+    return { tone: "ok", label: "Ready", needsSignIn: false, resting: false, detail: "" };
+  }
+  function formatPlanLabel(plan) {
+    var s = String(plan || "").trim();
+    if (!s) return "";
+    return s.charAt(0).toUpperCase() + s.slice(1);
   }
   function quotaBarColor(pctVal, inverted) {
     if (inverted) return pctVal <= 0 ? "var(--danger)" : pctVal <= 20 ? "var(--warn)" : "var(--ok)";
     return pctVal >= 100 ? "var(--danger)" : pctVal >= 80 ? "var(--warn)" : "var(--ok)";
   }
   function renderQuotaBars(quota, providerType) {
-    if (!quota) return '<div class="muted" style="font-size:12px">No quota snapshot yet — click Refresh stats to poll live utilization.</div>';
+    if (!quota) return '<div class="muted" style="font-size:12px">No usage bars yet. Click Refresh to check room.</div>';
     var html = "";
+    var nowMs = Date.now();
     var wins = Array.isArray(quota.windows) ? quota.windows : [];
     if (wins.length) {
       html += '<div class="prov-quotas">' + wins.map(function (w) {
         var isAntigravity = providerType === "antigravity" && w.remainingPercent != null;
-        var pctVal = isAntigravity
-          ? Number(w.remainingPercent)
-          : (w.usedPercent != null ? Number(w.usedPercent) : (w.remainingPercent != null ? Math.max(0, 100 - Number(w.remainingPercent)) : 0));
+        var expired = w.resetAt && Date.parse(w.resetAt) <= nowMs;
+        var pctVal = expired
+          ? (isAntigravity ? 100 : 0)
+          : (isAntigravity
+            ? Number(w.remainingPercent)
+            : (w.usedPercent != null ? Number(w.usedPercent) : (w.remainingPercent != null ? Math.max(0, 100 - Number(w.remainingPercent)) : 0)));
         var clamped = Math.min(100, Math.max(0, Math.round(pctVal)));
         var barW = Math.max(clamped > 0 ? 2 : 0, clamped);
         var valText = isAntigravity ? clamped + "% left" : clamped + "% used";
-        var reset = resetIn(w.resetAt);
+        var reset = resetInPlain(w.resetAt, nowMs);
+        var wLabel = w.label || w.name;
         return '<div class="prov-qbar">' +
-          '<div class="prov-qbar-top"><span>' + esc(w.label || w.name) + '</span><span class="prov-qbar-val">' + esc(valText) + "</span></div>" +
-          '<div class="u-bar"><span style="width:' + barW + "%;background:" + quotaBarColor(pctVal, isAntigravity) + '"></span></div>' +
-          '<div class="muted" style="font-size:11px">' + (reset ? "resets in " + esc(reset) : (w.status ? esc(w.status) : "&nbsp;")) + "</div></div>";
+          '<div class="prov-qbar-top"><span>' + esc(wLabel) + '</span><span class="prov-qbar-val">' + esc(valText) + "</span></div>" +
+          '<div class="u-bar" role="progressbar" aria-label="' + esc(wLabel) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + clamped + '" aria-valuetext="' + esc(valText) + '"><span style="width:' + barW + "%;background:" + quotaBarColor(pctVal, isAntigravity) + '"></span></div>' +
+          '<div class="muted" style="font-size:11.5px">' + (reset === "now" ? "resets now" : reset ? "resets in " + esc(reset) : (w.status ? esc(w.status) : "&nbsp;")) + "</div></div>";
       }).join("") + "</div>";
     }
     var meta = [];
     if (quota.credits) {
-      if (quota.credits.unlimited) meta.push("Credits: unlimited");
+      if (quota.credits.unlimited) meta.push("Unlimited credits");
       else if (quota.credits.balance != null) meta.push("Credits: " + esc(quota.credits.balance));
     }
     if (quota.extraUsage && quota.extraUsage.enabled) {
-      meta.push("Extra usage: enabled" + (quota.extraUsage.utilization != null ? " (" + Math.round(quota.extraUsage.utilization) + "%)" : ""));
+      meta.push("Extra usage on" + (quota.extraUsage.utilization != null ? " (" + Math.round(quota.extraUsage.utilization) + "%)" : ""));
     }
-    if (quota.fetchedAt) meta.push("polled " + ago(quota.fetchedAt) + (quota.source ? " via " + esc(quota.source) : ""));
-    if (meta.length) html += '<div class="prov-qmeta">' + meta.join(" · ") + "</div>";
-    if (quota.error) html += '<div class="prov-acct-err">Quota error: ' + esc(quota.error) + "</div>";
+    if (quota.fetchedAt) meta.push("checked " + ago(quota.fetchedAt));
+    if (meta.length) html += '<div class="prov-qmeta">' + meta.join(" \u00b7 ") + "</div>";
+    if (quota.error) html += '<div class="prov-acct-err">Could not check room: ' + esc(quota.error) + "</div>";
     return html;
   }
   function takesKeys(type) { return type === "claude" || type === "codex"; }
@@ -828,215 +958,371 @@ const SCRIPT = `
       return '<option value="' + o[0] + '"' + ((access || "any") === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
     }).join("");
   }
-  function renderKeyForm(p) {
-    return '<form class="prov-foot" data-add-key="' + esc(p.id) + '">' +
-      '<input class="field" name="apiKey" type="password" autocomplete="off" required placeholder="' + (p.type === "claude" ? "Anthropic API key (sk-ant-api...)" : "OpenAI API key (sk-...)") + '">' +
-      '<input class="field" style="flex:0 1 200px" name="label" maxlength="120" placeholder="Name (optional)">' +
-      '<button type="submit" class="btn small">Add API key</button>' +
-      '<span class="muted" style="font-size:12px">The key is not shown again.</span></form>';
-  }
-  function renderAccountRow(p, a) {
-    var isKey = a.kind === "api_key";
-    var nowMs = Date.now();
-    var inCooldown = a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs;
-    var statusHtml = a.disabled
-      ? '<span class="badge danger">disabled</span>'
-      : inCooldown
-        ? '<span class="badge warn">cooldown · ' + esc(resetIn(a.cooldownUntil, nowMs) || "active") + "</span>"
-        : a.lastError
-          ? '<span class="badge danger">error</span>'
-          : '<span class="badge ok">active</span>';
-    var plan = a.planType || (a.quota && a.quota.planType) || "";
-    var title = a.label || a.email || a.id;
-    return '<div class="prov-acct">' +
-      '<div class="prov-acct-head">' +
-        '<strong>' + esc(title) + "</strong>" +
-        (a.email && a.email !== title ? '<span class="muted">' + esc(a.email) + "</span>" : "") +
-        (isKey ? '<span class="badge">API key</span>' : "") +
-        (plan ? '<span class="badge accent">' + esc(plan) + "</span>" : "") +
-        (a.projectId ? '<span class="mono muted" title="Cloud project">proj: ' + esc(a.projectId) + "</span>" : "") +
-        statusHtml +
-        '<span class="spacer"></span>' +
-        '<div class="prov-acct-actions">' +
-          (inCooldown ? '<button type="button" class="btn small" data-act="acct-clear-cooldown" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Clear cooldown</button>' : "") +
-          (isKey ? "" : '<button type="button" class="btn small" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Refresh token</button>') +
-          '<button type="button" class="btn small" data-act="acct-toggle" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-disabled="' + (a.disabled ? "1" : "0") + '">' + (a.disabled ? "Enable" : "Disable") + "</button>" +
-          '<button type="button" class="btn small danger" data-act="acct-delete" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Delete</button>' +
-        "</div></div>" +
-      (a.lastError ? '<div class="prov-acct-err">' + esc(a.lastError) + "</div>" : "") +
-      (isKey ? "" : renderQuotaBars(a.quota, p.type)) +
-      (a.lastUsedAt || a.quotaUpdatedAt ? '<div class="prov-qmeta">' +
-        (a.lastUsedAt ? "Last used " + ago(a.lastUsedAt) : "") +
-        (a.lastUsedAt && a.quotaUpdatedAt ? " · " : "") +
-        (a.quotaUpdatedAt ? "Quota updated " + ago(a.quotaUpdatedAt) : "") + "</div>" : "") +
-      "</div>";
-  }
-  function renderOAuthPanel(p) {
-    var m = provMeta(p.type);
-    var sess = prov.oauth[p.id];
-    var cliAuth = "helm hub auth " + p.slug;
-    if (!sess) {
-      return '<div class="prov-foot">' +
-        '<button type="button" class="btn primary small" data-act="oauth-start" data-prov="' + esc(p.id) + '" data-type="' + esc(p.type) + '">Connect OAuth Account</button>' +
-        '<span class="muted" style="font-size:12px">Or automate locally: <code class="mono">' + esc(cliAuth) + '</code></span>' +
-        '<button type="button" class="btn small ghost" data-copy="' + esc(cliAuth) + '">Copy CLI</button></div>';
-    }
-    return '<div class="prov-oauth" data-oauth-panel="' + esc(p.id) + '">' +
-      '<h4>Connect ' + esc(m.label) + ' OAuth Account <span class="spacer"></span><button type="button" class="btn small ghost" data-act="oauth-cancel" data-prov="' + esc(p.id) + '">Cancel</button></h4>' +
-      '<div class="prov-oauth-step"><div><strong>1. Sign in with your ' + esc(m.label) + ' subscription:</strong></div>' +
-        '<div class="form-row"><a class="btn primary small" href="' + esc(sess.authorizeUrl) + '" target="_blank" rel="noopener noreferrer">Open ' + esc(m.label) + " Sign-In ↗</a>" +
-        '<button type="button" class="btn small" data-copy="' + esc(sess.authorizeUrl) + '">Copy authorize URL</button></div></div>' +
-      '<div class="prov-oauth-step"><div><strong>2. Paste the callback redirect URL (or <code>code#state</code>):</strong> After signing in, your browser redirects to <span class="mono">' + esc(sess.redirectUri || ("http://localhost:" + (sess.callbackPort || "") + (sess.callbackPath || "/callback"))) + '</span> (a connection-refused page is expected on remote hubs). Copy the full URL from your browser address bar and paste it below.</div>' +
-        '<div class="form-row">' +
-          '<input class="field" data-oauth-callback="' + esc(p.id) + '" placeholder="Paste http://localhost:.../callback?code=...&state=... or code#state" value="' + esc(sess.callbackInput || "") + '">' +
-          '<input class="field" style="flex:0 1 180px" data-oauth-label="' + esc(p.id) + '" placeholder="Account label (optional)" value="' + esc(sess.label || "") + '">' +
-          '<button type="button" class="btn primary" data-act="oauth-complete" data-prov="' + esc(p.id) + '"' + (sess.busy ? " disabled" : "") + ">" + (sess.busy ? "Completing…" : "Complete OAuth") + "</button>" +
-        "</div>" +
-        (sess.error ? '<div class="err" style="margin-top:0">' + esc(sess.error) + "</div>" : "") +
-      "</div>" +
-      '<div class="prov-oauth-tip"><span>Tip: run</span><code>' + esc(cliAuth) + '</code><span>locally to capture the localhost callback automatically.</span><button type="button" class="btn small ghost" data-copy="' + esc(cliAuth) + '">Copy</button></div>' +
-      "</div>";
-  }
-  function renderProviderEditForm(p) {
-    var cfg = p.configSummary || {};
-    var models = (p.models || cfg.models || []).join(", ");
-    var inner = '<div class="form-row">' +
-      '<input class="field" name="name" placeholder="Display name" value="' + esc(p.name) + '" required>' +
-      (p.type === "antigravity"
-        ? '<select class="field" name="clientVariant" style="flex:0 1 200px"><option value="consumer"' + ((cfg.clientVariant || "consumer") === "consumer" ? " selected" : "") + '>Consumer (default)</option><option value="unified"' + (cfg.clientVariant === "unified" ? " selected" : "") + ">Unified / Enterprise</option></select>"
-        : "") +
-      "</div>";
-    if (p.type === "antigravity") {
-      inner += '<div class="form-row">' +
-        '<input class="field" name="oauthClientId" placeholder="Custom OAuth client ID (optional — uses built-in default)" value="' + esc(cfg.oauthClientId || "") + '">' +
-        '<input class="field" name="oauthClientSecret" type="password" autocomplete="off" placeholder="' + (cfg.hasOAuthClientSecret ? "Custom OAuth secret configured (leave blank to keep)" : "Custom OAuth client secret (optional)") + '">' +
-        "</div>";
-    }
-    if (takesKeys(p.type)) {
-      inner += '<div class="form-row"><select class="field" name="firstKind" aria-label="Which accounts are used first" style="flex:0 1 240px">' + firstKindOptions(cfg.firstKind) + "</select>" +
-        '<span class="muted" style="font-size:12px">The other kind takes over when none of these is left.</span></div>';
-    }
-    if (p.type === "openai_compatible") {
-      inner += '<div class="form-row">' +
-        '<input class="field" name="baseUrl" type="url" placeholder="https://api.example.com/v1" value="' + esc(cfg.baseUrl || "") + '" required>' +
-        '<input class="field" name="apiKey" type="password" autocomplete="off" placeholder="' + (cfg.hasApiKey ? "API key configured (leave blank to keep)" : "Upstream API key") + '">' +
-        '<input class="field" name="models" placeholder="Models (comma-separated, optional)" value="' + esc(models) + '">' +
-        "</div>";
-    }
-    return '<form class="prov-edit" data-edit-provider="' + esc(p.id) + '" data-edit-type="' + esc(p.type) + '">' +
-      '<div style="font-size:12px;color:var(--text-2);font-weight:600">Edit provider settings</div>' + inner +
-      '<div class="form-row"><button type="submit" class="btn primary small">Save changes</button>' +
-      '<button type="button" class="btn small ghost" data-act="prov-edit-toggle" data-prov="' + esc(p.id) + '">Cancel</button></div></form>';
-  }
   function mergedProviderAccounts(p) {
     var base = Array.isArray(p.accounts) ? p.accounts : [];
-    var fresh = prov.statsById[p.id];
+    var fresh = p.id ? prov.statsById[p.id] : null;
     if (!fresh || !Array.isArray(fresh)) return base;
     var byId = {};
     fresh.forEach(function (a) { byId[a.id] = a; });
     return base.map(function (a) { return byId[a.id] ? Object.assign({}, a, byId[a.id]) : a; });
   }
-  function renderProviderCard(p) {
+  function pooledCardModel(type, items) {
+    var m = provMeta(type);
+    var list = Array.isArray(items) ? items : [];
+    var match = list.find(function (p) { return p.type === type && p.slug === type; }) || list.find(function (p) { return p.type === type; });
+    if (match) return Object.assign({}, match, { name: m.label, slug: type });
+    return {
+      id: null,
+      slug: type,
+      name: m.label,
+      type: type,
+      enabled: true,
+      endpointUrl: provOrigin() + "/p/" + type,
+      protocol: m.protocol,
+      accounts: [],
+      accountCount: 0,
+      activeAccountCount: 0,
+      _placeholder: true,
+    };
+  }
+  function renderAccountRow(p, a, totalAccounts) {
+    var isKey = a.kind === "api_key";
+    var st = accountState(a);
+    var plan = formatPlanLabel(a.planType || (a.quota && a.quota.planType) || "");
+    var title = a.label || a.email || "Account";
+    var inUse = Number(a.inUse || 0);
+    var chats = Number(a.chats || 0);
+    var busyRefresh = !!prov.refreshingAcct[a.id];
+    var confirmKey = p.type + ":" + a.id;
+    var confirmOpen = !!prov.confirmRemove[confirmKey];
+    var isLast = totalAccounts === 1;
+
+    var activityLine = '<div class="prov-acct-activity">' +
+      (inUse > 0 ? '<span class="prov-live-dot" aria-hidden="true"></span><strong>' + num(inUse) + ' running now</strong>' : '<span>0 running now</span>') +
+      '<span>\u00b7</span>' +
+      '<span>' + num(chats) + (chats === 1 ? " chat in 24 h" : " chats in 24 h") + "</span>" +
+    "</div>";
+
+    var actionsHtml = '<div class="prov-acct-actions">' +
+      (st.needsSignIn ? '<button type="button" class="btn small primary" data-act="acct-reauth" data-type="' + esc(p.type) + '" data-prov="' + esc(p.id || "") + '" data-label="' + esc(title) + '">Sign in again</button>' : "") +
+      (st.resting ? '<button type="button" class="btn small" data-act="acct-clear-cooldown" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" aria-label="Clear rest for ' + esc(title) + '">Clear rest</button>' : "") +
+      (isKey ? "" : '<button type="button" class="btn small" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" aria-label="Refresh ' + esc(title) + '"' + (busyRefresh ? " disabled" : "") + ">" + (busyRefresh ? "Refreshing\u2026" : "Refresh") + "</button>") +
+      '<button type="button" class="btn small" data-act="acct-toggle" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-disabled="' + (a.disabled ? "1" : "0") + '" aria-label="' + (a.disabled ? "Turn on " : "Turn off ") + esc(title) + '">' + (a.disabled ? "Turn on" : "Turn off") + "</button>" +
+      '<button type="button" class="btn small danger ghost" data-act="acct-remove-ask" data-key="' + esc(confirmKey) + '" aria-label="Remove ' + esc(title) + '">Remove</button>' +
+    "</div>";
+
+    var errHtml = "";
+    if (st.needsSignIn) {
+      errHtml = '<div class="prov-acct-err" role="alert"><span>This sign-in expired or stopped working. Sign in again to keep using this account.</span>' +
+        (a.lastError ? ' <span class="muted">(' + esc(a.lastError) + ")</span>" : "") + "</div>";
+    } else if (st.keyRefused) {
+      errHtml = '<div class="prov-acct-err" role="alert"><span>This API key was refused by the vendor. Add a working key or remove this one.</span></div>';
+    } else if (!st.resting && a.lastError) {
+      errHtml = '<div class="prov-acct-err" role="alert">' + esc(a.lastError) + "</div>";
+    }
+
+    var confirmHtml = confirmOpen
+      ? '<div class="prov-confirm" role="alertdialog" aria-label="Confirm removing ' + esc(title) + '">' +
+          '<div><strong>Remove ' + esc(title) + '?</strong> ' +
+            (isLast
+              ? 'This is the last ' + esc(p.name) + ' account. People will not be able to use ' + esc(p.name) + ' until you add another one.'
+              : 'Chats using this account will move to another ' + esc(p.name) + ' account.') +
+          "</div>" +
+          '<div class="form-row">' +
+            '<button type="button" class="btn small danger" data-act="acct-delete" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-type="' + esc(p.type) + '" data-last="' + (isLast ? "1" : "0") + '">Remove account</button>' +
+            '<button type="button" class="btn small ghost" data-act="acct-remove-cancel" data-key="' + esc(confirmKey) + '">Cancel</button>' +
+          "</div></div>"
+      : "";
+
+    return '<div class="prov-acct' + (a.disabled ? " is-off" : "") + (st.needsSignIn ? " is-reauth" : "") + '" data-account-id="' + esc(a.id) + '">' +
+      '<div class="prov-acct-head">' +
+        '<div class="prov-acct-id">' +
+          '<span class="prov-acct-name">' + esc(title) + "</span>" +
+          (a.email && a.email !== title ? '<span class="prov-acct-email">' + esc(a.email) + "</span>" : "") +
+          (isKey ? '<span class="badge">API key</span>' : "") +
+          (plan ? '<span class="badge accent">' + esc(plan) + "</span>" : "") +
+          '<span class="badge ' + st.tone + '">' + esc(st.label) + "</span>" +
+        "</div>" +
+        '<span class="spacer"></span>' +
+        actionsHtml +
+      "</div>" +
+      activityLine +
+      errHtml +
+      (isKey ? '<div class="muted" style="font-size:12px">Pay-as-you-go company API key</div>' : renderQuotaBars(a.quota, p.type)) +
+      confirmHtml +
+    "</div>";
+  }
+  function renderAddAccountPanel(p) {
+    var key = p.type;
+    if (!prov.addOpen[key]) return "";
+    var m = provMeta(p.type);
+    var both = takesKeys(p.type);
+    var mode = both ? (prov.addMode[key] || "subscription") : "subscription";
+    var sess = prov.oauth[key];
+    var cliAuth = "helm hub auth " + p.type;
+    var header = '<h4>Add a ' + esc(m.label) + ' account <span class="spacer"></span>' +
+      '<button type="button" class="btn small ghost" data-act="prov-add-close" data-type="' + esc(key) + '">Cancel</button></h4>';
+    var subChoice = both
+      ? '<div class="prov-subchoice" role="tablist" aria-label="Account type">' +
+          '<button type="button" role="tab" aria-selected="' + (mode === "subscription" ? "true" : "false") + '" class="' + (mode === "subscription" ? "on" : "") + '" data-act="prov-add-mode" data-type="' + esc(key) + '" data-mode="subscription">Subscription</button>' +
+          '<button type="button" role="tab" aria-selected="' + (mode === "api_key" ? "true" : "false") + '" class="' + (mode === "api_key" ? "on" : "") + '" data-act="prov-add-mode" data-type="' + esc(key) + '" data-mode="api_key">API key</button>' +
+        "</div>"
+      : "";
+
+    var body = "";
+    if (mode === "api_key") {
+      var kErr = prov.keyErr[key] || "";
+      body = '<form class="prov-form" data-add-key-type="' + esc(key) + '">' +
+        '<div class="form-row">' +
+          '<input class="field" name="apiKey" type="password" autocomplete="off" required aria-label="' + esc(m.label) + ' API key" placeholder="' + (p.type === "claude" ? "Anthropic API key (sk-ant-api...)" : "OpenAI API key (sk-...)") + '">' +
+          '<input class="field" style="flex:0 1 200px" name="label" maxlength="120" aria-label="Account name (optional)" placeholder="Name (optional)">' +
+          '<button type="submit" class="btn primary small">Add API key</button>' +
+        "</div>" +
+        (kErr ? '<div class="err" style="margin-top:0" role="alert">' + esc(kErr) + "</div>" : "") +
+        '<div class="muted" style="font-size:12px">The key is saved safely and never shown again.</div>' +
+      "</form>";
+    } else {
+      var agyExtra = "";
+      if (p.type === "antigravity") {
+        var ao = prov.agyOpts[key] || { clientVariant: "consumer", oauthClientId: "", oauthClientSecret: "" };
+        agyExtra = '<details class="prov-details" style="margin-top:0"><summary>Enterprise or custom sign-in options</summary>' +
+          '<div class="prov-form" style="margin-top:8px"><div class="form-row">' +
+            '<select class="field" data-agy-opt="clientVariant" aria-label="Account type" style="flex:0 1 200px">' +
+              '<option value="consumer"' + (ao.clientVariant === "unified" ? "" : " selected") + '>Personal (default)</option>' +
+              '<option value="unified"' + (ao.clientVariant === "unified" ? " selected" : "") + '>Enterprise / Unified</option>' +
+            "</select>" +
+            '<input class="field" data-agy-opt="oauthClientId" placeholder="Custom client ID (optional)" value="' + esc(ao.oauthClientId || "") + '">' +
+            '<input class="field" data-agy-opt="oauthClientSecret" type="password" autocomplete="off" placeholder="Custom client secret (optional)" value="' + esc(ao.oauthClientSecret || "") + '">' +
+            '<button type="button" class="btn small" data-act="oauth-restart" data-type="' + esc(key) + '">Update sign-in link</button>' +
+          "</div></div></details>";
+      }
+      if (!sess || sess.loading) {
+        body = '<div class="muted" style="font-size:13px">Preparing sign-in link\u2026</div>';
+      } else if (sess.startError) {
+        body = '<div class="err" style="margin-top:0" role="alert">' + esc(sess.startError) + '</div>' +
+          '<div class="form-row"><button type="button" class="btn small primary" data-act="oauth-restart" data-type="' + esc(key) + '">Try again</button></div>';
+      } else {
+        var expiredErr = sess.error && /expired|invalid or expired/i.test(sess.error);
+        body = '<div class="prov-oauth-step">' +
+            '<div><strong>1. Sign in with your ' + esc(m.label) + ' account</strong></div>' +
+            '<div class="form-row">' +
+              '<a class="btn primary small" href="' + esc(sess.authorizeUrl) + '" target="_blank" rel="noopener noreferrer">Open ' + esc(m.label) + ' sign-in \u2197</a>' +
+              '<button type="button" class="btn small" data-copy="' + esc(sess.authorizeUrl) + '">Copy link</button>' +
+            "</div>" +
+          "</div>" +
+          '<div class="prov-oauth-step">' +
+            '<div><strong>2. Paste the address your browser landed on</strong></div>' +
+            '<div class="muted" style="font-size:12px">After signing in, your browser goes to a blank or error page. Copy the full address from the bar and paste it here.</div>' +
+            '<div class="form-row">' +
+              '<input class="field" data-oauth-callback="' + esc(key) + '" aria-label="Redirect address from browser" placeholder="Paste the address from your browser" value="' + esc(sess.callbackInput || "") + '">' +
+              '<input class="field" style="flex:0 1 180px" data-oauth-label="' + esc(key) + '" aria-label="Account name (optional)" placeholder="Name (optional)" value="' + esc(sess.label || "") + '">' +
+              '<button type="button" class="btn primary small" data-act="oauth-complete" data-type="' + esc(key) + '"' + (sess.busy ? " disabled" : "") + ">" + (sess.busy ? "Signing in\u2026" : "Finish sign-in") + "</button>" +
+            "</div>" +
+            (sess.error
+              ? '<div class="prov-acct-err" role="alert"><span>' + esc(expiredErr ? "This sign-in link expired. Start a fresh one to try again." : sess.error) + '</span>' +
+                (expiredErr ? ' <button type="button" class="btn small primary" data-act="oauth-restart" data-type="' + esc(key) + '">Start fresh sign-in</button>' : "") + "</div>"
+              : "") +
+          "</div>" +
+          agyExtra +
+          '<div class="prov-oauth-tip"><span>Or run</span><code>' + esc(cliAuth) + '</code><span>on your computer.</span><button type="button" class="btn small ghost" data-copy="' + esc(cliAuth) + '">Copy</button></div>';
+      }
+    }
+    return '<div class="prov-add-panel" data-add-panel="' + esc(key) + '">' + header + subChoice + body + "</div>";
+  }
+  function renderPooledProviderCard(p) {
     var m = provMeta(p.type);
     var cfg = p.configSummary || {};
-    var endpoint = provEndpoint(p);
     var accounts = mergedProviderAccounts(p);
-    var statsBusy = !!prov.loadingStats[p.id];
+    var statsBusy = !!(p.id && prov.loadingStats[p.id]);
+    var readyCount = accounts.filter(function (a) { return accountState(a).tone === "ok"; }).length;
+    var hasKeys = accounts.some(function (a) { return a.kind === "api_key"; });
+    var hasSubs = accounts.some(function (a) { return a.kind !== "api_key"; });
+    var cardNotice = prov.notice[p.type];
+
+    var statusPill = !p.enabled
+      ? '<span class="badge warn">Paused</span>'
+      : accounts.length === 0
+        ? '<span class="badge">No accounts</span>'
+        : readyCount > 0
+          ? '<span class="badge ok">' + num(readyCount) + " ready</span>"
+          : '<span class="badge warn">None ready</span>';
+
+    var switchBtn = '<button type="button" class="prov-switch" role="switch" aria-checked="' + (p.enabled ? "true" : "false") + '" aria-label="' + (p.enabled ? "Pause " : "Turn on ") + esc(p.name) + '" data-act="prov-toggle" data-type="' + esc(p.type) + '" data-prov="' + esc(p.id || "") + '" data-enabled="' + (p.enabled ? "1" : "0") + '">' +
+      '<span class="prov-switch-track" aria-hidden="true"><span class="prov-switch-thumb"></span></span>' +
+      '<span>' + (p.enabled ? "On" : "Paused") + "</span></button>";
+
     var head = '<h3>' +
-      '<span class="badge ' + m.badge + '">' + esc(m.label) + "</span>" +
-      '<span>' + esc(p.name) + "</span>" +
-      '<span class="mono muted">/p/' + esc(p.slug) + "</span>" +
-      '<span class="badge">' + esc(p.protocol || m.protocol) + "</span>" +
-      '<span class="badge ' + (p.enabled ? "ok" : "danger") + '">' + (p.enabled ? "enabled" : "disabled") + "</span>" +
+      '<span class="prov-card-title">' + esc(p.name) + "</span>" +
+      statusPill +
       '<span class="spacer"></span>' +
       '<div class="prov-card-actions">' +
-        (m.sub ? '<button type="button" class="btn small" data-act="prov-stats-refresh" data-prov="' + esc(p.id) + '"' + (statsBusy ? " disabled" : "") + ">" + (statsBusy ? "Refreshing…" : "Refresh stats") + "</button>" : "") +
-        '<button type="button" class="btn small" data-act="prov-edit-toggle" data-prov="' + esc(p.id) + '">' + (prov.editOpen[p.id] ? "Close edit" : "Edit") + "</button>" +
-        '<button type="button" class="btn small" data-act="prov-toggle" data-prov="' + esc(p.id) + '" data-enabled="' + (p.enabled ? "1" : "0") + '">' + (p.enabled ? "Disable" : "Enable") + "</button>" +
-        '<button type="button" class="btn small danger" data-act="prov-delete" data-prov="' + esc(p.id) + '" data-slug="' + esc(p.slug) + '">Delete</button>' +
+        (accounts.length && p.id ? '<button type="button" class="btn small" data-act="prov-stats-refresh" data-prov="' + esc(p.id) + '" aria-label="Refresh ' + esc(p.name) + '"' + (statsBusy ? " disabled" : "") + ">" + (statsBusy ? "Refreshing\u2026" : "Refresh") + "</button>" : "") +
+        switchBtn +
       "</div></h3>";
+
     var body = '<div class="body">' +
-      '<div class="prov-endpoint">' +
-        copyLine("Explicit Endpoint URL", endpoint) +
-        copyLine("Quick CLI setup", provCliHint(p)) +
-      "</div>";
-    if (prov.editOpen[p.id]) body += renderProviderEditForm(p);
-    if (p.type === "openai_compatible") {
-      var modelList = p.models || cfg.models || [];
-      body += '<div class="prov-config">' +
-        '<div><span class="muted">Upstream URL: </span><span class="mono">' + esc(cfg.baseUrl || "—") + "</span></div>" +
-        '<div>' + (cfg.hasApiKey ? '<span class="badge ok">API key configured</span>' : '<span class="badge warn">API key not set</span>') + "</div>" +
-        '<div><span class="muted">Models: </span>' + (modelList.length ? chips(modelList, "all upstream models") : '<span class="muted">all upstream models</span>') + "</div>" +
-      "</div>";
-    } else {
-      body += '<div class="form-row" style="justify-content:space-between;margin-bottom:4px">' +
-        '<div style="font-size:12.5px;color:var(--text-2)"><strong>' + (takesKeys(p.type) ? "Accounts" : "Subscription accounts") + '</strong> · ' +
-          num(p.activeAccountCount != null ? p.activeAccountCount : accounts.filter(function (a) { return !a.disabled; }).length) + " active of " + num(accounts.length) +
-          (takesKeys(p.type) ? " · " + (cfg.firstKind === "api_key" ? "API keys first" : "subscriptions first") : "") +
-          (p.type === "antigravity" && cfg.clientVariant ? ' · <span class="badge">' + esc(cfg.clientVariant) + "</span>" : "") +
-          (p.type === "antigravity" && cfg.hasOAuthClientSecret ? ' · <span class="badge ok">OAuth client configured</span>' : "") +
-        "</div></div>";
-      body += accounts.length
-        ? '<div class="prov-accts">' + accounts.map(function (a) { return renderAccountRow(p, a); }).join("") + "</div>"
-        : '<div class="empty" style="padding:16px">No accounts yet. Connect one below to start routing through /p/' + esc(p.slug) + ".</div>";
-      body += renderOAuthPanel(p) + (takesKeys(p.type) ? renderKeyForm(p) : "");
+      '<p class="prov-pool-note">New chats go to the account with the most room. A chat stays with its account.</p>';
+
+    if (!p.enabled) {
+      body += '<div class="prov-card-notice warn" role="status"><span>' + esc(p.name) + ' is paused. People on this Hub cannot use it until you turn it back on.</span></div>';
     }
-    body += "</div>";
-    return '<div class="card prov-card" data-provider-id="' + esc(p.id) + '">' + head + body + "</div>";
+    if (cardNotice) {
+      body += '<div class="prov-card-notice ' + esc(cardNotice.tone || "ok") + '" role="status"><span>' + esc(cardNotice.text) + '</span><span class="spacer"></span><button type="button" class="btn small ghost" data-act="prov-notice-dismiss" data-type="' + esc(p.type) + '" aria-label="Dismiss notice">Dismiss</button></div>';
+    }
+    if (takesKeys(p.type) && hasKeys && hasSubs && p.id) {
+      body += '<div class="prov-order-row"><label for="first-kind-' + esc(p.type) + '">Use first:</label>' +
+        '<select id="first-kind-' + esc(p.type) + '" class="field" data-prov-first-kind="' + esc(p.id) + '">' + firstKindOptions(cfg.firstKind) + "</select>" +
+        '<span class="muted">The other kind takes over when full.</span></div>';
+    }
+
+    if (accounts.length) {
+      body += '<div class="prov-accts">' + accounts.map(function (a) { return renderAccountRow(p, a, accounts.length); }).join("") + "</div>";
+    } else {
+      body += '<div class="prov-empty-card"><span>No ' + esc(p.name) + ' account yet. Add one so people on this Hub can use ' + esc(p.name) + ".</span></div>";
+    }
+
+    if (prov.addOpen[p.type]) {
+      body += renderAddAccountPanel(p);
+    } else {
+      var addLabel = accounts.length ? "Add another account" : "Add an account";
+      body += '<div class="prov-foot">' +
+        '<button type="button" class="btn primary small" data-act="prov-add-open" data-type="' + esc(p.type) + '" data-prov="' + esc(p.id || "") + '">' + addLabel + "</button>" +
+      "</div>";
+    }
+
+    body += '<details class="prov-details"><summary>Address &amp; terminal setup</summary><div class="prov-endpoint">' +
+      copyLine("Address", provEndpoint(p)) +
+      copyLine("Terminal setup", provCliHint(p)) +
+    "</div></details></div>";
+
+    return '<section class="card prov-card' + (p.enabled ? "" : " is-paused") + '" aria-label="' + esc(p.name) + '" data-provider-type="' + esc(p.type) + '"' + (p.id ? ' data-provider-id="' + esc(p.id) + '"' : "") + ">" + head + body + "</section>";
   }
-  function renderAddProviderCard() {
-    var t = prov.addType || "claude";
-    var m = provMeta(t);
-    var previewSlug = (prov.addSlug || m.placeholder || "my-provider").trim() || "<slug>";
-    var previewUrl = provOrigin() + "/p/" + previewSlug;
-    return card("Add Provider", null, '<div class="body"><form id="create-provider" class="prov-form">' +
+  function renderOtherServerEditForm(p) {
+    var cfg = p.configSummary || {};
+    var models = (p.models || cfg.models || []).join(", ");
+    return '<form class="prov-edit" data-edit-provider="' + esc(p.id) + '" data-edit-type="openai_compatible">' +
+      '<div style="font-size:12.5px;color:var(--text-2);font-weight:600">Edit server</div>' +
       '<div class="form-row">' +
-        '<select class="field" name="type" data-prov-type-select="1" style="flex:0 1 240px">' +
-          '<option value="claude"' + (t === "claude" ? " selected" : "") + '>Claude (Anthropic subscriptions and API keys)</option>' +
-          '<option value="codex"' + (t === "codex" ? " selected" : "") + '>Codex (OpenAI subscriptions and API keys)</option>' +
-          '<option value="antigravity"' + (t === "antigravity" ? " selected" : "") + '>Antigravity (Google / Gemini subscription)</option>' +
-          '<option value="openai_compatible"' + (t === "openai_compatible" ? " selected" : "") + '>OpenAI-Compatible (API key + base URL)</option>' +
-        "</select>" +
-        '<input class="field" name="slug" data-prov-slug-input="1" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="URL slug (e.g. ' + esc(m.placeholder) + ')" value="' + esc(prov.addSlug || "") + '" required>' +
-        '<input class="field" name="name" placeholder="Display name (e.g. Team ' + esc(m.label) + ')">' +
-        '<button class="btn primary" type="submit">Add provider</button>' +
+        '<input class="field" name="name" aria-label="Server name" placeholder="Server name" value="' + esc(p.name) + '" required>' +
+        '<input class="field" name="baseUrl" type="url" aria-label="Server address" placeholder="https://api.example.com/v1" value="' + esc(cfg.baseUrl || "") + '" required>' +
       "</div>" +
-      '<div class="prov-preview"><span>Explicit Endpoint URL preview:</span><code id="prov-slug-preview">' + esc(previewUrl) + "</code></div>" +
-      '<div class="prov-cond' + (t === "openai_compatible" ? "" : " hidden") + '" data-prov-cond="openai_compatible">' +
-        '<input class="field" name="baseUrl" type="url" placeholder="Upstream Base URL (e.g. https://openrouter.ai/api/v1)">' +
-        '<input class="field" name="apiKey" type="password" autocomplete="off" placeholder="Upstream API key (sk-...)">' +
-        '<input class="field" name="models" placeholder="Allowed/advertised models (comma-separated, optional)">' +
+      '<div class="form-row">' +
+        '<input class="field" name="apiKey" type="password" autocomplete="off" aria-label="API key" placeholder="' + (cfg.hasApiKey ? "API key saved (leave blank to keep)" : "API key") + '">' +
+        '<input class="field" name="models" aria-label="Models (optional)" placeholder="Models (comma-separated, optional)" value="' + esc(models) + '">' +
       "</div>" +
-      '<div class="prov-cond' + (t === "antigravity" ? "" : " hidden") + '" data-prov-cond="antigravity">' +
-        '<select class="field" name="clientVariant" style="flex:0 1 200px"><option value="consumer">Consumer (default)</option><option value="unified">Unified / Enterprise</option></select>' +
-        '<input class="field" name="oauthClientId" placeholder="Custom OAuth client ID (optional — uses built-in default)">' +
-        '<input class="field" name="oauthClientSecret" type="password" autocomplete="off" placeholder="Custom OAuth client secret (optional)">' +
+      '<div class="form-row"><button type="submit" class="btn primary small">Save</button>' +
+      '<button type="button" class="btn small ghost" data-act="prov-edit-toggle" data-prov="' + esc(p.id) + '">Cancel</button></div></form>';
+  }
+  function renderOtherServerCard(p) {
+    var cfg = p.configSummary || {};
+    var modelList = p.models || cfg.models || [];
+    var switchBtn = '<button type="button" class="prov-switch" role="switch" aria-checked="' + (p.enabled ? "true" : "false") + '" aria-label="' + (p.enabled ? "Pause " : "Turn on ") + esc(p.name) + '" data-act="prov-toggle" data-type="openai_compatible" data-prov="' + esc(p.id) + '" data-enabled="' + (p.enabled ? "1" : "0") + '">' +
+      '<span class="prov-switch-track" aria-hidden="true"><span class="prov-switch-thumb"></span></span>' +
+      '<span>' + (p.enabled ? "On" : "Paused") + "</span></button>";
+    var head = '<h3>' +
+      '<span class="prov-card-title">' + esc(p.name) + "</span>" +
+      '<span class="mono muted">/p/' + esc(p.slug) + "</span>" +
+      '<span class="badge ' + (p.enabled ? "ok" : "warn") + '">' + (p.enabled ? "On" : "Paused") + "</span>" +
+      '<span class="spacer"></span>' +
+      '<div class="prov-card-actions">' +
+        '<button type="button" class="btn small" data-act="prov-edit-toggle" data-prov="' + esc(p.id) + '">' + (prov.editOpen[p.id] ? "Close" : "Edit") + "</button>" +
+        switchBtn +
+        '<button type="button" class="btn small danger ghost" data-act="prov-delete" data-prov="' + esc(p.id) + '" data-name="' + esc(p.name) + '" data-slug="' + esc(p.slug) + '">Remove</button>' +
+      "</div></h3>";
+    var body = '<div class="body">';
+    if (prov.editOpen[p.id]) body += renderOtherServerEditForm(p);
+    body += '<div class="prov-config">' +
+      '<div><span class="muted">Server address: </span><span class="mono">' + esc(cfg.baseUrl || "\u2014") + "</span></div>" +
+      '<div>' + (cfg.hasApiKey ? '<span class="badge ok">API key saved</span>' : '<span class="badge warn">No API key</span>') + "</div>" +
+      '<div><span class="muted">Models: </span>' + (modelList.length ? chips(modelList, "all models") : '<span class="muted">all models</span>') + "</div>" +
+    "</div>" +
+    '<details class="prov-details"><summary>Address &amp; terminal setup</summary><div class="prov-endpoint">' +
+      copyLine("Address", provEndpoint(p)) +
+      copyLine("Terminal setup", provCliHint(p)) +
+    "</div></details></div>";
+    return '<section class="card prov-card' + (p.enabled ? "" : " is-paused") + '" aria-label="' + esc(p.name) + '" data-provider-type="openai_compatible" data-provider-id="' + esc(p.id) + '">' + head + body + "</section>";
+  }
+  function renderAddServerCard() {
+    var previewSlug = (prov.addSlug || "openrouter").trim() || "my-server";
+    var previewUrl = provOrigin() + "/p/" + previewSlug;
+    if (!prov.serverFormOpen) {
+      return '<div class="card"><div class="body" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">' +
+        '<div style="flex:1 1 220px"><strong>Add another server</strong><div class="muted" style="font-size:12.5px">Connect OpenRouter, Ollama, vLLM, or any OpenAI-compatible server.</div></div>' +
+        '<button type="button" class="btn small" data-act="prov-server-form-toggle">Add server</button>' +
+      "</div></div>";
+    }
+    return card("Add another server", null, '<div class="body"><form id="create-provider" class="prov-form">' +
+      '<div class="form-row">' +
+        '<input class="field" name="name" aria-label="Server name" placeholder="Server name (e.g. OpenRouter)" required>' +
+        '<input class="field" name="slug" data-prov-slug-input="1" pattern="[a-z0-9][a-z0-9_-]{0,63}" aria-label="Short path" placeholder="Short path (e.g. openrouter)" value="' + esc(prov.addSlug || "") + '" required>' +
       "</div>" +
-      "</form></div>");
+      '<div class="form-row">' +
+        '<input class="field" name="baseUrl" type="url" aria-label="Server address" placeholder="Server address (e.g. https://openrouter.ai/api/v1)" required>' +
+        '<input class="field" name="apiKey" type="password" autocomplete="off" aria-label="API key" placeholder="API key" required>' +
+      "</div>" +
+      '<div class="form-row">' +
+        '<input class="field" name="models" aria-label="Models (optional)" placeholder="Models (comma-separated, optional)">' +
+      "</div>" +
+      '<div class="prov-preview"><span>Address on this Hub:</span><code id="prov-slug-preview">' + esc(previewUrl) + "</code></div>" +
+      '<div class="form-row">' +
+        '<button class="btn primary small" type="submit">Add server</button>' +
+        '<button class="btn small ghost" type="button" data-act="prov-server-form-toggle">Cancel</button>' +
+      "</div>" +
+    "</form></div>");
   }
   function renderProvidersHtml(items) {
-    var totalProviders = items.length;
-    var enabledProviders = items.filter(function (p) { return p.enabled; }).length;
-    var totalAccts = items.reduce(function (s, p) { return s + (p.accountCount != null ? p.accountCount : (p.accounts || []).length); }, 0);
-    var activeAccts = items.reduce(function (s, p) { return s + (p.activeAccountCount != null ? p.activeAccountCount : (p.accounts || []).filter(function (a) { return !a.disabled; }).length); }, 0);
-    var html = '<div class="grid kpis">' +
-      kpi("Configured providers", num(enabledProviders) + ' <span class="muted" style="font-size:15px">/ ' + num(totalProviders) + "</span>", "enabled on /p/<slug>") +
-      kpi("Accounts", num(activeAccts) + ' <span class="muted" style="font-size:15px">/ ' + num(totalAccts) + "</span>", "active in all providers") +
-      "</div>";
-    html += '<div class="prov-banner">' +
-      '<span>Each provider exposes an explicit URL <code>' + esc(provOrigin()) + '/p/&lt;slug&gt;</code> so coding CLIs and SDKs target the exact provider directly.</span>' +
-      '<span class="spacer"></span>' +
-      '<button type="button" class="btn small" data-act="prov-stats-all"' + (prov.loadingAllStats ? " disabled" : "") + ">" + (prov.loadingAllStats ? "Refreshing all stats…" : "Refresh all stats") + "</button>" +
-      "</div>";
-    html += renderAddProviderCard() + '<div style="height:14px"></div>';
-    html += items.length
-      ? '<div class="prov-list">' + items.map(renderProviderCard).join("") + "</div>"
-      : card("Configured providers", 0, '<div class="empty">No built-in providers yet — add Claude, Codex, Antigravity, or an OpenAI-compatible provider above.</div>');
+    var list = Array.isArray(items) ? items : [];
+    var pooled = POOLED_TYPES.map(function (t) { return pooledCardModel(t, list); });
+    var others = list.filter(function (p) { return !isPooledType(p.type); });
+    var hasAnyAccounts = pooled.some(function (p) { return mergedProviderAccounts(p).length > 0; });
+
+    var html = '<div class="prov-head">' +
+      '<div style="flex:1 1 280px"><h2>AI providers</h2><p>Add one or more accounts to each provider. Helm shares them across everyone on this Hub.</p></div>' +
+      (hasAnyAccounts ? '<button type="button" class="btn small" data-act="prov-stats-all"' + (prov.loadingAllStats ? " disabled" : "") + ">" + (prov.loadingAllStats ? "Refreshing\u2026" : "Refresh all") + "</button>" : "") +
+    "</div>";
+    html += '<div class="prov-list">' + pooled.map(renderPooledProviderCard).join("") + "</div>";
+    html += '<div class="prov-section-head"><h3>Other servers</h3><span>OpenRouter, Ollama, vLLM, or your own server</span></div>';
+    html += '<div class="prov-list">' + others.map(renderOtherServerCard).join("") + renderAddServerCard() + "</div>";
     return html;
   }
   function paintProviders() {
     var host = document.getElementById("providers-root");
     if (host && prov.items) host.innerHTML = renderProvidersHtml(prov.items);
+  }
+  async function ensurePooledProvider(type) {
+    var existing = (prov.items || []).find(function (p) { return p.type === type && p.id; });
+    if (existing) return existing;
+    var m = provMeta(type);
+    var res = await api("POST", "/api/admin/providers", { slug: type, name: m.label, type: type, enabled: true });
+    var created = res.provider;
+    if (created) {
+      prov.items = (prov.items || []).filter(function (p) { return p.id !== created.id; }).concat([created]);
+    }
+    return created;
+  }
+  async function startPooledOAuth(type, prefillLabel) {
+    prov.oauth[type] = { loading: true, callbackInput: "", label: prefillLabel || "", busy: false, error: "" };
+    paintProviders();
+    try {
+      var p = await ensurePooledProvider(type);
+      var body = {};
+      if (type === "antigravity") {
+        var ao = prov.agyOpts[type] || {};
+        if (ao.clientVariant) body.clientVariant = ao.clientVariant;
+        if (ao.oauthClientId || ao.oauthClientSecret) {
+          var cfgPatch = {};
+          if (ao.clientVariant) cfgPatch.clientVariant = ao.clientVariant;
+          if (ao.oauthClientId) cfgPatch.oauthClientId = ao.oauthClientId;
+          if (ao.oauthClientSecret) cfgPatch.oauthClientSecret = ao.oauthClientSecret;
+          await api("PATCH", "/api/admin/providers/" + encodeURIComponent(p.id), { config: cfgPatch });
+        }
+      }
+      var started = await api("POST", "/api/admin/providers/" + encodeURIComponent(p.id) + "/oauth/start", body);
+      prov.oauth[type] = Object.assign({ providerId: p.id, callbackInput: "", label: prefillLabel || "", busy: false, error: "" }, started);
+    } catch (err) {
+      prov.oauth[type] = { startError: err.message || "Could not start sign-in." };
+    }
+    paintProviders();
   }
   async function viewProviders() {
     var res = await api("GET", "/api/admin/providers");
@@ -1887,59 +2173,51 @@ const SCRIPT = `
       } catch (e) { toast(e.message); }
     } else if (form.id === "create-provider") {
       ev.preventDefault();
-      var pType = form.type.value;
       var slug = form.slug.value.trim().toLowerCase();
-      var pName = form.name.value.trim() || provMeta(pType).label + " (" + slug + ")";
-      var pBody = { slug: slug, name: pName, type: pType, enabled: true };
+      var pName = form.name.value.trim() || slug;
       var cfg = {};
-      if (pType === "openai_compatible") {
-        if (form.baseUrl && form.baseUrl.value.trim()) cfg.baseUrl = form.baseUrl.value.trim();
-        if (form.apiKey && form.apiKey.value.trim()) cfg.apiKey = form.apiKey.value.trim();
-        var models = parseCsvList(form.models && form.models.value);
-        if (models.length) cfg.models = models;
-      } else if (pType === "antigravity") {
-        if (form.clientVariant && form.clientVariant.value) cfg.clientVariant = form.clientVariant.value;
-        if (form.oauthClientId && form.oauthClientId.value.trim()) cfg.oauthClientId = form.oauthClientId.value.trim();
-        if (form.oauthClientSecret && form.oauthClientSecret.value.trim()) cfg.oauthClientSecret = form.oauthClientSecret.value.trim();
-      }
-      if (Object.keys(cfg).length) pBody.config = cfg;
+      if (form.baseUrl && form.baseUrl.value.trim()) cfg.baseUrl = form.baseUrl.value.trim();
+      if (form.apiKey && form.apiKey.value.trim()) cfg.apiKey = form.apiKey.value.trim();
+      var models = parseCsvList(form.models && form.models.value);
+      if (models.length) cfg.models = models;
       try {
-        await api("POST", "/api/admin/providers", pBody);
+        await api("POST", "/api/admin/providers", { slug: slug, name: pName, type: "openai_compatible", enabled: true, config: cfg });
         prov.addSlug = "";
-        toast("Provider /p/" + slug + " added");
+        prov.serverFormOpen = false;
+        toast(pName + " added");
         render();
       } catch (e) { toast(e.message); }
-    } else if (form.dataset && form.dataset.addKey) {
+    } else if (form.dataset && form.dataset.addKeyType) {
       ev.preventDefault();
+      var kType = form.dataset.addKeyType;
       var keyBody = { apiKey: form.apiKey.value.trim() };
-      if (form.label.value.trim()) keyBody.label = form.label.value.trim();
+      if (form.label && form.label.value.trim()) keyBody.label = form.label.value.trim();
       form.apiKey.value = "";
+      delete prov.keyErr[kType];
       try {
-        await api("POST", "/api/admin/providers/" + encodeURIComponent(form.dataset.addKey) + "/accounts", keyBody);
+        var kp = await ensurePooledProvider(kType);
+        await api("POST", "/api/admin/providers/" + encodeURIComponent(kp.id) + "/accounts", keyBody);
+        delete prov.addOpen[kType];
+        prov.notice[kType] = { tone: "ok", text: "API key added." };
         toast("API key added");
         render();
-      } catch (e) { toast(e.message); }
+      } catch (e) {
+        prov.keyErr[kType] = e.status === 409 ? "This API key is already here." : (e.message || "Could not add API key.");
+        paintProviders();
+      }
     } else if (form.dataset && form.dataset.editProvider) {
       ev.preventDefault();
       var pid = form.dataset.editProvider;
-      var eType = form.dataset.editType;
       var patch = { name: form.name.value.trim() };
       var eCfg = {};
-      if (eType === "openai_compatible") {
-        if (form.baseUrl && form.baseUrl.value.trim()) eCfg.baseUrl = form.baseUrl.value.trim();
-        if (form.apiKey && form.apiKey.value.trim()) eCfg.apiKey = form.apiKey.value.trim();
-        if (form.models) eCfg.models = parseCsvList(form.models.value);
-      } else if (eType === "antigravity") {
-        if (form.clientVariant && form.clientVariant.value) eCfg.clientVariant = form.clientVariant.value;
-        if (form.oauthClientId && form.oauthClientId.value.trim()) eCfg.oauthClientId = form.oauthClientId.value.trim();
-        if (form.oauthClientSecret && form.oauthClientSecret.value.trim()) eCfg.oauthClientSecret = form.oauthClientSecret.value.trim();
-      }
-      if (form.firstKind) eCfg.firstKind = form.firstKind.value;
+      if (form.baseUrl && form.baseUrl.value.trim()) eCfg.baseUrl = form.baseUrl.value.trim();
+      if (form.apiKey && form.apiKey.value.trim()) eCfg.apiKey = form.apiKey.value.trim();
+      if (form.models) eCfg.models = parseCsvList(form.models.value);
       if (Object.keys(eCfg).length) patch.config = eCfg;
       try {
         await api("PATCH", "/api/admin/providers/" + encodeURIComponent(pid), patch);
         delete prov.editOpen[pid];
-        toast("Provider updated");
+        toast("Server updated");
         render();
       } catch (e) { toast(e.message); }
     } else if (form.id === "create-webhook") {
@@ -2014,9 +2292,14 @@ const SCRIPT = `
       prov.addSlug = t.value;
       var preview = document.getElementById("prov-slug-preview");
       if (preview) {
-        var s = t.value.trim().toLowerCase() || provMeta(prov.addType).placeholder || "<slug>";
+        var s = t.value.trim().toLowerCase() || "openrouter";
         preview.textContent = provOrigin() + "/p/" + s;
       }
+      return;
+    }
+    if (t.dataset && t.dataset.agyOpt) {
+      prov.agyOpts.antigravity = Object.assign({ clientVariant: "consumer", oauthClientId: "", oauthClientSecret: "" }, prov.agyOpts.antigravity);
+      prov.agyOpts.antigravity[t.dataset.agyOpt] = t.value;
       return;
     }
     if (t.dataset && t.dataset.oauthCallback && prov.oauth[t.dataset.oauthCallback]) {
@@ -2031,19 +2314,18 @@ const SCRIPT = `
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     if (!t) return;
-    if (t.dataset && t.dataset.provTypeSelect) {
-      prov.addType = t.value;
-      var form = document.getElementById("create-provider");
-      if (form) {
-        var m = provMeta(prov.addType);
-        form.querySelectorAll("[data-prov-cond]").forEach(function (el) {
-          el.classList.toggle("hidden", el.dataset.provCond !== prov.addType);
-        });
-        if (form.slug) form.slug.placeholder = "URL slug (e.g. " + m.placeholder + ")";
-        if (form.name) form.name.placeholder = "Display name (e.g. Team " + m.label + ")";
-        var preview = document.getElementById("prov-slug-preview");
-        if (preview) preview.textContent = provOrigin() + "/p/" + ((form.slug && form.slug.value.trim().toLowerCase()) || m.placeholder);
-      }
+    if (t.dataset && t.dataset.agyOpt) {
+      prov.agyOpts.antigravity = Object.assign({ clientVariant: "consumer", oauthClientId: "", oauthClientSecret: "" }, prov.agyOpts.antigravity);
+      prov.agyOpts.antigravity[t.dataset.agyOpt] = t.value;
+      return;
+    }
+    if (t.dataset && t.dataset.provFirstKind) {
+      var fkPid = t.dataset.provFirstKind;
+      var fkVal = t.value;
+      api("PATCH", "/api/admin/providers/" + encodeURIComponent(fkPid), { config: { firstKind: fkVal } }).then(function () {
+        toast("Saved");
+        render();
+      }, function (err) { toast(err.message); });
       return;
     }
     if (t.dataset && t.dataset.whKindSelect) {
@@ -2540,7 +2822,7 @@ const SCRIPT = `
       if (act === "logout") {
         if (!mayDropSecret()) return;
         saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookSecret = null; state.webhookDeleted = null;
-        prov.items = null; prov.statsById = {}; prov.oauth = {}; prov.editOpen = {}; prov.loadingStats = {}; prov.loadingAllStats = false;
+        prov.items = null; prov.statsById = {}; prov.addOpen = {}; prov.addMode = {}; prov.oauth = {}; prov.keyErr = {}; prov.notice = {}; prov.confirmRemove = {}; prov.editOpen = {}; prov.serverFormOpen = false; prov.loadingStats = {}; prov.loadingAllStats = false; prov.refreshingAcct = {};
         state.reveal = null; devices = { list: null, renameOpen: {}, addOpen: false, addErr: "" };
         wh = { kind: "github", name: "" }; webhooks = [];
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
@@ -2588,23 +2870,39 @@ const SCRIPT = `
         toast("App taken over");
         return render();
       }
+      if (act === "prov-server-form-toggle") {
+        prov.serverFormOpen = !prov.serverFormOpen;
+        return paintProviders();
+      }
+      if (act === "prov-notice-dismiss") {
+        delete prov.notice[el.dataset.type];
+        return paintProviders();
+      }
       if (act === "prov-edit-toggle") {
         var editId = el.dataset.prov;
         if (prov.editOpen[editId]) delete prov.editOpen[editId]; else prov.editOpen[editId] = true;
         return paintProviders();
       }
       if (act === "prov-toggle") {
-        await api("PATCH", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov), { enabled: el.dataset.enabled !== "1" });
-        toast(el.dataset.enabled === "1" ? "Provider disabled" : "Provider enabled");
+        var tgType = el.dataset.type;
+        var tgPid = el.dataset.prov;
+        var nextOn = el.dataset.enabled !== "1";
+        if (!tgPid && isPooledType(tgType)) {
+          var ensured = await ensurePooledProvider(tgType);
+          tgPid = ensured && ensured.id;
+        }
+        if (tgPid) {
+          await api("PATCH", "/api/admin/providers/" + encodeURIComponent(tgPid), { enabled: nextOn });
+          toast(nextOn ? "Turned on" : "Paused");
+        }
         return render();
       }
       if (act === "prov-delete") {
-        if (!confirm("Delete provider /p/" + (el.dataset.slug || el.dataset.prov) + " and all connected accounts?")) return;
+        if (!confirm("Remove " + (el.dataset.name || el.dataset.slug || "this server") + "?")) return;
         await api("DELETE", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov));
-        delete prov.oauth[el.dataset.prov];
         delete prov.editOpen[el.dataset.prov];
         delete prov.statsById[el.dataset.prov];
-        toast("Provider deleted");
+        toast("Server removed");
         return render();
       }
       if (act === "prov-stats-refresh") {
@@ -2614,7 +2912,7 @@ const SCRIPT = `
         try {
           var sRes = await api("POST", "/api/admin/providers/" + encodeURIComponent(spId) + "/stats/refresh", {});
           if (sRes && Array.isArray(sRes.accounts)) prov.statsById[spId] = sRes.accounts;
-          toast("Quota stats refreshed");
+          toast("Updated");
         } finally {
           delete prov.loadingStats[spId];
           paintProviders();
@@ -2629,67 +2927,133 @@ const SCRIPT = `
           (allStats.items || []).forEach(function (it) {
             if (it.providerId && Array.isArray(it.accounts)) prov.statsById[it.providerId] = it.accounts;
           });
-          toast("All provider stats refreshed");
+          toast("All accounts updated");
         } finally {
           prov.loadingAllStats = false;
           paintProviders();
         }
         return;
       }
-      if (act === "oauth-start") {
-        var opId = el.dataset.prov;
-        var started = await api("POST", "/api/admin/providers/" + encodeURIComponent(opId) + "/oauth/start", {});
-        prov.oauth[opId] = Object.assign({ callbackInput: "", label: "", busy: false, error: "" }, started);
-        paintProviders();
-        return;
-      }
-      if (act === "oauth-cancel") {
-        delete prov.oauth[el.dataset.prov];
+      if (act === "prov-add-open") {
+        var aType = el.dataset.type;
+        prov.addOpen[aType] = true;
+        prov.addMode[aType] = prov.addMode[aType] || "subscription";
+        delete prov.keyErr[aType];
+        if (prov.addMode[aType] === "subscription" && (!prov.oauth[aType] || prov.oauth[aType].startError)) {
+          return startPooledOAuth(aType, "");
+        }
         return paintProviders();
       }
+      if (act === "prov-add-close") {
+        var cType = el.dataset.type;
+        delete prov.addOpen[cType];
+        delete prov.oauth[cType];
+        delete prov.keyErr[cType];
+        return paintProviders();
+      }
+      if (act === "prov-add-mode") {
+        var mType = el.dataset.type;
+        var nextMode = el.dataset.mode === "api_key" ? "api_key" : "subscription";
+        prov.addMode[mType] = nextMode;
+        delete prov.keyErr[mType];
+        if (nextMode === "subscription" && (!prov.oauth[mType] || prov.oauth[mType].startError)) {
+          return startPooledOAuth(mType, "");
+        }
+        return paintProviders();
+      }
+      if (act === "acct-reauth") {
+        var reType = el.dataset.type;
+        prov.addOpen[reType] = true;
+        prov.addMode[reType] = "subscription";
+        return startPooledOAuth(reType, el.dataset.label || "");
+      }
+      if (act === "oauth-restart") {
+        var rsType = el.dataset.type;
+        var prevLbl = (prov.oauth[rsType] && prov.oauth[rsType].label) || "";
+        return startPooledOAuth(rsType, prevLbl);
+      }
       if (act === "oauth-complete") {
-        var cpId = el.dataset.prov;
-        var sess = prov.oauth[cpId];
+        var cpType = el.dataset.type;
+        var sess = prov.oauth[cpType];
         if (!sess) return;
-        var cbInput = document.querySelector('[data-oauth-callback="' + cpId + '"]');
-        var lblInput = document.querySelector('[data-oauth-label="' + cpId + '"]');
+        var cbInput = document.querySelector('[data-oauth-callback="' + cpType + '"]');
+        var lblInput = document.querySelector('[data-oauth-label="' + cpType + '"]');
         var callbackUrl = cbInput ? cbInput.value.trim() : (sess.callbackInput || "").trim();
         var label = lblInput ? lblInput.value.trim() : (sess.label || "").trim();
-        if (!callbackUrl) { sess.error = "Paste the redirect URL (or code#state) first."; return paintProviders(); }
+        if (!callbackUrl) { sess.error = "Paste the address from your browser first."; return paintProviders(); }
         sess.busy = true; sess.error = ""; sess.callbackInput = callbackUrl; sess.label = label;
         paintProviders();
         try {
+          var cpProv = sess.providerId ? (prov.items || []).find(function (x) { return x.id === sess.providerId; }) : null;
+          if (!cpProv) cpProv = await ensurePooledProvider(cpType);
+          var existingAccts = mergedProviderAccounts(cpProv);
+          var existingIds = existingAccts.map(function (a) { return a.id; });
+          var existingEmails = existingAccts.map(function (a) { return (a.email || "").toLowerCase(); }).filter(Boolean);
           var payload = { sessionId: sess.sessionId, callbackUrl: callbackUrl };
           if (label) payload.label = label;
-          await api("POST", "/api/admin/providers/" + encodeURIComponent(cpId) + "/oauth/complete", payload);
-          delete prov.oauth[cpId];
-          toast("OAuth account connected");
+          var doneRes = await api("POST", "/api/admin/providers/" + encodeURIComponent(cpProv.id) + "/oauth/complete", payload);
+          var savedAcct = doneRes && doneRes.account;
+          var wasDuplicate = !!(
+            (doneRes && (doneRes.renewed === true || doneRes.updated === true)) ||
+            (savedAcct && existingIds.indexOf(savedAcct.id) >= 0) ||
+            (savedAcct && savedAcct.email && existingEmails.indexOf(String(savedAcct.email).toLowerCase()) >= 0)
+          );
+          delete prov.oauth[cpType];
+          delete prov.addOpen[cpType];
+          var msg = wasDuplicate ? "This account is already here. Its sign-in was renewed." : "Account added.";
+          prov.notice[cpType] = { tone: "ok", text: msg };
+          toast(msg);
           return render();
         } catch (err) {
           sess.busy = false;
-          sess.error = err.message;
+          sess.error = err.message || "Sign-in failed.";
           paintProviders();
           return;
         }
       }
       if (act === "acct-clear-cooldown") {
         await api("PATCH", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct), { clearCooldown: true });
-        toast("Cooldown cleared");
+        toast("Rest cleared");
         return render();
       }
       if (act === "acct-refresh") {
-        await api("POST", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct) + "/refresh", {});
-        toast("Token refreshed");
-        return render();
+        var rAcct = el.dataset.acct;
+        var rProv = el.dataset.prov;
+        prov.refreshingAcct[rAcct] = true;
+        paintProviders();
+        try {
+          await api("POST", "/api/admin/providers/" + encodeURIComponent(rProv) + "/accounts/" + encodeURIComponent(rAcct) + "/refresh", {});
+          await api("POST", "/api/admin/providers/" + encodeURIComponent(rProv) + "/stats/refresh", {}).catch(function () {});
+          toast("Account refreshed");
+          return render();
+        } catch (err) {
+          toast(err.message || "Refresh failed");
+          return render();
+        } finally {
+          delete prov.refreshingAcct[rAcct];
+        }
       }
       if (act === "acct-toggle") {
         await api("PATCH", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct), { disabled: el.dataset.disabled !== "1" });
-        toast(el.dataset.disabled === "1" ? "Account enabled" : "Account disabled");
+        toast(el.dataset.disabled === "1" ? "Account turned on" : "Account turned off");
         return render();
       }
+      if (act === "acct-remove-ask") {
+        prov.confirmRemove[el.dataset.key] = true;
+        return paintProviders();
+      }
+      if (act === "acct-remove-cancel") {
+        delete prov.confirmRemove[el.dataset.key];
+        return paintProviders();
+      }
       if (act === "acct-delete") {
-        if (!confirm("Remove this account from the provider?")) return;
+        var dType = el.dataset.type;
+        var wasLast = el.dataset.last === "1";
         await api("DELETE", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct));
+        delete prov.confirmRemove[dType + ":" + el.dataset.acct];
+        if (wasLast) {
+          prov.notice[dType] = { tone: "warn", text: "Last " + provMeta(dType).label + " account removed. Add an account when you want people to use " + provMeta(dType).label + " again." };
+        }
         toast("Account removed");
         return render();
       }
