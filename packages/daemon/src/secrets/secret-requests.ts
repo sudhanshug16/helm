@@ -12,6 +12,7 @@ import { untilStored } from "../util/until-stored";
 import { AnswerKeys, sealAnswer } from "./seal";
 
 const TTL = 30 * 60_000;
+const DEFERRED_TTL = 24 * 60 * 60_000;
 const MAX_RECENT = 200;
 
 type FieldResult = { kind: "value"; value: string } | { kind: "secretRef"; ref: string; secretName: string } | { kind: "file"; path: string };
@@ -130,6 +131,54 @@ export class SecretRequestManager {
       this.onNews();
       if (signal?.aborted) abort();
     });
+  }
+
+  /**
+   * Show a non-blocking confirmation card that stays answerable after the current turn moves on
+   * or finishes. Invokes `onResolved` once when the person submits, cancels, or the card expires.
+   */
+  createDeferred(input: RequestInput, onResolved: (result: RequestResult) => void): SecretRequest {
+    const now = this.core.clock();
+    const requestedExpiry = input.expiresAt ? Date.parse(input.expiresAt) : now.getTime() + DEFERRED_TTL;
+    const expiry = Math.min(requestedExpiry, now.getTime() + DEFERRED_TTL);
+    const request = SecretRequest.parse({
+      ...input,
+      id: `sreq_${crypto.randomUUID()}`,
+      status: "pending",
+      createdAt: now.toISOString(),
+      expiresAt: Number.isFinite(expiry) ? new Date(expiry).toISOString() : input.expiresAt,
+    });
+    if (request.url && !["https:", "http:"].includes(new URL(request.url).protocol)) {
+      throw new HelmError("bad_request", "The setup link must use HTTPS or HTTP.");
+    }
+    const keys = request.fields.filter((field) => field.secret).map((field) => field.secretName ?? field.name);
+    if (new Set(request.fields.map((field) => field.name)).size !== request.fields.length ||
+        (request.delivery === "secretRef" && new Set(keys).size !== keys.length)) {
+      throw new HelmError("bad_request", "Field names and secret reference names must be unique.");
+    }
+    const delay = expiry - now.getTime();
+    if (this.stopped || delay <= 0) {
+      throw new HelmError("conflict", this.stopped ? "The daemon is stopping." : "The confirmation card expired.");
+    }
+    let finished = false;
+    const timer = setTimeout(
+      () => this.resolve(request, "expired", { status: "cancelled", delivery: request.delivery, reason: "The confirmation card expired." }),
+      delay,
+    );
+    timer.unref();
+    this.requests.set(request.id, request);
+    this.waiters.set(request.id, {
+      run: undefined,
+      finish: (result) => {
+        clearTimeout(timer);
+        if (finished) return;
+        finished = true;
+        onResolved(result);
+      },
+    });
+    this.hub.publish({ type: "secret_request.created", request, noticeText: waitingNoticeForRequest(this.core, request) });
+    this.onNews();
+    return request;
   }
 
   /* ------------------------------- other pods ------------------------------- */

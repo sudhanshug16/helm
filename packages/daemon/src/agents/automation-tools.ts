@@ -17,11 +17,11 @@ import type { McpClientManager } from "../tools/mcp-client";
 import { promptToolNames } from "./mcp-compact";
 import { mcpAccessDeniedMessage, mcpServerInventory, roleAllowsMcpServer, type McpOAuthStatusFn, type McpServerAccessInfo } from "./mcp-access";
 import type { SecretRequestManager } from "../secrets/secret-requests";
-import { confirmLastingChangeIfExternalEvent } from "./external-event-guard";
+import { isOutsideEventTurn, runOrProposeLastingChange } from "./external-event-guard";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface AutomationToolDeps {
-  core: Pick<HelmCore, "automationRuns" | "getRole"> & Partial<Pick<HelmCore, "runs" | "getDefaultRoleId" | "startedByTrigger">>;
+  core: Pick<HelmCore, "automationRuns" | "getRole"> & Partial<Pick<HelmCore, "runs" | "getDefaultRoleId" | "startedByOutsideEvent">>;
   store: AutomationStore;
   runner: AutomationRunner;
   hub: HubClient;
@@ -140,27 +140,28 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
       "ctx has mcp.call(serverId, tool, args), kv.get/set/delete/list, log(...), input, event. Return what was found: the result comes back to you, and ctx.notify({title, body}) only writes it in the run's log. " +
       "It does not start by itself: helm_schedule_save does that. No fetch/process/imports. Syntax errors are rejected; N+1 lint warnings are returned.",
     input: SaveInput,
-    run: async (i, ctx) => {
-      await confirmLastingChangeIfExternalEvent(
+    run: async (i, ctx) =>
+      runOrProposeLastingChange(
         { core, secretRequests: deps.secretRequests },
         ctx,
         {
           title: `Save automation "${i.manifest.name}"?`,
           summary: `Would save local script "${i.manifest.id}".`,
         },
-      );
-      const dropped = store.legacyTriggers(i.manifest.id, i.manifest.scope);
-      const res = store.save(i);
-      return {
-        source: res.source,
-        warnings: res.warnings,
-        ...(res.commitSha ? { commitSha: res.commitSha } : {}),
-        ...(dropped.length ? {
-          removedTriggers: dropped,
-          note: `Removed old schedules/webhooks from automation.json that automations no longer run on their own: ${dropped.join(", ")}. Tell the owner and offer to create a schedule with helm_schedule_save for them.`,
-        } : {}),
-      };
-    },
+        () => {
+          const dropped = store.legacyTriggers(i.manifest.id, i.manifest.scope);
+          const res = store.save(i);
+          return {
+            source: res.source,
+            warnings: res.warnings,
+            ...(res.commitSha ? { commitSha: res.commitSha } : {}),
+            ...(dropped.length ? {
+              removedTriggers: dropped,
+              note: `Removed old schedules/webhooks from automation.json that automations no longer run on their own: ${dropped.join(", ")}. Tell the owner and offer to create a schedule with helm_schedule_save for them.`,
+            } : {}),
+          };
+        },
+      ),
   });
 
   reg.register({
@@ -212,17 +213,16 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     title: "Delete automation",
     description: "Delete a personal App or Automation (its code and manifest; run history is kept).",
     input: Id,
-    run: async (i, ctx) => {
-      await confirmLastingChangeIfExternalEvent(
+    run: async (i, ctx) =>
+      runOrProposeLastingChange(
         { core, secretRequests: deps.secretRequests },
         ctx,
         {
           title: `Delete automation "${i.id}"?`,
           summary: `Would delete local script "${i.id}".`,
         },
-      );
-      return { deleted: store.delete(i.id) };
-    },
+        () => ({ deleted: store.delete(i.id) }),
+      ),
   });
 
   reg.register({
@@ -232,6 +232,21 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     input: Id.extend({ message: z.string().trim().min(1).optional() }),
     run: async (i, ctx) => {
       const source = store.require(i.id);
+      if (isOutsideEventTurn(core, ctx)) {
+        return runOrProposeLastingChange(
+          { core, secretRequests: deps.secretRequests },
+          ctx,
+          {
+            title: `Share "${source.manifest.name}" with your company?`,
+            summary: `Would publish your personal automation "${source.manifest.id}" to your company's shared repo on Helm Hub.`,
+            confirmWord: "publish",
+          },
+          async () => {
+            const res = await store.publishToShared(i.id, hub.gitSync(), i.message);
+            return { manifest: res.manifest, commitSha: res.commitSha, pushed: res.pushed, ...(res.error ? { error: res.error } : {}) };
+          },
+        );
+      }
       const activeRun = ctx.runId && core.runs ? core.runs.get(ctx.runId) : undefined;
       const roleId = ctx.roleId ?? core.getDefaultRoleId?.();
       if (!deps.secretRequests || !roleId || !activeRun || activeRun.status !== "running") {
