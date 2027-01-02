@@ -534,6 +534,9 @@ pub fn area_agents_rpc(
     if ctx.method.starts_with("cli.") {
         return handle_cli_rpc(mut st, ctx)
     }
+    if ctx.method.starts_with("antigravity.proxy.") {
+        return handle_ag_proxy_rpc(mut st, ctx)
+    }
     AloneRpcDispatch.Unhandled
 }
 
@@ -548,6 +551,9 @@ pub fn area_agents_http(
     }
     if req.method() is .Get && ctx.path == "/api/mcp/oauth/callback" {
         return AloneHttpDispatch.Reply(handle_mcp_oauth_callback_http(mut st, req))
+    }
+    if ctx.path == "/api/internal/antigravity-proxy" || ctx.path.starts_with("/api/internal/antigravity-proxy/") {
+        return AloneHttpDispatch.Reply(handle_antigravity_proxy_http(mut st, ctx, req))
     }
     AloneHttpDispatch.Unhandled
 }

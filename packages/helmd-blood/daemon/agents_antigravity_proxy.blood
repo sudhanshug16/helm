@@ -1,0 +1,476 @@
+namespace helmd_blood
+
+// ============================================================================
+// Antigravity Hub Local Proxy (`ALL /api/internal/antigravity-proxy/*`)
+// Security-hardened port of `packages/daemon/src/acp/antigravity-proxy.ts`:
+//   - Strictly loopback-only (`Host` check + reject `Origin`, `Cookie`,
+//     `X-Forwarded-For`, `Forwarded`, non-`none` `Sec-Fetch-Site`)
+//   - Per-launch 32-byte random grant tokens (NO real Hub key in `agy` child env!)
+//   - Constant-time grant verification (`x-goog-api-key` | `Bearer` | `?key=`),
+//     never forwarding `?key=` or client auth headers upstream
+//   - Strict Gemini API path, method, and query parameter allowlist
+//   - Live active-Hub verification + immediate revocation when Hub is left,
+//     rotated, or returns upstream 401
+//   - 20 MiB request body cap (`413`) and zero real-key leakage in errors
+// ============================================================================
+
+priv const AG_PROXY_PREFIX: str = "/api/internal/antigravity-proxy"
+priv const AG_PROXY_MAX_BODY_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+
+pub fn ensure_ag_proxy_tables(db: helmd_sqlite.Db) needs { helmd_sqlite.Sqlite } {
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS local_ag_proxy_grants (grant_hash TEXT PRIMARY KEY, hub_url TEXT NOT NULL, key_fp TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, revoked_at TEXT)",
+        "[]",
+    )
+}
+
+priv fn ag_sha256_hex(s: str) -> str {
+    let d = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    std.enc.hex_str(d)
+}
+
+priv fn ag_ct_eq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let av = ab.view_of()
+    let bv = bb.view_of()
+    if av.len() != bv.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..av.len() {
+        diff = diff | (av[i] ^ bv[i])
+    }
+    diff == 0u8
+}
+
+/// Issue a fresh per-launch 32-byte grant token bound to the currently active Hub `(hub_url, hub_key)`.
+/// The real Hub API key is NEVER stored in SQLite (only its SHA-256 fingerprint for rotation detection).
+pub fn ag_proxy_issue_grant(
+    db: helmd_sqlite.Db,
+    hub_url: str,
+    hub_key: str,
+    thread_id: str,
+) -> Result<str, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    ensure_ag_proxy_tables(db)
+    if hub_url.trim().len() == 0u64 || hub_key.trim().len() == 0u64 {
+        return .Err("no active Hub connection configured")
+    }
+    let raw_bytes = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("random entropy failed"),
+    }
+    let grant = "agp_${std.enc.hex_str(raw_bytes.view_of())}"
+    let ghash = ag_sha256_hex(grant.clone())
+    let kfp = ag_sha256_hex(hub_key)
+    let now = alone_now_iso()
+    if db.exec_params(
+        "INSERT INTO local_ag_proxy_grants (grant_hash, hub_url, key_fp, thread_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)",
+        "[${std.json.encode(ghash)},${std.json.encode(hub_url)},${std.json.encode(kfp)},${std.json.encode(thread_id)},${std.json.encode(now)}]",
+    ) < 0i32 {
+        return .Err("failed to persist Antigravity proxy grant")
+    }
+    .Ok(grant)
+}
+
+/// Revoke all active Antigravity proxy grants immediately (called on Hub disconnect, rotation, or upstream 401).
+pub fn ag_proxy_revoke_all(db: helmd_sqlite.Db) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    ensure_ag_proxy_tables(db)
+    let now = alone_now_iso()
+    let _ = db.exec_params(
+        "UPDATE local_ag_proxy_grants SET revoked_at = ? WHERE revoked_at IS NULL",
+        "[${std.json.encode(now)}]",
+    )
+}
+
+/// Build the child environment for `agy acp` routed through the local proxy:
+/// injects `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY=<grant>` and SCRUBS the real `hub_key`
+/// from every variable in the child's environment!
+pub fn ag_proxy_build_child_env(
+    base_env: view Vec<helmd_agents.EnvEntry>,
+    public_port: u16,
+    grant: str,
+    real_hub_key: str,
+    command: str,
+) -> Vec<str> {
+    let proxy_base = "http://127.0.0.1:${public_port}${AG_PROXY_PREFIX}"
+    let extra: Vec<helmd_agents.EnvEntry> = [
+        helmd_agents.EnvEntry { key: "GOOGLE_GEMINI_BASE_URL", value: proxy_base },
+        helmd_agents.EnvEntry { key: "GEMINI_API_KEY", value: grant.clone() },
+    ]
+    let scrub: Vec<str> = if real_hub_key.len() > 0u64 { [real_hub_key.clone()] } else { [] }
+    helmd_agents.build_safe_child_env_from(base_env, extra, ["GOOGLE_API_KEY"], scrub, .None, command.clone())
+}
+
+priv fn ag_error_resp(status: u16, msg: str) -> http.Response {
+    let status_name = if status == 400u16 { "INVALID_ARGUMENT" }
+        else if status == 401u16 { "UNAUTHENTICATED" }
+        else if status == 403u16 { "PERMISSION_DENIED" }
+        else if status == 405u16 { "PERMISSION_DENIED" }
+        else if status == 413u16 { "INVALID_ARGUMENT" }
+        else if status == 429u16 { "RESOURCE_EXHAUSTED" }
+        else { "INTERNAL" }
+    json_resp(status, "{\"error\":{\"code\":${std.text.show(status)},\"message\":${std.json.encode(msg)},\"status\":${std.json.encode(status_name)}}}")
+}
+
+priv fn ag_is_allowed_loopback_host(host_opt: Option<str>, port: u16) -> bool {
+    let .Some(raw_h) = host_opt else { return false }
+    let h = std.text.ascii_lower_str(raw_h.trim().clone())
+    let p_str = std.text.show(port)
+    h == "127.0.0.1:${p_str}" || h == "localhost:${p_str}" || h == "[::1]:${p_str}"
+}
+
+priv fn ag_has_forbidden_path_chars(raw_path: str) -> bool {
+    let low = std.text.ascii_lower_str(raw_path.clone())
+    if low.contains("%2f") || low.contains("%5c") || low.contains("%00") || low.contains("..") || low.contains("//") || low.contains("\\") {
+        return true
+    }
+    let pb = std.bytes.of_str(raw_path)
+    let pv = pb.view_of()
+    for i in 0u64..pv.len() {
+        let c = pv[i]
+        if c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+priv fn ag_is_valid_model_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > 128u64 { return false }
+    if id == "." || id == ".." { return false }
+    let ib = std.bytes.of_str(id)
+    let iv = ib.view_of()
+    for i in 0u64..iv.len() {
+        let c = iv[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 46u8 || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validate Gemini path & HTTP method strictly against the allowlist.
+/// Returns `.Ok(upstream_rel_path)` (e.g. `"v1beta/models/gemini-2.5-pro:streamGenerateContent"`).
+priv fn ag_validate_path_and_method(method: http.Method, full_path: str) -> Result<str, (u16, str)> {
+    if ag_has_forbidden_path_chars(full_path.clone()) {
+        return .Err((403u16, "Forbidden path syntax"))
+    }
+    let pb = std.bytes.of_str(full_path.clone())
+    let pfx_len = AG_PROXY_PREFIX.len()
+    if pb.len() <= pfx_len {
+        return .Err((403u16, "Bare Antigravity proxy prefix is not allowed"))
+    }
+    let rest0 = std.text.from_utf8_slice(pb.view_of()[pfx_len..pb.len()]) ?? ""
+    if !rest0.starts_with("/") || rest0 == "/" {
+        return .Err((403u16, "Bare Antigravity proxy prefix is not allowed"))
+    }
+    let rb = std.bytes.of_str(rest0.clone())
+    let rel = std.text.from_utf8_slice(rb.view_of()[1u64..rb.len()]) ?? ""
+    if rel.len() == 0u64 {
+        return .Err((403u16, "Empty Antigravity proxy path"))
+    }
+
+    // Optional version prefix (`v1beta/` or `v1/`)
+    let (ver, tail) = if rel.starts_with("v1beta/") {
+        let tb = std.bytes.of_str(rel.clone())
+        ("v1beta", std.text.from_utf8_slice(tb.view_of()[7u64..tb.len()]) ?? "")
+    } else if rel.starts_with("v1/") {
+        let tb = std.bytes.of_str(rel.clone())
+        ("v1", std.text.from_utf8_slice(tb.view_of()[3u64..tb.len()]) ?? "")
+    } else {
+        ("v1beta", rel.clone())
+    }
+
+    // Allowed route 1: `GET models`
+    if tail == "models" {
+        if !(method is .Get) { return .Err((405u16, "Method not allowed for models")) }
+        return .Ok("${ver}/models")
+    }
+
+    // Allowed route 2/3: `models/<model>` (GET) or `models/<model>:<action>` (POST)
+    if !tail.starts_with("models/") {
+        return .Err((403u16, "Path not allowed by Antigravity proxy allowlist"))
+    }
+    let tb2 = std.bytes.of_str(tail.clone())
+    let after_models = std.text.from_utf8_slice(tb2.view_of()[7u64..tb2.len()]) ?? ""
+    if after_models.contains("/") {
+        return .Err((403u16, "Nested model paths are not allowed"))
+    }
+
+    match (try after_models.find(":")) {
+        .Ok(ci) => {
+            let ab = std.bytes.of_str(after_models.clone())
+            let mid = std.text.from_utf8_slice(ab.view_of()[0u64..ci]) ?? ""
+            let act = std.text.from_utf8_slice(ab.view_of()[(ci + 1u64)..ab.len()]) ?? ""
+            if !ag_is_valid_model_id(mid.clone()) {
+                return .Err((403u16, "Invalid model identifier"))
+            }
+            if act != "generateContent" && act != "streamGenerateContent" && act != "countTokens" {
+                return .Err((403u16, "Gemini action '${act}' is not allowed"))
+            }
+            if !(method is .Post) {
+                return .Err((405u16, "POST required for Gemini action"))
+            }
+            .Ok("${ver}/models/${mid}:${act}")
+        },
+        .Err(_) => {
+            if !ag_is_valid_model_id(after_models.clone()) {
+                return .Err((403u16, "Invalid model identifier"))
+            }
+            if !(method is .Get) {
+                return .Err((405u16, "GET required for model metadata"))
+            }
+            .Ok("${ver}/models/${after_models}")
+        },
+    }
+}
+
+/// Validate query string strictly: extract optional `?key=`, allow ONLY `alt=sse` (and `pageSize`/`pageToken` on GET).
+/// Returns `.Ok((query_key_opt, safe_forward_query))` with `key` ALWAYS stripped!
+priv fn ag_validate_query(method: http.Method, raw_query: [u8]) -> Result<(Option<str>, str), (u16, str)> {
+    let qstr = std.text.from_utf8_slice(raw_query) ?? ""
+    if qstr.len() == 0u64 { return .Ok((.None, "")) }
+    let key_opt: Option<str> = .None
+    let fwd_parts: Vec<str> = []
+    let rem = qstr
+    while rem.len() > 0u64 {
+        let (part, rest) = match (try rem.find("&")) {
+            .Ok(ai) => {
+                let rb = std.bytes.of_str(rem.clone())
+                (
+                    std.text.from_utf8_slice(rb.view_of()[0u64..ai]) ?? "",
+                    std.text.from_utf8_slice(rb.view_of()[(ai + 1u64)..rb.len()]) ?? "",
+                )
+            },
+            .Err(_) => (rem.clone(), ""),
+        }
+        rem = rest
+        if part.len() == 0u64 { continue }
+        let (k, v) = match (try part.find("=")) {
+            .Ok(ei) => {
+                let pb = std.bytes.of_str(part.clone())
+                (
+                    std.text.from_utf8_slice(pb.view_of()[0u64..ei]) ?? "",
+                    std.text.from_utf8_slice(pb.view_of()[(ei + 1u64)..pb.len()]) ?? "",
+                )
+            },
+            .Err(_) => (part.clone(), ""),
+        }
+        if k == "key" {
+            key_opt = .Some(v)
+            // NEVER forward `?key=` upstream!
+        } else if k == "alt" {
+            if v != "sse" {
+                return .Err((400u16, "Only alt=sse is allowed"))
+            }
+            fwd_parts.push("alt=sse")
+        } else if (method is .Get) && (k == "pageSize" || k == "pageToken") {
+            fwd_parts.push("${k}=${v}")
+        } else {
+            return .Err((400u16, "Disallowed query parameter '${k}'"))
+        }
+    }
+    let fwd_q = if fwd_parts.len() > 0u64 { "?${std.text.join(fwd_parts, "&")}" } else { "" }
+    .Ok((key_opt, fwd_q))
+}
+
+priv fn ag_extract_presented_grant(req: http.Request, q_key_opt: Option<str>) -> Result<str, (u16, str)> {
+    let found: Vec<str> = []
+    if req.header("x-goog-api-key") is .Some(v) {
+        let t = v.trim().clone()
+        if t.len() > 0u64 { found.push(t) }
+    }
+    if req.header("authorization") is .Some(av) {
+        let t = av.trim().clone()
+        if t.starts_with("Bearer ") || t.starts_with("bearer ") {
+            let tb = std.bytes.of_str(t.clone())
+            let tok = (std.text.from_utf8_slice(tb.view_of()[7u64..tb.len()]) ?? "").trim().clone()
+            if tok.len() > 0u64 { found.push(tok) }
+        }
+    }
+    if q_key_opt is .Some(qv) {
+        let t = qv.trim().clone()
+        if t.len() > 0u64 { found.push(t) }
+    }
+    if found.len() == 0u64 {
+        return .Err((401u16, "Missing Antigravity proxy grant"))
+    }
+    let first = found[0u64].clone()
+    for i in 1u64..found.len() {
+        if !ag_ct_eq(first.clone(), found[i].clone()) {
+            return .Err((401u16, "Conflicting Antigravity proxy grants"))
+        }
+    }
+    .Ok(first)
+}
+
+/// Main HTTP handler for `ALL /api/internal/antigravity-proxy/*`.
+pub fn handle_antigravity_proxy_http(
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    ensure_ag_proxy_tables(st.eng.db)
+
+    // 1. Strict loopback & anti-CSRF / anti-DNS-rebinding header checks
+    if !ag_is_allowed_loopback_host(ctx.host_header.clone(), st.cfg.public_port) {
+        return ag_error_resp(403u16, "Forbidden Host header for Antigravity proxy")
+    }
+    if ctx.origin_header is .Some(_) {
+        return ag_error_resp(403u16, "Browser Origin header is forbidden on Antigravity proxy")
+    }
+    if req.header("cookie") is .Some(_) {
+        return ag_error_resp(403u16, "Cookie header is forbidden on Antigravity proxy")
+    }
+    if req.header("x-forwarded-for") is .Some(_) || req.header("forwarded") is .Some(_) {
+        return ag_error_resp(403u16, "Forwarded headers are forbidden on Antigravity proxy")
+    }
+    if ctx.sec_fetch_site.clone() is .Some(sfs) {
+        if std.text.ascii_lower_str(sfs.trim().clone()) != "none" {
+            return ag_error_resp(403u16, "Cross-site fetch forbidden on Antigravity proxy")
+        }
+    }
+
+    // 2. Body size cap (20 MiB -> 413)
+    let body_bytes = req.body_bytes()
+    if body_bytes.len() > AG_PROXY_MAX_BODY_BYTES {
+        return ag_error_resp(413u16, "Request body exceeds 20 MiB limit")
+    }
+
+    // 3. Path & method allowlist
+    let upstream_rel = match ag_validate_path_and_method(req.method(), ctx.path.clone()) {
+        .Ok(p) => p,
+        .Err((sc, msg)) => return ag_error_resp(sc, msg),
+    }
+
+    // 4. Query allowlist (extract `?key=` and strip it from upstream query)
+    let (q_key_opt, fwd_q) = match ag_validate_query(req.method(), req.query()) {
+        .Ok(pair) => pair,
+        .Err((sc, msg)) => return ag_error_resp(sc, msg),
+    }
+
+    // 5. Extract grant token
+    let presented_grant = match ag_extract_presented_grant(req.clone(), q_key_opt) {
+        .Ok(g) => g,
+        .Err((sc, msg)) => return ag_error_resp(sc, msg),
+    }
+
+    // 6. Verify active Hub connection RIGHT NOW (grants die immediately when Hub is left or key rotated!)
+    let .Some((live_hub_url, live_hub_key, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+        ag_proxy_revoke_all(st.eng.db)
+        return ag_error_resp(401u16, "Hub disconnected; Antigravity proxy grants revoked")
+    }
+    let live_kfp = ag_sha256_hex(live_hub_key.clone())
+
+    // 7. Constant-time lookup of presented grant against active non-revoked grants
+    let presented_hash = ag_sha256_hex(presented_grant)
+    let matched_valid = false
+    let matched_thread = ""
+    let stale_hub = false
+    if st.eng.db.query_rows_bin(
+        "SELECT grant_hash, hub_url, key_fp, thread_id FROM local_ag_proxy_grants WHERE revoked_at IS NULL",
+        "[]",
+    ) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (gh, p1) = helmd_oplog.bin_str(rv, pos)
+                let (hu, p2) = helmd_oplog.bin_str(rv, p1)
+                let (kf, p3) = helmd_oplog.bin_str(rv, p2)
+                let (th, p4) = helmd_oplog.bin_str(rv, p3)
+                pos = p4
+                if ag_ct_eq(gh, presented_hash.clone()) {
+                    if hu == live_hub_url && ag_ct_eq(kf, live_kfp.clone()) {
+                        matched_valid = true
+                        matched_thread = th
+                    } else {
+                        stale_hub = true
+                    }
+                }
+            }
+        }
+    }
+    if stale_hub {
+        ag_proxy_revoke_all(st.eng.db)
+        return ag_error_resp(401u16, "Hub connection changed; Antigravity proxy grants revoked")
+    }
+    if !matched_valid {
+        return ag_error_resp(401u16, "Invalid or revoked Antigravity proxy grant")
+    }
+
+    // 8. Forward to Hub upstream with real Hub key injected ONLY here (never in child env!)
+    let trimmed_hub = if live_hub_url.ends_with("/") {
+        let hb = std.bytes.of_str(live_hub_url.clone())
+        std.text.from_utf8_slice(hb.view_of()[0u64..(hb.len() - 1u64)]) ?? live_hub_url.clone()
+    } else { live_hub_url.clone() }
+    let upstream_url = "${trimmed_hub}/p/gemini/${upstream_rel}${fwd_q}"
+
+    let up_hdrs: Vec<(str, str)> = [
+        ("authorization", "Bearer ${live_hub_key.clone()}"),
+        ("x-goog-api-key", live_hub_key.clone()),
+        ("accept", req.header("accept") ?? "application/json"),
+    ]
+    if matched_thread.len() > 0u64 {
+        up_hdrs.push(("x-helm-chat", matched_thread))
+    }
+    if req.header("content-type") is .Some(ct) {
+        up_hdrs.push(("content-type", ct))
+    }
+
+    let body_opt: Option<str> = if body_bytes.len() > 0u64 {
+        .Some(std.text.from_utf8_slice(body_bytes) ?? "")
+    } else { .None }
+
+    match ext_mcp_http_request(req.method(), upstream_url, up_hdrs, body_opt) {
+        .Ok((up_status, up_body, up_ct, _)) => {
+            if up_status == 401u16 {
+                // Upstream signed-out -> revoke grants immediately!
+                ag_proxy_revoke_all(st.eng.db)
+                return ag_error_resp(401u16, "Hub session expired; Antigravity proxy grants revoked")
+            }
+            let safe_ct = if up_ct.len() > 0u64 { up_ct } else { "application/json" }
+            http.Response.text(up_status, up_body).with_header("content-type", safe_ct)
+        },
+        .Err(_) => ag_error_resp(502u16, "Failed to reach Helm Hub upstream"),
+    }
+}
+
+/// Owner-only management RPCs for Antigravity proxy (`antigravity.proxy.{issue_grant,revoke_all,status}`).
+pub fn handle_ag_proxy_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host } {
+    ensure_ag_proxy_tables(st.eng.db)
+    let m = ctx.method
+    if m == "antigravity.proxy.issue_grant" {
+        let pb = std.bytes.of_str(ctx.params_raw.clone())
+        let pc = std.json.Cursor.new(pb.view_of())
+        let tid = match (try pc.opt_str("threadId")) { .Ok(.Some(v)) => v, _ => "" }
+        let .Some((hu, hk, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "Hub is not connected"), event: .None }
+        }
+        match ag_proxy_issue_grant(st.eng.db, hu, hk, tid) {
+            .Ok(g) => {
+                let proxy_url = "http://127.0.0.1:${st.cfg.public_port}${AG_PROXY_PREFIX}"
+                return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"grant\":${std.json.encode(g)},\"baseUrl\":${std.json.encode(proxy_url)}}"), event: .None }
+            },
+            .Err(e) => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "internal", e), event: .None },
+        }
+    }
+    if m == "antigravity.proxy.revoke_all" {
+        ag_proxy_revoke_all(st.eng.db)
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, r#"{"ok":true}"#), event: .None }
+    }
+    if m == "antigravity.proxy.status" {
+        let active_n: i64 = 0i64
+        if st.eng.db.query_rows_bin("SELECT COUNT(*) FROM local_ag_proxy_grants WHERE revoked_at IS NULL", "[]") is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                let (c, _) = helmd_oplog.bin_i64(rv, 8u64)
+                active_n = c
+            }
+        }
+        let hub_on = hub_load_full_config(st.eng.db, st.data_dir.clone()) is .Some(_)
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"hubConnected\":${if hub_on { "true" } else { "false" }},\"activeGrants\":${std.text.show(active_n)}}"), event: .None }
+    }
+    AloneRpcDispatch.Unhandled
+}

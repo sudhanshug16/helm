@@ -366,7 +366,18 @@ priv fn handle_ws_client_text(
             alone_ws_queue_bytes(mut c, rf.view_of())
         }
         let at_iso = alone_now_iso()
-        let live_json = "{\"kind\":\"event\",\"seq\":${std.text.show(cur_seq)},\"at\":${std.json.encode(at_iso)},\"event\":{\"type\":\"message.live\",\"messages\":[]}}"
+        let live_msgs_arr = "[]"
+        if local_port > 0u16 && c.auth_token.len() > 0u64 {
+            let lresp = ws_loopback_rpc_post(local_port, c.auth_token.clone(), "{\"id\":\"live\",\"method\":\"agents.live_messages\",\"params\":{}}")
+            let lb = std.bytes.of_str(lresp)
+            let lc = std.json.Cursor.new(lb.view_of())
+            if (try lc.opt_field("result")) is .Ok(.Some(rc)) {
+                if helmd_agents.extract_raw_json_field(rc, "messages") is .Some(ma) {
+                    if ma.starts_with("[") { live_msgs_arr = ma }
+                }
+            }
+        }
+        let live_json = "{\"kind\":\"event\",\"seq\":${std.text.show(cur_seq)},\"at\":${std.json.encode(at_iso)},\"event\":{\"type\":\"message.live\",\"messages\":${live_msgs_arr}}}"
         let lf = ws_encode_text(live_json)
         alone_ws_queue_bytes(mut c, lf.view_of())
         return

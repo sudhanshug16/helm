@@ -1988,10 +1988,37 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                                 match move found_h {
                                     .Some(h) => .Some(move h),
                                     .None => {
+                                        let ag_env_opt: Option<Vec<str>> = if preset == "antigravity-acp" {
+                                            // If Hub is connected, route `agy` through the local loopback proxy with a
+                                            // per-launch 32-byte grant token and scrub the real Hub key from child env!
+                                            match writer.acquire() {
+                                                .Some(st_ag) => {
+                                                    let res_env: Option<Vec<str>> = match setting_str_opt(st_ag.eng.db, "integration.hub") {
+                                                        .Some(raw_h) => {
+                                                            let hb = std.bytes.of_str(raw_h)
+                                                            let hc = std.json.Cursor.new(hb.view_of())
+                                                            let hu = match (try hc.opt_str("url")) { .Ok(.Some(u)) => u, _ => "" }
+                                                            let hk = secrets_get_raw(st_ag.data_dir.clone(), "hub_api_key") ?? ""
+                                                            if hu.len() > 0u64 && hk.len() > 0u64 {
+                                                                match ag_proxy_issue_grant(st_ag.eng.db, hu, hk.clone(), tid.clone()) {
+                                                                    .Ok(grant) => .Some(ag_proxy_build_child_env(base_env, writer.public_port, grant, hk, cmd.clone())),
+                                                                    .Err(_) => .None,
+                                                                }
+                                                            } else { .None }
+                                                        },
+                                                        .None => .None,
+                                                    }
+                                                    writer.put(st_ag)
+                                                    res_env
+                                                },
+                                                .None => .None,
+                                            }
+                                        } else { .None }
                                         let mcfg = helmd_agents.AcpConfig {
                                             command: cmd,
                                             args: eff_args,
                                             cwd: acp_cwd,
+                                            env: ag_env_opt,
                                             preset,
                                             mcp_url: "http://127.0.0.1:${writer.public_port}/mcp",
                                             owner_token: owner_token.clone(),
