@@ -14,8 +14,8 @@ import { randomToken, safeEqual } from "../util/crypto";
 import { errorMessage, type Logger } from "../util/log";
 
 export const ANTIGRAVITY_PROXY_PREFIX = "/api/internal/antigravity-proxy";
-/** Matches `helmd`'s `HTTP_IDLE_SEC = 120`: reset whenever request or response chunks flow. */
-export const ANTIGRAVITY_PROXY_IDLE_MS = 120_000;
+/** As long as the Hub keeps a silent answer open: a model may think for minutes before its first word. Starts again with every piece that arrives. */
+export const ANTIGRAVITY_PROXY_IDLE_MS = 255_000;
 export const ANTIGRAVITY_PROXY_MAX_BODY_BYTES = DEFAULT_MAX_BODY_BYTES;
 
 const MODELS_LIST_RE = /^(?:\/v1beta|\/v1)?\/models$/;

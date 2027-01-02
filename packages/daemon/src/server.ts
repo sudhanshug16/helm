@@ -2280,7 +2280,8 @@ export class HelmDaemon {
     /* -------------- Internal loopback Gemini proxy for `agy` -------------- */
     const handleAntigravityProxy = (c: Context<Env>) => {
       c.env?.bodyArriving?.();
-      return this.antigravityProxy.handle(c.req.raw, c.env?.ip, { onActivity: () => c.env?.bodyArriving?.() });
+      // The proxy has a time limit of its own.
+      return this.antigravityProxy.handle(c.req.raw, c.env?.ip, { onActivity: () => c.env?.allowSecretWait?.() });
     };
     app.all(ANTIGRAVITY_PROXY_PREFIX, handleAntigravityProxy);
     app.all(`${ANTIGRAVITY_PROXY_PREFIX}/*`, handleAntigravityProxy);
