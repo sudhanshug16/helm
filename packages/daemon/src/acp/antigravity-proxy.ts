@@ -17,6 +17,13 @@ export const ANTIGRAVITY_PROXY_PREFIX = "/api/internal/antigravity-proxy";
 /** As long as the Hub keeps a silent answer open: a model may think for minutes before its first word. Starts again with every piece that arrives. */
 export const ANTIGRAVITY_PROXY_IDLE_MS = 255_000;
 export const ANTIGRAVITY_PROXY_MAX_BODY_BYTES = DEFAULT_MAX_BODY_BYTES;
+export const ANTIGRAVITY_PROXY_MAX_CONCURRENT_PER_GRANT = 16;
+export const ANTIGRAVITY_PROXY_MAX_CONCURRENT_TOTAL = 64;
+/** Request body must finish within 30 s unless it keeps arriving at >= 64 KB/s (so a 50 MB upload on a slow disk passes, while a 1 B/s trickle fails). */
+export const ANTIGRAVITY_PROXY_BODY_TIMEOUT_MS = 30_000;
+export const ANTIGRAVITY_PROXY_MIN_BODY_BYTES_PER_SEC = 64 * 1024;
+/** Hard ceiling for a single proxied answer. */
+export const ANTIGRAVITY_PROXY_MAX_DURATION_MS = 30 * 60_000;
 
 const MODELS_LIST_RE = /^(?:\/v1beta|\/v1)?\/models$/;
 const MODEL_ACTION_RE = /^(?:\/v1beta|\/v1)?\/models\/([A-Za-z0-9._-]{1,128}):(generateContent|streamGenerateContent|countTokens)$/;
@@ -44,6 +51,11 @@ export interface AntigravityHubProxyOptions {
   fetch?: typeof fetch;
   idleTimeoutMs?: number;
   maxBodyBytes?: number;
+  maxConcurrentPerGrant?: number;
+  maxConcurrentTotal?: number;
+  bodyTimeoutMs?: number;
+  minBodyBytesPerSec?: number;
+  maxDurationMs?: number;
   /** Optional live check that the Hub key is still active (e.g. company not left, key not deleted/rotated). */
   isHubKeyValid?: (upstreamApiKey: string) => boolean;
   logger?: Pick<Logger, "debug" | "warn">;
@@ -54,7 +66,15 @@ interface StoredGrant {
   upstreamUrl: string;
   upstreamApiKey: string;
   controllers: Set<AbortController>;
+  inflight: number;
   revoked: boolean;
+}
+
+function geminiError(status: number, message: string, geminiStatus: string, headers?: Record<string, string>): Response {
+  return Response.json(
+    { error: { code: status, message, status: geminiStatus } },
+    { status, headers },
+  );
 }
 
 function rawPathname(url: string): string {
@@ -117,11 +137,22 @@ export class AntigravityHubProxy {
   private readonly fetchImpl: typeof fetch;
   private readonly idleTimeoutMs: number;
   private readonly maxBodyBytes: number;
+  private readonly maxConcurrentPerGrant: number;
+  private readonly maxConcurrentTotal: number;
+  private readonly bodyTimeoutMs: number;
+  private readonly minBodyBytesPerSec: number;
+  private readonly maxDurationMs: number;
+  private inflightTotal = 0;
 
   constructor(private readonly opts: AntigravityHubProxyOptions) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.idleTimeoutMs = opts.idleTimeoutMs ?? ANTIGRAVITY_PROXY_IDLE_MS;
     this.maxBodyBytes = opts.maxBodyBytes ?? ANTIGRAVITY_PROXY_MAX_BODY_BYTES;
+    this.maxConcurrentPerGrant = opts.maxConcurrentPerGrant ?? ANTIGRAVITY_PROXY_MAX_CONCURRENT_PER_GRANT;
+    this.maxConcurrentTotal = opts.maxConcurrentTotal ?? ANTIGRAVITY_PROXY_MAX_CONCURRENT_TOTAL;
+    this.bodyTimeoutMs = opts.bodyTimeoutMs ?? Math.min(ANTIGRAVITY_PROXY_BODY_TIMEOUT_MS, this.idleTimeoutMs);
+    this.minBodyBytesPerSec = opts.minBodyBytesPerSec ?? ANTIGRAVITY_PROXY_MIN_BODY_BYTES_PER_SEC;
+    this.maxDurationMs = opts.maxDurationMs ?? ANTIGRAVITY_PROXY_MAX_DURATION_MS;
   }
 
   /** Mint a 32-byte in-memory token bound to one `agy` process launch. */
@@ -131,6 +162,7 @@ export class AntigravityHubProxy {
       upstreamUrl: upstreamUrl.replace(/\/+$/, ""),
       upstreamApiKey,
       controllers: new Set(),
+      inflight: 0,
       revoked: false,
     };
     this.grants.add(grant);
@@ -229,9 +261,19 @@ export class AntigravityHubProxy {
       return Response.json({ error: target.error }, { status: target.status });
     }
 
-    // Enforce body limit on declared length up front, and stream-count chunked bodies while forwarding.
+    if (grant.inflight >= this.maxConcurrentPerGrant || this.inflightTotal >= this.maxConcurrentTotal) {
+      return geminiError(
+        429,
+        "Too many simultaneous requests to the Antigravity proxy. Please try again shortly.",
+        "RESOURCE_EXHAUSTED",
+        { "retry-after": "1" },
+      );
+    }
+
+    // Enforce body limit on declared length up front (after auth), and stream-count chunked bodies while forwarding.
     let requestBody: ReadableStream<Uint8Array> | undefined;
     let bodyTooLarge = false;
+    let bodyTimedOut = false;
     if (method === "POST" && req.body) {
       const declared = req.headers.has("transfer-encoding") ? undefined : req.headers.get("content-length");
       if (declared !== null && declared !== undefined) {
@@ -243,17 +285,48 @@ export class AntigravityHubProxy {
       }
     }
 
+    grant.inflight++;
+    this.inflightTotal++;
+
     const upstreamAbort = new AbortController();
     grant.controllers.add(upstreamAbort);
 
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+    let bodyStallTimer: ReturnType<typeof setTimeout> | undefined;
+    let totalTimer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
+    let totalTimedOut = false;
+    let bodyDone = false;
+    let cleaned = false;
+    let abortDownstream: ((err: Error) => void) | undefined;
+
+    let reqBodyCancel: (() => void) | undefined;
+
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(idleTimer);
+      clearTimeout(bodyTimer);
+      clearTimeout(bodyStallTimer);
+      clearTimeout(totalTimer);
+      idleTimer = bodyTimer = bodyStallTimer = totalTimer = undefined;
+      req.signal.removeEventListener("abort", onDownstreamAbort);
+      grant.controllers.delete(upstreamAbort);
+      grant.inflight = Math.max(0, grant.inflight - 1);
+      this.inflightTotal = Math.max(0, this.inflightTotal - 1);
+      reqBodyCancel?.();
+      reqBodyCancel = undefined;
+    };
+
     const resetIdle = () => {
       opts.onActivity?.();
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         timedOut = true;
-        upstreamAbort.abort(new Error("upstream idle timeout"));
+        const err = new Error("upstream idle timeout");
+        upstreamAbort.abort(err);
+        abortDownstream?.(err);
       }, this.idleTimeoutMs);
       (idleTimer as { unref?: () => void }).unref?.();
     };
@@ -265,30 +338,116 @@ export class AntigravityHubProxy {
       req.signal.addEventListener("abort", onDownstreamAbort, { once: true });
     }
 
-    const cleanup = () => {
-      clearTimeout(idleTimer);
-      idleTimer = undefined;
-      req.signal.removeEventListener("abort", onDownstreamAbort);
-      grant.controllers.delete(upstreamAbort);
+    totalTimer = setTimeout(() => {
+      totalTimedOut = true;
+      const err = new Error("Hub upstream response exceeded maximum duration");
+      upstreamAbort.abort(err);
+      abortDownstream?.(err);
+    }, this.maxDurationMs);
+    (totalTimer as { unref?: () => void }).unref?.();
+
+    const clearBodyTimers = () => {
+      bodyDone = true;
+      clearTimeout(bodyTimer);
+      clearTimeout(bodyStallTimer);
+      bodyTimer = bodyStallTimer = undefined;
     };
 
     if (method === "POST" && req.body) {
+      const reqReader = req.body.getReader();
       let received = 0;
+      let bodyStartedAt: number | undefined;
       const maxBytes = this.maxBodyBytes;
-      requestBody = req.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          received += chunk.byteLength;
+      const bodyTimeoutMs = this.bodyTimeoutMs;
+      const minBytesPerSec = this.minBodyBytesPerSec;
+      const maxDurationMs = this.maxDurationMs;
+      let bodyStreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+      reqBodyCancel = () => {
+        if (!bodyDone) {
+          clearBodyTimers();
+          void reqReader.cancel().catch(() => {});
+        }
+      };
+
+      const failBodyTimeout = () => {
+        if (bodyDone || bodyTimedOut) return;
+        bodyTimedOut = true;
+        clearBodyTimers();
+        const err = new Error("request body timed out");
+        upstreamAbort.abort(err);
+        try {
+          bodyStreamController?.error(err);
+        } catch {
+          // already errored or closed
+        }
+        void reqReader.cancel(err).catch(() => {});
+      };
+
+      const scheduleBodyTimers = () => {
+        if (bodyDone || bodyTimedOut) return;
+        bodyStartedAt ??= Date.now();
+        clearTimeout(bodyTimer);
+        clearTimeout(bodyStallTimer);
+        const speedAllowanceMs = minBytesPerSec > 0 ? Math.floor((received / minBytesPerSec) * 1000) : 0;
+        const allowedMs = Math.min(maxDurationMs, bodyTimeoutMs + speedAllowanceMs);
+        const remainingMs = Math.max(0, bodyStartedAt + allowedMs - Date.now());
+        if (remainingMs === 0) {
+          failBodyTimeout();
+          return;
+        }
+        bodyTimer = setTimeout(failBodyTimeout, remainingMs);
+        (bodyTimer as { unref?: () => void }).unref?.();
+        bodyStallTimer = setTimeout(failBodyTimeout, bodyTimeoutMs);
+        (bodyStallTimer as { unref?: () => void }).unref?.();
+      };
+
+      requestBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          bodyStreamController = controller;
+        },
+        async pull(controller) {
+          if (bodyDone || bodyTimedOut || bodyTooLarge) return;
+          scheduleBodyTimers();
+          if (bodyTimedOut) return;
+          let result: ReadableStreamReadResult<Uint8Array>;
+          try {
+            result = await reqReader.read();
+          } catch (e) {
+            clearBodyTimers();
+            if (!bodyTimedOut && !bodyTooLarge) controller.error(e);
+            return;
+          }
+          if (bodyTimedOut || bodyTooLarge) return;
+          if (result.done) {
+            clearBodyTimers();
+            controller.close();
+            return;
+          }
+          received += result.value.byteLength;
           if (received > maxBytes) {
             bodyTooLarge = true;
+            clearBodyTimers();
             const err = new Error("request body too large");
             upstreamAbort.abort(err);
             controller.error(err);
+            void reqReader.cancel(err).catch(() => {});
             return;
           }
+          scheduleBodyTimers();
+          if (bodyTimedOut) return;
           resetIdle();
-          controller.enqueue(chunk);
+          controller.enqueue(result.value);
         },
-      }));
+        async cancel(reason) {
+          clearBodyTimers();
+          try {
+            await reqReader.cancel(reason);
+          } catch {
+            // already cancelled
+          }
+        },
+      }, { highWaterMark: 0 });
     }
 
     const headers = new Headers();
@@ -315,11 +474,14 @@ export class AntigravityHubProxy {
       if (bodyTooLarge) {
         return Response.json({ error: `request body too large (max ${Math.floor(this.maxBodyBytes / (1024 * 1024))} MB)` }, { status: 413 });
       }
-      if (timedOut) {
-        return Response.json({ error: "Hub upstream timed out" }, { status: 504 });
+      if (bodyTimedOut) {
+        return geminiError(408, "Request body timed out.", "DEADLINE_EXCEEDED");
+      }
+      if (totalTimedOut || timedOut) {
+        return geminiError(504, "Hub upstream timed out.", "DEADLINE_EXCEEDED");
       }
       if (grant.revoked) {
-        return Response.json({ error: "unauthorized" }, { status: 401 });
+        return geminiError(401, "Your company Hub key changed or is no longer active. Start a new turn to continue.", "UNAUTHENTICATED");
       }
       if (req.signal.aborted) {
         return new Response(null, { status: 499 });
@@ -344,11 +506,31 @@ export class AntigravityHubProxy {
 
     resetIdle();
     const reader = upstreamRes.body.getReader();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let streamTerminated = false;
+    abortDownstream = (err: Error) => {
+      if (streamTerminated) return;
+      streamTerminated = true;
+      cleanup();
+      try {
+        streamController?.error(err);
+      } catch {
+        // already errored or closed
+      }
+      void reader.cancel(err).catch(() => {});
+    };
+
     const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
       async pull(controller) {
+        if (streamTerminated) return;
         try {
           const { done, value } = await reader.read();
+          if (streamTerminated) return;
           if (done) {
+            streamTerminated = true;
             cleanup();
             controller.close();
             return;
@@ -356,11 +538,14 @@ export class AntigravityHubProxy {
           resetIdle();
           controller.enqueue(value);
         } catch (e) {
+          if (streamTerminated) return;
+          streamTerminated = true;
           cleanup();
           controller.error(e);
         }
       },
       async cancel(reason) {
+        streamTerminated = true;
         upstreamAbort.abort(reason ?? new Error("downstream stream cancelled"));
         cleanup();
         try {

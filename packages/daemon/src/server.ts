@@ -2425,7 +2425,7 @@ export class HelmDaemon {
 
     // Before every route, so none can read a body without a limit.
     app.use("*", limitBody((path) =>
-      path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own
+      path === CLIP_UPLOAD_PATH || path === ANTIGRAVITY_PROXY_PREFIX || path.startsWith(`${ANTIGRAVITY_PROXY_PREFIX}/`) ? Infinity // route enforces its own after auth
       : path === "/api/files/content" ? MAX_SYNC_FILE_BYTES
       : DEFAULT_MAX_BODY_BYTES));
 
@@ -2445,8 +2445,7 @@ export class HelmDaemon {
 
     /* -------------- Internal loopback Gemini proxy for `agy` -------------- */
     const handleAntigravityProxy = (c: Context<Env>) => {
-      c.env?.bodyArriving?.();
-      // The proxy has a time limit of its own.
+      // Token auth runs before any body byte is read or connection timer is extended (`onActivity`).
       return this.antigravityProxy.handle(c.req.raw, c.env?.ip, { onActivity: () => c.env?.allowSecretWait?.() });
     };
     app.all(`${ANTIGRAVITY_PROXY_PREFIX}/*`, handleAntigravityProxy);

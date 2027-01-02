@@ -202,6 +202,197 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
     grant.revoke();
   });
 
+  test("checks token before reading body or extending timers, enforces 16/token and 64 total concurrency caps, body speed deadline, and total answer cap (F7)", async () => {
+    // 1. Auth happens before reading a single body byte or calling onActivity.
+    let bodyRead = false;
+    let activityCalls = 0;
+    const authFirstProxy = new AntigravityHubProxy({
+      baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`,
+      fetch: (async () => Response.json({ ok: true })) as typeof fetch,
+    });
+    const probeStream = new ReadableStream<Uint8Array>({
+      pull() {
+        bodyRead = true;
+      },
+    }, { highWaterMark: 0 });
+    const unauthReq = new Request(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models/gemini-4-neon:generateContent`, {
+      method: "POST",
+      headers: { host: "127.0.0.1:4242", "x-goog-api-key": "wrong-token", "content-length": "999999999999" },
+      body: probeStream,
+      duplex: "half",
+    } as RequestInit);
+    const unauthRes = await authFirstProxy.handle(
+      unauthReq,
+      "127.0.0.1",
+      { onActivity: () => { activityCalls++; } },
+    );
+    expect(unauthRes.status).toBe(401);
+    expect(bodyRead).toBe(false);
+    expect(unauthReq.bodyUsed).toBe(false);
+    expect(probeStream.locked).toBe(false);
+    expect(activityCalls).toBe(0);
+
+    // 2. Concurrency limits: 16 per token, 64 total -> 429 with Retry-After and Gemini error shape.
+    const releases: Array<() => void> = [];
+    const capProxy = new AntigravityHubProxy({
+      baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`,
+      idleTimeoutMs: 5_000,
+      fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+          init?.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return Response.json({ ok: true });
+      }) as typeof fetch,
+    });
+    const grants = Array.from({ length: 5 }, (_, i) => capProxy.issue("https://hub.example/p/agy", `hk_key_${i}`));
+    const send = (token: string) =>
+      capProxy.handle(
+        new Request(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, {
+          method: "GET",
+          headers: { host: "127.0.0.1:4242", "x-goog-api-key": token },
+        }),
+        "127.0.0.1",
+      );
+
+    // Fill 16 on grant 0 -> 17th is immediately rejected with 429 + Retry-After + Gemini shape.
+    const g0 = Array.from({ length: 16 }, () => send(grants[0]!.token));
+    const g0Over = await send(grants[0]!.token);
+    expect(g0Over.status).toBe(429);
+    expect(g0Over.headers.get("retry-after")).toBeTruthy();
+    const g0OverBody = (await g0Over.json()) as { error?: { code?: number; status?: string; message?: string } };
+    expect(g0OverBody.error?.code).toBe(429);
+    expect(g0OverBody.error?.status).toBe("RESOURCE_EXHAUSTED");
+
+    // Fill 16 each on grants 1, 2, 3 (total 64) -> grant 4's first request is rejected with 429.
+    const others = [1, 2, 3].flatMap((i) => Array.from({ length: 16 }, () => send(grants[i]!.token)));
+    const totalOver = await send(grants[4]!.token);
+    expect(totalOver.status).toBe(429);
+    expect(totalOver.headers.get("retry-after")).toBeTruthy();
+
+    for (const r of releases.splice(0)) r();
+    const okResponses = await Promise.all([...g0, ...others]);
+    expect(okResponses.every((r) => r.status === 200)).toBe(true);
+    await Promise.all(okResponses.map((r) => r.text()));
+
+    // Slots are freed after response bodies finish streaming.
+    const afterDone = send(grants[4]!.token);
+    await until(() => releases.length > 0, 1_000);
+    releases.splice(0).forEach((r) => r());
+    const afterDoneRes = await afterDone;
+    expect(afterDoneRes.status).toBe(200);
+    await afterDoneRes.text();
+    for (const g of grants) g.revoke();
+
+    // 3. Body speed deadline: trickle fails (408), sustained >= minBodyBytesPerSec passes past bodyTimeoutMs.
+    const bodyProxy = new AntigravityHubProxy({
+      baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`,
+      idleTimeoutMs: 5_000,
+      bodyTimeoutMs: 60,
+      minBodyBytesPerSec: 10_000, // 10 KB/s => 1 KB adds 100 ms
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const reader = req.body!.getReader();
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+        }
+        return Response.json({ total });
+      }) as typeof fetch,
+    });
+    const bodyGrant = bodyProxy.issue("https://hub.example/p/agy", "hk_body");
+
+    // 1 byte every 25ms (~40 B/s << 10 KB/s) times out at ~60ms with 408.
+    const trickle = new ReadableStream<Uint8Array>({
+      async start(c) {
+        const b = new Uint8Array([97]);
+        for (let i = 0; i < 10; i++) {
+          c.enqueue(b);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        c.close();
+      },
+    });
+    const trickleRes = await bodyProxy.handle(
+      new Request(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models/gemini-4-neon:generateContent`, {
+        method: "POST",
+        headers: { host: "127.0.0.1:4242", "x-goog-api-key": bodyGrant.token, "transfer-encoding": "chunked" },
+        body: trickle,
+        duplex: "half",
+      } as RequestInit),
+      "127.0.0.1",
+    );
+    expect(trickleRes.status).toBe(408);
+
+    // 5 chunks of 1 KB every 25ms (~40 KB/s >= 10 KB/s, total ~125ms > 60ms bodyTimeoutMs) passes!
+    const sustained = new ReadableStream<Uint8Array>({
+      async start(c) {
+        const chunk = new Uint8Array(1024);
+        for (let i = 0; i < 5; i++) {
+          c.enqueue(chunk);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        c.close();
+      },
+    });
+    const sustainedRes = await bodyProxy.handle(
+      new Request(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models/gemini-4-neon:generateContent`, {
+        method: "POST",
+        headers: { host: "127.0.0.1:4242", "x-goog-api-key": bodyGrant.token, "transfer-encoding": "chunked" },
+        body: sustained,
+        duplex: "half",
+      } as RequestInit),
+      "127.0.0.1",
+    );
+    expect(sustainedRes.status).toBe(200);
+    expect(await sustainedRes.json()).toEqual({ total: 5120 });
+    bodyGrant.revoke();
+
+    // 4. Total answer duration cap terminates an endlessly trickling SSE stream.
+    let streamAborted = false;
+    const durProxy = new AntigravityHubProxy({
+      baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`,
+      idleTimeoutMs: 500,
+      maxDurationMs: 120,
+      fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(c) {
+            const iv = setInterval(() => {
+              try { c.enqueue(new TextEncoder().encode("data: {}\n\n")); } catch { clearInterval(iv); }
+            }, 25);
+            init?.signal?.addEventListener("abort", () => {
+              streamAborted = true;
+              clearInterval(iv);
+            }, { once: true });
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      }) as typeof fetch,
+    });
+    const durGrant = durProxy.issue("https://hub.example/p/agy", "hk_dur");
+    const durRes = await durProxy.handle(
+      new Request(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { host: "127.0.0.1:4242", "x-goog-api-key": durGrant.token },
+        body: "{}",
+      }),
+      "127.0.0.1",
+    );
+    expect(durRes.status).toBe(200);
+    const durReader = durRes.body!.getReader();
+    let errored = false;
+    try {
+      while (!(await durReader.read()).done) { /* drain until total cap */ }
+    } catch {
+      errored = true;
+    }
+    expect(errored).toBe(true);
+    expect(streamAborted).toBe(true);
+    durGrant.revoke();
+  });
+
   test("streams SSE responses in pieces without buffering, propagates client cancel to upstream, and never opens /api/rpc", async () => {
     let releaseChunk2!: () => void;
     const chunk2Gate = new Promise<void>((r) => (releaseChunk2 = r));
