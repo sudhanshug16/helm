@@ -24,7 +24,15 @@ start)
   # BARE=1 leaves Helm out, as Ardia is before "Add to Ardia".
   [[ -n ${BARE:-} ]] || ln -sfn "$repo/apps/desktop/ardia-plugin" "$data/config/plugins/helm"
   [[ -e $data/PluginsV3/grants.json ]] || echo '{"version":1,"plugins":{"helm":{"approved":"scratch","enabled":true,"privateWindows":true,"subprocesses":true,"ardiaData":true,"engine":true,"uiOverrides":true,"windowRoot":true,"tabViewport":true,"webviewOrigins":true,"extensions":true,"scripts":true}}}' >"$data/PluginsV3/grants.json"
-  [[ -n ${BARE:-} || -e $data/config/helm.json ]] || echo '{"url":"http://127.0.0.1:'$((47242 + 10 * slot))'"}' >"$data/config/helm.json"
+  if [[ -z ${BARE:-} && ! -e $data/config/helm.json ]]; then
+    tok=""
+    if [[ -s $helmd/data ]]; then
+      creds="$(cat "$helmd/data")/helm/credentials.json"
+      [[ -r $creds ]] && tok=$(sed -n 's/.*"ownerToken"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$creds" | head -1)
+    fi
+    printf '{"url":"http://127.0.0.1:%s"%s}\n' "$((47242 + 10 * slot))" "${tok:+,\"token\":\"$tok\"}" >"$data/config/helm.json"
+    chmod 600 "$data/config/helm.json"
+  fi
   # Drawing without a graphics card: Mesa's lavapipe, unpacked in the cache folder or installed.
   lvp=$cache/lavapipe/pkg; driver=$(ls "$lvp"/usr/share/vulkan/icd.d/lvp_icd*.json /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1 || true)
   need "Mesa's software Vulkan driver (lavapipe)" "$driver" "Install it, or unpack its package in $lvp."

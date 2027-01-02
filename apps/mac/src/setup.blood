@@ -298,9 +298,11 @@ priv fn acted(mut app: helm.App) { app.setup.acted = true; look(mut app) }
 pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
     let saved = std.json.decode<helm.ardia.Saved>(job.data) catch { std.json.Bad { .. } => return "" }
     let p = helm.plugin.Places.of(config)
+    let token = helm.helmd.token(config) ?? ""
     match job.kind {
         "kept" => {
             let what = helm.plugin.keep_current(p, mut saved) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
+            helm.plugin.sync_token(p, saved, token)
             std.json.encode(Put { saved, what: "$what" })
         }
         "added" => {
@@ -308,9 +310,11 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
             let bytes: [u8; 32] = [0; 32]
             helm.setup.Native.random(mut bytes)
             let next = helm.plugin.add(p, saved, std.enc.base64_str(bytes, .UrlNoPad)) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
+            helm.plugin.sync_token(p, next, token)
             std.json.encode(Put { saved: next })
         }
         _ => {
+            helm.plugin.sync_token(p, saved, token)
             let seen = helm.setup.Native.find(helm.ardia.program(config))
             std.json.encode(Look { found: seen == 1 || seen == 3, runs: seen == 2 || seen == 3, taken: helm.plugin.taken(p), in_place: helm.plugin.in_place(p, saved) })
         }

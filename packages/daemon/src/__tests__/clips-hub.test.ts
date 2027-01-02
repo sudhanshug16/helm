@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { ClipRecord } from "@helm/protocol";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 import { startHub } from "./hub-helper";
 
 afterAll(cleanupDirs);
@@ -10,7 +10,7 @@ async function uploadPodClip(t: TestDaemon, title: string): Promise<ClipRecord> 
   form.set("meta", JSON.stringify({ title, durationMs: 3000, width: 640, height: 360, mimeType: "video/webm" }));
   form.set("video", new Blob([new Uint8Array(32).map((_, i) => i)], { type: "video/webm" }), "video.webm");
   form.set("thumb", new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" }), "thumb.png");
-  const res = await fetch(`${t.url}/api/clips/upload`, { method: "POST", body: form });
+  const res = await fetch(`${t.url}/api/clips/upload`, { method: "POST", headers: { authorization: `Bearer ${OWNER_TOKEN}` }, body: form });
   expect(res.status).toBe(201);
   return ClipRecord.parse(((await res.json()) as { clip: unknown }).clip);
 }
@@ -24,7 +24,7 @@ describe("Clips → Helm Hub publishing (live pod ↔ hub)", () => {
       const clip = await uploadPodClip(t, "Checkout bug");
 
       // Not connected → clean `unavailable`-style failure, pod clip untouched apart from an error marker.
-      const offline = await t.rpcRaw("clips.publishToHub", { id: clip.id });
+      const offline = await t.rpcRaw("clips.publishToHub", { id: clip.id }, { authorization: `Bearer ${OWNER_TOKEN}` });
       expect(offline.body.ok).toBe(false);
       expect(offline.body.error.message).toContain("not connected");
       const afterOffline = (await t.rpc("clips.get", { id: clip.id })).clip as ClipRecord;
@@ -83,7 +83,7 @@ describe("Clips → Helm Hub publishing (live pod ↔ hub)", () => {
       const after = (await t.rpc("clips.get", { id: clip.id })).clip as ClipRecord;
       expect(after.hubShare).toMatchObject({ status: "error", watchUrl: firstUrl });
       expect(after.sizeBytes).toBe(32);
-      const podVideo = await fetch(`${t.url}${after.videoPath}`);
+      const podVideo = await fetch(`${t.url}${after.videoPath}`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } });
       expect(new Uint8Array(await podVideo.arrayBuffer()).byteLength).toBe(32);
     } finally {
       await t?.stop();

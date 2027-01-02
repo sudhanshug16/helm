@@ -6,6 +6,7 @@
  *  - Reuses `DictationService` for auto-transcription (Sarvam AI / Groq / OpenAI / Gemini / local Whisper)
  *  - Provides extractive title, summary & action-item generation + Agent MCP tools (`helm.clips.*`)
  */
+import { randomBytes } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
@@ -24,6 +25,7 @@ import {
 } from "@helm/protocol";
 import type { ToolRegistry } from "../agents/tool-registry";
 import type { DictationService } from "../dictation/service";
+import { safeEqual } from "../util/crypto";
 import { escapeHtml } from "../util/html";
 import type { Logger } from "../util/log";
 import { readMultipart } from "../util/multipart";
@@ -174,9 +176,18 @@ export class ClipsService {
     return {
       ...raw,
       watchPath: `/clips/${raw.id}`,
+      ...(raw.shareSecret ? { sharePath: `/clips/${raw.id}?share=${encodeURIComponent(raw.shareSecret)}` } : {}),
       videoPath: `/clips/${raw.id}/video`,
       ...(raw.hasThumbnail ? { thumbPath: `/clips/${raw.id}/thumb` } : {}),
     };
+  }
+
+  /** Constant-time check of a per-clip share link secret (`/clips/<id>?share=<secret>`). */
+  verifyShareSecret(id: string, candidate: string | null | undefined): boolean {
+    if (!candidate) return false;
+    const clip = this.readMeta(id);
+    if (!clip?.shareSecret) return false;
+    return safeEqual(candidate, clip.shareSecret);
   }
 
   private writeMeta(clip: ClipRecord): ClipRecord {
@@ -356,6 +367,7 @@ export class ClipsService {
       transcriptStatus: "none",
       actionItems: [],
       chapters: [],
+      shareSecret: randomBytes(24).toString("base64url"),
     };
     const clean = ClipRecord.parse(record);
 
@@ -560,7 +572,7 @@ export class ClipsService {
   }
 
   /** Render a clean, self-contained Loom-style HTML5 watch page for `/clips/<id>`. */
-  renderWatchPage(id: string): Response {
+  renderWatchPage(id: string, authQuery?: { param: "share" | "token"; value: string }): Response {
     const clip = this.get(id);
     const title = escapeHtml(clip.title);
     const durationText = formatDurationClock(
@@ -569,8 +581,11 @@ export class ClipsService {
     const createdText = escapeHtml(new Date(clip.createdAt).toLocaleString("en-US", {
       month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
     }));
-    const videoUrl = `/clips/${encodeURIComponent(clip.id)}/video`;
-    const thumbUrl = clip.hasThumbnail ? `/clips/${encodeURIComponent(clip.id)}/thumb` : "";
+    const suffix = authQuery ? `?${authQuery.param}=${encodeURIComponent(authQuery.value)}` : "";
+    const videoUrl = `/clips/${encodeURIComponent(clip.id)}/video${suffix}`;
+    const thumbUrl = clip.hasThumbnail ? `/clips/${encodeURIComponent(clip.id)}/thumb${suffix}` : "";
+    const shareHref = clip.sharePath ?? "";
+    const copyLinkExpr = shareHref ? `location.origin + ${JSON.stringify(shareHref)}` : "location.href";
     const summaryHtml = clip.summary
       ? `<section class="card"><h2>Summary</h2><p class="body">${escapeHtml(clip.summary)}</p>${
           clip.actionItems.length
@@ -684,7 +699,7 @@ ${thumbUrl ? `<meta property="og:image" content="${thumbUrl}" />` : ""}
       });
     });
     document.getElementById("copy-link")?.addEventListener("click", async (e) => {
-      try { await navigator.clipboard.writeText(location.href); e.target.textContent = "Copied!"; setTimeout(() => e.target.textContent = "Copy link", 1500); } catch {}
+      try { await navigator.clipboard.writeText(${copyLinkExpr}); e.target.textContent = "Copied!"; setTimeout(() => e.target.textContent = "Copy link", 1500); } catch {}
     });
     document.getElementById("copy-tr")?.addEventListener("click", async (e) => {
       const txt = document.getElementById("tr-text")?.textContent || "";
@@ -695,7 +710,12 @@ ${thumbUrl ? `<meta property="og:image" content="${thumbUrl}" />` : ""}
 </html>`;
     return new Response(html, {
       status: 200,
-      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" },
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "private, no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+      },
     });
   }
 }

@@ -79,7 +79,7 @@ describe("POST /api/rpc", () => {
   let d: TestDaemon;
   let threadId: string;
   beforeAll(async () => {
-    d = await startDaemon();
+    d = await startDaemon({ config: { allowedOrigins: ["http://localhost:5173"] } });
     threadId = d.daemon.core.createThread({ title: "Long", kind: "side_chat" }).id;
     for (let i = 0; i < 12; i++) d.daemon.core.replyToThread(threadId, { content: `Message ${i}: naïve 日本語 🎉 ${"lorem ipsum dolor ".repeat(30)}`, authorType: "owner", authorId: "owner" });
   });
@@ -110,18 +110,19 @@ describe("POST /api/rpc", () => {
         });
       });
     });
+  const localAuth = { authorization: `Bearer ${OWNER_TOKEN}` };
   const proxied = { host: "pod.example.ts.net", "x-forwarded-for": REMOTE_IP, authorization: `Bearer ${OWNER_TOKEN}` };
   const messages = () => ["threads.messages", { threadId, limit: 40 }] as const;
 
   test("a loopback caller gets the same bytes and headers whether or not it accepts gzip", async () => {
-    const plain = await raw(...messages(), {});
-    const browser = await raw(...messages(), { "accept-encoding": "gzip, deflate, br, zstd" });
+    const plain = await raw(...messages(), localAuth);
+    const browser = await raw(...messages(), { ...localAuth, "accept-encoding": "gzip, deflate, br, zstd" });
     expect(browser).toEqual(plain);
     expect(plain.headers).toEqual({ "content-type": "application/json", "content-length": String(plain.body.length), "x-frame-options": "DENY" });
   });
 
   test("a remote caller through a local proxy gets gzip that decodes to the same bytes", async () => {
-    const plain = await raw(...messages(), {});
+    const plain = await raw(...messages(), localAuth);
     const packed = await raw(...messages(), { ...proxied, "accept-encoding": "gzip" });
     expect(packed.status).toBe(200);
     expect(packed.headers).toMatchObject({ "content-encoding": "gzip", vary: "accept-encoding", "content-type": "application/json", "content-length": String(packed.body.length) });
@@ -140,7 +141,7 @@ describe("POST /api/rpc", () => {
   });
 
   test("a remote caller without Accept-Encoding (plain curl) gets readable JSON", async () => {
-    const plain = await raw(...messages(), {});
+    const plain = await raw(...messages(), localAuth);
     for (const headers of [{}, { "accept-encoding": "identity" }, { "accept-encoding": "gzip;q=0" }] as Record<string, string>[]) {
       const res = await raw(...messages(), { ...proxied, ...headers });
       expect(res.headers["content-encoding"]).toBeUndefined();

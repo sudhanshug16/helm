@@ -1940,13 +1940,20 @@ export class HelmDaemon {
 
   /* ================================= fetch ================================= */
 
+  private ownPorts(): number[] {
+    const ports = this.listeners.map((l) => l.port).filter((p) => p > 0);
+    return ports.length ? ports : (this.config.port > 0 ? [this.config.port] : []);
+  }
+
   private fetch(req: Request, server: Server<WsData>): Response | Promise<Response> | undefined {
     const url = new URL(req.url);
     const ip = server.requestIP(req)?.address;
+    const ownPorts = this.ownPorts();
     if (url.pathname === "/ws" || url.pathname === "/ws/events") {
-      if (!isAllowedOrigin(req.headers.get("origin"), this.config)) return new Response("Forbidden origin", { status: 403 });
+      if (!isAllowedOrigin(req.headers.get("origin"), this.config, ownPorts)) return new Response("Forbidden origin", { status: 403 });
       const auth = authenticateOwnerInfo(req, ip, this.config, {
         allowQueryToken: true,
+        ownPorts,
         verifyDeviceToken: (token) => this.pairingStore.verifyDeviceToken(token),
       });
       if (!auth.ok) return new Response("Unauthorized", { status: 401 });
@@ -1964,7 +1971,7 @@ export class HelmDaemon {
       const origin = req.headers.get("origin");
       // Helm's Chrome extension is gone. One that is still installed, when told no (wsOpen), stops dialling until Chrome starts its worker again; after a 403 it would keep retrying.
       const retired = !!origin?.startsWith("chrome-extension://");
-      if (!retired && !isAllowedOrigin(origin, this.config)) return new Response("Forbidden origin", { status: 403 });
+      if (!retired && !isAllowedOrigin(origin, this.config, ownPorts)) return new Response("Forbidden origin", { status: 403 });
       // Authentication happens in the `hello` frame.
       if (server.upgrade(req, { data: { kind: retired ? "retired" : "ardia" } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -2134,10 +2141,10 @@ export class HelmDaemon {
     const app = new Hono<Env>();
     const cfg = this.config;
 
-    // CORS for local browser origins (desktop webview, dev servers).
+    // CORS strictly for this helmd's own served origin and explicitly configured allowedOrigins.
     app.use("*", async (c, next) => {
       const origin = c.req.header("origin") ?? null;
-      const allowed = origin && isAllowedOrigin(origin, cfg);
+      const allowed = origin && isAllowedOrigin(origin, cfg, this.ownPorts());
       if (c.req.method === "OPTIONS") {
         if (!allowed) return c.body(null, 403);
         return c.body(null, 204, {
@@ -2170,7 +2177,7 @@ export class HelmDaemon {
 
     const verifyDeviceToken = (token: string) => this.pairingStore.verifyDeviceToken(token);
     const owner = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}) =>
-      authenticateOwner(c.req.raw, c.env?.ip, cfg, { ...opts, verifyDeviceToken });
+      authenticateOwner(c.req.raw, c.env?.ip, cfg, { ...opts, ownPorts: this.ownPorts(), verifyDeviceToken });
     const unauthorized = (c: Context<Env>) => c.json({ error: "unauthorized" }, 401);
 
     /* ---------------------- One-time pairing exchange --------------------- */
@@ -2437,25 +2444,47 @@ export class HelmDaemon {
       return c.json({ ok: true, path: clean });
     });
 
+    const clipAuth = (
+      c: Context<Env>,
+      id: string,
+    ): { ok: true; authQuery?: { param: "share" | "token"; value: string } } | { ok: false } => {
+      const share = c.req.query("share");
+      if (share && this.clips.verifyShareSecret(id, share)) {
+        return { ok: true, authQuery: { param: "share", value: share } };
+      }
+      if (owner(c, { allowQueryToken: true })) {
+        const qToken = c.req.query("token");
+        return { ok: true, ...(qToken ? { authQuery: { param: "token", value: qToken } } : {}) };
+      }
+      return { ok: false };
+    };
+
     app.get("/clips/:id", (c) => {
+      const id = c.req.param("id");
+      const auth = clipAuth(c, id);
+      if (!auth.ok) return unauthorized(c);
       try {
-        return this.clips.renderWatchPage(c.req.param("id"));
+        return this.clips.renderWatchPage(id, auth.authQuery);
       } catch {
         return c.text("Clip not found", 404);
       }
     });
 
     app.get("/clips/:id/video", (c) => {
+      const id = c.req.param("id");
+      if (!clipAuth(c, id).ok) return unauthorized(c);
       try {
-        return this.clips.serveVideo(c.req.param("id"), c.req.header("range") ?? null);
+        return this.clips.serveVideo(id, c.req.header("range") ?? null);
       } catch {
         return c.text("Clip video not found", 404);
       }
     });
 
     app.get("/clips/:id/thumb", (c) => {
+      const id = c.req.param("id");
+      if (!clipAuth(c, id).ok) return unauthorized(c);
       try {
-        const p = this.clips.thumbFilePath(c.req.param("id"));
+        const p = this.clips.thumbFilePath(id);
         if (!p) return c.text("Thumbnail not found", 404);
         return new Response(Bun.file(p), {
           status: 200,

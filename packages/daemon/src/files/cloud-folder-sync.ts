@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { lstat, open, readdir, readFile, rm, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { resolveHomeDir } from "../util/home-dir";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { MAX_SYNC_FILE_BYTES, type HubSyncFileEntry, type HubSyncFileNamespace, type SyncProblem, type UnsentFile, type WorkspaceFileEntry } from "@helm/protocol";
 import { attachmentMimeType } from "../attachments/store";
@@ -58,7 +58,7 @@ const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 export function defaultCloudFolderPath(env: Record<string, string | undefined> = process.env): string {
   const override = env.HELM_CLOUD_WORKSPACE_DIR?.trim();
   if (override) return resolve(override);
-  return join(homedir(), "Helm", "Cloud");
+  return join(resolveHomeDir(env), "Helm", "Cloud");
 }
 
 /** True when a POSIX relative path should never be synced (OS junk, temp files, VCS dirs). */

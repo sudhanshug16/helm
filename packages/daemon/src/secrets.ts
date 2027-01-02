@@ -20,6 +20,8 @@ const NOT_SYNCED: ReadonlySet<string> = new Set([...LOCAL_ONLY, "hub_api_key"]);
 export interface SecretMeta {
   updatedAt: number;
   deleted?: boolean;
+  /** Kept only on this computer: never exported to mesh peers or Hub, and remote sync will not overwrite it. */
+  localOnly?: boolean;
 }
 
 /** One key of a mesh secret-sync exchange. Only ever sent encrypted between mesh peers. */
@@ -115,7 +117,11 @@ export class SecretStore {
         for (const [name, m] of Object.entries(raw ?? {})) {
           const entry = m as Partial<SecretMeta> | null;
           if (!NAME.test(name) || !entry || typeof entry.updatedAt !== "number" || !Number.isFinite(entry.updatedAt)) continue;
-          meta[name] = { updatedAt: entry.updatedAt, ...(entry.deleted ? { deleted: true } : {}) };
+          meta[name] = {
+            updatedAt: entry.updatedAt,
+            ...(entry.deleted ? { deleted: true } : {}),
+            ...(entry.localOnly ? { localOnly: true } : {}),
+          };
         }
       } catch {
         meta = {};
@@ -154,28 +160,33 @@ export class SecretStore {
     return { ...all };
   }
 
-  set(name: string, value: string): void {
-    this.setMany([[name, value]]);
+  set(name: string, value: string, opts?: { localOnly?: boolean }): void {
+    this.setMany([[name, value]], opts);
   }
 
-  setMany(entries: readonly (readonly [string, string])[]): void {
+  setMany(entries: readonly (readonly [string, string])[], opts?: { localOnly?: boolean }): void {
     for (const [name] of entries) {
       if (!NAME.test(name) || LOCAL_ONLY.has(name)) throw new Error("invalid secret name");
     }
-    this.write(entries);
+    this.write(entries, opts);
   }
 
   /** Stores one of the {@link LOCAL_ONLY} values, for the code that owns it. */
   setLocalOnly(name: string, value: string): void {
     if (!LOCAL_ONLY.has(name)) throw new Error("invalid secret name");
-    this.write([[name, value]]);
+    this.write([[name, value]], { localOnly: true });
   }
 
-  private write(entries: readonly (readonly [string, string])[]): void {
+  private write(entries: readonly (readonly [string, string])[], opts?: { localOnly?: boolean }): void {
     const all = { ...this.loadForWrite(), ...Object.fromEntries(entries) };
     const meta = { ...this.meta() };
     const now = Date.now();
-    for (const [name] of entries) meta[name] = { updatedAt: Math.max(now, (meta[name]?.updatedAt ?? 0) + 1) };
+    for (const [name] of entries) {
+      meta[name] = {
+        updatedAt: Math.max(now, (meta[name]?.updatedAt ?? 0) + 1),
+        ...(opts?.localOnly ? { localOnly: true } : {}),
+      };
+    }
     this.persist(all, meta);
   }
 
@@ -196,7 +207,7 @@ export class SecretStore {
     const all = this.load();
     const out: SecretSyncState = {};
     for (const [name, m] of Object.entries(this.meta())) {
-      if (NOT_SYNCED.has(name)) continue;
+      if (NOT_SYNCED.has(name) || m.localOnly) continue;
       if (m.deleted) out[name] = { updatedAt: m.updatedAt, deleted: true };
       else if (Object.hasOwn(all, name)) out[name] = { value: all[name], updatedAt: m.updatedAt };
     }
@@ -222,6 +233,7 @@ export class SecretStore {
       const isDelete = entry.deleted === true;
       if (!isDelete && (typeof entry.value !== "string" || !entry.value)) continue;
       const local = meta[name];
+      if (local?.localOnly) continue;
       if (local && !incomingWins(local, all[name], entry.updatedAt, isDelete, entry.value)) continue;
       if (isDelete) {
         if (Object.hasOwn(all, name)) deleted++;
@@ -246,6 +258,13 @@ export class SecretStore {
 
   names(): string[] {
     return Object.keys(this.load()).sort();
+  }
+
+  /** Names of stored secrets marked local-only (kept only on this computer, never synced). */
+  localOnlyNames(): string[] {
+    const all = this.load();
+    const meta = this.meta();
+    return Object.keys(all).filter((name) => NOT_SYNCED.has(name) || meta[name]?.localOnly === true).sort();
   }
 
   /** True when `value` is an `env:` / `secret:` reference. */

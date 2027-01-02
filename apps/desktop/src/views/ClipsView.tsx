@@ -27,6 +27,7 @@ import { cx, EmptyState, openExternal, Panel, Pill, Segmented, Spinner, Toggle, 
 import { isHubConnected, publishClipToHub } from "../lib/clip-hub";
 import { appClips } from "../lib/helm-app";
 import { clearSentDraft, useDraft } from "../lib/drafts";
+import { tokenForPod } from "../lib/pod-config";
 import { age, shortTime } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -43,12 +44,14 @@ function fmtClock(ms: number): string {
 }
 
 export function ClipsView() {
-  const { origin, callSystem, notify, navigate } = useHelmStore(useShallow((s) => ({
+  const { origin, podConfig, callSystem, notify, navigate } = useHelmStore(useShallow((s) => ({
     origin: s.origin,
+    podConfig: s.podConfig,
     callSystem: s.callSystem,
     notify: s.notify,
     navigate: s.navigate,
   })));
+  const podToken = useMemo(() => tokenForPod(podConfig, origin), [origin, podConfig]);
 
   const action = useAction();
 
@@ -123,12 +126,18 @@ export function ClipsView() {
     });
   };
 
-  const fullWatchUrl = (clip: ClipRecord) => `${origin.replace(/\/+$/, "")}${clip.watchPath ?? `/clips/${clip.id}`}`;
-  const fullVideoUrl = (clip: ClipRecord) => `${origin.replace(/\/+$/, "")}${clip.videoPath ?? `/clips/${clip.id}/video`}`;
-  const fullThumbUrl = (clip: ClipRecord) => clip.thumbPath ? `${origin.replace(/\/+$/, "")}${clip.thumbPath}` : undefined;
+  const withPodToken = (path: string) => {
+    const base = `${origin.replace(/\/+$/, "")}${path}`;
+    if (!podToken) return base;
+    return `${base}${base.includes("?") ? "&" : "?"}token=${encodeURIComponent(podToken)}`;
+  };
+  const fullWatchUrl = (clip: ClipRecord) => withPodToken(clip.watchPath ?? `/clips/${clip.id}`);
+  const fullVideoUrl = (clip: ClipRecord) => withPodToken(clip.videoPath ?? `/clips/${clip.id}/video`);
+  const fullThumbUrl = (clip: ClipRecord) => clip.thumbPath ? withPodToken(clip.thumbPath) : undefined;
 
-  /** The shareable link: the public Hub link once uploaded, otherwise the pod watch page. */
-  const shareUrl = (clip: ClipRecord) => clip.hubShare?.watchUrl || fullWatchUrl(clip);
+  /** The shareable link: the public Hub link once uploaded, otherwise the clip's own secret link. */
+  const shareUrl = (clip: ClipRecord) =>
+    clip.hubShare?.watchUrl || (clip.sharePath ? `${origin.replace(/\/+$/, "")}${clip.sharePath}` : fullWatchUrl(clip));
 
   const copyWatchLink = async (clip: ClipRecord) => {
     try {

@@ -527,10 +527,14 @@ async function main() {
 
     const bootPod = async (
       name: string,
-      opts: { hubKey?: string; webDir?: string; registerLaundry?: boolean } = {},
+      opts: { hubKey?: string; webDir?: string; registerLaundry?: boolean; allowedOrigins?: string[] } = {},
     ): Promise<TestDaemon> => {
       const pod = await startDaemon({
-        config: { podName: name, ...(opts.webDir ? { webDir: opts.webDir } : {}) },
+        config: {
+          podName: name,
+          ...(opts.webDir ? { webDir: opts.webDir } : {}),
+          ...(opts.allowedOrigins ? { allowedOrigins: opts.allowedOrigins } : {}),
+        },
         ...(opts.hubKey ? { env: { HUB_URL: hubUrl, HUB_KEY: opts.hubKey } } : {}),
       });
       cleanups.push(() => pod.stop());
@@ -551,7 +555,7 @@ async function main() {
     };
 
     const adminPod = await bootPod("dana-mac", { hubKey: adminUser.key, registerLaundry: true });
-    const mayaPod = await bootPod("maya-mac", { hubKey: mayaUser.key, webDir: DESKTOP_DIST });
+    const mayaPod = await bootPod("maya-mac", { hubKey: mayaUser.key, webDir: DESKTOP_DIST, allowedOrigins: [mobileServer.url] });
     const samPod = await bootPod("sam-mac", { hubKey: samUser.key });
     const eliPod = await bootPod("eli-mac", { hubKey: eliUser.key });
 
@@ -901,7 +905,7 @@ async function main() {
     // -------------------------------------------------------------------------
     const chromeDir = mkdtempSync(join(tmpdir(), "helm-a10-chrome-"));
     cleanups.push(() => rmSync(chromeDir, { recursive: true, force: true }));
-    const cdp = await launchChromium(chromeBin, chromeDir, true);
+    const cdp = await launchChromium(chromeBin, chromeDir, true, { mockKeychain: true });
     cleanups.push(() => cdp.close());
 
     const { targetId } = (await cdp.send("Target.createTarget", { url: "about:blank" })) as { targetId: string };

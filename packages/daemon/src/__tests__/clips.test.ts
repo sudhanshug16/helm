@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClipsService, summarizeTranscriptHeuristically } from "../clips/service";
-import { cleanupDirs, startDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon } from "./helpers";
 
 afterAll(cleanupDirs);
 
@@ -29,16 +29,18 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       form.set("audio", new Blob([fakeWav], { type: "audio/wav" }), "audio.wav");
       form.set("thumb", new Blob([fakePng], { type: "image/png" }), "thumb.png");
 
-      const uploadRes = await fetch(`${base}/api/clips/upload`, { method: "POST", body: form });
+      const auth = { authorization: `Bearer ${OWNER_TOKEN}` };
+      const uploadRes = await fetch(`${base}/api/clips/upload`, { method: "POST", headers: auth, body: form });
       expect(uploadRes.status).toBe(201);
-      const { clip } = (await uploadRes.json()) as { clip: { id: string; title: string; watchPath: string; videoPath: string; thumbPath: string; hasAudio: boolean; hasCamera: boolean } };
+      const { clip } = (await uploadRes.json()) as { clip: { id: string; title: string; watchPath: string; sharePath: string; videoPath: string; thumbPath: string; hasAudio: boolean; hasCamera: boolean } };
       expect(clip.id).toMatch(/^clp_/);
       expect(clip.title).toBe("Slack Huddle Bug Walkthrough");
       expect(clip.hasAudio).toBe(true);
       expect(clip.hasCamera).toBe(true);
       expect(clip.watchPath).toBe(`/clips/${clip.id}`);
+      expect(clip.sharePath).toContain(`/clips/${clip.id}?share=`);
 
-      const rangeRes = await fetch(`${base}${clip.videoPath}`, { headers: { Range: "bytes=0-15" } });
+      const rangeRes = await fetch(`${base}${clip.videoPath}`, { headers: { ...auth, Range: "bytes=0-15" } });
       expect(rangeRes.status).toBe(206);
       expect(rangeRes.headers.get("content-range")).toBe("bytes 0-15/64");
       const slice = new Uint8Array(await rangeRes.arrayBuffer());
@@ -46,16 +48,21 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       expect(slice[0]).toBe(1);
       expect(slice[15]).toBe(16);
 
-      const thumbRes = await fetch(`${base}${clip.thumbPath}`);
+      const thumbRes = await fetch(`${base}${clip.thumbPath}`, { headers: auth });
       expect(thumbRes.status).toBe(200);
       expect(thumbRes.headers.get("content-type")).toContain("image/png");
 
-      const watchRes = await fetch(`${base}${clip.watchPath}`);
+      const watchRes = await fetch(`${base}${clip.watchPath}`, { headers: auth });
       expect(watchRes.status).toBe(200);
       const html = await watchRes.text();
       expect(html).toContain("Slack Huddle Bug Walkthrough");
       expect(html).toContain('data-rate="1.5"');
       expect(html).toContain('data-rate="2"');
+
+      // Shared clip link works by its own per-clip secret without the owner token.
+      const sharedWatch = await fetch(`${base}${clip.sharePath}`);
+      expect(sharedWatch.status).toBe(200);
+      expect(await sharedWatch.text()).toContain("Slack Huddle Bug Walkthrough");
 
       const updated = await rpc("clips.update", {
         id: clip.id,

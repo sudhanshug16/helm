@@ -1213,7 +1213,7 @@ export class AppLookService {
     this.starting ??= (async () => {
       const prof = join(tmpdir(), `helm-app-look-${process.pid}-${Date.now()}`);
       this.profileDir = prof;
-      const transport = await launchChromium(binary, prof, true);
+      const transport = await launchChromium(binary, prof, true, { mockKeychain: true });
       transport.onClose(() => {
         if (this.transport === transport) this.transport = undefined;
       });

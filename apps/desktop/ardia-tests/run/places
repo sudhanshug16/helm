@@ -6,7 +6,10 @@ ready
 ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
 helmd-scratch start | tail -1
 # With the key the Helm app leaves there, so the plugin may ask it for the shortcut.
-mkdir -p "$run/$a/data/config"; echo '{"url":"http://127.0.0.1:'$((47242 + 10 * slot))'","key":"scratch-key"}' >"$run/$a/data/config/helm.json"
+mkdir -p "$run/$a/data/config"
+tok=$(sed -n 's/.*"ownerToken"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$(cat "$helmd/data")/helm/credentials.json" 2>/dev/null | head -1 || true)
+printf '{"url":"http://127.0.0.1:%s","key":"scratch-key"%s}\n' "$((47242 + 10 * slot))" "${tok:+,\"token\":\"$tok\"}" >"$run/$a/data/config/helm.json"
+chmod 600 "$run/$a/data/config/helm.json"
 ardia-scratch start $a
 HELMD_DATA=$(cat "$helmd/data") timeout 240 node e2e/e2e-places.mjs; bad=$?
 plugin_quiet $a || bad=1

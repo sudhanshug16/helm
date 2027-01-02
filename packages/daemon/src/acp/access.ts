@@ -10,7 +10,8 @@
 import { isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
+import { resolveHomeDir } from "../util/home-dir";
 import { dirname, join } from "node:path";
 import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
@@ -196,7 +197,7 @@ export class HarnessAccess {
     const until = this.refusedUntil.get(harness);
     if (until === undefined) return false;
     try {
-      const changed = statSync(join(this.opts.env.HOME || homedir(), harness === "claude-acp" ? ".claude/.credentials.json" : ".codex/auth.json")).mtimeMs;
+      const changed = statSync(join(resolveHomeDir(this.opts.env), harness === "claude-acp" ? ".claude/.credentials.json" : ".codex/auth.json")).mtimeMs;
       return changed <= until - REFUSED_MS;
     } catch {
       return true;
@@ -327,7 +328,7 @@ export class HarnessAccess {
   /** Ask the harness itself whether it is signed in; `undefined` when it cannot say. */
   private async probe(harness: Harness): Promise<boolean | undefined> {
     const { env, args } = this.own(harness);
-    const home = env.HOME || homedir();
+    const home = resolveHomeDir(env);
     switch (harness) {
       case "claude-acp": {
         const claude = findExecutable("claude", env);
@@ -484,7 +485,7 @@ function opencodeSignedIn(env: Env, home: string): boolean {
 
 /** Fingerprint of Antigravity's sign-in / config files so changes trigger an immediate re-probe without polling `agy acp`. */
 export function antigravityAuthStamp(env: Env): string {
-  const home = env.HOME || homedir();
+  const home = resolveHomeDir(env);
   const xdg = env.XDG_CONFIG_HOME || join(home, ".config");
   const paths = [
     join(home, ".gemini", "antigravity-cli", "settings.json"),

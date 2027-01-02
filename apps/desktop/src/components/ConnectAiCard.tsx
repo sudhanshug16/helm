@@ -128,6 +128,7 @@ export function ConnectAiCard({
 
   const [apiProvider, setApiProvider] = useState<ApiProviderId>(initialProvider);
   const [apiKey, setApiKey] = useState("");
+  const [localOnly, setLocalOnly] = useState(false);
   const [expandedHarness, setExpandedHarness] = useState<string | undefined>(resolvedFailure?.harnessPreset);
   const [panel, setPanel] = useState<"none" | "sign_in" | "switch" | "key">(() => {
     if (mode === "setup") return "none";
@@ -176,7 +177,7 @@ export function ConnectAiCard({
     if (!trimmed) return;
     void action.run(async () => {
       const secretName = `${apiProvider}_api_key`;
-      await callSystem("secrets.set", { name: secretName, value: trimmed });
+      await callSystem("secrets.set", { name: secretName, value: trimmed, ...(localOnly ? { localOnly: true } : {}) });
       setApiKey("");
       const model = DIRECT_PROVIDER_MODELS[apiProvider][0]!.id;
       await applyModelAndContinue({
@@ -185,9 +186,15 @@ export function ConnectAiCard({
         apiKeyEnvOrRef: `secret:${secretName}`,
         effort: role?.modelConfig.effort,
       });
-      notify("API key saved");
+      notify(localOnly ? "API key saved only on this computer" : "API key saved");
     });
   };
+
+  const apiKeyScopeNote = localOnly
+    ? "Only on this computer"
+    : readiness?.company.connected
+      ? "Saved for all your computers (through your Hub)"
+      : "Saved for all your computers (through your Hub when connected)";
 
   const checkAgain = () => {
     void action.run(async () => {
@@ -330,10 +337,10 @@ export function ConnectAiCard({
 
       {/* Inline API key */}
       <div data-ai-option="api-key" className="rounded-xl border border-line bg-surface p-3.5">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <KeyRound size={14} className="shrink-0 text-fg-3" />
           <span className="text-sm font-medium text-fg">Or paste an API key</span>
-          <span className="text-2xs text-fg-3">Saved securely on this computer</span>
+          <span className="text-2xs text-fg-3" data-connect-ai-key-scope>{apiKeyScopeNote}</span>
         </div>
         <div className="mt-2.5 flex flex-wrap items-center gap-2">
           <select
@@ -372,6 +379,16 @@ export function ConnectAiCard({
             {action.busy ? <Spinner size={12} /> : <Check size={12} />} Save &amp; continue
           </button>
         </div>
+        <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 text-xs text-fg-2">
+          <input
+            type="checkbox"
+            data-connect-ai-local-only
+            className="size-3.5 accent-[var(--c-fg-2)]"
+            checked={localOnly}
+            onChange={(e) => setLocalOnly(e.target.checked)}
+          />
+          <span>Only on this computer</span>
+        </label>
       </div>
     </div>
   );
@@ -548,6 +565,19 @@ export function ConnectAiCard({
                   Company settings
                 </button>
               </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-fg-2">
+                  <input
+                    type="checkbox"
+                    data-connect-ai-local-only
+                    className="size-3.5 accent-[var(--c-fg-2)]"
+                    checked={localOnly}
+                    onChange={(e) => setLocalOnly(e.target.checked)}
+                  />
+                  <span>Only on this computer</span>
+                </label>
+                <span className="text-2xs text-fg-3" data-connect-ai-key-scope>{apiKeyScopeNote}</span>
+              </div>
             </div>
           )}
         </div>
@@ -581,6 +611,19 @@ export function ConnectAiCard({
             <button type="button" data-connect-ai-save-key className="btn btn-primary h-8 px-3 text-xs" disabled={action.busy || !apiKey.trim()} onClick={saveApiKey}>
               {action.busy ? <Spinner size={12} /> : <Check size={12} />} Save &amp; try again
             </button>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-fg-2">
+              <input
+                type="checkbox"
+                data-connect-ai-local-only
+                className="size-3.5 accent-[var(--c-fg-2)]"
+                checked={localOnly}
+                onChange={(e) => setLocalOnly(e.target.checked)}
+              />
+              <span>Only on this computer</span>
+            </label>
+            <span className="text-2xs text-fg-3" data-connect-ai-key-scope>{apiKeyScopeNote}</span>
           </div>
         </div>
       )}
