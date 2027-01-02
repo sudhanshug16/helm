@@ -1,11 +1,10 @@
-import { Fragment, memo, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { Image, Linking, Modal, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { useRouter, type Href } from "expo-router";
 import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
 import { pod } from "../../lib/helm";
-import { useThemeColors, type ThemeColors } from "../../lib/theme";
-import { monoFont } from "../ui";
+import { fontWeight, monoFont, radius, typeScale, useThemeColors, type ThemeColors } from "../../lib/theme";
 
 /* ------------------------------------------------------------------------ */
 /* Pure GFM parser (tables, task lists, strikethrough, images, helm://)     */
@@ -468,6 +467,205 @@ export function markdownCacheSize(): number {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Incremental streaming splitter & incomplete-GFM stabilizer               */
+/* ------------------------------------------------------------------------ */
+
+const TABLE_INCOMPLETE_SEP = /^\s*\|?[\s:|-]+\s*$/;
+const DANGLING_FENCE_PREFIX = /^\s{0,3}(?:`{1,2}|~{1,2})\s*$/;
+const DANGLING_LIST_MARKER = /^\s{0,3}(?:[-*+]|\d{1,9}[.)])\s*$/;
+
+/**
+ * Splits a streaming Markdown document into finished top-level blocks (`committed`)
+ * and the single unfinished trailing block (`tail`).
+ * Committed blocks cannot change as more characters arrive, so each is parsed once
+ * and memoized forever during the stream.
+ */
+export function splitStreamingMarkdown(text: string): { committed: string[]; tail: string } {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  if (!normalized.includes("\n\n")) {
+    return { committed: [], tail: normalized };
+  }
+  const lines = normalized.split("\n");
+  const committed: string[] = [];
+  let blockStart = 0;
+  let fenceMarker: string | null = null;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (fenceMarker !== null) {
+      if (
+        line.trim().startsWith(fenceMarker[0]!.repeat(fenceMarker.length)) &&
+        /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)
+      ) {
+        fenceMarker = null;
+      }
+      i++;
+      continue;
+    }
+
+    const fence = FENCE.exec(line);
+    if (fence) {
+      fenceMarker = fence[1]!;
+      i++;
+      continue;
+    }
+
+    // Blank line outside a fence: check if there is already non-empty content after it.
+    if (!line.trim()) {
+      let nextNonEmpty = i + 1;
+      while (nextNonEmpty < lines.length && !lines[nextNonEmpty]!.trim()) nextNonEmpty++;
+      if (nextNonEmpty < lines.length) {
+        const chunk = lines.slice(blockStart, i).join("\n").trim();
+        if (chunk) {
+          // Don't split a loose list mid-list if the next line continues the same list type.
+          const firstChunkLine = lines[blockStart] ?? "";
+          const nextLine = lines[nextNonEmpty]!;
+          const chunkIsList = BULLET.test(firstChunkLine) || ORDERED.test(firstChunkLine);
+          const nextContinuesList =
+            chunkIsList &&
+            (BULLET.test(nextLine) || ORDERED.test(nextLine) || CONTINUATION.test(nextLine));
+          if (!nextContinuesList) {
+            committed.push(chunk);
+            blockStart = nextNonEmpty;
+          }
+        } else {
+          blockStart = nextNonEmpty;
+        }
+        i = nextNonEmpty;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  const tail = lines.slice(blockStart).join("\n");
+  return { committed, tail };
+}
+
+function stabilizeInlineTail(line: string): string {
+  // Never alter lines that are purely blank or whitespace.
+  if (!line.trim()) return line;
+
+  // Hide unfinished image syntax `![alt](partial...` or `![alt` at end of line.
+  let out = line
+    .replace(/!\[[^\]\n]*\]\([^)\n]*$/, "")
+    .replace(/!\[[^\]\n]*$/, "");
+
+  // Hide unfinished URL portion of `[label](partial-url` so links don't flash raw brackets+URL.
+  out = out.replace(/\[([^\]\n]+)\]\([^)\n]*$/, "$1");
+
+  // Strip a trailing dangling `[` with no label yet.
+  out = out.replace(/\[\s*$/, "");
+
+  // Check backtick parity (ignore escaped backticks).
+  let backticks = 0;
+  for (let idx = 0; idx < out.length; idx++) {
+    if (out[idx] === "\\" && idx + 1 < out.length) {
+      idx++;
+      continue;
+    }
+    if (out[idx] === "`") backticks++;
+  }
+  if (backticks % 2 === 1) {
+    if (out.endsWith("`")) {
+      out = out.slice(0, -1);
+    } else {
+      out += "`";
+    }
+    return out;
+  }
+
+  // Strip dangling trailing formatting markers with no content after them (`**`, `*`, `~~`, `_`).
+  out = out.replace(/(?:\*\*|~~|\*|_)\s*$/, (match) => (match.endsWith(" ") ? " " : ""));
+
+  // Auto-close an unclosed `**bold` or `~~strike` span outside inline code so text doesn't jump when closing arrives.
+  const withoutCode = out.replace(/`[^`]*`/g, "");
+  const boldCount = (withoutCode.match(/\*\*/g) ?? []).length;
+  if (boldCount % 2 === 1) {
+    const lastBold = out.lastIndexOf("**");
+    if (lastBold >= 0 && lastBold + 2 < out.length && !/\s/.test(out[lastBold + 2]!)) {
+      out = out.trimEnd() + "**";
+    }
+  }
+  const strikeCount = (withoutCode.match(/~~/g) ?? []).length;
+  if (strikeCount % 2 === 1) {
+    const lastStrike = out.lastIndexOf("~~");
+    if (lastStrike >= 0 && lastStrike + 2 < out.length && !/\s/.test(out[lastStrike + 2]!)) {
+      out = out.trimEnd() + "~~";
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Normalizes an incomplete trailing Markdown block during streaming so partial tables,
+ * code fences, list markers, links, and bold/code spans never flicker between raw text and formatted UI.
+ */
+export function stabilizeStreamingTail(tail: string): string {
+  if (!tail.trim()) return "";
+  const lines = tail.replace(/\r\n?/g, "\n").split("\n");
+
+  // If the tail opens a fenced code block, leave the code verbatim (parser handles `open: true`).
+  let inFence = false;
+  let fenceMarker = "";
+  for (const line of lines) {
+    if (!inFence) {
+      const m = FENCE.exec(line);
+      if (m) {
+        inFence = true;
+        fenceMarker = m[1]!;
+      }
+    } else if (
+      line.trim().startsWith(fenceMarker[0]!.repeat(fenceMarker.length)) &&
+      /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)
+    ) {
+      inFence = false;
+    }
+  }
+  if (inFence) return tail;
+
+  // Drop a trailing incomplete fence opener (e.g. `` `` `` before the 3rd backtick arrives).
+  while (lines.length > 0 && DANGLING_FENCE_PREFIX.test(lines[lines.length - 1]!)) {
+    lines.pop();
+  }
+  if (lines.length === 0) return "";
+
+  // Drop a trailing bare list marker (`-`, `*`, `1.`) before the item text starts.
+  if (DANGLING_LIST_MARKER.test(lines[lines.length - 1]!)) {
+    lines.pop();
+    if (lines.length === 0) return "";
+  }
+
+  // Stabilize an incomplete GFM table header / separator before the separator row finishes streaming.
+  const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmptyIdx >= 0) {
+    const firstLine = lines[firstNonEmptyIdx]!;
+    const pipeCount = (firstLine.match(/\|/g) ?? []).length;
+    if (firstLine.trim().startsWith("|") && pipeCount >= 2) {
+      const colCount = Math.max(1, splitTableCells(firstLine).length);
+      const syntheticSep = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+      const secondLine = lines[firstNonEmptyIdx + 1];
+      if (secondLine === undefined) {
+        // Header line is still streaming — render immediately as a table header.
+        lines.push(syntheticSep);
+        return lines.join("\n");
+      }
+      if (!parseTableSeparator(secondLine) && TABLE_INCOMPLETE_SEP.test(secondLine)) {
+        // Separator line is half-streamed (`|---|--`) — complete it so the table doesn't flicker.
+        lines[firstNonEmptyIdx + 1] = syntheticSep;
+        return lines.join("\n");
+      }
+    }
+  }
+
+  // Stabilize incomplete links / emphasis on the final active line.
+  lines[lines.length - 1] = stabilizeInlineTail(lines[lines.length - 1]!);
+  return lines.join("\n");
+}
+
+/* ------------------------------------------------------------------------ */
 /* Link & image helpers                                                     */
 /* ------------------------------------------------------------------------ */
 
@@ -512,7 +710,7 @@ function Inline({
           case "text":
             return <Fragment key={position}>{node.text}</Fragment>;
           case "bold":
-            return <Text key={position} style={{ fontWeight: "700" }}><Inline nodes={node.children} c={c} onLink={onLink} /></Text>;
+            return <Text key={position} style={{ fontWeight: fontWeight.semibold }}><Inline nodes={node.children} c={c} onLink={onLink} /></Text>;
           case "italic":
             return <Text key={position} style={{ fontStyle: "italic" }}><Inline nodes={node.children} c={c} onLink={onLink} /></Text>;
           case "strike":
@@ -523,7 +721,7 @@ function Inline({
             );
           case "code":
             return (
-              <Text key={position} style={{ fontFamily: monoFont, backgroundColor: c.panelAlt, color: c.text, fontSize: 13 }}>
+              <Text key={position} style={{ fontFamily: monoFont, backgroundColor: c.code, color: c.text, fontSize: 13.5 }}>
                 {` ${node.text} `}
               </Text>
             );
@@ -570,20 +768,18 @@ function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: b
   const c = useThemeColors();
   const [copied, setCopied] = useState(false);
   return (
-    <View style={{ backgroundColor: c.panel, borderColor: c.line, borderWidth: 1, borderRadius: 12, overflow: "hidden" }}>
+    <View style={{ backgroundColor: c.code, borderRadius: radius.sm, overflow: "hidden" }}>
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          paddingHorizontal: 10,
+          paddingHorizontal: 12,
           paddingVertical: 6,
-          backgroundColor: c.panelAlt,
-          borderBottomWidth: 1,
-          borderBottomColor: c.line,
+          backgroundColor: c.surface,
         }}
       >
-        <Text style={{ color: c.muted, fontSize: 11, fontWeight: "700" }}>{lang || "code"}{open ? " …" : ""}</Text>
+        <Text style={{ color: c.muted, fontSize: 12, fontWeight: fontWeight.medium }}>{lang || "code"}{open ? " …" : ""}</Text>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={copied ? "Copied code" : "Copy code"}
@@ -594,11 +790,11 @@ function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: b
           })}
           style={{ minWidth: 44, minHeight: 44, marginVertical: -12, marginRight: -10, alignItems: "center", justifyContent: "center" }}
         >
-          <Text style={{ color: copied ? c.green : c.accent, fontSize: 12, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
+          <Text style={{ color: copied ? c.ok : c.muted, fontSize: 12, fontWeight: fontWeight.medium }}>{copied ? "Copied" : "Copy"}</Text>
         </Pressable>
       </View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ padding: 10 }}>
-        <Text selectable style={{ fontFamily: monoFont, fontSize: 12.5, lineHeight: 18, color: c.text }}>{code}</Text>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ padding: 12 }}>
+        <Text selectable style={{ fontFamily: monoFont, fontSize: 13, lineHeight: 19, color: c.text }}>{code}</Text>
       </ScrollView>
     </View>
   );
@@ -715,19 +911,19 @@ function MarkdownTable({
   const minTableWidth = Math.max(0, Math.min(width - 36, 680));
 
   return (
-    <View style={{ borderWidth: 1, borderColor: c.line, borderRadius: 12, overflow: "hidden", backgroundColor: c.panel }}>
+    <View style={{ borderRadius: radius.sm, overflow: "hidden", backgroundColor: c.surface }}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
         <View style={{ minWidth: minTableWidth }}>
           {/* Header row */}
-          <View style={{ flexDirection: "row", backgroundColor: c.panelAlt, borderBottomWidth: 1, borderBottomColor: c.line }}>
+          <View style={{ flexDirection: "row", borderBottomWidth: 1, borderBottomColor: c.line }}>
             {headers.map((cell, colIdx) => (
-              <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 8, paddingVertical: 7 }}>
+              <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
                 <Text
                   selectable
                   style={{
                     color: c.muted,
-                    fontSize: 11.5,
-                    fontWeight: "700",
+                    fontSize: 12,
+                    fontWeight: fontWeight.semibold,
                     textAlign: alignments[colIdx] ?? "left",
                   }}
                 >
@@ -747,7 +943,7 @@ function MarkdownTable({
               }}
             >
               {row.map((cell, colIdx) => (
-                <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 8, paddingVertical: 7 }}>
+                <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
                   <Text
                     selectable
                     style={{
@@ -769,30 +965,24 @@ function MarkdownTable({
   );
 }
 
-export const MarkdownText = memo(function MarkdownText({
+const MarkdownDocView = memo(function MarkdownDocView({
   text,
-  cached = false,
-  onOpenLink,
+  cached,
+  onLink,
 }: {
   text: string;
-  /** Set true for settled messages so scrolling/streaming never re-parses history. */
-  cached?: boolean;
-  onOpenLink?: (url: string) => void;
+  cached: boolean;
+  onLink: (url: string) => void;
 }) {
   const c = useThemeColors();
-  const router = useRouter();
   const doc = useMemo(() => getParsedDoc(text, cached), [text, cached]);
-  const handleLink = (url: string) => {
-    if (onOpenLink) onOpenLink(url);
-    else openLinkDefault(url, router);
-  };
-  const base = { color: c.text, fontSize: 15, lineHeight: 22 };
+  const base = { color: c.text, fontSize: typeScale.row.fontSize, lineHeight: typeScale.row.lineHeight };
   const renderInline = (value: string): ReactNode => (
-    <Inline nodes={doc.inlines.get(value) ?? parseInline(value)} c={c} onLink={handleLink} />
+    <Inline nodes={doc.inlines.get(value) ?? parseInline(value)} c={c} onLink={onLink} />
   );
 
   return (
-    <View style={{ gap: 8 }}>
+    <View style={{ gap: 10 }}>
       {doc.blocks.map((block, position) => {
         switch (block.type) {
           case "heading":
@@ -804,9 +994,9 @@ export const MarkdownText = memo(function MarkdownText({
                 style={[
                   base,
                   {
-                    fontWeight: "800",
-                    fontSize: block.level === 1 ? 20 : block.level === 2 ? 17.5 : 15.5,
-                    lineHeight: block.level === 1 ? 26 : block.level === 2 ? 24 : 22,
+                    fontWeight: fontWeight.semibold,
+                    fontSize: block.level === 1 ? 18 : block.level === 2 ? 17 : 16,
+                    lineHeight: block.level === 1 ? 24 : 23,
                     marginTop: position > 0 ? 4 : 0,
                   },
                 ]}
@@ -827,10 +1017,10 @@ export const MarkdownText = memo(function MarkdownText({
               />
             );
           case "image":
-            return <MarkdownImageBlock key={position} src={block.src} alt={block.alt} onLink={handleLink} />;
+            return <MarkdownImageBlock key={position} src={block.src} alt={block.alt} onLink={onLink} />;
           case "quote":
             return (
-              <View key={position} style={{ borderLeftWidth: 3, borderLeftColor: c.line, paddingLeft: 10 }}>
+              <View key={position} style={{ borderLeftWidth: 2, borderLeftColor: c.lineStrong, paddingLeft: 12 }}>
                 <Text selectable style={[base, { color: c.muted }]}>{renderInline(block.text)}</Text>
               </View>
             );
@@ -850,14 +1040,14 @@ export const MarkdownText = memo(function MarkdownText({
                           marginTop: 3,
                           borderRadius: 4,
                           borderWidth: 1.5,
-                          borderColor: item.checked ? c.accent : c.line,
+                          borderColor: item.checked ? c.accent : c.lineStrong,
                           backgroundColor: item.checked ? c.accent : "transparent",
                           alignItems: "center",
                           justifyContent: "center",
                         }}
                       >
                         {item.checked ? (
-                          <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "800", lineHeight: 13 }}>✓</Text>
+                          <Text style={{ color: c.accentInk, fontSize: 11, fontWeight: fontWeight.semibold, lineHeight: 13 }}>✓</Text>
                         ) : null}
                       </View>
                     ) : (
@@ -885,6 +1075,47 @@ export const MarkdownText = memo(function MarkdownText({
             return <Text key={position} selectable style={base}>{renderInline(block.text)}</Text>;
         }
       })}
+    </View>
+  );
+});
+
+export const MarkdownText = memo(function MarkdownText({
+  text,
+  cached = false,
+  streaming = false,
+  onOpenLink,
+}: {
+  text: string;
+  /** Set true for settled messages so scrolling/streaming never re-parses history. */
+  cached?: boolean;
+  /** Set true while actively streaming so finished blocks parse once and incomplete tails never flicker. */
+  streaming?: boolean;
+  onOpenLink?: (url: string) => void;
+}) {
+  const router = useRouter();
+  const handleLink = useCallback(
+    (url: string) => {
+      if (onOpenLink) onOpenLink(url);
+      else openLinkDefault(url, router);
+    },
+    [onOpenLink, router],
+  );
+
+  if (!streaming) {
+    return <MarkdownDocView text={text} cached={cached} onLink={handleLink} />;
+  }
+
+  const { committed, tail } = splitStreamingMarkdown(text);
+  const stableTail = stabilizeStreamingTail(tail);
+
+  return (
+    <View style={{ gap: 10 }}>
+      {committed.map((blockText, idx) => (
+        <MarkdownDocView key={idx} text={blockText} cached onLink={handleLink} />
+      ))}
+      {stableTail ? (
+        <MarkdownDocView text={stableTail} cached={false} onLink={handleLink} />
+      ) : null}
     </View>
   );
 });

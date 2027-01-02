@@ -1,42 +1,34 @@
-import { useEffect, useState } from "react";
-import { KeyboardAvoidingView, Pressable, Text, View } from "react-native";
+import { useEffect, useMemo, useState } from "react";
+import { View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { chatPreview, type AgentRole, type Thread, type ThreadId } from "@helm/protocol";
+import { chatPreview, type AgentRole, type ThreadId } from "@helm/protocol";
 import { runStatusLabel, ThreadConversation } from "../../src/components/chat";
-import { MoreIcon } from "../../src/components/Icons";
-import { BackHeader, EmptyState, ListRow, ModalSheet, StatusDot } from "../../src/components/ui";
-import { VOICE_ROUTE, chats, errorText, useHelm, useRunPause, useThreadLive } from "../../src/lib/helm";
+import { EmptyState, ErrorLine, IconButton, Menu, ScreenHeader, StatusDot, type MenuItem } from "../../src/components/kit";
+import { VOICE_ROUTE, pod, useOnline, useRunPause, useThreadMeta, useThreadRun } from "../../src/lib/helm";
+import { plainErrorText } from "../../src/lib/plain-error";
 import { useThemeColors } from "../../src/lib/theme";
-import { watchThread } from "../../src/lib/thread-watch";
-
-/* ------------------------------------------------------------------------ */
-/* Screen                                                                   */
-/* ------------------------------------------------------------------------ */
 
 export default function ThreadScreen() {
   const params = useLocalSearchParams<{ id: string }>();
   const threadId = String(params.id ?? "") as ThreadId;
   const router = useRouter();
   const c = useThemeColors();
-  const { pod, connection } = useHelm();
+  const live = useOnline();
   const pauseFor = useRunPause();
-  const live = connection.state === "online";
-  const threadLive = useThreadLive(threadId);
-  const [thread, setThread] = useState<Thread | undefined>(() => chats.thread(threadId));
+  const thread = useThreadMeta(threadId || undefined);
+  const { activeRun: run, doing } = useThreadRun(threadId || undefined);
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
-  const [menu, setMenu] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [menuError, setMenuError] = useState<string>();
 
   useEffect(() => {
     if (!live || !threadId) return;
-    setThread((shown) => shown?.id === threadId ? shown : chats.thread(threadId));
-    const stopWatching = watchThread(pod, threadId, setThread);
     let active = true;
     void pod.rpc("agents.list", {}).then((result) => { if (active) setRoles(result.roles); }).catch(() => undefined);
-    return () => { active = false; stopWatching(); };
-  }, [connection.revision, live, pod, threadId]);
+    return () => { active = false; };
+  }, [live, threadId]);
 
   const role = roles.find((entry) => entry.id === thread?.roleId);
   const roleName = role?.name;
@@ -44,9 +36,10 @@ export default function ThreadScreen() {
   const title = preview && preview.title !== "Untitled chat"
     ? preview.title
     : (roleName ? `${roleName} · New chat` : "Chat");
-  const run = threadLive.activeRun;
-  const subtitle = [roleName, run ? runStatusLabel(run, { doing: threadLive.doing?.text, pause: pauseFor(run)?.text }) : undefined, thread?.status === "archived" ? "Archived" : undefined]
-    .filter(Boolean).join(" · ");
+  const subtitle = [
+    run ? runStatusLabel(run, { doing: doing?.text, pause: pauseFor(run)?.text }) : undefined,
+    thread?.status === "archived" ? "Archived" : undefined,
+  ].filter(Boolean).join(" · ");
 
   async function toggleArchive() {
     if (!thread || busy) return;
@@ -54,60 +47,82 @@ export default function ThreadScreen() {
     setMenuError(undefined);
     try {
       if (thread.status === "archived") {
-        const { thread: restored } = await pod.rpc("threads.unarchive", { threadId });
-        setThread(restored);
+        await pod.rpc("threads.unarchive", { threadId });
       } else {
         await pod.rpc("threads.archive", { threadId });
-        setThread({ ...thread, status: "archived", unreadCount: 0 });
       }
-      setMenu(false);
+      setMenuOpen(false);
     } catch (error) {
-      setMenuError(errorText(error));
+      setMenuError(plainErrorText(error));
     } finally {
       setBusy(false);
     }
   }
 
+  const menuItems = useMemo<MenuItem[]>(() => {
+    const items: MenuItem[] = [];
+    if (thread?.taskId) {
+      items.push({
+        key: "task",
+        label: "Open task",
+        subtitle: "Task detail and timeline",
+        icon: "board",
+        onPress: () => router.push(`/task/${thread.taskId}`),
+      });
+    }
+    items.push({
+      key: "archive",
+      label: thread?.status === "archived" ? "Unarchive" : "Archive",
+      icon: thread?.status === "archived" ? "archive-restore" : "archive",
+      disabled: !thread || !live || busy,
+      onPress: () => void toggleArchive(),
+    });
+    items.push({
+      key: "read",
+      label: "Mark read",
+      icon: "check",
+      disabled: !live,
+      onPress: () => { void pod.rpc("threads.markRead", { threadId }).catch(() => undefined); },
+    });
+    items.push({
+      key: "voice",
+      label: "Voice settings",
+      icon: "voice",
+      onPress: () => router.push(VOICE_ROUTE),
+    });
+    return items;
+  }, [busy, live, router, thread, threadId]);
+
   return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }} edges={["top", "left", "right", "bottom"]}>
-      <BackHeader
+    <SafeAreaView style={{ flex: 1, backgroundColor: c.canvas }} edges={["top", "left", "right"]}>
+      <ScreenHeader
         title={title}
         subtitle={subtitle || undefined}
+        back
         right={
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {run ? <StatusDot tone={run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
-            <Pressable
-              accessibilityRole="button" accessibilityLabel="Chat actions" onPress={() => setMenu(true)}
-              style={({ pressed }) => ({ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-            >
-              <MoreIcon size={18} color={c.text} />
-            </Pressable>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {run ? <StatusDot tone={run.status === "waiting_input" ? "warn" : "accent"} /> : null}
+            <IconButton
+              icon="more"
+              accessibilityLabel="Chat actions"
+              onPress={() => setMenuOpen(true)}
+            />
           </View>
         }
       />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
-        <View style={{ flex: 1, width: "100%", maxWidth: 720, alignSelf: "center" }}>
-          {threadId ? (
-            <ThreadConversation threadId={threadId} roleName={roleName} readOnly={thread?.status === "archived"} />
-          ) : (
-            <EmptyState title="Chat not found" />
-          )}
+      {menuError ? (
+        <View style={{ paddingHorizontal: 16, paddingBottom: 6 }}>
+          <ErrorLine error={menuError} onDismiss={() => setMenuError(undefined)} />
         </View>
-      </KeyboardAvoidingView>
-      <ModalSheet visible={menu} onClose={() => setMenu(false)} title="Chat actions">
-        {thread?.taskId ? (
-          <ListRow title="Open task" subtitle="Task detail and timeline" onPress={() => { setMenu(false); router.push(`/task/${thread.taskId}`); }} />
-        ) : null}
-        <ListRow
-          title={thread?.status === "archived" ? "Unarchive" : "Archive"}
-          subtitle={thread?.status === "archived" ? "Restore this chat to your active list" : "Hide from the active list"}
-          disabled={!thread || !live || busy}
-          onPress={() => void toggleArchive()}
-        />
-        <ListRow title="Mark read" disabled={!live} onPress={() => { void pod.rpc("threads.markRead", { threadId }).catch(() => undefined); setMenu(false); }} />
-        <ListRow title="Voice settings" subtitle="Dictation, voice bubble and keyboard" onPress={() => { setMenu(false); router.push(VOICE_ROUTE); }} />
-        {menuError ? <Text style={{ color: c.red, fontSize: 13 }}>{menuError}</Text> : null}
-      </ModalSheet>
+      ) : null}
+      <View style={{ flex: 1, width: "100%", maxWidth: 720, alignSelf: "center" }}>
+        {threadId ? (
+          <ThreadConversation threadId={threadId} roleName={roleName} readOnly={thread?.status === "archived"} />
+        ) : (
+          <EmptyState title="Chat not found" />
+        )}
+      </View>
+      <Menu open={menuOpen} onClose={() => setMenuOpen(false)} title="Chat actions" items={menuItems} />
     </SafeAreaView>
   );
 }
