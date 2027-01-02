@@ -827,10 +827,12 @@ export function Panel({ title, icon: Icon, actions, children, className, bodyCla
   title: string; icon?: LucideIcon; actions?: ReactNode; children: ReactNode; className?: string; bodyClassName?: string;
 }) {
   return <section className={cx("card flex min-w-0 flex-col overflow-hidden", className)}>
-    <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
-      {Icon && <Icon size={14} strokeWidth={1.8} className="text-fg-3" />}
-      <h2 className="text-sm font-semibold text-fg">{title}</h2>
-      <div className="ml-auto flex items-center gap-1.5">{actions}</div>
+    <header className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-1.5">
+      <div className="flex min-w-0 items-center gap-2">
+        {Icon && <Icon size={14} strokeWidth={1.8} className="shrink-0 text-fg-3" />}
+        <h2 className="truncate text-sm font-semibold text-fg">{title}</h2>
+      </div>
+      <div className="ml-auto flex flex-wrap items-center gap-1.5">{actions}</div>
     </header>
     <div className={cx("min-h-0 flex-1", bodyClassName)}>{children}</div>
   </section>;

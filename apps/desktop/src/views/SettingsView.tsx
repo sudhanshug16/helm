@@ -430,7 +430,7 @@ export function PodsPanel() {
   </>}>
     {multiple && (
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-field/40 px-4 py-2.5">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-[200px] flex-1">
           <p className="text-xs font-medium text-fg">Which computer takes new work</p>
           <p className="text-2xs text-fg-3">
             {preferHere
@@ -499,7 +499,7 @@ export function PodsPanel() {
               {row.alwaysOn ? <Globe size={14} /> : <Laptop size={14} />}
               <Dot tone={tone} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-surface" />
             </span>
-            <div className="min-w-0 flex-1">
+            <div className="min-w-[180px] flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="truncate text-sm font-medium text-fg">{row.name}</span>
                 {row.self && <Pill tone="quiet">This computer</Pill>}
@@ -588,13 +588,14 @@ export function PodsPanel() {
               const lastSeen = phone.lastUsedAt ? formatRelativeTime(phone.lastUsedAt, now) : "";
               const waysText = phone.ways.map((way) => `through ${way.through}`).join(" · ");
               const hasRevocable = phone.ways.some((way) => !way.legacyFullAccess);
+              const allPending = hasRevocable && phone.ways.filter((way) => !way.legacyFullAccess).every((way) => way.pendingRemoval);
               const isRenaming = renamingPhone?.key === phone.key;
               const busy = busyRow === `phone:${phone.key}`;
               return <li key={phone.key} data-phone-row={phone.key} className="group flex flex-wrap items-center gap-3 px-4 py-3">
                 <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
                   <Smartphone size={14} />
                 </span>
-                <div className="min-w-0 flex-1">
+                <div className="min-w-[180px] flex-1">
                   {isRenaming ? (
                     <form
                       className="flex flex-wrap items-center gap-1.5"
@@ -628,8 +629,8 @@ export function PodsPanel() {
                     </p>
                   )}
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {hasRevocable && !isRenaming && (
+                <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                  {hasRevocable && !allPending && !isRenaming && (
                     <button
                       type="button"
                       className="icon-btn size-7 opacity-50 group-hover:opacity-100 focus-visible:opacity-100"
@@ -650,6 +651,8 @@ export function PodsPanel() {
                     >
                       Pair again
                     </button>
+                  ) : allPending ? (
+                    <Pill tone="warn">Pending</Pill>
                   ) : confirmingPhone === phone.key ? (
                     <button
                       type="button"
@@ -695,12 +698,13 @@ export function PodsPanel() {
               <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
                 <KeyRound size={14} />
               </span>
-              <div className="min-w-0 flex-1">
+              <div className="min-w-[180px] flex-1">
                 <span className="truncate text-sm font-medium text-fg">{item.label}</span>
                 <p className="mt-0.5 text-2xs text-fg-3">
                   through {item.through} · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Never used"}
                 </p>
               </div>
+              <div className="ml-auto flex shrink-0 items-center">
               {confirmingOther === item.id ? (
                 <button
                   type="button"
@@ -723,6 +727,7 @@ export function PodsPanel() {
                   {busy ? <Spinner size={11} /> : null} Sign out
                 </button>
               )}
+              </div>
             </li>;
           })}
         </ul>
@@ -1018,12 +1023,12 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
     ? "Event connectors, webhooks, and Slack workspaces."
     : current.description;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
-  return <div className="flex min-h-0 flex-1 flex-col">
+  return <div className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />
-    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
       <nav aria-label="Settings"
         style={{ "--pane-w": `${navPane.size}px` } as CSSProperties}
-        className="flex shrink-0 gap-px overflow-x-auto border-b border-line px-2.5 py-2 md:w-[var(--pane-w)] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:py-3">
+        className="flex max-w-full shrink-0 gap-px overflow-x-auto border-b border-line px-2.5 py-2 md:w-[var(--pane-w)] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:py-3">
         {visibleTabs.map(({ id, label, icon: Icon }) => {
           const active = id === current.id;
           return <button key={id} type="button" onClick={() => onSelect(id)} aria-current={active ? "page" : undefined}
