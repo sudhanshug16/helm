@@ -140,8 +140,9 @@ function formatSnippetLine(opts: {
   localLatest?: ThreadMessage;
   unsent?: OutboxEntry;
   roleName?: string;
+  scheduleWords?: string;
 }): string {
-  const { thread, localLatest, unsent, roleName } = opts;
+  const { thread, localLatest, unsent, roleName, scheduleWords } = opts;
   if (unsent) {
     const clean = unsent.content.replace(/\s+/g, " ").trim();
     if (clean) return clean.slice(0, 140);
@@ -176,6 +177,9 @@ function formatSnippetLine(opts: {
   if (thread.firstQuestion) {
     return searchSnippet(thread.firstQuestion, [], 140);
   }
+  if (scheduleWords?.trim()) {
+    return scheduleWords.trim();
+  }
   return "";
 }
 
@@ -206,11 +210,12 @@ export function buildSingleRowModel(input: {
   readonly unsent?: OutboxEntry;
   readonly pause?: { checking: boolean; text: string };
   readonly roleName?: string;
+  readonly scheduleWords?: string;
   readonly localLatest?: ThreadMessage;
   readonly nowMs?: number;
 }): ChatRowModel {
   const nowMs = input.nowMs ?? Date.now();
-  const { thread, activeRun, lastRun, pendingSecrets, unsent, pause, roleName } = input;
+  const { thread, activeRun, lastRun, pendingSecrets, unsent, pause, roleName, scheduleWords } = input;
   const threadRuns = [activeRun, lastRun].filter((r): r is AgentRun => Boolean(r));
   const preview = chatPreview({
     thread,
@@ -218,9 +223,7 @@ export function buildSingleRowModel(input: {
     secretRequests: [...pendingSecrets],
     now: nowMs,
   });
-  const title = preview.title === "Untitled chat"
-    ? (roleName ? `${roleName} · New chat` : "New chat")
-    : preview.title;
+  const title = preview.title === "Untitled chat" ? "New chat" : preview.title;
   const needsYou = preview.status === "waiting" || pendingSecrets.length > 0 || activeRun?.status === "waiting_input";
 
   let stateKind: ChatRowStateKind = "idle";
@@ -250,6 +253,7 @@ export function buildSingleRowModel(input: {
     localLatest: !thread.lastMessage ? input.localLatest : undefined,
     unsent,
     roleName,
+    scheduleWords,
   });
 
   return {

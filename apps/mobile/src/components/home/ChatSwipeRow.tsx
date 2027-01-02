@@ -96,6 +96,7 @@ export interface ChatSwipeRowProps {
   readonly threadId: ThreadId;
   readonly group: ChatGroupKey;
   readonly roleName?: string;
+  readonly scheduleWords?: string;
   readonly timeTick: string;
   readonly fontScale: number;
   readonly online: boolean;
@@ -174,27 +175,29 @@ function RowBody({
         ) : null}
       </View>
 
-      <View style={styles.line2}>
-        <Text
-          variant="meta"
-          tone="muted"
-          numberOfLines={1}
-          style={styles.snippet}
-        >
-          {row.snippet || " "}
-        </Text>
+      {row.snippet || row.stateKind !== "idle" ? (
+        <View style={styles.line2}>
+          <Text
+            variant="meta"
+            tone="muted"
+            numberOfLines={1}
+            style={styles.snippet}
+          >
+            {row.snippet || " "}
+          </Text>
 
-        {row.stateKind === "unread" ? (
-          <StatusDot tone="accent" size={8} />
-        ) : row.stateKind !== "idle" && row.stateLabel ? (
-          <View style={styles.stateWrap}>
-            {row.stateKind === "working" ? <StatusDot tone="accent" size={6} /> : null}
-            <Text variant="caption" weight="medium" tone={stateTone} numberOfLines={1}>
-              {row.stateLabel}
-            </Text>
-          </View>
-        ) : null}
-      </View>
+          {row.stateKind === "unread" ? (
+            <StatusDot tone="accent" size={8} />
+          ) : row.stateKind !== "idle" && row.stateLabel ? (
+            <View style={styles.stateWrap}>
+              {row.stateKind === "working" ? <StatusDot tone="accent" size={6} /> : null}
+              <Text variant="caption" weight="medium" tone={stateTone} numberOfLines={1}>
+                {row.stateLabel}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
     </Pressable>
   );
 }
@@ -209,6 +212,7 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
   threadId,
   group,
   roleName,
+  scheduleWords,
   timeTick,
   fontScale,
   online,
@@ -240,6 +244,7 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
       unsent: rowState.unsent,
       pause: rowState.pause,
       roleName,
+      scheduleWords,
       localLatest: !thread.lastMessage ? chats.messages(thread.id, 1)[0] : undefined,
     });
   }, [
@@ -250,6 +255,7 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
     rowState.pause,
     rowState.pendingSecrets,
     rowState.unsent,
+    scheduleWords,
     thread,
     timeTick,
   ]);

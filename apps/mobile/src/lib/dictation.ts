@@ -26,6 +26,8 @@ export interface DictationSnapshot {
   lastLatencyMs?: number;
   lastThreadId?: string;
   lastError?: string;
+  /** True when the failure was a refused microphone permission (show a calm Settings prompt, not a red error). */
+  permissionDenied?: boolean;
   /** A failed recording (or transcript awaiting agent handoff) is kept for `retryLast()`. */
   retryable: boolean;
   config?: DictationConfig;
@@ -83,6 +85,20 @@ export function joinDictatedText(current: string, dictated: string): string {
 const DISCARDED: DictationResult = { ok: false, error: "The recording was discarded" };
 const errorText = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
 
+class MicrophonePermissionError extends Error {
+  readonly permissionDenied = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "MicrophonePermissionError";
+  }
+}
+
+function isMicPermissionError(error: unknown): boolean {
+  if (error instanceof MicrophonePermissionError) return true;
+  if (error instanceof Error && /allow microphone/i.test(error.message)) return true;
+  return false;
+}
+
 /* ------------------------------------------------------------------------ */
 /* Capture backends                                                         */
 /* ------------------------------------------------------------------------ */
@@ -95,7 +111,7 @@ export function createNativeCapture(): AudioCapture {
     async start(onLevel) {
       const capabilities = await androidControl.getCapabilities();
       if (!capabilities.microphone && !(await androidControl.requestPermissions("microphone")).microphone) {
-        throw new Error("Allow microphone access, then tap the mic again");
+        throw new MicrophonePermissionError("Helm needs the microphone to hear you.");
       }
       levels = androidControl.addListener("onVoiceLevel", (event) => onLevel(Math.max(0, Math.min(1, event.level)), event.durationMs));
       const started = await androidControl.startNativeRecording();
@@ -151,7 +167,9 @@ export function createExpoCapture(): AudioCapture {
   };
   return {
     async start(onLevel) {
-      if (!(await requestRecordingPermissionsAsync()).granted) throw new Error("Allow microphone access to dictate");
+      if (!(await requestRecordingPermissionsAsync()).granted) {
+        throw new MicrophonePermissionError("Helm needs the microphone to hear you.");
+      }
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
       const { ios, android, web, ...common } = RecordingPresets.HIGH_QUALITY;
       const platform = Platform.OS === "ios" ? ios : Platform.OS === "android" ? android : web;
@@ -349,7 +367,7 @@ export class DictationController {
       id: `dct_${Date.now()}_${Math.random().toString(36).slice(2)}`, podUrl: this.pod.getSnapshot().url, mode: nextMode,
     };
     this.current = recording;
-    this.update({ mode: nextMode, phase: "recording", level: 0, durationMs: 0, lastError: undefined, retryable: false });
+    this.update({ mode: nextMode, phase: "recording", level: 0, durationMs: 0, lastError: undefined, permissionDenied: false, retryable: false });
     const capture = this.createCapture();
     try {
       await capture.start((level, durationMs) => {
@@ -363,7 +381,9 @@ export class DictationController {
       this.capture = capture;
       return true;
     } catch (error) {
-      if (this.current === recording) this.fail(errorText(error, "Recording could not start"), false);
+      if (this.current === recording) {
+        this.fail(errorText(error, "Recording could not start"), false, isMicPermissionError(error));
+      }
       return false;
     } finally {
       this.starting = false;
@@ -381,7 +401,7 @@ export class DictationController {
     this.capture = undefined;
     this.current?.upload?.abort();
     this.current = undefined;
-    this.update({ phase: "idle", level: 0, durationMs: 0, lastError: undefined, retryable: false });
+    this.update({ phase: "idle", level: 0, durationMs: 0, lastError: undefined, permissionDenied: false, retryable: false });
     await capture?.cancel().catch(() => undefined);
   }
 
@@ -418,12 +438,14 @@ export class DictationController {
   clearError() {
     if (this.busy) return;
     this.current = undefined;
-    if (this.snapshot.phase === "error" || this.snapshot.lastError) this.update({ phase: "idle", lastError: undefined, retryable: false });
+    if (this.snapshot.phase === "error" || this.snapshot.lastError || this.snapshot.permissionDenied) {
+      this.update({ phase: "idle", lastError: undefined, permissionDenied: false, retryable: false });
+    }
   }
 
-  private fail(error: string, retryable: boolean): DictationResult {
+  private fail(error: string, retryable: boolean, permissionDenied = false): DictationResult {
     if (!retryable) this.current = undefined;
-    this.update({ phase: "error", level: 0, lastError: error, retryable });
+    this.update({ phase: "error", level: 0, lastError: error, permissionDenied, retryable });
     return { ok: false, error };
   }
 

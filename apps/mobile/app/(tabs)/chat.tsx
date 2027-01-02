@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Linking,
   Platform,
   Pressable,
   RefreshControl,
@@ -108,6 +109,7 @@ export default function ChatScreen() {
   const status = filter === "archived" ? "archived" : "active";
   const { ids: threadIds, loaded: listLoaded, error: threadsError } = useThreadIds(status);
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
+  const [scheduleByThreadId, setScheduleByThreadId] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState(false);
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [error, setError] = useState<unknown>();
@@ -185,8 +187,26 @@ export default function ChatScreen() {
   const loadRoles = useCallback(async () => {
     if (!live) return;
     const { revision } = pod.getSnapshot();
-    const agents = await pod.rpc("agents.list", {}).catch(() => undefined);
-    if (agents && pod.getSnapshot().revision === revision) setRoles(agents.roles);
+    const [agents, triggers] = await Promise.all([
+      pod.rpc("agents.list", {}).catch(() => undefined),
+      pod.callSystem("triggers.list", {}).catch(() => undefined),
+    ]);
+    if (pod.getSnapshot().revision !== revision) return;
+    if (agents) setRoles(agents.roles);
+    if (triggers) {
+      const next: Record<string, string> = {};
+      for (const item of triggers.items) {
+        if (item.threadId && item.inWords) next[item.threadId] = item.inWords;
+      }
+      setScheduleByThreadId((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(next);
+        if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+          return prev;
+        }
+        return next;
+      });
+    }
   }, [live]);
 
   useFocusEffect(useCallback(() => {
@@ -633,6 +653,7 @@ export default function ChatScreen() {
         threadId={item.threadId}
         group={item.group}
         roleName={primaryRoleName}
+        scheduleWords={scheduleByThreadId[item.threadId]}
         timeTick={timeStampTick}
         fontScale={fontScale}
         online={live}
@@ -655,6 +676,7 @@ export default function ChatScreen() {
     handleToggleRead,
     live,
     primaryRoleName,
+    scheduleByThreadId,
     timeStampTick,
   ]);
 
@@ -735,7 +757,7 @@ export default function ChatScreen() {
             <IconButton
               icon="mic"
               disabled={!live || controller.busy}
-              accessibilityLabel="Talk to agent"
+              accessibilityLabel="Talk to Helm"
               onPress={() => void startTalk()}
             />
             <IconButton
@@ -1007,7 +1029,7 @@ export default function ChatScreen() {
       <Sheet
         open={talkOpen}
         onClose={closeTalk}
-        title="Talk to agent"
+        title="Talk to Helm"
         scrollable={false}
       >
         <View style={styles.sheetBody}>
@@ -1044,6 +1066,21 @@ export default function ChatScreen() {
                   }}
                 />
               ) : null}
+            </View>
+          ) : dictation.phase === "error" && dictation.permissionDenied ? (
+            <View style={styles.talkRow}>
+              <Text variant="meta" tone="muted" style={styles.talkHint}>
+                Helm needs the microphone to hear you.
+              </Text>
+              <Button
+                label="Allow in Settings"
+                size="sm"
+                tone="accent"
+                onPress={() => {
+                  closeTalk();
+                  void Linking.openSettings();
+                }}
+              />
             </View>
           ) : dictation.phase === "error" ? (
             <ErrorLine
