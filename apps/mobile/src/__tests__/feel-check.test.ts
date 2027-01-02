@@ -1,248 +1,401 @@
 import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   checkOpenedAtEnd,
   evaluateWalk,
+  extractVisibleSnippet,
+  findComposerFieldRef,
   findRawJsonError,
+  findSendButtonRef,
+  formatSummaryMarkdown,
   measureAnchorShift,
-  parseAccessibilityTree,
-  parseGfxInfo,
-  parseUiAutomatorXml,
+  parseAgentDeviceSnapshot,
+  parsePerfFrames,
   pickAnchorMessage,
+  readWorldThreadsFromDb,
   replayRecordedWalk,
+  summarizeMultiRun,
   type RecordedWalkManifest,
   type StepResult,
 } from "../../scripts/feel-check";
 
-const SAMPLE_XML_OPEN_BROKEN_0227 = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
-<hierarchy rotation="0">
-  <node index="0" text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
-    <node index="1" text="Parcels of this week" content-desc="" class="android.widget.TextView" bounds="[140,120][680,190]" clickable="false" scrollable="false" />
-    <node index="2" text="The order list was checked again and every parcel left Monday." content-desc="" class="android.widget.TextView" bounds="[40,420][1000,540]" clickable="false" scrollable="false" />
-    <node index="3" text="Two parcels still wait for the courier because the address was incomplete." content-desc="" class="android.widget.TextView" bounds="[40,900][1000,1040]" clickable="false" scrollable="false" />
-    <node index="4" text="↓ Latest" content-desc="Jump to latest messages" class="android.view.ViewGroup" bounds="[820,1980][1040,2060]" clickable="true" scrollable="false" />
-    <node index="5" text="" content-desc="Message Helm…" class="android.widget.EditText" bounds="[40,2120][920,2240]" clickable="true" scrollable="false" />
-  </node>
-</hierarchy>`;
+/** Recorded OnePlus 7 Pro (GM1911, Android 31) `agent-device snapshot --json` excerpt: old app opening above end. */
+const GM1911_OPEN_ABOVE_END = JSON.stringify({
+  success: true,
+  data: {
+    nodes: [
+      {
+        index: 0,
+        type: "android.widget.TextView",
+        label: "13:20",
+        bundleId: "com.android.systemui",
+        rect: { x: 76, y: 0, width: 119, height: 110 },
+        visibleToUser: true,
+        systemBar: "status",
+        ref: "e1",
+        kind: "text",
+      },
+      {
+        index: 1,
+        type: "android.view.ViewGroup",
+        label: "Parcels of this week",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 186, y: 165, width: 708, height: 65 },
+        visibleToUser: true,
+        ref: "e29",
+        kind: "group",
+      },
+      {
+        index: 2,
+        type: "android.widget.ScrollView",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 0, y: 318, width: 1080, height: 1784 },
+        visibleToUser: true,
+        scrollable: true,
+        ref: "e32",
+        kind: "scroll-area",
+      },
+      {
+        index: 3,
+        type: "android.widget.TextView",
+        label: "With of the address short Monday again has for the to so short so complete the was.",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 204, y: 1221, width: 792, height: 132 },
+        visibleToUser: true,
+        ref: "e45",
+        kind: "text",
+      },
+      {
+        index: 4,
+        type: "android.view.ViewGroup",
+        label: "Jump to latest messages",
+        text: "↓ Latest",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 820, y: 1960, width: 220, height: 80 },
+        visibleToUser: true,
+        clickable: true,
+        ref: "e64",
+        kind: "button",
+      },
+      {
+        index: 5,
+        type: "android.widget.EditText",
+        label: "Message Helm…",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 192, y: 2129, width: 540, height: 133 },
+        visibleToUser: true,
+        editable: true,
+        ref: "e69",
+        kind: "text-field",
+      },
+      {
+        index: 6,
+        type: "android.view.ViewGroup",
+        label: "Send",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 912, y: 2130, width: 132, height: 132 },
+        visibleToUser: true,
+        clickable: true,
+        ref: "e71",
+        kind: "button",
+      },
+    ],
+  },
+});
 
-const SAMPLE_XML_OPEN_SMOOTH = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
-<hierarchy rotation="0">
-  <node index="0" text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
-    <node index="1" text="Parcels of this week" content-desc="" class="android.widget.TextView" bounds="[140,120][680,190]" clickable="false" scrollable="false" />
-    <node index="2" text="The order list was checked again and every parcel left Monday." content-desc="" class="android.widget.TextView" bounds="[40,860][1000,980]" clickable="false" scrollable="false" />
-    <node index="3" text="Newest message at the very bottom of the 400-message chat." content-desc="" class="android.widget.TextView" bounds="[40,1820][1000,1960]" clickable="false" scrollable="false" />
-    <node index="4" text="" content-desc="Message Helm…" class="android.widget.EditText" bounds="[40,2120][920,2240]" clickable="true" scrollable="false" />
-  </node>
-</hierarchy>`;
+/** Recorded OnePlus 7 Pro `agent-device snapshot --json` excerpt: smooth app opening at newest message. */
+const GM1911_OPEN_AT_END = JSON.stringify({
+  success: true,
+  data: {
+    nodes: [
+      {
+        index: 0,
+        type: "android.widget.ScrollView",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 0, y: 318, width: 1080, height: 1784 },
+        visibleToUser: true,
+        scrollable: true,
+        ref: "e10",
+        kind: "scroll-area",
+      },
+      {
+        index: 1,
+        type: "android.widget.TextView",
+        label: "Warehouse still was parcel order every was checked.",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 42, y: 1840, width: 996, height: 96 },
+        visibleToUser: true,
+        ref: "e22",
+        kind: "text",
+      },
+      {
+        index: 2,
+        type: "android.widget.EditText",
+        label: "Message Helm…",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 192, y: 2129, width: 540, height: 133 },
+        visibleToUser: true,
+        editable: true,
+        ref: "e25",
+        kind: "text-field",
+      },
+      {
+        index: 3,
+        type: "android.view.ViewGroup",
+        label: "Send now",
+        bundleId: "dev.helm.mobile",
+        rect: { x: 912, y: 2130, width: 132, height: 132 },
+        visibleToUser: true,
+        clickable: true,
+        ref: "e27",
+        kind: "button",
+      },
+    ],
+  },
+});
 
-const SAMPLE_GFX_JANKY = `
-Applications Graphics Acceleration Info:
-Stats since: 123456789ns
-Total frames rendered: 180
-Janky frames: 74 (41.11%)
-50th percentile: 11ms
-90th percentile: 34ms
-95th percentile: 48ms
-99th percentile: 92ms
-Number Slow UI thread: 68
-Number High input latency: 4
-Number Slow bitmap uploads: 2
-`;
+/** Recorded OnePlus 7 Pro `agent-device perf frames --json` output during streaming (31% late). */
+const GM1911_FRAMES_JANKY = JSON.stringify({
+  success: true,
+  data: {
+    platform: "android",
+    device: "GM1911",
+    metrics: {
+      fps: {
+        available: true,
+        totalFrameCount: 29,
+        droppedFrameCount: 9,
+        droppedFramePercent: 31,
+        sampleWindowMs: 6615,
+        frameDeadlineMs: 16.7,
+        refreshRateHz: 59.9,
+        worstWindows: [
+          { startOffsetMs: 1143, endOffsetMs: 1652, missedDeadlineFrameCount: 3, worstFrameMs: 48.1 },
+          { startOffsetMs: 2646, endOffsetMs: 2673, missedDeadlineFrameCount: 1, worstFrameMs: 27.1 },
+        ],
+      },
+    },
+  },
+});
 
-const SAMPLE_GFX_SMOOTH = `
-Total frames rendered: 240
-Janky frames: 4 (1.67%)
-50th percentile: 6ms
-90th percentile: 11ms
-95th percentile: 13ms
-99th percentile: 16ms
-Number Slow UI thread: 1
-Number High input latency: 0
-Number Slow bitmap uploads: 0
-`;
+/** Smooth `agent-device perf frames --json` output (1.7% late). */
+const GM1911_FRAMES_SMOOTH = JSON.stringify({
+  success: true,
+  data: {
+    platform: "android",
+    device: "GM1911",
+    metrics: {
+      fps: {
+        available: true,
+        totalFrameCount: 120,
+        droppedFrameCount: 2,
+        droppedFramePercent: 1.7,
+        sampleWindowMs: 2100,
+        frameDeadlineMs: 16.7,
+        refreshRateHz: 59.9,
+        worstWindows: [{ startOffsetMs: 100, endOffsetMs: 150, missedDeadlineFrameCount: 1, worstFrameMs: 18.4 }],
+      },
+    },
+  },
+});
 
-describe("feel-check parsers and evaluators", () => {
-  test("parses Android uiautomator XML and detects v0.2.27 opening above the end", () => {
-    const brokenNodes = parseUiAutomatorXml(SAMPLE_XML_OPEN_BROKEN_0227);
+describe("feel-check real-phone (agent-device) parsers and evaluators", () => {
+  test("parses OnePlus GM1911 snapshot JSON, strips SystemUI bars, and checks open-at-end", () => {
+    const brokenNodes = parseAgentDeviceSnapshot(GM1911_OPEN_ABOVE_END, "dev.helm.mobile");
+    // SystemUI clock node (e1) is excluded.
+    expect(brokenNodes.some((n) => n.label === "13:20")).toBe(false);
+    expect(findComposerFieldRef(brokenNodes)).toBe("@e69");
+    expect(findSendButtonRef(brokenNodes)).toEqual({ ref: "@e71", label: "Send" });
+
     const brokenCheck = checkOpenedAtEnd(brokenNodes, {
-      newestSnippet: "Newest message at the very bottom of the 400-message chat.",
+      newestSnippet: extractVisibleSnippet("1. Warehouse still was parcel order every was checked.\n2. Next item."),
     });
     expect(brokenCheck.ok).toBe(false);
     expect(brokenCheck.hasJumpLatest).toBe(true);
     expect(brokenCheck.newestVisible).toBe(false);
 
-    const smoothNodes = parseUiAutomatorXml(SAMPLE_XML_OPEN_SMOOTH);
+    const smoothNodes = parseAgentDeviceSnapshot(GM1911_OPEN_AT_END, "dev.helm.mobile");
+    expect(findSendButtonRef(smoothNodes)).toEqual({ ref: "@e27", label: "Send now" });
     const smoothCheck = checkOpenedAtEnd(smoothNodes, {
-      newestSnippet: "Newest message at the very bottom of the 400-message chat.",
+      newestSnippet: extractVisibleSnippet("1. Warehouse still was parcel order every was checked."),
     });
     expect(smoothCheck.ok).toBe(true);
     expect(smoothCheck.hasJumpLatest).toBe(false);
     expect(smoothCheck.newestVisible).toBe(true);
   });
 
-  test("parses agent-device snapshot JSON and measures anchor message movement in pixels", () => {
-    const beforeJson = JSON.stringify({
+  test("findSendButtonRef matches old 'Send message' as well as new 'Send' and 'Send now'", () => {
+    const oldAppSnap = JSON.stringify({
+      success: true,
       data: {
         nodes: [
-          { ref: "@e1", type: "StaticText", label: "Parcels of this week", rect: { x: 120, y: 110, width: 500, height: 60 } },
-          { ref: "@e2", type: "StaticText", label: "Two parcels still wait for the courier because the address was incomplete.", rect: { x: 40, y: 980, width: 960, height: 140 } },
+          { ref: "e80", kind: "button", label: "Send message", bundleId: "dev.helm.mobile", rect: { x: 900, y: 2130, width: 140, height: 130 }, visibleToUser: true },
         ],
       },
     });
-    const afterStillJson = JSON.stringify({
+    expect(findSendButtonRef(parseAgentDeviceSnapshot(oldAppSnap, "dev.helm.mobile"))).toEqual({
+      ref: "@e80",
+      label: "Send message",
+    });
+  });
+
+  test("picks an in-feed message anchor and detects the real -488 px older-load jump", () => {
+    const beforeNodes = parseAgentDeviceSnapshot(GM1911_OPEN_ABOVE_END, "dev.helm.mobile");
+    const anchor = pickAnchorMessage(beforeNodes);
+    expect(anchor).toMatchObject({
+      text: "With of the address short Monday again has for the to so short so complete the was.",
+      bounds: { top: 1221 },
+    });
+
+    const afterJumped = JSON.stringify({
+      success: true,
       data: {
         nodes: [
-          { ref: "@e2", type: "StaticText", label: "Two parcels still wait for the courier because the address was incomplete.", rect: { x: 40, y: 981, width: 960, height: 140 } },
+          {
+            ref: "e45",
+            kind: "text",
+            label: "With of the address short Monday again has for the to so short so complete the was.",
+            bundleId: "dev.helm.mobile",
+            rect: { x: 204, y: 733, width: 792, height: 132 },
+            visibleToUser: true,
+          },
         ],
       },
     });
-    const afterJumpedJson = JSON.stringify({
-      data: {
-        nodes: [
-          { ref: "@e2", type: "StaticText", label: "Two parcels still wait for the courier because the address was incomplete.", rect: { x: 40, y: 1142, width: 960, height: 140 } },
-        ],
-      },
+    expect(measureAnchorShift(parseAgentDeviceSnapshot(afterJumped, "dev.helm.mobile"), anchor!)).toMatchObject({
+      found: true,
+      beforeTop: 1221,
+      afterTop: 733,
+      dy: -488,
     });
-
-    const beforeNodes = parseAccessibilityTree(beforeJson);
-    const anchor = pickAnchorMessage(beforeNodes, 2400);
-    expect(anchor?.bounds.top).toBe(980);
-
-    const stillShift = measureAnchorShift(parseAccessibilityTree(afterStillJson), anchor!);
-    expect(stillShift).toMatchObject({ found: true, dy: 1 });
-
-    const jumpShift = measureAnchorShift(parseAccessibilityTree(afterJumpedJson), anchor!);
-    expect(jumpShift).toMatchObject({ found: true, dy: 162 });
   });
 
-  test("parses dumpsys gfxinfo metrics accurately", () => {
-    expect(parseGfxInfo(SAMPLE_GFX_JANKY)).toEqual({
-      totalFrames: 180,
-      jankyFrames: 74,
-      jankyPct: 41.11,
-      p50Ms: 11,
-      p90Ms: 34,
-      p95Ms: 48,
-      p99Ms: 92,
-      slowUiThread: 68,
-      highInputLatency: 4,
-      slowBitmapUploads: 2,
+  test("parses `agent-device perf frames --json` even with a leading CLI update notice", () => {
+    const withNotice = `Update available: agent-device 0.22.0 -> 0.22.23.\n${GM1911_FRAMES_JANKY}`;
+    expect(parsePerfFrames(withNotice)).toEqual({
+      available: true,
+      totalFrames: 29,
+      droppedFrames: 9,
+      droppedPct: 31,
+      frameDeadlineMs: 16.7,
+      refreshRateHz: 59.9,
+      worstFrameMs: 48.1,
+      sampleWindowMs: 6615,
     });
-    expect(parseGfxInfo(SAMPLE_GFX_SMOOTH).jankyPct).toBe(1.67);
+    expect(parsePerfFrames(GM1911_FRAMES_SMOOTH).droppedPct).toBe(1.7);
   });
 
-  test("detects raw JSON error screens", () => {
-    const nodes = parseAccessibilityTree(JSON.stringify({
-      nodes: [{ type: "StaticText", text: '{"error":{"code":"internal","message":"database is locked"}}', rect: { x: 20, y: 400, width: 1000, height: 300 } }],
-    }));
-    expect(findRawJsonError(nodes)).toContain('"error"');
-  });
-
-  test("evaluateWalk fails on v0.2.27 defects and passes when all rules hold", () => {
-    const badSteps: StepResult[] = [
-      {
-        name: "open_long_chat",
-        durationMs: 2200,
-        gfx: parseGfxInfo(SAMPLE_GFX_SMOOTH),
-        openAtEnd: { ok: false, hasJumpLatest: true, newestVisible: false, reason: '"Latest" jump button is already visible on open' },
-      },
-      {
-        name: "older_load",
-        durationMs: 2500,
-        gfx: parseGfxInfo(SAMPLE_GFX_SMOOTH),
-        mustNotMove: true,
-        anchorShift: { found: false, text: "Two parcels still wait", beforeTop: 900, reason: "marked message disappeared from viewport" },
-      },
-      {
-        name: "stream_at_end",
-        durationMs: 3500,
-        gfx: parseGfxInfo(SAMPLE_GFX_JANKY),
-      },
-      {
-        name: "stream_end",
-        durationMs: 4000,
-        gfx: parseGfxInfo(SAMPLE_GFX_SMOOTH),
-        mustNotMove: true,
-        anchorShift: { found: true, text: "Two parcels still wait", beforeTop: 900, afterTop: 1085, dy: 185, dx: 0 },
-      },
-    ];
-    const badVerdict = evaluateWalk(badSteps);
-    expect(badVerdict.passed).toBe(false);
-    expect(badVerdict.failures.map((f) => `${f.step}:${f.rule}`)).toEqual([
-      "open_long_chat:open_at_end",
-      "older_load:anchor_moved",
-      "stream_at_end:frame_jank",
-      "stream_end:anchor_moved",
-    ]);
-
-    const goodSteps: StepResult[] = [
-      {
-        name: "open_long_chat",
-        durationMs: 1800,
-        gfx: parseGfxInfo(SAMPLE_GFX_SMOOTH),
-        openAtEnd: { ok: true, hasJumpLatest: false, newestVisible: true },
-      },
-      {
-        name: "older_load",
-        durationMs: 1600,
-        gfx: parseGfxInfo(SAMPLE_GFX_SMOOTH),
-        mustNotMove: true,
-        anchorShift: { found: true, text: "Two parcels still wait", beforeTop: 900, afterTop: 901, dy: 1, dx: 0 },
-      },
-      {
-        name: "stream_at_end",
-        durationMs: 3500,
-        gfx: parseGfxInfo(SAMPLE_GFX_SMOOTH),
-      },
-      {
-        name: "stream_end",
-        durationMs: 3200,
-        gfx: parseGfxInfo(SAMPLE_GFX_SMOOTH),
-        mustNotMove: true,
-        anchorShift: { found: true, text: "Two parcels still wait", beforeTop: 900, afterTop: 900, dy: 0, dx: 0 },
-      },
-    ];
-    const goodVerdict = evaluateWalk(goodSteps);
-    expect(goodVerdict.passed).toBe(true);
-    expect(goodVerdict.failures).toEqual([]);
-  });
-
-  test("replayRecordedWalk fails on recorded v0.2.27 trees/gfxinfo and passes on smooth recorded trees", () => {
-    const tmp = mkdtempSync("/private/tmp/feel-check-test-");
+  test("reads `thread_messages` (not `messages`) from world SQLite DB", () => {
+    const tmp = mkdtempSync("/private/tmp/feel-check-db-");
     try {
-      const makeXml = (lines: { text: string; label?: string; top: number; bottom: number }[]) =>
-        `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">${lines
-          .map((l) => `<node text="${l.text}" content-desc="${l.label ?? ""}" class="android.widget.TextView" bounds="[40,${l.top}][1000,${l.bottom}]" clickable="false" scrollable="false" />`)
-          .join("")}</node></hierarchy>`;
+      const dbPath = join(tmp, "helm.db");
+      const db = new Database(dbPath);
+      db.exec(`
+        CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+        CREATE TABLE thread_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
+      `);
+      db.run("INSERT INTO threads (id, title) VALUES (?, ?)", ["thr_long", "Parcels of this week"]);
+      db.run("INSERT INTO threads (id, title) VALUES (?, ?)", ["thr_second", "Weekly numbers"]);
+      db.run("INSERT INTO thread_messages (id, thread_id, content, created_at) VALUES (?, ?, ?, ?)", [
+        "msg_1", "thr_long", "1. Warehouse still was parcel order every was checked.\n2. Second line.", "2027-01-02T07:38:31.597Z",
+      ]);
+      db.run("INSERT INTO thread_messages (id, thread_id, content, created_at) VALUES (?, ?, ?, ?)", [
+        "msg_2", "thr_second", "## What I found\n\n- **Shipped:** Parcel left Monday.", "2027-01-02T07:39:00.000Z",
+      ]);
+      db.close();
 
-      const newestLine = "Tracking numbers confirmed for all eighteen parcels shipped on Monday.";
-      const anchorLine = "Two parcels still wait for the courier because the address was incomplete.";
+      const found = readWorldThreadsFromDb(dbPath, { secondTitle: "Weekly numbers" });
+      expect(found).toEqual({
+        longId: "thr_long",
+        secondId: "thr_second",
+        longNewest: "Warehouse still was parcel order every was checked.",
+        secondNewest: "Shipped: Parcel left Monday.",
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 
-      // v0.2.27 recorded fixture directory: opens above end with Latest button, older load loses anchor,
-      // streaming drops 41% frames, stream end jumps anchor by 184 px.
-      const brokenDir = join(tmp, "v0.2.27");
+  test("detects raw JSON error screens and summarizes 3 runs by median", () => {
+    const errNodes = parseAgentDeviceSnapshot(JSON.stringify({
+      success: true,
+      data: {
+        nodes: [{
+          ref: "e2",
+          kind: "text",
+          text: '{"error":{"code":"internal","message":"database is locked"}}',
+          bundleId: "dev.helm.mobile",
+          rect: { x: 20, y: 400, width: 1000, height: 300 },
+          visibleToUser: true,
+        }],
+      },
+    }));
+    expect(findRawJsonError(errNodes)).toContain('"error"');
+
+    const mkRun = (droppedPct: number, dy: number): StepResult[] => [
+      {
+        name: "older_load",
+        durationMs: 36000,
+        frames: { available: true, totalFrames: 90, droppedFrames: Math.round(90 * droppedPct / 100), droppedPct, worstFrameMs: 31 },
+        mustNotMove: true,
+        anchorShift: { found: true, text: "Anchor", beforeTop: 1221, afterTop: 1221 + dy, dy, dx: 0 },
+      },
+    ];
+    const summary = summarizeMultiRun([
+      evaluateWalk(mkRun(1.2, -488)),
+      evaluateWalk(mkRun(3.3, -488)),
+      evaluateWalk(mkRun(2.2, -488)),
+    ]);
+    expect(summary.passed).toBe(false);
+    expect(summary.steps[0]).toMatchObject({ name: "older_load", droppedPct: 2.2, anchorDy: -488, passed: false });
+    expect(formatSummaryMarkdown(summary)).toContain("-488 px");
+  });
+
+  test("replayRecordedWalk fails on recorded GM1911 before-trees and passes on smooth recorded trees", () => {
+    const tmp = mkdtempSync("/private/tmp/feel-check-replay-");
+    try {
+      const makeSnap = (lines: { text: string; top: number; bottom: number }[]) => JSON.stringify({
+        success: true,
+        data: {
+          nodes: [
+            { ref: "e1", kind: "scroll-area", bundleId: "dev.helm.mobile", rect: { x: 0, y: 318, width: 1080, height: 1784 }, visibleToUser: true, scrollable: true },
+            ...lines.map((l, i) => ({
+              ref: `e${i + 2}`,
+              kind: "text",
+              label: l.text,
+              bundleId: "dev.helm.mobile",
+              rect: { x: 42, y: l.top, width: 996, height: l.bottom - l.top },
+              visibleToUser: true,
+            })),
+          ],
+        },
+      });
+
+      const newestLine = "Warehouse still was parcel order every was checked.";
+      const anchorLine = "With of the address short Monday again has for the to so short so complete the was.";
+
+      const brokenDir = join(tmp, "before-gm1911");
       const smoothDir = join(tmp, "smooth");
       Bun.spawnSync(["mkdir", "-p", brokenDir, smoothDir]);
 
-      writeFileSync(join(brokenDir, "open.xml"), SAMPLE_XML_OPEN_BROKEN_0227);
-      writeFileSync(join(brokenDir, "older-before.xml"), makeXml([{ text: anchorLine, top: 900, bottom: 1040 }]));
-      writeFileSync(join(brokenDir, "older-after.xml"), makeXml([{ text: "Completely different older message after jump.", top: 820, bottom: 960 }]));
-      writeFileSync(join(brokenDir, "stream-read-before.xml"), makeXml([{ text: anchorLine, top: 900, bottom: 1040 }]));
-      writeFileSync(join(brokenDir, "stream-read-after.xml"), makeXml([{ text: anchorLine, top: 964, bottom: 1104 }]));
-      writeFileSync(join(brokenDir, "stream-end-before.xml"), makeXml([{ text: anchorLine, top: 900, bottom: 1040 }]));
-      writeFileSync(join(brokenDir, "stream-end-after.xml"), makeXml([{ text: anchorLine, top: 1084, bottom: 1224 }]));
-      writeFileSync(join(brokenDir, "smooth.gfx"), SAMPLE_GFX_SMOOTH);
-      writeFileSync(join(brokenDir, "janky.gfx"), SAMPLE_GFX_JANKY);
+      writeFileSync(join(brokenDir, "open.json"), GM1911_OPEN_ABOVE_END);
+      writeFileSync(join(brokenDir, "older-before.json"), makeSnap([{ text: anchorLine, top: 1221, bottom: 1353 }]));
+      writeFileSync(join(brokenDir, "older-after.json"), makeSnap([{ text: anchorLine, top: 733, bottom: 865 }]));
+      writeFileSync(join(brokenDir, "stream-read-before.json"), makeSnap([{ text: anchorLine, top: 1116, bottom: 1248 }]));
+      writeFileSync(join(brokenDir, "stream-read-after.json"), makeSnap([{ text: anchorLine, top: 1180, bottom: 1312 }]));
+      writeFileSync(join(brokenDir, "smooth.frames.json"), GM1911_FRAMES_SMOOTH);
+      writeFileSync(join(brokenDir, "janky.frames.json"), GM1911_FRAMES_JANKY);
 
       const manifest: RecordedWalkManifest = {
+        pkg: "dev.helm.mobile",
         newestLong: newestLine,
         steps: [
-          { name: "open_long_chat", durationMs: 2400, gfxFile: "smooth.gfx", treeFile: "open.xml", checkOpenAtEnd: "long" },
-          { name: "older_load", durationMs: 2600, gfxFile: "smooth.gfx", beforeTreeFile: "older-before.xml", afterTreeFile: "older-after.xml", mustNotMove: true },
-          { name: "stream_at_end", durationMs: 3500, gfxFile: "janky.gfx", treeFile: "open.xml" },
-          { name: "stream_while_reading", durationMs: 3100, gfxFile: "janky.gfx", beforeTreeFile: "stream-read-before.xml", afterTreeFile: "stream-read-after.xml", mustNotMove: true },
-          { name: "stream_end", durationMs: 4200, gfxFile: "smooth.gfx", beforeTreeFile: "stream-end-before.xml", afterTreeFile: "stream-end-after.xml", mustNotMove: true },
+          { name: "open_long_chat", durationMs: 8333, framesFile: "smooth.frames.json", treeFile: "open.json", checkOpenAtEnd: "long" },
+          { name: "older_load", durationMs: 36821, framesFile: "smooth.frames.json", beforeTreeFile: "older-before.json", afterTreeFile: "older-after.json", mustNotMove: true },
+          { name: "stream_at_end", durationMs: 6901, framesFile: "janky.frames.json", treeFile: "open.json" },
+          { name: "stream_while_reading", durationMs: 16824, framesFile: "janky.frames.json", beforeTreeFile: "stream-read-before.json", afterTreeFile: "stream-read-after.json", mustNotMove: true },
         ],
       };
       writeFileSync(join(brokenDir, "manifest.json"), JSON.stringify(manifest, null, 2));
@@ -255,26 +408,22 @@ describe("feel-check parsers and evaluators", () => {
         "stream_at_end:frame_jank",
         "stream_while_reading:anchor_moved",
         "stream_while_reading:frame_jank",
-        "stream_end:anchor_moved",
       ]);
 
-      // Smooth recorded fixture directory: opens at newest with no Latest pill, <= 2 px anchor movement, < 5% jank.
-      writeFileSync(join(smoothDir, "open.xml"), makeXml([{ text: newestLine, top: 1820, bottom: 1960 }]));
-      writeFileSync(join(smoothDir, "older-before.xml"), makeXml([{ text: anchorLine, top: 900, bottom: 1040 }]));
-      writeFileSync(join(smoothDir, "older-after.xml"), makeXml([{ text: anchorLine, top: 901, bottom: 1041 }]));
-      writeFileSync(join(smoothDir, "stream-read-before.xml"), makeXml([{ text: anchorLine, top: 900, bottom: 1040 }]));
-      writeFileSync(join(smoothDir, "stream-read-after.xml"), makeXml([{ text: anchorLine, top: 900, bottom: 1040 }]));
-      writeFileSync(join(smoothDir, "stream-end-before.xml"), makeXml([{ text: anchorLine, top: 900, bottom: 1040 }]));
-      writeFileSync(join(smoothDir, "stream-end-after.xml"), makeXml([{ text: anchorLine, top: 902, bottom: 1042 }]));
-      writeFileSync(join(smoothDir, "smooth.gfx"), SAMPLE_GFX_SMOOTH);
-      writeFileSync(join(smoothDir, "janky.gfx"), SAMPLE_GFX_SMOOTH);
+      writeFileSync(join(smoothDir, "open.json"), GM1911_OPEN_AT_END);
+      writeFileSync(join(smoothDir, "older-before.json"), makeSnap([{ text: anchorLine, top: 1221, bottom: 1353 }]));
+      writeFileSync(join(smoothDir, "older-after.json"), makeSnap([{ text: anchorLine, top: 1222, bottom: 1354 }]));
+      writeFileSync(join(smoothDir, "stream-read-before.json"), makeSnap([{ text: anchorLine, top: 1116, bottom: 1248 }]));
+      writeFileSync(join(smoothDir, "stream-read-after.json"), makeSnap([{ text: anchorLine, top: 1116, bottom: 1248 }]));
+      writeFileSync(join(smoothDir, "smooth.frames.json"), GM1911_FRAMES_SMOOTH);
+      writeFileSync(join(smoothDir, "janky.frames.json"), GM1911_FRAMES_SMOOTH);
       writeFileSync(join(smoothDir, "manifest.json"), JSON.stringify(manifest, null, 2));
 
       const smoothVerdict = replayRecordedWalk(smoothDir);
       expect(smoothVerdict.passed).toBe(true);
       expect(smoothVerdict.failures).toEqual([]);
 
-      // Also verify CLI exit codes directly: 1 for broken, 0 for smooth.
+      // Also verify CLI exit codes directly: 1 for before-GM1911, 0 for smooth.
       const brokenCli = Bun.spawnSync([process.execPath, join(import.meta.dir, "../../scripts/feel-check.ts"), "--replay", brokenDir]);
       expect(brokenCli.exitCode).toBe(1);
       const smoothCli = Bun.spawnSync([process.execPath, join(import.meta.dir, "../../scripts/feel-check.ts"), "--replay", smoothDir]);
