@@ -52,10 +52,11 @@ describe("HubJoin and startup self-report for previously joined phones", () => {
     }) as unknown as typeof fetch;
 
     const join = new HubJoin("https://hub.example.com/join#tok_01234567890123456789");
-    await join.join("OnePlus 13", { clientId: "mob_test_1" });
+    const proof = "a".repeat(64);
+    await join.join("OnePlus 13", { clientId: "mob_test_1", clientProof: proof });
     expect(sent[0]).toMatchObject({
       url: "https://hub.example.com/api/invites/accept",
-      body: { token: "tok_01234567890123456789", deviceName: "OnePlus 13", kind: "phone", clientId: "mob_test_1" },
+      body: { token: "tok_01234567890123456789", deviceName: "OnePlus 13", kind: "phone", clientId: "mob_test_1", clientProof: proof },
     });
   });
 
@@ -106,6 +107,7 @@ describe("HubJoin and startup self-report for previously joined phones", () => {
         body: { kind: "phone", label: "OnePlus 13", auto: true },
       });
       expect(typeof (patches[0]!.body as { clientId?: unknown }).clientId).toBe("string");
+      expect((patches[0]!.body as { clientProof?: unknown }).clientProof).toMatch(/^[a-f0-9]{64}$/);
     } finally {
       pod.stop();
     }

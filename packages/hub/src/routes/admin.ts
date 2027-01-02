@@ -1,4 +1,4 @@
-import { cleanDeviceName, HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
+import { cleanDeviceName, ClientProofSchema, hashPhoneProof, HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -66,14 +66,16 @@ const DeviceSchema = z.strictObject({
   label: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
   kind: z.enum(["phone", "computer"]).optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
+  clientProof: ClientProofSchema.optional(),
 });
 
 const CurrentDevicePatchSchema = z.strictObject({
   label: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)).optional(),
   kind: z.enum(["phone", "computer"]).optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
+  clientProof: ClientProofSchema.optional(),
   auto: z.boolean().optional(),
-}).refine((v) => v.label !== undefined || v.kind !== undefined || v.clientId !== undefined, {
+}).refine((v) => v.label !== undefined || v.kind !== undefined || v.clientId !== undefined || v.clientProof !== undefined, {
   message: "provide at least one field to update",
 });
 
@@ -86,6 +88,7 @@ export const publicKey = (k: HubApiKey, podId?: string | null): HubDevice => {
     ...(effectiveDeviceKind !== null ? { deviceKind: effectiveDeviceKind } : { deviceKind: null }),
     ...(podId ? { podId } : { podId: null }),
     ...(k.clientId ? { clientId: k.clientId } : { clientId: null }),
+    ...(k.clientProofHash ? { clientProofHash: k.clientProofHash } : { clientProofHash: null }),
     prefix: k.prefix,
     createdAt: k.createdAt,
     lastUsedAt: k.lastUsedAt,
@@ -172,16 +175,16 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     const body = await parseJsonBody(c, DeviceSchema);
     if (!body.ok) return body.response;
+    // `clientId` / `clientProof` count only as told by the device holding that key, never planted by another caller.
     const { record, key } = issueApiKey(ctx.store, user.id, body.data.label, "device", {
       ...(body.data.kind ? { deviceKind: body.data.kind } : {}),
-      ...(body.data.clientId ? { clientId: body.data.clientId } : {}),
     });
     ctx.auth.audit(c, "Made a key for a device", { user, detail: record.label });
     c.header("Cache-Control", "no-store");
     return c.json({ apiKey: { ...publicKey(record), key } }, 201);
   });
 
-  /** Self-report device kind/name/clientId for the calling device's own key (e.g. a phone updating on start). */
+  /** Self-report device kind/name/clientId/proof for the calling device's own key (e.g. a phone updating on start). */
   app.patch("/api/me/keys/current", ctx.auth.requireAuth(), async (c) => {
     const user = requireOwnDevice(c);
     if (user instanceof Response) return user;
@@ -202,10 +205,28 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
 
+    if (body.data.clientId !== undefined) {
+      if (existing.clientId !== null && existing.clientId !== body.data.clientId) {
+        return c.json({ error: "Device id is already set and cannot be changed." }, 409);
+      }
+      if (ctx.store.hasOtherActiveKeyWithClientId(user.id, body.data.clientId, existing.id)) {
+        return c.json({ error: "Another active device already uses this device id." }, 409);
+      }
+    }
+
+    let nextProofHash: string | undefined;
+    if (body.data.clientProof !== undefined) {
+      nextProofHash = hashPhoneProof(body.data.clientProof);
+      if (existing.clientProofHash !== null && existing.clientProofHash !== nextProofHash) {
+        return c.json({ error: "Device proof is already set and cannot be changed." }, 409);
+      }
+    }
+
     const updated = ctx.store.updateApiKeyDeviceInfo(keyId, {
       ...(body.data.label ? { label: body.data.label } : {}),
       ...(body.data.kind === "phone" ? { deviceKind: "phone" } : {}),
       ...(body.data.clientId ? { clientId: body.data.clientId } : {}),
+      ...(nextProofHash ? { clientProofHash: nextProofHash } : {}),
       ...(body.data.auto !== undefined ? { auto: body.data.auto } : {}),
     });
     if (!updated) return c.json({ error: "key not found" }, 404);

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act } from "react";
-import type { ComputerFacts, HubDevice, PairedDevice, PodId, PodNode } from "@helm/protocol";
+import { computePhoneProof, hashPhoneProof, type ComputerFacts, type HubDevice, type PairedDevice, type PodId, type PodNode } from "@helm/protocol";
 import { useHelmStore } from "../store/useHelmStore";
 import { SettingsLayout } from "../views/SettingsView";
 import { button, click, installDom, type TestDom } from "./helpers/dom";
@@ -164,6 +164,7 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
     const notifications: string[] = [];
     const calls: { method: string; params: Record<string, unknown> }[] = [];
 
+    const oneplusProofHash = hashPhoneProof(computePhoneProof("mob_1", "secret_oneplus_13"));
     let directDevices: PairedDevice[] = [
       {
         id: "dev_air_oneplus",
@@ -172,6 +173,7 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
         podId: POD_AIR,
         podName: "MacBook Air",
         clientId: "mob_1",
+        clientProofHash: oneplusProofHash,
         createdAt: "2027-01-01T10:00:00.000Z",
         lastUsedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
       },
@@ -203,6 +205,7 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
         kind: "device",
         deviceKind: "phone",
         clientId: "mob_1",
+        clientProofHash: oneplusProofHash,
         prefix: "hk_phn",
         createdAt: "2027-01-01T09:00:00.000Z",
         lastUsedAt: new Date(Date.now() - 2 * 60_000).toISOString(),

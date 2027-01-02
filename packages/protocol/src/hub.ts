@@ -128,6 +128,8 @@ export const HubDeviceSchema = z.object({
   podId: z.string().nullable().optional(),
   /** Stable per-install device id when reported, for matching direct and Hub pairings of the same phone. */
   clientId: z.string().nullable().optional(),
+  /** Double-hashed phone proof digest (`hashPhoneProof`) proving two keys belong to the same phone install. */
+  clientProofHash: z.string().nullable().optional(),
   /** The first characters of the key. */
   prefix: z.string(),
   createdAt: z.string(),

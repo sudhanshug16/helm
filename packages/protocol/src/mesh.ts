@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sanitizeDeviceName } from "./device-name";
+import { ClientProofSchema, sanitizeDeviceName } from "./device-name";
 import { AcpPreset } from "./acp";
 import { JsonObject, Timestamp } from "./common";
 import { BrowserActionId, CommandId, OpId, PodId, RunId } from "./ids";
@@ -111,6 +111,8 @@ export const PairedDevice = z.object({
   podName: z.string().optional(),
   /** Stable per-install device id when reported. */
   clientId: z.string().optional(),
+  /** Double-hashed phone proof digest (`hashPhoneProof`) proving two pairings belong to the same phone install. */
+  clientProofHash: z.string().optional(),
   createdAt: Timestamp,
   lastUsedAt: Timestamp.optional(),
   /** True for an old pairing that authenticated with the full mesh/owner key instead of its own token. */
@@ -125,6 +127,7 @@ export const PairExchangeInput = z.object({
   deviceName: z.string().transform((v) => sanitizeDeviceName(v, "Phone")).default("Phone"),
   kind: PairTicketKind.optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
+  clientProof: ClientProofSchema.optional(),
 });
 export type PairExchangeInput = z.infer<typeof PairExchangeInput>;
 

@@ -24,12 +24,13 @@ export class HubJoin {
   read(): Promise<HubInvite> { return requestHubJoin(this.link, HubInviteSchema, { fetch: send }); }
 
   /** Address, token and name of the pod this phone talks to from now on. */
-  async join(deviceName: string, opts: { clientId?: string } = {}): Promise<{ url: string; token: string; name: string }> {
+  async join(deviceName: string, opts: { clientId?: string; clientProof?: string } = {}): Promise<{ url: string; token: string; name: string }> {
     this.key ??= (await requestHubJoin(this.link, HubInviteAcceptedSchema, {
       accept: {
         deviceName: deviceName.trim().slice(0, 80) || "Phone",
         kind: "phone",
         ...(opts.clientId ? { clientId: opts.clientId } : {}),
+        ...(opts.clientProof ? { clientProof: opts.clientProof } : {}),
       },
       fetch: send,
     })).apiKey.key;

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   cleanDeviceName,
+  computePhoneProof,
   formatComputerFacts,
+  hashPhoneProof,
   mergePhoneDevices,
   resolveComputerFacts,
   sanitizeDeviceName,
@@ -90,6 +92,7 @@ describe("resolveComputerFacts and formatComputerFacts", () => {
 
 describe("mergePhoneDevices", () => {
   test("unifies Hub phones, local/remote direct pairings, deduplicates same phone in two ways, and separates Other sign-ins", () => {
+    const proofHash1 = hashPhoneProof(computePhoneProof("mob_1", "secret_oneplus_13"));
     const directDevices: PairedDevice[] = [
       {
         id: "dev_direct_1",
@@ -98,6 +101,7 @@ describe("mergePhoneDevices", () => {
         podId: POD_AIR,
         podName: "MacBook Air",
         clientId: "mob_1",
+        clientProofHash: proofHash1,
         createdAt: "2027-01-01T10:00:00.000Z",
         lastUsedAt: "2027-01-02T09:00:00.000Z",
       },
@@ -161,6 +165,7 @@ describe("mergePhoneDevices", () => {
         kind: "device",
         deviceKind: "phone",
         clientId: "mob_1",
+        clientProofHash: proofHash1,
         prefix: "hk_phone00",
         createdAt: "2027-01-01T09:00:00.000Z",
         lastUsedAt: "2027-01-02T10:05:00.000Z",
@@ -252,6 +257,133 @@ describe("mergePhoneDevices", () => {
       name: "OnePlus 13",
       ways: [{ kind: "direct", id: "dev_direct_op13", through: "MacBook Air", podId: POD_AIR }],
     });
+  });
+
+  test("never merges copied clientId without matching proof hash, and never collapses two keys on the same store", () => {
+    const victimHash = hashPhoneProof(computePhoneProof("mob_victim", "secret_victim"));
+    const attackerHash = hashPhoneProof(computePhoneProof("mob_victim", "secret_attacker"));
+
+    // 1. Same clientId, different proof hashes -> two distinct rows with unique React keys
+    const diffProof = mergePhoneDevices({
+      directDevices: [
+        {
+          id: "dev_victim",
+          name: "Victim Phone",
+          kind: "phone",
+          podId: POD_AIR,
+          clientId: "mob_victim",
+          clientProofHash: victimHash,
+          createdAt: "2027-01-01T10:00:00.000Z",
+        },
+      ],
+      hubDevices: [
+        {
+          id: "key_attacker",
+          label: "Attacker Phone",
+          kind: "device",
+          deviceKind: "phone",
+          clientId: "mob_victim",
+          clientProofHash: attackerHash,
+          prefix: "hk_att",
+          createdAt: "2027-01-01T11:00:00.000Z",
+          lastUsedAt: null,
+        },
+      ],
+      hubHost: "hub.example.com",
+      podNames: { [POD_AIR]: "MacBook Air" },
+      selfPodId: POD_AIR,
+      selfPodName: "MacBook Air",
+    });
+    expect(diffProof.phones).toHaveLength(2);
+    expect(new Set(diffProof.phones.map((p) => p.key)).size).toBe(2);
+
+    // 2. Same clientId, missing proof hash on either side -> never merges
+    const missingProof = mergePhoneDevices({
+      directDevices: [
+        {
+          id: "dev_a",
+          name: "Phone A",
+          kind: "phone",
+          podId: POD_AIR,
+          clientId: "mob_victim",
+          createdAt: "2027-01-01T10:00:00.000Z",
+        },
+      ],
+      hubDevices: [
+        {
+          id: "key_b",
+          label: "Phone B",
+          kind: "device",
+          deviceKind: "phone",
+          clientId: "mob_victim",
+          clientProofHash: victimHash,
+          prefix: "hk_b",
+          createdAt: "2027-01-01T11:00:00.000Z",
+          lastUsedAt: null,
+        },
+      ],
+      hubHost: "hub.example.com",
+      podNames: { [POD_AIR]: "MacBook Air" },
+      selfPodId: POD_AIR,
+      selfPodName: "MacBook Air",
+    });
+    expect(missingProof.phones).toHaveLength(2);
+    expect(new Set(missingProof.phones.map((p) => p.key)).size).toBe(2);
+
+    // 3. Two distinct keys on the same store (same podId or same Hub) never collapse even with matching proof
+    const sameStore = mergePhoneDevices({
+      directDevices: [
+        {
+          id: "dev_1",
+          name: "Phone 1",
+          kind: "phone",
+          podId: POD_AIR,
+          clientId: "mob_victim",
+          clientProofHash: victimHash,
+          createdAt: "2027-01-01T10:00:00.000Z",
+        },
+        {
+          id: "dev_2",
+          name: "Phone 2",
+          kind: "phone",
+          podId: POD_AIR,
+          clientId: "mob_victim",
+          clientProofHash: victimHash,
+          createdAt: "2027-01-01T10:01:00.000Z",
+        },
+      ],
+      hubDevices: [
+        {
+          id: "key_1",
+          label: "Hub 1",
+          kind: "device",
+          deviceKind: "phone",
+          clientId: "mob_victim",
+          clientProofHash: victimHash,
+          prefix: "hk_1",
+          createdAt: "2027-01-01T10:00:00.000Z",
+          lastUsedAt: null,
+        },
+        {
+          id: "key_2",
+          label: "Hub 2",
+          kind: "device",
+          deviceKind: "phone",
+          clientId: "mob_victim",
+          clientProofHash: victimHash,
+          prefix: "hk_2",
+          createdAt: "2027-01-01T10:01:00.000Z",
+          lastUsedAt: null,
+        },
+      ],
+      hubHost: "hub.example.com",
+      podNames: { [POD_AIR]: "MacBook Air" },
+      selfPodId: POD_AIR,
+      selfPodName: "MacBook Air",
+    });
+    expect(sameStore.phones).toHaveLength(2);
+    expect(sameStore.phones.every((p) => p.ways.length === 2)).toBe(true);
+    expect(new Set(sameStore.phones.map((p) => p.key)).size).toBe(2);
   });
 
   test("property: every active Hub key of any kind appears in exactly one of Computers, Phones, or Other sign-ins", () => {

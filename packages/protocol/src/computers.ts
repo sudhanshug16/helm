@@ -345,6 +345,7 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
   interface Candidate {
     name: string;
     clientId?: string;
+    clientProofHash?: string;
     way: PhoneWay;
   }
 
@@ -362,6 +363,7 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
       candidates.push({
         name: device.label.trim() || "Phone",
         ...(device.clientId ? { clientId: device.clientId } : {}),
+        ...(device.clientProofHash ? { clientProofHash: device.clientProofHash } : {}),
         way: {
           kind: "hub",
           id: device.id,
@@ -391,6 +393,7 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
     candidates.push({
       name: device.name.trim() || "Phone",
       ...(device.clientId ? { clientId: device.clientId } : {}),
+      ...(device.clientProofHash ? { clientProofHash: device.clientProofHash } : {}),
       way: {
         kind: "direct",
         id: device.id,
@@ -406,15 +409,28 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
   const groups: {
     name: string;
     clientId?: string;
+    clientProofHash?: string;
     ways: PhoneWay[];
   }[] = [];
 
   for (const cand of candidates) {
     const candGeneric = isGenericPhoneLabel(cand.name);
-    // Merge only by identical clientId, never by name: a person can own two phones of the same model.
-    const match = cand.clientId
-      ? groups.find((g) => g.clientId && g.clientId === cand.clientId)
-      : undefined;
+    // Merge ONLY when both ways prove the same phone install (matching clientId AND matching
+    // double-hashed clientProofHash) AND come from different stores (never collapse two Hub keys
+    // or two direct pairings on the same computer into one row).
+    const match =
+      cand.clientId && cand.clientProofHash
+        ? groups.find(
+            (g) =>
+              g.clientId === cand.clientId &&
+              g.clientProofHash === cand.clientProofHash &&
+              !g.ways.some(
+                (w) =>
+                  w.kind === cand.way.kind &&
+                  (w.kind === "hub" || (w.podId && cand.way.podId ? w.podId === cand.way.podId : w.through === cand.way.through)),
+              ),
+          )
+        : undefined;
 
     if (match) {
       match.ways.push(cand.way);
@@ -423,6 +439,7 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
       groups.push({
         name: cand.name,
         ...(cand.clientId ? { clientId: cand.clientId } : {}),
+        ...(cand.clientProofHash ? { clientProofHash: cand.clientProofHash } : {}),
         ways: [cand.way],
       });
     }
@@ -436,7 +453,7 @@ export function mergePhoneDevices(input: MergePhoneDevicesInput): {
     const lastUsedAt = newestIso(...ways.map((w) => w.lastUsedAt));
     const legacyFullAccess = ways.some((w) => w.legacyFullAccess);
     const pendingComputers = [...new Set(ways.filter((w) => w.pendingRemoval).map((w) => w.through))];
-    const key = group.clientId ? `phone:${group.clientId}` : `phone:${ways.map((w) => `${w.kind}:${w.id}`).join("+")}`;
+    const key = `phone:${ways.map((w) => `${w.kind}:${w.podId ? `${w.podId}:` : ""}${w.id}`).join("+")}`;
     return {
       key,
       name: group.name,

@@ -191,9 +191,9 @@ export const DaemonMethods = {
       if (!ctx.deviceId || (p.id !== "self" && p.id !== ctx.deviceId)) {
         throw new HelmError("forbidden", "A phone can only rename itself.");
       }
-      return d.renamePairedDevice(ctx.deviceId, p.name, { auto: p.auto, clientId: p.clientId });
+      return d.renamePairedDevice(ctx.deviceId, p.name, { auto: p.auto, clientId: p.clientId, clientProof: p.clientProof, isSelf: true });
     }
-    return d.renamePairedDevice(p.id, p.name, { auto: p.auto, clientId: p.clientId });
+    return d.renamePairedDevice(p.id, p.name, { auto: p.auto });
   }),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),

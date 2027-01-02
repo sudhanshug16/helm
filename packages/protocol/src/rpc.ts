@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ComputerFacts } from "./computers";
-import { cleanDeviceName } from "./device-name";
+import { cleanDeviceName, ClientProofSchema } from "./device-name";
 import {
   DictationConfig,
   DictationConfigPatch,
@@ -574,6 +574,7 @@ export const DaemonSystemMethods = {
       id: z.string().min(1),
       name: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
       clientId: z.string().trim().min(1).max(120).optional(),
+      clientProof: ClientProofSchema.optional(),
       auto: z.boolean().optional(),
     }),
     z.object({ ok: z.literal(true), updated: z.boolean(), devices: z.array(PairedDevice) }),

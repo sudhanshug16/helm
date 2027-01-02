@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { cleanDeviceName } from "./device-name";
+import { cleanDeviceName, ClientProofSchema } from "./device-name";
 
 /**
  * Joining a Hub with a link, `<hub>/join#<token>`. The token works once and for a limited time, and is never a key: the
@@ -41,6 +41,7 @@ export const HubInviteAcceptInputSchema = HubInviteReadInputSchema.extend({
   deviceName: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
   kind: HubDeviceKindSchema.optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
+  clientProof: ClientProofSchema.optional(),
 });
 /** What `POST /api/invites/accept` answers. The key is shown this once. */
 export const HubInviteAcceptedSchema = z.object({ hubUrl: z.string(), email: z.string(), name: z.string(), apiKey: z.object({ key: z.string().min(1) }) });
@@ -84,7 +85,7 @@ export const helmJoinUri = (link: string): string => `helm://join?link=${encodeU
 export async function requestHubJoin<S extends z.ZodType>(
   join: HubJoinLink,
   schema: S,
-  opts: { accept?: { deviceName: string; kind?: HubDeviceKind; clientId?: string }; fetch: (url: string, init: RequestInit) => Promise<Response> },
+  opts: { accept?: { deviceName: string; kind?: HubDeviceKind; clientId?: string; clientProof?: string }; fetch: (url: string, init: RequestInit) => Promise<Response> },
 ): Promise<z.output<S>> {
   const host = new URL(join.hubUrl).host;
   // Not `AbortSignal.timeout`: React Native has none.

@@ -1,10 +1,12 @@
-import { cleanDeviceName, sanitizeDeviceName } from "@helm/protocol";
+import { cleanDeviceName, computePhoneProof, sanitizeDeviceName } from "@helm/protocol";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
 import * as Device from "expo-device";
+import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 
 const CLIENT_ID_KEY = "helm.phone.client_id";
+const CLIENT_SECRET_KEY = "helm.phone.client_secret";
 
 export interface DeviceNameInfo {
   deviceName?: string | null;
@@ -124,8 +126,19 @@ export function setDeviceInfoForTests(provider?: () => DeviceNameInfo): void {
 }
 
 let cachedClientId: string | undefined;
+let cachedClientSecret: string | undefined;
 
-/** Stable non-secret id for this phone installation so direct + Hub pairings of the same phone merge into one row. */
+function randomHex(bytes: number): string {
+  const arr = new Uint8Array(bytes);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < bytes; i++) arr[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Stable non-secret id for this phone installation. */
 export async function getPhoneClientId(): Promise<string> {
   if (cachedClientId) return cachedClientId;
   try {
@@ -137,8 +150,7 @@ export async function getPhoneClientId(): Promise<string> {
   } catch {
     // Storage unavailable; generate an ephemeral id below.
   }
-  const random = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 12)}`;
-  const id = `mob_${random}`;
+  const id = `mob_${Date.now().toString(36)}_${randomHex(12)}`;
   cachedClientId = id;
   try {
     await AsyncStorage.setItem(CLIENT_ID_KEY, id);
@@ -148,7 +160,43 @@ export async function getPhoneClientId(): Promise<string> {
   return id;
 }
 
-/** Test helper to clear the in-memory cached clientId between tests. */
+async function getPhoneClientSecret(): Promise<string> {
+  if (cachedClientSecret) return cachedClientSecret;
+  try {
+    const existing = Platform.OS === "web"
+      ? await AsyncStorage.getItem(CLIENT_SECRET_KEY)
+      : await SecureStore.getItemAsync(CLIENT_SECRET_KEY);
+    if (existing && existing.trim()) {
+      cachedClientSecret = existing.trim();
+      return cachedClientSecret;
+    }
+  } catch {
+    // Fall through and generate a new secret.
+  }
+  const secret = randomHex(32);
+  cachedClientSecret = secret;
+  try {
+    if (Platform.OS === "web") await AsyncStorage.setItem(CLIENT_SECRET_KEY, secret);
+    else await SecureStore.setItemAsync(CLIENT_SECRET_KEY, secret);
+  } catch {
+    // Best-effort persistence
+  }
+  return secret;
+}
+
+/**
+ * Stable `(clientId, clientProof)` for this phone installation. The secret stays on the phone;
+ * Hub and computers store only `hashPhoneProof(clientProof)` so rows merge only when proven to
+ * be the same phone install.
+ */
+export async function getPhoneIdentity(): Promise<{ clientId: string; clientProof: string }> {
+  const clientId = await getPhoneClientId();
+  const clientSecret = await getPhoneClientSecret();
+  return { clientId, clientProof: computePhoneProof(clientId, clientSecret) };
+}
+
+/** Test helper to clear the in-memory cached clientId & clientSecret between tests. */
 export function resetPhoneClientIdForTests(): void {
   cachedClientId = undefined;
+  cachedClientSecret = undefined;
 }

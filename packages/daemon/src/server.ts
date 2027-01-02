@@ -704,7 +704,7 @@ export class HelmDaemon {
           if (this.server) this.updates.configChanged();
         });
       }
-      if (entry.payload.table === "settings") {
+      if (origin === "remote" && entry.payload.table === "settings") {
         const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
         if (key.startsWith(REPLICATED_REVOKED_PREFIX)) {
           const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
@@ -1583,7 +1583,7 @@ export class HelmDaemon {
   }
 
   /** Close every open WebSocket and abort every active request belonging to a revoked device. */
-  private closeDeviceConnections(id: string): void {
+  private closeDeviceConnections(id: string, excludeController?: AbortController): void {
     const sockets = this.deviceSockets.get(id);
     if (sockets) {
       this.deviceSockets.delete(id);
@@ -1593,10 +1593,12 @@ export class HelmDaemon {
     }
     const controllers = this.deviceControllers.get(id);
     if (controllers) {
-      this.deviceControllers.delete(id);
-      for (const ac of controllers) {
+      for (const ac of [...controllers]) {
+        if (ac === excludeController) continue;
+        controllers.delete(ac);
         try { ac.abort(new Error("Device removed")); } catch { /* already aborted */ }
       }
+      if (controllers.size === 0) this.deviceControllers.delete(id);
     }
   }
 
@@ -1739,7 +1741,7 @@ export class HelmDaemon {
     }
 
     const res = this.pairingStore.removeDevice(id);
-    this.closeDeviceConnections(id);
+    this.closeDeviceConnections(id, excludeController);
     let pending = false;
     let pendingPodId: PodId | undefined;
     let revokedIds: string[] | undefined;
@@ -1796,10 +1798,15 @@ export class HelmDaemon {
     };
   }
 
-  /** `mesh.devices.rename`: update a paired device's name (and optional clientId). */
-  renamePairedDevice(id: string, name: string, opts: { auto?: boolean; clientId?: string } = {}) {
-    const updated = this.pairingStore.renameDevice(id, name, opts);
-    return { ok: true as const, updated, devices: this.listPairedDevices() };
+  /** `mesh.devices.rename`: update a paired device's name (and optional clientId/proof when called by the device itself). */
+  renamePairedDevice(
+    id: string,
+    name: string,
+    opts: { auto?: boolean; clientId?: string; clientProof?: string; isSelf?: boolean } = {},
+  ) {
+    const res = this.pairingStore.renameDevice(id, name, opts);
+    if (res.conflict) throw new HelmError("conflict", res.conflict);
+    return { ok: true as const, updated: res.updated, devices: this.listPairedDevices() };
   }
 
   /**
@@ -2617,7 +2624,8 @@ export class HelmDaemon {
             );
           } else if (tracked.signal && c.res?.body) {
             const origRes = c.res;
-            c.res = new Response(abortableReadableStream(origRes.body, tracked.signal, tracked.release), {
+            const origBody = origRes.body!;
+            c.res = new Response(abortableReadableStream(origBody, tracked.signal, tracked.release), {
               status: origRes.status,
               statusText: origRes.statusText,
               headers: origRes.headers,
@@ -2698,6 +2706,7 @@ export class HelmDaemon {
         parsed.data.kind,
         undefined,
         parsed.data.clientId,
+        parsed.data.clientProof,
       );
       if (!outcome.ok) {
         const rl = this.pairingRateLimiter.recordFailure(ip, ticketKey);
