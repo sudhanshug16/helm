@@ -3,9 +3,9 @@ import {
   ActivityIndicator, AppState, Platform, Pressable, StyleSheet, Text, TextInput, View,
   type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
-import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
+import { KeyboardAwareLegendList, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
 import type { LegendListRef } from "@legendapp/list/react-native";
-import { KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
+import { KeyboardController, KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
 import Animated, { useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
@@ -25,7 +25,7 @@ import {
 } from "../../lib/helm";
 import type { LocalFile, OutboxEntry } from "../../lib/outbox";
 import { resolveMobilePodLabel } from "../../lib/stream-store";
-import { useThemeColors } from "../../lib/theme";
+import { useReducedMotion, useThemeColors } from "../../lib/theme";
 import { mergeMessages, mergeRuns, messageDetails, messagePage, runPage } from "../../lib/tool-preview";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { BackgroundWork } from "./BackgroundWork";
@@ -35,7 +35,9 @@ import {
   CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD,
   getThreadScrollPosition,
   INITIAL_HISTORY_AUTO_LOAD_STATE,
+  resolveAnchoredEndSpace,
   resolveChatReflowAnchor,
+  resolveSubmissionAnchor,
   resolveThreadInitialScroll,
   sameMessages,
   sameRuns,
@@ -95,6 +97,7 @@ export function ThreadConversation({
 }) {
   const router = useRouter();
   const c = useThemeColors();
+  const reducedMotion = useReducedMotion();
   const s = useUi();
   const insets = useSafeAreaInsets();
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
@@ -167,8 +170,16 @@ export function ThreadConversation({
   const [viewportHeight, setViewportHeight] = useState(0);
   const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
   const [landedListKey, setLandedListKey] = useState<string | null>(null);
+  const [anchorMessageId, setAnchorMessageId] = useState<string | null>(null);
+  const [sendingWithKeyboard, setSendingWithKeyboard] = useState(false);
+  if (sendingWithKeyboard && !isKeyboardVisible) {
+    setSendingWithKeyboard(false);
+  }
 
   const listRef = useRef<LegendListRef | null>(null);
+  const { freeze, scrollMessageToEnd } = useKeyboardScrollToEnd({ listRef });
+  const threadIdRef = useRef<string>(threadId);
+  threadIdRef.current = threadId;
   const composerInputRef = useRef<TextInput>(null);
   const pagedOlder = useRef(false);
   const pagedOlderRuns = useRef(false);
@@ -233,6 +244,8 @@ export function ThreadConversation({
     setChoice(undefined);
     setError(undefined);
     setDismissedRunId(undefined);
+    setAnchorMessageId(null);
+    setSendingWithKeyboard(false);
     if (landingFallbackRef.current !== null) {
       clearTimeout(landingFallbackRef.current);
       landingFallbackRef.current = null;
@@ -370,8 +383,13 @@ export function ThreadConversation({
     const { draft: text, files: attached } = latest.current;
     const content = text.trim();
     if ((!content && !attached.length) || readOnly) return;
+    const targetThreadId = threadId;
+    const hasUserMessage =
+      messages.some((message) => message.authorType === "owner") || threadOutbox.length > 0;
+    const hasStartedTurn = runs.length > 0 || Boolean(activeRun || lastRun);
+    const keyboardVisible = KeyboardController.isVisible();
     try {
-      outbox.send({
+      const submitted = outbox.send({
         threadId,
         content,
         files: attached,
@@ -384,6 +402,40 @@ export function ThreadConversation({
       setFiles([]);
       setChoice(undefined);
       setError(undefined);
+
+      const nextAnchor = resolveSubmissionAnchor({
+        currentAnchorMessageId: anchorMessageId,
+        submittedMessageId: submitted.id,
+        hasStartedTurn,
+        hasUserMessage,
+        deliveryDeferred: !online,
+        queuedMessageCount: threadOutbox.length,
+      });
+      setAnchorMessageId(nextAnchor);
+
+      if (keyboardVisible) {
+        // Hold maintainScrollAtEnd off while the keyboard closes so dismissal and end-scroll never fight.
+        setSendingWithKeyboard(true);
+        composerInputRef.current?.blur();
+        requestAnimationFrame(() => {
+          if (threadIdRef.current !== targetThreadId) return;
+          void KeyboardController.dismiss()
+            .then(() => {
+              if (threadIdRef.current !== targetThreadId) return;
+              return scrollMessageToEnd({ animated: !reducedMotion, closeKeyboard: false });
+            })
+            .catch(() => {
+              freeze.set(false);
+            });
+        });
+      } else {
+        requestAnimationFrame(() => {
+          if (threadIdRef.current !== targetThreadId) return;
+          void scrollMessageToEnd({ animated: !reducedMotion, closeKeyboard: false }).catch(() => {
+            freeze.set(false);
+          });
+        });
+      }
     } catch (failure) {
       setError(errorText(failure));
     }
@@ -544,11 +596,20 @@ export function ThreadConversation({
   const feedDataKeyRef = useRef(feedDataKey);
   feedDataKeyRef.current = feedDataKey;
 
+  const anchoredEndSpace = useMemo(
+    () =>
+      resolveAnchoredEndSpace(rows, anchorMessageId, (row) =>
+        row.kind === "message" ? row.message.id : row.kind === "unsent" ? row.entry.id : null,
+      ),
+    [anchorMessageId, rows],
+  );
+
   const historyHasMore = Boolean(cursor) && online;
   const historyLeadingItemId = rows[0]?.key ?? null;
   const historyAutoLoadSuppressed =
     settling ||
     loadedListKey !== feedDataKey ||
+    anchoredEndSpace !== undefined ||
     reflowAnchorRef.current !== null ||
     reflowScrollPendingRef.current;
 
@@ -898,12 +959,14 @@ export function ThreadConversation({
           contentInsetAdjustmentBehavior="never"
           contentInsetEndAdjustment={contentInsetEndAdjustment}
           keyboardOffset={bottomInset}
-          keyboardLiftBehavior="whenAtEnd"
+          keyboardLiftBehavior={sendingWithKeyboard ? "persistent" : "whenAtEnd"}
+          freeze={freeze}
+          {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
           alignItemsAtEnd
           initialScrollAtEnd={initialScroll.initialScrollAtEnd}
           {...(initialScroll.initialScrollIndex ? { initialScrollIndex: initialScroll.initialScrollIndex } : {})}
           {...(initialScroll.initialScrollOffset !== undefined ? { initialScrollOffset: initialScroll.initialScrollOffset } : {})}
-          maintainScrollAtEnd={CHAT_MAINTAIN_SCROLL_AT_END}
+          maintainScrollAtEnd={sendingWithKeyboard ? false : CHAT_MAINTAIN_SCROLL_AT_END}
           maintainScrollAtEndThreshold={CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD}
           maintainVisibleContentPosition
           drawDistance={500}
@@ -936,6 +999,8 @@ export function ThreadConversation({
           onScroll={handleScroll}
           onScrollBeginDrag={() => {
             isDraggingRef.current = true;
+            // Cancel any in-flight programmatic scroll immediately on touch so end-following never fights the finger.
+            listRef.current?.cancelScroll();
             reflowAnchorRef.current = null;
             reflowScrollPendingRef.current = false;
             if (reflowSettleFrameRef.current !== null) {

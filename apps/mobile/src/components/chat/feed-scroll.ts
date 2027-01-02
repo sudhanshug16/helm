@@ -76,6 +76,41 @@ export function resolveThreadInitialScroll(
   };
 }
 
+/**
+ * Anchors only the first user message in a brand-new thread; follow-up messages
+ * land naturally at the bottom (matching T3 Code's submission anchor rule).
+ */
+export function resolveSubmissionAnchor(input: {
+  readonly currentAnchorMessageId: string | null;
+  readonly submittedMessageId: string;
+  readonly hasStartedTurn: boolean;
+  readonly hasUserMessage: boolean;
+  readonly deliveryDeferred: boolean;
+  readonly queuedMessageCount: number;
+}): string | null {
+  if (input.currentAnchorMessageId !== null) {
+    return input.currentAnchorMessageId;
+  }
+  if (input.deliveryDeferred || input.hasStartedTurn || input.hasUserMessage) {
+    return null;
+  }
+  return input.queuedMessageCount > 0 ? null : input.submittedMessageId;
+}
+
+export const CHAT_ANCHOR_TOP_OFFSET = 20;
+
+export function resolveAnchoredEndSpace<Row>(
+  rows: readonly Row[],
+  anchorMessageId: string | null,
+  getMessageId: (row: Row) => string | null,
+  anchorOffset = CHAT_ANCHOR_TOP_OFFSET,
+): { readonly anchorIndex: number; readonly anchorOffset: number } | undefined {
+  if (!anchorMessageId) return undefined;
+  const anchorIndex = rows.findIndex((row) => getMessageId(row) === anchorMessageId);
+  if (anchorIndex < 0) return undefined;
+  return { anchorIndex, anchorOffset };
+}
+
 /* ------------------------------------------------------------------------ */
 /* Reflow reading-line anchor (adapted from T3 Code)                        */
 /* ------------------------------------------------------------------------ */

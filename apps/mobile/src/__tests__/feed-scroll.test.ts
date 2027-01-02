@@ -6,8 +6,10 @@ import {
   getThreadScrollPosition,
   HISTORY_MAX_CONSECUTIVE_AUTO_LOADS,
   INITIAL_HISTORY_AUTO_LOAD_STATE,
+  resolveAnchoredEndSpace,
   resolveChatReflowAnchor,
   resolveHistoryPrefetchDistance,
+  resolveSubmissionAnchor,
   resolveThreadInitialScroll,
   sameMessages,
   saveThreadScrollPosition,
@@ -177,6 +179,46 @@ describe("history auto-load state machine", () => {
       }
     }
     expect(loads).toBe(HISTORY_MAX_CONSECUTIVE_AUTO_LOADS);
+  });
+});
+
+describe("submission anchor & anchored end space", () => {
+  test("anchors only the first user message in a brand-new thread", () => {
+    expect(
+      resolveSubmissionAnchor({
+        currentAnchorMessageId: null,
+        submittedMessageId: "msg_1",
+        hasStartedTurn: false,
+        hasUserMessage: false,
+        deliveryDeferred: false,
+        queuedMessageCount: 0,
+      }),
+    ).toBe("msg_1");
+  });
+
+  test("follow-up messages land at the bottom without anchoring", () => {
+    expect(
+      resolveSubmissionAnchor({
+        currentAnchorMessageId: null,
+        submittedMessageId: "msg_2",
+        hasStartedTurn: true,
+        hasUserMessage: true,
+        deliveryDeferred: false,
+        queuedMessageCount: 0,
+      }),
+    ).toBeNull();
+  });
+
+  test("resolves anchoredEndSpace across unsent-to-stored transition", () => {
+    const rows = [
+      { kind: "unsent", id: "msg_1" },
+      { kind: "live", id: "msg_live" },
+    ];
+    expect(resolveAnchoredEndSpace(rows, "msg_1", (r) => r.id, 20)).toEqual({
+      anchorIndex: 0,
+      anchorOffset: 20,
+    });
+    expect(resolveAnchoredEndSpace(rows, null, (r) => r.id, 20)).toBeUndefined();
   });
 });
 
