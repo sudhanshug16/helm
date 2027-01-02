@@ -1035,6 +1035,7 @@ export function AppPageView(props: AppPageViewProps) {
   }, [appCompany, rootDoc.id]);
 
   const ctx: AppPageContext = {
+    appId: rootDoc.id,
     doc: activeDoc,
     pageId: activePageId,
     mode,

@@ -17,10 +17,11 @@ import type { McpClientManager } from "../tools/mcp-client";
 import { promptToolNames } from "./mcp-compact";
 import { mcpAccessDeniedMessage, mcpServerInventory, roleAllowsMcpServer, type McpOAuthStatusFn, type McpServerAccessInfo } from "./mcp-access";
 import type { SecretRequestManager } from "../secrets/secret-requests";
+import { confirmLastingChangeIfExternalEvent } from "./external-event-guard";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface AutomationToolDeps {
-  core: Pick<HelmCore, "automationRuns" | "getRole"> & Partial<Pick<HelmCore, "runs" | "getDefaultRoleId">>;
+  core: Pick<HelmCore, "automationRuns" | "getRole"> & Partial<Pick<HelmCore, "runs" | "getDefaultRoleId" | "startedByTrigger">>;
   store: AutomationStore;
   runner: AutomationRunner;
   hub: HubClient;
@@ -139,7 +140,15 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
       "ctx has mcp.call(serverId, tool, args), kv.get/set/delete/list, log(...), input, event. Return what was found: the result comes back to you, and ctx.notify({title, body}) only writes it in the run's log. " +
       "It does not start by itself: helm_schedule_save does that. No fetch/process/imports. Syntax errors are rejected; N+1 lint warnings are returned.",
     input: SaveInput,
-    run: async (i) => {
+    run: async (i, ctx) => {
+      await confirmLastingChangeIfExternalEvent(
+        { core, secretRequests: deps.secretRequests },
+        ctx,
+        {
+          title: `Save automation "${i.manifest.name}"?`,
+          summary: `Would save local script "${i.manifest.id}".`,
+        },
+      );
       const dropped = store.legacyTriggers(i.manifest.id, i.manifest.scope);
       const res = store.save(i);
       return {
@@ -203,7 +212,17 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     title: "Delete automation",
     description: "Delete a personal App or Automation (its code and manifest; run history is kept).",
     input: Id,
-    run: async (i) => ({ deleted: store.delete(i.id) }),
+    run: async (i, ctx) => {
+      await confirmLastingChangeIfExternalEvent(
+        { core, secretRequests: deps.secretRequests },
+        ctx,
+        {
+          title: `Delete automation "${i.id}"?`,
+          summary: `Would delete local script "${i.id}".`,
+        },
+      );
+      return { deleted: store.delete(i.id) };
+    },
   });
 
   reg.register({

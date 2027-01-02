@@ -603,8 +603,8 @@ export default function AppInUseScreen() {
         await pod.appsApi().bindSlot({ appId, slot, connectionId });
         setReloadTick((n) => n + 1);
       },
-      loadRecordHistory: async (input) => (await pod.appsApi().recordHistory(input)).items,
-      loadRecordComments: async (input) => (await pod.appsApi().recordComments(input)).items,
+      loadRecordHistory: async (input) => (await pod.appsApi().recordHistory({ ...input, appId })).items,
+      loadRecordComments: async (input) => (await pod.appsApi().recordComments({ ...input, appId })).items,
       postRecordComment: async ({ componentId, recordId, text, shownConnectionName }) => {
         const actionKey = appActionId({ kind: "recordComment", componentId });
         if (!actionKey) {

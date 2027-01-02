@@ -121,7 +121,6 @@ export function RecordHistoryPart({
   );
   const connMatch = ctx.pageResult?.connections.find((c) => c.slot === component.connection);
   const connPending = Boolean(connMatch && connMatch.state !== "matched");
-  const effectiveConnection = connMatch?.boundConnectionId ?? component.connection;
   const [items, setItems] = useState<HistoryEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -134,7 +133,8 @@ export function RecordHistoryPart({
     setError(null);
     try {
       const res = await ctx.api.recordHistory({
-        connection: effectiveConnection,
+        appId: ctx.appId,
+        connection: component.connection,
         resource: component.resource,
         recordId,
         limit: 50,
@@ -145,7 +145,7 @@ export function RecordHistoryPart({
     } finally {
       setLoading(false);
     }
-  }, [component.resource, connPending, ctx.api, ctx.offline, effectiveConnection, recordId]);
+  }, [component.connection, component.resource, connPending, ctx.api, ctx.appId, ctx.offline, recordId]);
 
   useEffect(() => {
     setItems(null);
@@ -309,7 +309,6 @@ export function RecordCommentsPart({
   );
   const connMatch = ctx.pageResult?.connections.find((c) => c.slot === component.connection);
   const connPending = Boolean(connMatch && connMatch.state !== "matched");
-  const effectiveConnection = connMatch?.boundConnectionId ?? component.connection;
   const commentDraftKey = recordId ? `app.comment.${ctx.doc.id}.${componentId}.${recordId}` : undefined;
   const [items, setItems] = useState<CommentEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -327,7 +326,8 @@ export function RecordCommentsPart({
     setError(null);
     try {
       const res = await ctx.api.recordComments({
-        connection: effectiveConnection,
+        appId: ctx.appId,
+        connection: component.connection,
         resource: component.resource,
         recordId,
       });
@@ -337,7 +337,7 @@ export function RecordCommentsPart({
     } finally {
       setLoading(false);
     }
-  }, [component.resource, connPending, ctx.api, ctx.offline, effectiveConnection, recordId]);
+  }, [component.connection, component.resource, connPending, ctx.api, ctx.appId, ctx.offline, recordId]);
 
   useEffect(() => {
     setItems(null);

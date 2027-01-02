@@ -3,6 +3,7 @@ import type {
   ActionId,
   AppAction,
   AppDoc,
+  AppId,
   AppOrigin,
   AppSourceErrorKind,
   AppSourceState,
@@ -227,6 +228,8 @@ export function toStudioQueryResults(
 
 /** Context passed down from `AppPageView` into every part renderer. */
 export interface AppPageContext {
+  /** Saved root app id (stays set to the parent app even when rendering an auto-generated record page). */
+  appId: AppId;
   doc: AppDoc;
   pageId: PageId;
   mode: AppViewMode;

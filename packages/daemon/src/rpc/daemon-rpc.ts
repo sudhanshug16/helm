@@ -13,6 +13,7 @@ import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { inspectChat, publishChatDebug } from "../debug/chat-debug";
 import { SlackSessionError } from "../slack/session";
+import { isCallerAllowedForRpc } from "./access";
 import { m, system, type DaemonMethod, type DaemonRpcContext } from "./method";
 
 const Empty = z.object({}).default({});
@@ -55,6 +56,7 @@ export const DaemonMethods = {
     return d.updates.configChanged();
   }),
   "run.dispatch": system(DaemonSystemMethods["run.dispatch"], (p, d) => {
+    if (p.threadId) d.core.threads.requireVisible(p.threadId);
     if (p.timezone) d.core.noteTimezone(p.timezone);
     return d.runtime.dispatch({ ...p, fromPhone: p.from === "phone" });
   }),
@@ -172,7 +174,12 @@ export const DaemonMethods = {
   "mesh.ticket.status": system(DaemonSystemMethods["mesh.ticket.status"], (p, d) => d.getPairingTicketStatus(p.ticketId)),
   "mesh.ticket.cancel": system(DaemonSystemMethods["mesh.ticket.cancel"], (p, d) => d.cancelPairingTicket(p.ticketId)),
   "mesh.devices.list": system(DaemonSystemMethods["mesh.devices.list"], (_p, d) => ({ devices: d.listPairedDevices() })),
-  "mesh.devices.remove": system(DaemonSystemMethods["mesh.devices.remove"], (p, d) => d.removePairedDevice(p.id)),
+  "mesh.devices.remove": system(DaemonSystemMethods["mesh.devices.remove"], (p, d, ctx) => {
+    if (ctx.callerKind === "phone" && (!ctx.deviceId || p.id !== ctx.deviceId)) {
+      throw new HelmError("forbidden", "A phone can only remove itself.");
+    }
+    return d.removePairedDevice(p.id);
+  }),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
 
@@ -250,11 +257,16 @@ export const DaemonMethods = {
   "debug.inspectChat": system(DaemonSystemMethods["debug.inspectChat"], (p, d) => inspectChat(d, p.ref)),
   "debug.publishChat": system(DaemonSystemMethods["debug.publishChat"], (p, d) => publishChatDebug(d, p.ref)),
   "chats.uis": system(DaemonSystemMethods["chats.uis"], async (p, d) => {
-    const raw = p.ids?.length
+    if (p.threadId) d.core.threads.requireVisible(p.threadId);
+    const raw = (p.ids?.length
       ? d.core.chatUis.listByIds(p.ids).filter((ui) => !p.threadId || ui.threadId === p.threadId)
       : p.threadId
         ? d.core.chatUis.listByThread(p.threadId)
-        : [];
+        : []
+    ).filter((ui) => {
+      const th = d.core.getThread(ui.threadId);
+      return th !== undefined && th.kind !== "system_internal";
+    });
     if (p.includePayloads) {
       await Promise.all(
         raw.map((ui) => {
@@ -281,8 +293,7 @@ export const DaemonMethods = {
     });
   }),
   "chats.export": system(DaemonSystemMethods["chats.export"], (p, d) => {
-    const thread = d.core.getThread(p.threadId);
-    if (!thread || thread.kind === "system_internal") throw new HelmError("not_found", `thread not found: ${p.threadId}`);
+    const thread = d.core.threads.requireVisible(p.threadId);
     const task = thread.taskId ? d.core.tasks.get(thread.taskId) : undefined;
     const messages = d.core.threads.transcript(thread.id);
     const uis = d.core.chatUis.listByThread(thread.id);
@@ -429,7 +440,12 @@ export const DaemonMethods = {
   "apps.updateCheck": system(DaemonSystemMethods["apps.updateCheck"], (p, d, ctx) => d.apps.sync.updateCheck(p, ctx.signal)),
   "apps.resolveConflict": system(DaemonSystemMethods["apps.resolveConflict"], (p, d) => d.apps.sync.resolveConflict(p)),
   "company.setup.status": system(DaemonSystemMethods["company.setup.status"], (_p, d, ctx) => d.apps.sync.setupStatus(ctx.signal)),
-  "company.setup.sync": system(DaemonSystemMethods["company.setup.sync"], (p, d, ctx) => d.apps.sync.setupSync(p, ctx.signal)),
+  "company.setup.sync": system(DaemonSystemMethods["company.setup.sync"], (p, d, ctx) => {
+    if (ctx.callerKind === "phone" && p.agreed && p.agreed.length > 0) {
+      throw new HelmError("forbidden", "Allowing local programs on this computer must be done from a computer.");
+    }
+    return d.apps.sync.setupSync(p, ctx.signal);
+  }),
   "company.setup.goBack": system(DaemonSystemMethods["company.setup.goBack"], (p, d, ctx) => d.apps.sync.setupGoBack(p, ctx.signal)),
   "company.setup.resolveConflict": system(DaemonSystemMethods["company.setup.resolveConflict"], (p, d) => d.apps.sync.setupResolveConflict(p)),
   "company.setup.give": system(DaemonSystemMethods["company.setup.give"], (p, d, ctx) => d.apps.sync.setupGive(p, ctx.signal)),
@@ -486,6 +502,17 @@ export async function handleRpc(daemon: HelmDaemon, raw: unknown, ctx: DaemonRpc
   const id = typeof req?.id === "string" && req.id ? req.id : "";
   if (!id || typeof req.method !== "string") {
     return { id, ok: false, error: { code: "bad_request", message: "request needs string id and method" } };
+  }
+  const callerKind = ctx.callerKind ?? "owner";
+  if (!isCallerAllowedForRpc(req.method, callerKind)) {
+    return {
+      id,
+      ok: false,
+      error: {
+        code: "forbidden",
+        message: callerKind === "phone" ? "A paired phone cannot do this." : "Only from this computer.",
+      },
+    };
   }
   if (Object.prototype.hasOwnProperty.call(RpcMethods, req.method)) {
     return dispatchRpc(daemon.rpcHandlers, { id, method: req.method, params: req.params }, ctx);

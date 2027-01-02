@@ -1,3 +1,4 @@
+import { canonicalJson, sha256Hex } from "./canonical";
 import type { HubTemplateCommand } from "./hub-join";
 import { z } from "zod";
 import { HubWebhookId } from "./ids";
@@ -660,20 +661,169 @@ export type HubMasterTemplateInput = z.input<typeof HubMasterTemplateSchema>;
 export const formatVisibleCommandText = (text: string): string =>
   text.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
 
-/** Format one local command (stdio tool or script) for consent prompts, audit logs, and exact agreement matching. */
+const quoteCmdPart = (part: string): string =>
+  /^[\w@%+=:,./~$-]+$/.test(part) ? part : JSON.stringify(part);
+
+/** Describe the source of an environment variable value (secrets by name, env vars by name, or literal). */
+export function formatSetupEnvSource(raw: unknown): string {
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
+  const secretBraced = /^\$\{secret:([^}]+)\}$/.exec(s);
+  if (secretBraced) return `secret:${secretBraced[1]}`;
+  const secretPlain = /^secret:(.+)$/.exec(s);
+  if (secretPlain) return `secret:${secretPlain[1]}`;
+  const envBraced = /^\$\{env:([^}]+)\}$/.exec(s);
+  if (envBraced) return `env:${envBraced[1]}`;
+  const envPlain = /^env:(.+)$/.exec(s);
+  if (envPlain) return `env:${envPlain[1]}`;
+  return JSON.stringify(s);
+}
+
+/** Normalize an env map to sorted string entries. */
+export function normalizeSetupEnv(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(raw as Record<string, unknown>).sort()) {
+    const val = (raw as Record<string, unknown>)[key];
+    if (val === undefined || val === null) continue;
+    out[key] = typeof val === "string" ? val : String(val);
+  }
+  return out;
+}
+
+/** Extract sorted unique connection names declared by a script automation item. */
+export function extractSetupScriptConnections(data: Record<string, unknown>): string[] {
+  const set = new Set<string>();
+  const addList = (raw: unknown) => {
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        if (typeof entry === "string" && entry.trim()) set.add(entry.trim());
+      }
+    } else if (raw && typeof raw === "object") {
+      for (const key of Object.keys(raw as Record<string, unknown>)) {
+        if (key.trim()) set.add(key.trim());
+      }
+    }
+  };
+  addList(data.connections);
+  addList(data.allowedConnections);
+  addList(data.mcpServers);
+  if (data.manifest && typeof data.manifest === "object" && !Array.isArray(data.manifest)) {
+    const m = data.manifest as Record<string, unknown>;
+    addList(m.connections);
+    addList(m.allowedConnections);
+    addList(m.mcpServers);
+  }
+  return [...set].sort();
+}
+
+/** Hash a script's code, extra files, and declared connections so any change requires fresh consent. */
+export function hashSetupScript(data: Record<string, unknown>): { codeHash: string; connections: string[] } {
+  const code = typeof data.code === "string" ? data.code : "";
+  const files: Record<string, string> = {};
+  if (data.files && typeof data.files === "object" && !Array.isArray(data.files)) {
+    for (const k of Object.keys(data.files as Record<string, unknown>).sort()) {
+      const v = (data.files as Record<string, unknown>)[k];
+      if (typeof v === "string") files[k] = v;
+    }
+  }
+  const connections = extractSetupScriptConnections(data);
+  const codeHash = sha256Hex(canonicalJson({ code, files, connections })).slice(0, 12);
+  return { codeHash, connections };
+}
+
+export type SetupExecutionSpec =
+  | {
+      kind: "stdio";
+      command: string;
+      args: string[];
+      cwd: string;
+      env: Record<string, string>;
+    }
+  | {
+      kind: "script";
+      scriptId: string;
+      codeHash: string;
+      connections: string[];
+    };
+
+/** Format one local stdio command (command, args, working folder, and env sources) for consent prompts & matching. */
 export function formatSetupCommand(
   name: string,
   command: string,
   args: readonly unknown[] = [],
+  opts: { cwd?: unknown; env?: unknown } = {},
 ): HubTemplateCommand {
   const parts = [command.trim(), ...args.map((part) => String(part))];
-  const formatted = parts
-    .map((part) => (/^[\w@%+=:,./~$-]+$/.test(part) ? part : JSON.stringify(part)))
-    .join(" ");
+  let formatted = parts.map(quoteCmdPart).join(" ");
+  const cwd = typeof opts.cwd === "string" ? opts.cwd.trim() : "";
+  if (cwd) {
+    formatted += ` in ${quoteCmdPart(cwd)}`;
+  }
+  const env = normalizeSetupEnv(opts.env);
+  const envKeys = Object.keys(env);
+  if (envKeys.length > 0) {
+    const envDesc = envKeys.map((k) => `${k}=${formatSetupEnvSource(env[k])}`).join(", ");
+    formatted += ` [env: ${envDesc}]`;
+  }
   return {
     name: formatVisibleCommandText(name),
     command: formatVisibleCommandText(formatted),
   };
+}
+
+/** Format one local script automation (id, connections, and content hash) for consent prompts & matching. */
+export function formatSetupScript(
+  name: string,
+  scriptId: string,
+  data: Record<string, unknown>,
+): HubTemplateCommand {
+  const { codeHash, connections } = hashSetupScript(data);
+  let formatted = `script ${quoteCmdPart(scriptId)}`;
+  if (connections.length > 0) {
+    formatted += ` [connections: ${connections.join(", ")}]`;
+  }
+  formatted += ` #${codeHash}`;
+  return {
+    name: formatVisibleCommandText(name),
+    command: formatVisibleCommandText(formatted),
+  };
+}
+
+/** Explain in plain words what changed between a previously agreed execution spec and a new one. */
+export function describeSetupExecutionChange(prev: SetupExecutionSpec, next: SetupExecutionSpec): string {
+  if (prev.kind !== next.kind) return "execution type changed";
+  const notes: string[] = [];
+  if (prev.kind === "stdio" && next.kind === "stdio") {
+    if (prev.command !== next.command) notes.push(`changed program to ${formatVisibleCommandText(next.command)}`);
+    if (canonicalJson(prev.args) !== canonicalJson(next.args)) notes.push("changed arguments");
+    if (prev.cwd !== next.cwd) {
+      notes.push(next.cwd ? `changed folder to ${formatVisibleCommandText(next.cwd)}` : "cleared working folder");
+    }
+    const allKeys = [...new Set([...Object.keys(prev.env), ...Object.keys(next.env)])].sort();
+    for (const k of allKeys) {
+      const a = prev.env[k];
+      const b = next.env[k];
+      if (a === undefined && b !== undefined) {
+        notes.push(`added env ${formatVisibleCommandText(k)} (${formatVisibleCommandText(formatSetupEnvSource(b))})`);
+      } else if (a !== undefined && b === undefined) {
+        notes.push(`removed env ${formatVisibleCommandText(k)}`);
+      } else if (a !== b) {
+        notes.push(`changed env ${formatVisibleCommandText(k)} to ${formatVisibleCommandText(formatSetupEnvSource(b))}`);
+      }
+    }
+  } else if (prev.kind === "script" && next.kind === "script") {
+    if (canonicalJson(prev.connections) !== canonicalJson(next.connections)) {
+      notes.push(
+        next.connections.length > 0
+          ? `changed connections to ${next.connections.join(", ")}`
+          : "removed connections",
+      );
+    }
+    if (prev.codeHash !== next.codeHash) {
+      notes.push("script code changed");
+    }
+  }
+  return notes.join("; ");
 }
 
 /**
@@ -697,7 +847,7 @@ export function setupCommandsFromItems(
           (typeof item.id === "string" && item.id.trim()) ||
           "Connection";
         const args = Array.isArray(data.args) ? data.args : [];
-        out.push(formatSetupCommand(label, data.command, args));
+        out.push(formatSetupCommand(label, data.command, args, { cwd: data.cwd, env: data.env }));
       }
       continue;
     }
@@ -715,7 +865,7 @@ export function setupCommandsFromItems(
           (typeof data.id === "string" && data.id.trim()) ||
           (typeof item.id === "string" && item.id.trim()) ||
           label;
-        out.push(formatSetupCommand(label, "script", [scriptId]));
+        out.push(formatSetupScript(label, scriptId, data));
       }
     }
   }
@@ -726,7 +876,13 @@ export function setupCommandsFromItems(
 export const templateCommands = (template: Pick<HubMasterTemplate, "mcpServers"> | null): HubTemplateCommand[] =>
   (template?.mcpServers ?? [])
     .filter((server) => server.transport === "stdio" && server.command)
-    .map(({ name, command, args = [] }) => formatSetupCommand(name, command!, args));
+    .map(({ name, command, args = [], requiredSecrets }) => {
+      const env: Record<string, string> = {};
+      for (const sec of requiredSecrets ?? []) {
+        if (sec.target === "env") env[sec.name] = `secret:${sec.key}`;
+      }
+      return formatSetupCommand(name, command!, args, { env });
+    });
 
 let masterTemplateJsonSchema: Record<string, unknown> | undefined;
 

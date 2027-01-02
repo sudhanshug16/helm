@@ -38,6 +38,7 @@ import {
 import { z } from "zod";
 import type { AttachmentStore } from "../attachments/store";
 import type { AppsService } from "../apps/index";
+import { confirmLastingChangeIfExternalEvent } from "./external-event-guard";
 import {
   AppLookService,
   discoverConnectionMetadata,
@@ -1341,6 +1342,14 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       return { ok: true, data: parsed.data };
     },
     run: async (i, ctx) => {
+      await confirmLastingChangeIfExternalEvent(
+        { core: deps.core, secretRequests: deps.secretRequests },
+        ctx,
+        {
+          title: `Create app "${i.name ?? "New app"}"?`,
+          summary: "Would save a new app on your computer.",
+        },
+      );
       markBuildTurn(ctx);
 
       // Path A: "Keep as app" from a ChatUi (`ui_...`)
@@ -1526,6 +1535,14 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       return { ok: true, data: { ...base.data, ops: opsParsed.data } };
     },
     run: async (i, ctx) => {
+      await confirmLastingChangeIfExternalEvent(
+        { core: deps.core, secretRequests: deps.secretRequests },
+        ctx,
+        {
+          title: `Change app "${i.appId}"?`,
+          summary: `Would modify saved app "${i.appId}" (${i.ops.length} change${i.ops.length === 1 ? "" : "s"}).`,
+        },
+      );
       markBuildTurn(ctx);
       let currentDoc: AppDoc;
       try {

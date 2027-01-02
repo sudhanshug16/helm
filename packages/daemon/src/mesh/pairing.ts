@@ -9,7 +9,14 @@ export const DEVICE_TOKEN_PREFIX = "hp_";
 export const TICKET_PREFIX = "pt_";
 
 const LAST_USED_THROTTLE_MS = 60_000;
-const REPLICATED_DEVICES_KEY = "mesh.pairedDevices";
+/** Per-device replicated setting prefix (`mesh.pairedDevice.<deviceId>`). */
+export const REPLICATED_DEVICE_PREFIX = "mesh.pairedDevice.";
+/** Monotonic per-device revocation tombstone prefix (`mesh.revokedDevice.<deviceId>`). */
+export const REPLICATED_REVOKED_PREFIX = "mesh.revokedDevice.";
+
+export function hashPairingKey(value: string): string {
+  return sha256Hex(value);
+}
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -32,6 +39,7 @@ export interface ReplicatedDeviceRecord {
 export interface ReplicatedSettingsSink {
   get<T>(key: string, fallback: T): T;
   set(key: string, value: unknown): void;
+  list(prefix?: string): Record<string, unknown>;
 }
 
 export interface CreatedPairingTicket {
@@ -201,6 +209,29 @@ export class PairingStore {
     return res.changes > 0;
   }
 
+  /** Read-only check: true iff `rawTicket` matches an unused, uncancelled, unexpired ticket compatible with `requestedKind`. */
+  hasPendingValidTicket(rawTicket: string, requestedKind?: PairTicketKind, nowMs = this.now()): boolean {
+    const trimmed = rawTicket.trim();
+    if (!trimmed) return false;
+    const row = this.db
+      .query(
+        `SELECT kind, expires_at, used_at, cancelled_at
+         FROM pairing_tickets WHERE token_hash = ?`,
+      )
+      .get(sha256Hex(trimmed)) as
+      | {
+          kind: PairTicketKind;
+          expires_at: string;
+          used_at: string | null;
+          cancelled_at: string | null;
+        }
+      | null;
+    if (!row || row.used_at || row.cancelled_at) return false;
+    if (Date.parse(row.expires_at) <= nowMs) return false;
+    if (requestedKind === "computer" && row.kind === "phone") return false;
+    return true;
+  }
+
   exchangeTicket(
     rawTicket: string,
     deviceName: string,
@@ -298,8 +329,6 @@ export class PairingStore {
     if (!token.startsWith(DEVICE_TOKEN_PREFIX)) return null;
     const hash = sha256Hex(token);
 
-    // Check replicated revocations first so a device removed on another mesh computer is rejected immediately.
-    const replicatedMap = this.readReplicatedMap();
     const row = this.db
       .query(
         `SELECT id, name, kind, last_used_at, revoked_at
@@ -316,9 +345,7 @@ export class PairingStore {
       | null;
 
     if (row) {
-      if (row.revoked_at) return null;
-      const rep = replicatedMap[row.id];
-      if (rep?.revokedAt) return null;
+      if (row.revoked_at || this.isRevokedReplicated(row.id)) return null;
       const lastMs = row.last_used_at ? Date.parse(row.last_used_at) : 0;
       if (!lastMs || nowMs - lastMs >= LAST_USED_THROTTLE_MS) {
         this.db.query(`UPDATE paired_devices SET last_used_at = ? WHERE id = ?`).run(new Date(nowMs).toISOString(), row.id);
@@ -326,9 +353,9 @@ export class PairingStore {
       return { id: row.id, name: row.name, kind: row.kind };
     }
 
-    // Fallback to replicated hash from a paired solo-mesh computer (never raw tokens).
-    for (const rec of Object.values(replicatedMap)) {
-      if (!rec.revokedAt && rec.tokenHash === hash) {
+    // Fallback to per-device replicated records from paired solo-mesh computers (never raw tokens).
+    for (const rec of this.readReplicatedDevices()) {
+      if (rec.tokenHash === hash && !rec.revokedAt && !this.isRevokedReplicated(rec.id)) {
         return { id: rec.id, name: rec.name, kind: rec.kind };
       }
     }
@@ -337,7 +364,6 @@ export class PairingStore {
 
   listDevices(): PairedDevice[] {
     const byId = new Map<string, PairedDevice>();
-    const replicatedMap = this.readReplicatedMap();
     const rows = this.db
       .query(
         `SELECT id, name, kind, created_at, last_used_at, revoked_at
@@ -351,10 +377,10 @@ export class PairingStore {
       last_used_at: string | null;
       revoked_at: string | null;
     }[];
-    const locallyRevoked = new Set<string>();
+    const revoked = new Set<string>();
     for (const row of rows) {
-      if (row.revoked_at || replicatedMap[row.id]?.revokedAt) {
-        locallyRevoked.add(row.id);
+      if (row.revoked_at || this.isRevokedReplicated(row.id)) {
+        revoked.add(row.id);
         continue;
       }
       byId.set(row.id, {
@@ -365,8 +391,8 @@ export class PairingStore {
         ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
       });
     }
-    for (const rec of Object.values(replicatedMap)) {
-      if (rec.revokedAt || locallyRevoked.has(rec.id) || byId.has(rec.id)) continue;
+    for (const rec of this.readReplicatedDevices()) {
+      if (rec.revokedAt || this.isRevokedReplicated(rec.id) || revoked.has(rec.id) || byId.has(rec.id)) continue;
       byId.set(rec.id, {
         id: rec.id,
         name: rec.name,
@@ -385,33 +411,46 @@ export class PairingStore {
       .run(nowIso, id);
     let repChanged = false;
     if (this.replicated) {
-      const map = this.readReplicatedMap();
-      const existing = map[id];
-      if (existing && !existing.revokedAt) {
-        map[id] = { ...existing, revokedAt: nowIso };
-        this.replicated.set(REPLICATED_DEVICES_KEY, map);
+      const hadRep = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null) !== null;
+      const alreadyRevoked = this.isRevokedReplicated(id);
+      if (!alreadyRevoked && (localRes.changes > 0 || hadRep)) {
+        this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${id}`, { id, revokedAt: nowIso });
         repChanged = true;
       }
     }
     return localRes.changes > 0 || repChanged;
   }
 
-  private readReplicatedMap(): Record<string, ReplicatedDeviceRecord> {
-    if (!this.replicated) return {};
+  private isRevokedReplicated(id: string): boolean {
+    if (!this.replicated) return false;
     try {
-      const raw = this.replicated.get<Record<string, ReplicatedDeviceRecord> | null>(REPLICATED_DEVICES_KEY, null);
-      return raw && typeof raw === "object" ? { ...raw } : {};
+      const raw = this.replicated.get<unknown>(`${REPLICATED_REVOKED_PREFIX}${id}`, null);
+      return raw !== null && raw !== undefined;
     } catch {
-      return {};
+      return false;
+    }
+  }
+
+  private readReplicatedDevices(): ReplicatedDeviceRecord[] {
+    if (!this.replicated) return [];
+    try {
+      const entries = this.replicated.list(REPLICATED_DEVICE_PREFIX);
+      const out: ReplicatedDeviceRecord[] = [];
+      for (const value of Object.values(entries)) {
+        if (value && typeof value === "object" && typeof (value as ReplicatedDeviceRecord).id === "string" && typeof (value as ReplicatedDeviceRecord).tokenHash === "string") {
+          out.push(value as ReplicatedDeviceRecord);
+        }
+      }
+      return out;
+    } catch {
+      return [];
     }
   }
 
   private syncReplicatedDevice(record: ReplicatedDeviceRecord): void {
     if (!this.replicated) return;
     try {
-      const map = this.readReplicatedMap();
-      map[record.id] = record;
-      this.replicated.set(REPLICATED_DEVICES_KEY, map);
+      this.replicated.set(`${REPLICATED_DEVICE_PREFIX}${record.id}`, record);
     } catch {
       // Best-effort sync to replicated core settings; local SQLite remains authoritative
     }
@@ -421,10 +460,10 @@ export class PairingStore {
 export interface PairingRateLimitOptions {
   /** Time window for counting wrong guesses (default 10 minutes). */
   windowMs?: number;
-  /** Max wrong guesses per IP before hard 429 lockout (default 5). */
+  /** Max wrong guesses per address before hard 429 lockout (default 5). */
   maxFailuresPerIp?: number;
-  /** Max wrong guesses globally across all IPs before hard 429 lockout (default 20). */
-  maxFailuresGlobal?: number;
+  /** Max wrong guesses per ticket before hard 429 lockout (default 5). */
+  maxFailuresPerTicket?: number;
   /** Initial progressive delay after the first wrong guess (default 250ms). */
   baseDelayMs?: number;
   /** Cap on progressive delay per wrong guess (default 4000ms). */
@@ -434,24 +473,23 @@ export interface PairingRateLimitOptions {
 }
 
 /**
- * Slows down and blocks brute-force guesses against `POST /api/pair/exchange`.
- * Every wrong guess incurs exponential backoff (`baseDelayMs * 2^(n-1)`) and
- * exceeds `maxFailuresPerIp` → HTTP 429 with `Retry-After`.
+ * Slows down and blocks wrong guesses against `POST /api/pair/exchange` per address and per ticket.
+ * Never maintains a global cross-IP lockout so strangers cannot lock out the person.
  */
 export class PairingRateLimiter {
   private readonly windowMs: number;
   private readonly maxFailuresPerIp: number;
-  private readonly maxFailuresGlobal: number;
+  private readonly maxFailuresPerTicket: number;
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
   private readonly now: () => number;
   private readonly byIp = new Map<string, number[]>();
-  private globalFailures: number[] = [];
+  private readonly byTicket = new Map<string, number[]>();
 
   constructor(opts: PairingRateLimitOptions = {}) {
     this.windowMs = opts.windowMs ?? 10 * 60_000;
     this.maxFailuresPerIp = opts.maxFailuresPerIp ?? 5;
-    this.maxFailuresGlobal = opts.maxFailuresGlobal ?? 20;
+    this.maxFailuresPerTicket = opts.maxFailuresPerTicket ?? opts.maxFailuresPerIp ?? 5;
     this.baseDelayMs = opts.baseDelayMs ?? 250;
     this.maxDelayMs = opts.maxDelayMs ?? 4000;
     this.now = opts.now ?? (() => Date.now());
@@ -462,10 +500,9 @@ export class PairingRateLimiter {
     return list.filter((t) => t > cutoff);
   }
 
-  /** Check before processing an exchange request. Returns `retryAfterSec` when blocked. */
-  checkBlocked(ip: string): { blocked: boolean; retryAfterSec: number } {
+  /** Check whether wrong guesses for this address or ticket are currently blocked. */
+  checkBlocked(ip: string, ticketKey?: string): { blocked: boolean; retryAfterSec: number } {
     const nowMs = this.now();
-    this.globalFailures = this.prune(this.globalFailures, nowMs);
     const ipList = this.prune(this.byIp.get(ip) ?? [], nowMs);
     if (ipList.length === 0) this.byIp.delete(ip);
     else this.byIp.set(ip, ipList);
@@ -474,34 +511,50 @@ export class PairingRateLimiter {
       const oldest = ipList[0] ?? nowMs;
       return { blocked: true, retryAfterSec: Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000)) };
     }
-    if (this.globalFailures.length >= this.maxFailuresGlobal) {
-      const oldest = this.globalFailures[0] ?? nowMs;
-      return { blocked: true, retryAfterSec: Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000)) };
+    if (ticketKey) {
+      const ticketList = this.prune(this.byTicket.get(ticketKey) ?? [], nowMs);
+      if (ticketList.length === 0) this.byTicket.delete(ticketKey);
+      else this.byTicket.set(ticketKey, ticketList);
+      if (ticketList.length >= this.maxFailuresPerTicket) {
+        const oldest = ticketList[0] ?? nowMs;
+        return { blocked: true, retryAfterSec: Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000)) };
+      }
     }
     return { blocked: false, retryAfterSec: 0 };
   }
 
-  /** Record a failed attempt and return how many milliseconds to delay the response. */
-  recordFailure(ip: string): { delayMs: number; failures: number; blocked: boolean; retryAfterSec: number } {
+  /** Record a failed attempt per address and per ticket, returning progressive backoff delay. */
+  recordFailure(ip: string, ticketKey?: string): { delayMs: number; failures: number; blocked: boolean; retryAfterSec: number } {
     const nowMs = this.now();
     const ipList = this.prune(this.byIp.get(ip) ?? [], nowMs);
     ipList.push(nowMs);
     this.byIp.set(ip, ipList);
-    this.globalFailures = this.prune(this.globalFailures, nowMs);
-    this.globalFailures.push(nowMs);
 
-    const failures = ipList.length;
+    let ticketFailures = 0;
+    let ticketOldest = nowMs;
+    if (ticketKey) {
+      const ticketList = this.prune(this.byTicket.get(ticketKey) ?? [], nowMs);
+      ticketList.push(nowMs);
+      this.byTicket.set(ticketKey, ticketList);
+      ticketFailures = ticketList.length;
+      ticketOldest = ticketList[0] ?? nowMs;
+    }
+
+    const failures = Math.max(ipList.length, ticketFailures);
     const delayMs = this.baseDelayMs > 0
       ? Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** Math.max(0, failures - 1))
       : 0;
-    const blocked = failures >= this.maxFailuresPerIp || this.globalFailures.length >= this.maxFailuresGlobal;
-    const oldest = ipList[0] ?? nowMs;
+    const ipBlocked = ipList.length >= this.maxFailuresPerIp;
+    const ticketBlocked = ticketKey !== undefined && ticketFailures >= this.maxFailuresPerTicket;
+    const blocked = ipBlocked || ticketBlocked;
+    const oldest = ipBlocked ? (ipList[0] ?? nowMs) : ticketOldest;
     const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
     return { delayMs, failures, blocked, retryAfterSec };
   }
 
-  /** Clear an IP's failed guesses after a legitimate exchange. */
-  recordSuccess(ip: string): void {
+  /** Clear failed guesses for an address and ticket after a legitimate exchange. */
+  recordSuccess(ip: string, ticketKey?: string): void {
     this.byIp.delete(ip);
+    if (ticketKey) this.byTicket.delete(ticketKey);
   }
 }

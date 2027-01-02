@@ -1116,20 +1116,6 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     expect(hasComments).toBe(true);
     expect(Object.values(autoDetail.sources).every((s) => s.status === "ok")).toBe(true);
 
-    // Record history & comments RPCs (reads work directly; comment writes go through confirmed apps.action)
-    const hist = await env.runtime.recordHistory({ connection: "laundry", resource: "orders", recordId: "1" });
-    expect(hist.items.length).toBeGreaterThanOrEqual(2);
-    const cmtsBefore = await env.runtime.recordComments({ connection: "laundry", resource: "orders", recordId: "1" });
-    expect(cmtsBefore.items.length).toBe(2);
-    await expect(
-      env.runtime.recordComments({
-        connection: "laundry",
-        resource: "orders",
-        recordId: "1",
-        addText: "Unconfirmed direct write must be refused",
-      }),
-    ).rejects.toThrow();
-
     const commentApp = saveApp(env.core, {
       name: "Order Comments",
       connections: { laundry: { name: "Laundry", url: "http://127.0.0.1/laundry", why: "Orders" } },
@@ -1146,6 +1132,22 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
       },
       queries: {},
     });
+
+    // Record history & comments RPCs (reads require an app + its allowed connection; comment writes go through confirmed apps.action)
+    const hist = await env.runtime.recordHistory({ appId: commentApp.id, connection: "laundry", resource: "orders", recordId: "1" });
+    expect(hist.items.length).toBeGreaterThanOrEqual(2);
+    const cmtsBefore = await env.runtime.recordComments({ appId: commentApp.id, connection: "laundry", resource: "orders", recordId: "1" });
+    expect(cmtsBefore.items.length).toBe(2);
+    await expect(
+      env.runtime.recordComments({
+        appId: commentApp.id,
+        connection: "laundry",
+        resource: "orders",
+        recordId: "1",
+        addText: "Unconfirmed direct write must be refused",
+      }),
+    ).rejects.toThrow();
+
     const confirmCmt = await env.runtime.action({
       appId: commentApp.id,
       componentId: "cmp_cmts01",
@@ -1164,7 +1166,7 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
       confirmed: true,
     });
     expect(doneCmt.status).toBe("done");
-    const cmtsAfter = await env.runtime.recordComments({ connection: "laundry", resource: "orders", recordId: "1" });
+    const cmtsAfter = await env.runtime.recordComments({ appId: commentApp.id, connection: "laundry", resource: "orders", recordId: "1" });
     expect(cmtsAfter.items.length).toBe(3);
 
     // Promote free page into a real saved app ("Change this page")

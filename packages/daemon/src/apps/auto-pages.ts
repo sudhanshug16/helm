@@ -31,7 +31,7 @@ import type { McpToolInfo } from "../tools/mcp-client";
 import { AppMcpDoorError, callAppMcpTool, type AppMcpTarget } from "./mcp-door";
 import { toAppSummary } from "./store-service";
 import { toolUiMeta } from "./schema-watch";
-import { classifyMcpFailure, extractStructuredError, runAppPage, type SourcesRuntimeDeps } from "./sources";
+import { classifyMcpFailure, extractStructuredError, matchAppConnections, runAppPage, type SourcesRuntimeDeps } from "./sources";
 
 type RecordTab = { id: ItemId; label: string; children: ComponentId[] };
 
@@ -872,21 +872,35 @@ export async function promoteAutoPageIntoApp(
 // Record history & comments helpers
 // ---------------------------------------------------------------------------
 
+/** Resolve an app-scoped MCP target for record history/comments; never allows direct un-scoped calls. */
+function resolveAppRecordTarget(
+  appId: AppId,
+  connection: string,
+  deps: Pick<SourcesRuntimeDeps, "core" | "mcp"> & Partial<Pick<SourcesRuntimeDeps, "mcpOAuth">>,
+): { target: AppMcpTarget; label: string } {
+  const app = deps.core.apps.get(appId);
+  const doc = app ? deps.core.apps.getDoc(appId) : undefined;
+  if (!app || !doc) throw new HelmError("not_found", `App ${appId} was not found.`);
+  let slot = connection;
+  if (!doc.connections || !Object.hasOwn(doc.connections, slot)) {
+    const matches = matchAppConnections(doc, app.slotBindings, {
+      core: deps.core,
+      mcp: deps.mcp,
+      mcpOAuth: deps.mcpOAuth,
+    });
+    const byBound = matches.find((m) => m.state === "matched" && m.boundConnectionId === connection);
+    if (byBound) slot = byBound.slot;
+  }
+  const label = doc.connections?.[slot]?.name ?? connection;
+  return { target: { kind: "app", doc, slotBindings: app.slotBindings, slot }, label };
+}
+
 export async function fetchRecordHistory(
-  input: { appId?: AppId; connection: string; resource: string; recordId: string; limit?: number },
-  deps: Pick<SourcesRuntimeDeps, "mcp" | "schemaWatch"> & Partial<Pick<SourcesRuntimeDeps, "core" | "mcpOAuth">>,
+  input: { appId: AppId; connection: string; resource: string; recordId: string; limit?: number },
+  deps: Pick<SourcesRuntimeDeps, "core" | "mcp" | "schemaWatch"> & Partial<Pick<SourcesRuntimeDeps, "mcpOAuth">>,
   signal?: AbortSignal,
 ): Promise<{ items: { id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[] }> {
-  let target: AppMcpTarget = { kind: "direct", connectionId: input.connection };
-  if (input.appId && deps.core) {
-    const app = deps.core.apps.get(input.appId);
-    const doc = app ? deps.core.apps.getDoc(input.appId) : undefined;
-    if (!app || !doc) throw new HelmError("not_found", `App ${input.appId} was not found.`);
-    target = { kind: "app", doc, slotBindings: app.slotBindings, slot: input.connection };
-  }
-  const cfg = target.kind === "direct" ? deps.mcp.get(input.connection) : undefined;
-  if (target.kind === "direct" && (!cfg || !cfg.enabled)) return { items: [] };
-
+  const { target, label } = resolveAppRecordTarget(input.appId, input.connection, deps);
   const idVal = /^\d+$/.test(input.recordId) ? Number(input.recordId) : input.recordId;
   let res;
   try {
@@ -903,19 +917,19 @@ export async function fetchRecordHistory(
     );
   } catch (e) {
     if (e instanceof AppMcpDoorError) {
-      if (e.code === "tool_missing" || e.code === "not_read_only" || e.code === "missing") {
+      if (e.code === "tool_missing" || e.code === "not_read_only") {
         return { items: [] };
       }
       if (e.code === "needs_signin") throw new HelmError("unauthorized", e.message);
       throw new HelmError("forbidden", e.message);
     }
-    const err = classifyMcpFailure(cfg?.name || input.connection, e);
+    const err = classifyMcpFailure(label, e);
     throw new HelmError(err.kind === "not_signed_in" ? "unauthorized" : "unavailable", err.message);
   }
   const decoded = decodeMcpResult(res);
   if (res.isError) {
     const structured = extractStructuredError(decoded);
-    const err = classifyMcpFailure(cfg?.name || input.connection, structured.message ?? "Could not load history", { structured });
+    const err = classifyMcpFailure(label, structured.message ?? "Could not load history", { structured });
     throw new HelmError(err.kind === "not_allowed" ? "forbidden" : "unavailable", err.message);
   }
   const rawList = Array.isArray(decoded)
@@ -940,8 +954,8 @@ export async function fetchRecordHistory(
 }
 
 export async function fetchRecordComments(
-  input: { appId?: AppId; connection: string; resource: string; recordId: string; addText?: string },
-  deps: Pick<SourcesRuntimeDeps, "mcp" | "schemaWatch"> & Partial<Pick<SourcesRuntimeDeps, "core" | "mcpOAuth">>,
+  input: { appId: AppId; connection: string; resource: string; recordId: string; addText?: string },
+  deps: Pick<SourcesRuntimeDeps, "core" | "mcp" | "schemaWatch"> & Partial<Pick<SourcesRuntimeDeps, "mcpOAuth">>,
   signal?: AbortSignal,
 ): Promise<{ items: { id: string; at: string; by: string; text: string }[] }> {
   // Adding a comment is a write and MUST go through `apps.action` (slot consent + confirmation + ledger),
@@ -952,16 +966,7 @@ export async function fetchRecordComments(
       "Adding a comment requires confirmation through the app's action flow.",
     );
   }
-  let target: AppMcpTarget = { kind: "direct", connectionId: input.connection };
-  if (input.appId && deps.core) {
-    const app = deps.core.apps.get(input.appId);
-    const doc = app ? deps.core.apps.getDoc(input.appId) : undefined;
-    if (!app || !doc) throw new HelmError("not_found", `App ${input.appId} was not found.`);
-    target = { kind: "app", doc, slotBindings: app.slotBindings, slot: input.connection };
-  }
-  const cfg = target.kind === "direct" ? deps.mcp.get(input.connection) : undefined;
-  if (target.kind === "direct" && (!cfg || !cfg.enabled)) return { items: [] };
-
+  const { target, label } = resolveAppRecordTarget(input.appId, input.connection, deps);
   const idVal = /^\d+$/.test(input.recordId) ? Number(input.recordId) : input.recordId;
   let res;
   try {
@@ -978,19 +983,19 @@ export async function fetchRecordComments(
     );
   } catch (e) {
     if (e instanceof AppMcpDoorError) {
-      if (e.code === "tool_missing" || e.code === "not_read_only" || e.code === "missing") {
+      if (e.code === "tool_missing" || e.code === "not_read_only") {
         return { items: [] };
       }
       if (e.code === "needs_signin") throw new HelmError("unauthorized", e.message);
       throw new HelmError("forbidden", e.message);
     }
-    const err = classifyMcpFailure(cfg?.name || input.connection, e);
+    const err = classifyMcpFailure(label, e);
     throw new HelmError(err.kind === "not_signed_in" ? "unauthorized" : "unavailable", err.message);
   }
   const decoded = decodeMcpResult(res);
   if (res.isError) {
     const structured = extractStructuredError(decoded);
-    const err = classifyMcpFailure(cfg?.name || input.connection, structured.message ?? "Could not load comments", { structured });
+    const err = classifyMcpFailure(label, structured.message ?? "Could not load comments", { structured });
     throw new HelmError(err.kind === "not_allowed" ? "forbidden" : "bad_request", err.message);
   }
   const rawList = Array.isArray(decoded)

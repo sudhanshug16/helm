@@ -562,12 +562,19 @@ export class ThreadRepository {
     }) as ThreadSearchHit);
   }
 
+  /** Load a person-facing thread; hides `system_internal` threads everywhere in one place. */
+  requireVisible(threadId: string): Thread {
+    const thread = this.require(threadId);
+    if (thread.kind === "system_internal") throw notFound("thread", threadId);
+    return thread;
+  }
+
   /**
    * `threads.find`: find every matching message inside one chat (including messages not loaded yet),
    * ordered chronologically (`created_at ASC, message_id ASC`).
    */
   findInThread(q: { threadId: string; query: string; limit?: number }): { items: ThreadFindHit[]; total: number } {
-    this.require(q.threadId);
+    this.requireVisible(q.threadId);
     const tokens = threadSearchTokens(q.query);
     if (!tokens.length) return { items: [], total: 0 };
     const limit = Math.max(1, Math.min(200, q.limit ?? 100));
@@ -614,7 +621,7 @@ export class ThreadRepository {
    * the latest owner message in the thread.
    */
   editMessage(threadId: string, messageId: string, content: string): ThreadMessage {
-    const thread = this.require(threadId);
+    const thread = this.requireVisible(threadId);
     if (thread.status === "archived") throw conflict(`thread ${threadId} is archived`);
     const existing = this.getMessage(messageId, { threadId });
     if (!existing) throw notFound("message", messageId);

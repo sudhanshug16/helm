@@ -51,10 +51,13 @@ import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3ActiveRun, t3LaunchInfo, t3McpPayload, t3ObservedOutcome, t3ThreadMetadata, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
 import { compactMcpCallResult, compactToolParams, compactToolSummary, promptToolNames } from "./mcp-compact";
+import type { SecretRequestManager } from "../secrets/secret-requests";
+import { confirmLastingChangeIfExternalEvent } from "./external-event-guard";
 import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface ToolServices {
   core: HelmCore;
+  secretRequests?: SecretRequestManager;
   browser: BrowserRouter;
   cdpBrowser: CdpBrowserPod;
   publicBrowser?: CdpBrowserPod;
@@ -883,6 +886,14 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       project: ProjectRef.optional().describe("Associate with this project (default: the thread's project)"),
     }),
     run: async (i, ctx) => {
+      await confirmLastingChangeIfExternalEvent(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: `Remember "${clipText(i.title ?? i.text, 60)}"?`,
+          summary: `Would save a lasting memory note: "${clipText(i.text, 140)}".`,
+        },
+      );
       const thread = ctx.threadId ? core.getThread(ctx.threadId) : undefined;
       const projectId = i.project
         ? projectOf(core, i.project).id
@@ -932,7 +943,15 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       text: z.string().trim().min(1).max(1000).describe("The habit in plain English, ideally in the owner's words"),
     }),
     readOnly: false,
-    run: async (i) => {
+    run: async (i, ctx) => {
+      await confirmLastingChangeIfExternalEvent(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: `${i.id ? "Update" : "Save"} habit?`,
+          summary: `Would add a standing instruction to future chats: "${clipText(i.text, 140)}".`,
+        },
+      );
       const habit = core.habits.upsert({ ...(i.id ? { id: i.id } : {}), contextSummary: i.text });
       return { habit: { id: habit.id, text: habit.contextSummary }, created: !i.id };
     },
@@ -944,8 +963,16 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description: "Delete one of the owner's habits by id (from helm_habit_list). Only when the owner asks to drop or forget that habit.",
     input: z.object({ id: HabitId.describe("Habit id from helm_habit_list") }),
     readOnly: false,
-    run: async (i) => {
+    run: async (i, ctx) => {
       const habit = core.habits.require(i.id);
+      await confirmLastingChangeIfExternalEvent(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: "Delete habit?",
+          summary: `Would remove standing instruction: "${clipText(habit.contextSummary, 140)}".`,
+        },
+      );
       core.habits.delete(habit.id);
       return { ok: true, deleted: { id: habit.id, text: habit.contextSummary } };
     },

@@ -553,7 +553,7 @@ export class AppRuntimeService {
   // ---------------------------------------------------------------------------
 
   async recordHistory(
-    input: { appId?: AppId; connection: string; resource: string; recordId: string; limit?: number },
+    input: { appId: AppId; connection: string; resource: string; recordId: string; limit?: number },
     signal?: AbortSignal,
   ): Promise<{ items: { id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[] }> {
     return await fetchRecordHistory(
@@ -564,7 +564,7 @@ export class AppRuntimeService {
   }
 
   async recordComments(
-    input: { appId?: AppId; connection: string; resource: string; recordId: string; addText?: string },
+    input: { appId: AppId; connection: string; resource: string; recordId: string; addText?: string },
     signal?: AbortSignal,
   ): Promise<{ items: { id: string; at: string; by: string; text: string }[] }> {
     return await fetchRecordComments(

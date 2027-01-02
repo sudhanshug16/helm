@@ -656,12 +656,12 @@ describe("joining a Hub with a link", () => {
 
     const syncBefore = await pod.rpc("company.setup.sync", { agreed: [] });
     expect(syncBefore.needsAgreement).toContain('Printer (sh -c "echo print")');
-    expect(syncBefore.needsAgreement).toContain("Nightly Check (script nightly-check)");
+    expect(syncBefore.needsAgreement?.some((s: string) => s.startsWith("Nightly Check (script nightly-check #"))).toBe(true);
     expect((await pod.rpc("mcp.servers.list")).servers.map(({ id }: { id: string }) => id)).toEqual(["tracker"]);
 
     // Agreeing once installs the command and remembers consent on subsequent syncs.
     const syncAfter = await pod.rpc("company.setup.sync", {
-      agreed: ['sh -c "echo print"', "script nightly-check"],
+      agreed: syncBefore.needsAgreement,
     });
     expect(syncAfter.needsAgreement).toBeUndefined();
     expect((await pod.rpc("mcp.servers.list")).servers.map(({ id }: { id: string }) => id)).toEqual(["tracker", "printer"]);
@@ -673,7 +673,7 @@ describe("joining a Hub with a link", () => {
       "Change printer command args",
     );
     const syncChanged = await pod.rpc("company.setup.sync", { agreed: [] });
-    expect(syncChanged.needsAgreement).toContain('Printer (sh -c "echo changed")');
+    expect(syncChanged.needsAgreement?.some((s: string) => s.startsWith('Printer (sh -c "echo changed")'))).toBe(true);
     expect(pod.daemon.mcpClients.get("printer")?.args).toEqual(["-c", "echo print"]);
   }, 30_000);
 

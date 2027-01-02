@@ -5,6 +5,8 @@ import {
 } from "@helm/protocol";
 import { z } from "zod";
 import { ownThread, type Triggers } from "../triggers";
+import type { SecretRequestManager } from "../secrets/secret-requests";
+import { confirmLastingChangeIfExternalEvent } from "./external-event-guard";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 const LocalTime = z.iso.datetime({ local: true });
@@ -103,7 +105,10 @@ export function triggerInOneLine(view: TriggerView, now: Date, podName: (podId: 
 const link = (threadId: ThreadId): string => formatChatDebugUri({ kind: "thread", threadId });
 
 /** `helm_schedule_*`. */
-export function registerTriggerTools(registry: ToolRegistry, { core, triggers }: { core: HelmCore; triggers: Triggers }): void {
+export function registerTriggerTools(
+  registry: ToolRegistry,
+  { core, triggers, secretRequests }: { core: HelmCore; triggers: Triggers; secretRequests?: SecretRequestManager },
+): void {
   const inOneLine = (view: TriggerView) => triggerInOneLine(view, core.clock(), (podId) => core.podName(podId));
   const computers = () => core.listPods().computers.map(({ podId, online, off, alwaysOn }) => ({
     id: podId, name: core.podName(podId) ?? podId, online,
@@ -175,6 +180,15 @@ export function registerTriggerTools(registry: ToolRegistry, { core, triggers }:
       const when = whenOf(i, known?.when, core.ownerTimezone());
       const threadId = chatOf(when, known, ctx);
       const runOn = runOnOf(i, known);
+      const label = i.name ?? known?.name ?? "Schedule";
+      await confirmLastingChangeIfExternalEvent(
+        { core, secretRequests },
+        ctx,
+        {
+          title: `${known ? "Update" : "Create"} schedule "${label}"?`,
+          summary: i.say ? `Would run: "${clip(i.say, 120)}".` : `Would update schedule "${label}".`,
+        },
+      );
       // A chat of its own starts without a computer, so it gets the one of the chat that a known one leaves.
       const view = triggers.save({
         id: i.id, name: i.name, enabled: i.enabled, say: i.say, when, threadId, runOn: runOn === undefined && threadId ? known?.runOn : runOn,
@@ -188,8 +202,16 @@ export function registerTriggerTools(registry: ToolRegistry, { core, triggers }:
     title: "Delete schedule",
     description: "Delete a schedule, reminder or event for good. Its chat stays. To pause it, save it with enabled: false.",
     input: z.object({ id: TriggerId }),
-    run: async ({ id }) => {
+    run: async ({ id }, ctx) => {
       const { name } = find(id);
+      await confirmLastingChangeIfExternalEvent(
+        { core, secretRequests },
+        ctx,
+        {
+          title: `Delete schedule "${name}"?`,
+          summary: `Would permanently delete schedule "${name}".`,
+        },
+      );
       triggers.remove(id);
       return { deleted: name };
     },

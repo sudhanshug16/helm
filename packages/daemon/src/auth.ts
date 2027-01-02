@@ -49,6 +49,8 @@ export function isOwnerToken(token: string, config: Pick<DaemonConfig, "ownerTok
   return owner || mesh;
 }
 
+export type CallerKind = "owner" | "computer" | "phone";
+
 export interface DeviceTokenMatch {
   id: string;
   name: string;
@@ -63,16 +65,15 @@ export interface OwnerAuthOptions {
 
 export interface OwnerAuthResult {
   ok: boolean;
+  callerKind?: CallerKind;
   device?: DeviceTokenMatch;
 }
 
 /**
- * Owner authentication with optional matched per-device metadata:
- * - `Authorization: Bearer <ownerToken | meshToken | pairedDeviceToken>` (mobile, remote desktop, MCP clients);
- * - `?token=` on WebSocket upgrades (browsers cannot set headers);
- * - unauthenticated loopback requests from a local Host/Origin (the desktop
- *   app on the same machine), unless `allowLoopbackNoAuth` is off or
- *   `requireBearer` is set (device routes).
+ * Owner authentication with caller kind and optional matched per-device metadata:
+ * - `owner`: this computer's person (`ownerToken` or loopback no-auth);
+ * - `computer`: another computer of the person (`meshToken` or paired computer token);
+ * - `phone`: a paired phone (`hp_...` token with `kind === "phone"`).
  */
 export function authenticateOwnerInfo(
   req: Request,
@@ -81,9 +82,10 @@ export function authenticateOwnerInfo(
   opts: OwnerAuthOptions = {},
 ): OwnerAuthResult {
   const checkToken = (token: string): OwnerAuthResult => {
-    if (isOwnerToken(token, config)) return { ok: true };
+    if (safeEqual(token, config.ownerToken)) return { ok: true, callerKind: "owner" };
+    if (config.meshToken && safeEqual(token, config.meshToken)) return { ok: true, callerKind: "computer" };
     const device = opts.verifyDeviceToken?.(token) ?? null;
-    if (device) return { ok: true, device };
+    if (device) return { ok: true, callerKind: device.kind, device };
     return { ok: false };
   };
   const bearer = bearerOf(req);
@@ -99,7 +101,7 @@ export function authenticateOwnerInfo(
     isLoopbackAddress(ip) &&
     isLoopbackHost(req.headers.get("host")) &&
     (!origin || LOCAL_ORIGIN.test(origin));
-  return { ok };
+  return ok ? { ok: true, callerKind: "owner" } : { ok: false };
 }
 
 export function authenticateOwner(
