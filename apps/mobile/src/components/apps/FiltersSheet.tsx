@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { ComponentId, QueryId, StudioFiltersComponent } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
@@ -24,7 +24,14 @@ export function FiltersPart({
   const c = useThemeColors();
   const current = host.inputs(cid);
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [draft, showDraft] = useState<Record<string, string>>({});
+  // What is typed, at once: "search" right after the last letter comes before the screen is drawn again.
+  const typed = useRef<Record<string, string>>({});
+  const setDraft = (next: Record<string, string>) => {
+    typed.current = next;
+    showDraft(next);
+  };
+  const type = (key: string, text: string) => setDraft({ ...typed.current, [key]: text });
 
   // Pick the first text field for inline quick search so the person can search without opening a sheet.
   const searchField = useMemo(
@@ -106,7 +113,7 @@ export function FiltersPart({
   }
 
   function applySheet() {
-    commitValues(draft);
+    commitValues(typed.current);
     setOpen(false);
   }
 
@@ -117,7 +124,7 @@ export function FiltersPart({
   }
 
   function removeOne(key: string) {
-    const next = { ...draft };
+    const next = { ...typed.current };
     delete next[key];
     setDraft(next);
     commitValues(next);
@@ -137,14 +144,14 @@ export function FiltersPart({
             <SearchIcon size={15} color={c.muted} />
             <TextInput
               value={draft[searchField.key] ?? ""}
-              onChangeText={(text) => setDraft((prev) => ({ ...prev, [searchField.key]: text }))}
+              onChangeText={(text) => type(searchField.key, text)}
               placeholder={searchPlaceholder(searchField.label)}
               placeholderTextColor={c.muted}
               returnKeyType="search"
               autoCapitalize="none"
               autoCorrect={false}
-              onSubmitEditing={() => commitValues(draft)}
-              onBlur={() => commitValues(draft)}
+              onSubmitEditing={() => commitValues(typed.current)}
+              onBlur={() => commitValues(typed.current)}
               accessibilityLabel={searchA11yLabel(searchField.label)}
               style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 15, paddingVertical: 7 }}
             />
@@ -214,7 +221,7 @@ export function FiltersPart({
                       label={option.label}
                       selected={selected}
                       onPress={() =>
-                        setDraft((prev) => ({ ...prev, [field.key]: selected ? "" : String(option.value) }))
+                        type(field.key, selected ? "" : String(option.value))
                       }
                     />
                   );
@@ -223,7 +230,7 @@ export function FiltersPart({
             ) : (
               <TextInput
                 value={draft[field.key] ?? ""}
-                onChangeText={(text) => setDraft((prev) => ({ ...prev, [field.key]: text }))}
+                onChangeText={(text) => type(field.key, text)}
                 placeholder={field.input === "date" ? "YYYY-MM-DD" : field.label}
                 placeholderTextColor={c.muted}
                 keyboardType={field.input === "number" ? "decimal-pad" : "default"}

@@ -191,8 +191,8 @@ export default function AppsScreen() {
     await pod.appsApi().dismissNotice(noticeId).catch(() => undefined);
   }
 
-  async function startNewApp() {
-    const idea = newIdea.trim();
+  async function startNewApp(typed = newIdea) {
+    const idea = typed.trim();
     if (!idea || !online || busy) return;
     setBusy("create-app");
     setFeedback(undefined);
@@ -599,7 +599,7 @@ export default function AppsScreen() {
                     placeholderTextColor={c.muted}
                     editable={online && busy !== "create-app"}
                     returnKeyType="go"
-                    onSubmitEditing={() => void startNewApp()}
+                    onSubmitEditing={(e) => void startNewApp(e.nativeEvent.text)}
                     accessibilityLabel="What should it do?"
                     style={[s.input, { flex: 1, minWidth: 0 }]}
                   />

@@ -191,8 +191,8 @@ export default function VoiceScreen() {
 
   /* ---------------------------------------------------------------- dictionary / snippets */
 
-  async function addTerm() {
-    const value = term.trim().slice(0, 80);
+  async function addTerm(typed = term) {
+    const value = typed.trim().slice(0, 80);
     if (!value || !config) return;
     if (config.dictionary.some((entry) => entry.toLowerCase() === value.toLowerCase())) {
       setSettingsFeedback({ text: `"${value}" is already in your dictionary`, error: true });
@@ -457,7 +457,7 @@ export default function VoiceScreen() {
                 <View style={s.row}>
                   <TextInput
                     value={term} onChangeText={setTerm} placeholder="e.g. Helm, Sarvam, Kubernetes" placeholderTextColor={c.muted}
-                    autoCorrect={false} maxLength={80} onSubmitEditing={() => void addTerm()} returnKeyType="done"
+                    autoCorrect={false} maxLength={80} onSubmitEditing={(e) => void addTerm(e.nativeEvent.text)} returnKeyType="done"
                     style={[s.input, { flex: 1 }]} accessibilityLabel="Dictionary term"
                   />
                   <Button label="Add term" tone="primary" disabled={!term.trim()} onPress={() => void addTerm()} />

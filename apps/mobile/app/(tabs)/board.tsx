@@ -108,8 +108,8 @@ export default function Board() {
     setDraft(text);
   }
 
-  async function add() {
-    const title = draft.trim();
+  async function add(typed = draft) {
+    const title = typed.trim();
     // The ref also stops a second tap that lands before `adding` is on screen.
     if (!title || addingNow.current || !paired) return;
     addingNow.current = true;
@@ -205,7 +205,7 @@ export default function Board() {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <TextInput
             value={draft} onChangeText={editDraft} maxLength={300} placeholder="Quick add a task…" placeholderTextColor={c.muted}
-            accessibilityLabel="Quick add a task" returnKeyType="done" onSubmitEditing={() => void add()}
+            accessibilityLabel="Quick add a task" returnKeyType="done" onSubmitEditing={(e) => void add(e.nativeEvent.text)}
             style={[s.input, { flex: 1 }]}
           />
           <MicButton recording={mic.recording} disabled={mic.working || mic.otherBusy || !live} onPress={() => void mic.toggle()} />
