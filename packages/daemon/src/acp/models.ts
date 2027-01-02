@@ -207,6 +207,13 @@ export class AcpModelRegistry {
     return JSON.stringify([q.preset, q.command ?? null, q.args ?? null]);
   }
 
+  /** Model ids from the last successful probe of `preset`, if cached. */
+  cachedModels(preset: AcpPreset): readonly string[] | undefined {
+    const hit = this.cache.get(AcpModelRegistry.key({ preset }));
+    if (!hit?.ok || !hit.result.models.length) return undefined;
+    return hit.result.models.map((m) => m.id);
+  }
+
   async get(query: AcpModelsQuery): Promise<AcpModelsResult> {
     const key = AcpModelRegistry.key(query);
     if (!query.refresh) {
