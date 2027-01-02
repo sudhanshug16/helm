@@ -247,7 +247,14 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
     const grant = t.daemon.antigravityProxy.issue(`http://127.0.0.1:${fakeHub.port}/p/agy`, "hk_real_hub_secret");
     cleanups.push(() => grant.revoke());
 
-    // 1. Proxy token opens NOTHING else on helmd (/api/rpc -> 401, /mcp -> 401, /api/files/list -> 401).
+    // 1. Proxy token opens NOTHING else on helmd (/api/rpc -> 401, /mcp -> 401, /api/files/list -> 401),
+    // and the bare proxy prefix without a Gemini subpath is refused (401 without token, 403 with token).
+    const bareNoAuth = await fetch(`${t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`);
+    expect(bareNoAuth.status).toBe(401);
+    const bareProxyRes = await fetch(`${t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`, {
+      headers: { "x-goog-api-key": grant.token },
+    });
+    expect(bareProxyRes.status).toBe(403);
     const rpcRes = await fetch(`${t.daemon.url}/api/rpc`, {
       method: "POST",
       headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },

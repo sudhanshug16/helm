@@ -2448,7 +2448,6 @@ export class HelmDaemon {
       // The proxy has a time limit of its own.
       return this.antigravityProxy.handle(c.req.raw, c.env?.ip, { onActivity: () => c.env?.allowSecretWait?.() });
     };
-    app.all(ANTIGRAVITY_PROXY_PREFIX, handleAntigravityProxy);
     app.all(`${ANTIGRAVITY_PROXY_PREFIX}/*`, handleAntigravityProxy);
 
     /* ---------------------- One-time pairing exchange --------------------- */
