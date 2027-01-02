@@ -158,7 +158,7 @@ describe("starting on the database of an earlier Hub", () => {
     cleanups.push(() => hub.close());
     const store = hub.store;
 
-    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: 20 });
+    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: HUB_MIGRATIONS.at(-1)!.version });
     expect(store.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(store.getUser("usr_1")).toMatchObject({ email: "a@b.test", name: "Alice" });
     expect(store.listWebhooks("usr_1").map((w) => w.id)).toEqual(["whk_1"]);

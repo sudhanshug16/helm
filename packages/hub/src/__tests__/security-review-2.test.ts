@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   type AppDoc,
   type ComponentId,
+  HUB_COMPANY_ICON_PATH_RE,
   HUB_IMAGE_BLOB_PATH_RE,
   type PageId,
   type QueryId,
@@ -574,20 +575,38 @@ describe("Hub commit seals, repository locks, install visibility, images, and UR
     expect(storedGoodShots.length).toBe(1);
     expect(HUB_IMAGE_BLOB_PATH_RE.test(storedGoodShots[0]!)).toBe(true);
 
-    // Fetch the stored image blob and verify safe headers
-    const blobRes = await hub.fetch(new Request(`http://hub.local${storedGoodShots[0]}`));
+    // Unauthenticated fetch of approval screenshot is rejected (401) and never cached public
+    const unauthBlobRes = await hub.fetch(new Request(`http://hub.local${storedGoodShots[0]}`));
+    expect(unauthBlobRes.status).toBe(401);
+    expect((unauthBlobRes.headers.get("cache-control") ?? "").toLowerCase()).toContain("no-store");
+
+    // Authenticated admin fetch of the stored image blob succeeds with safe private headers
+    const blobRes = await hub.fetch(
+      new Request(`http://hub.local${storedGoodShots[0]}`, {
+        headers: { authorization: `Bearer ${hub.adminKey}` },
+      }),
+    );
     expect(blobRes.status).toBe(200);
     expect(blobRes.headers.get("content-type")).toBe("image/png");
     expect(blobRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(blobRes.headers.get("content-security-policy")).toContain("sandbox");
+    expect(blobRes.headers.get("cache-control")).toBe("private, no-store");
 
-    // Unknown or non-hex blob paths return 404
-    const missingBlob = await hub.fetch(new Request(`http://hub.local/api/images/${"0".repeat(64)}`));
+    // Unknown or non-hex blob paths return 404 when authenticated
+    const missingBlob = await hub.fetch(
+      new Request(`http://hub.local/api/images/${"0".repeat(64)}`, {
+        headers: { authorization: `Bearer ${hub.adminKey}` },
+      }),
+    );
     expect(missingBlob.status).toBe(404);
-    const badPathBlob = await hub.fetch(new Request("http://hub.local/api/images/not-a-sha256"));
+    const badPathBlob = await hub.fetch(
+      new Request("http://hub.local/api/images/not-a-sha256", {
+        headers: { authorization: `Bearer ${hub.adminKey}` },
+      }),
+    );
     expect(badPathBlob.status).toBe(404);
 
-    // Company icon stores real PNG as `/api/images/<hash>` and rejects forged PNG magic bytes
+    // Company icon stores real PNG as `/api/public/company-icon/<hash>` and rejects forged PNG magic bytes
     const forgedIcon = await call(hub, "PUT", "/api/company", {
       key: hub.adminKey,
       body: { name: "Acme", icon: forgedPngPayload },
@@ -599,7 +618,10 @@ describe("Hub commit seals, repository locks, install visibility, images, and UR
       body: { name: "Acme", icon: REAL_PNG_DATA_URI },
     });
     expect(goodIcon.status).toBe(200);
-    expect(HUB_IMAGE_BLOB_PATH_RE.test(String(goodIcon.json.icon))).toBe(true);
+    expect(HUB_COMPANY_ICON_PATH_RE.test(String(goodIcon.json.icon))).toBe(true);
+    const pubIconRes = await hub.fetch(new Request(`http://hub.local${String(goodIcon.json.icon)}`));
+    expect(pubIconRes.status).toBe(200);
+    expect(pubIconRes.headers.get("content-type")).toBe("image/png");
 
     const fn = new Function(`${APPS_DASHBOARD_SCRIPT}; return HelmApps.safeImgSrc;`) as () => (s: string) => string;
     const safeImgSrc = fn();

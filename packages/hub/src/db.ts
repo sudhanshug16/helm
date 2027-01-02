@@ -816,6 +816,10 @@ CREATE TABLE hub_idempotency (
 CREATE INDEX idx_hub_idempotency_created ON hub_idempotency(created_at);
 `,
   },
+  {
+    version: 21,
+    sql: `ALTER TABLE hub_idempotency ADD COLUMN request_hash TEXT NOT NULL DEFAULT '';`,
+  },
 ];
 
 /** Events are kept this long after they are done, so that a sender who repeats one is known, and for the dashboard. */
@@ -3606,6 +3610,13 @@ export class HubStore {
     return rows.map((r) => this.toHubAppApproval(r));
   }
 
+  listHubAppApprovalsByScreenshotPath(screenshotPath: string): HubAppApprovalRecord[] {
+    const rows = this.raw
+      .query("SELECT * FROM hub_app_approvals WHERE instr(screenshots_json, ?) > 0 ORDER BY created_at DESC")
+      .all(screenshotPath) as Parameters<HubStore["toHubAppApproval"]>[0][];
+    return rows.map((r) => this.toHubAppApproval(r)).filter((r) => r.screenshots.includes(screenshotPath));
+  }
+
   decideHubAppApproval(id: string, status: "approved" | "rejected", decidedBy: string, decisionWord: string): HubAppApprovalRecord | null {
     const at = nowIso();
     this.raw
@@ -3762,18 +3773,30 @@ export class HubStore {
     return rows.map((r) => this.toHubSetupRelease(r));
   }
 
+  listHubSetupReleasesWithDocsAsc(): HubSetupReleaseWithDoc[] {
+    const rows = this.raw
+      .query(
+        `SELECT r.*, d.setup_json
+         FROM hub_setup_releases r
+         JOIN hub_setup_release_docs d ON d.number = r.number
+         ORDER BY r.number ASC`,
+      )
+      .all() as (Parameters<HubStore["toHubSetupRelease"]>[0] & { setup_json: string })[];
+    return rows.map((r) => ({ ...this.toHubSetupRelease(r), setupJson: r.setup_json }));
+  }
+
   getIdempotencyRecord(
     scope: string,
     actorKey: string,
     requestId: string,
-  ): { statusCode: number; responseJson: string } | null {
+  ): { statusCode: number; responseJson: string; requestHash: string } | null {
     const row = this.raw
       .query(
-        "SELECT status_code, response_json FROM hub_idempotency WHERE scope = ? AND actor_key = ? AND request_id = ?",
+        "SELECT status_code, response_json, request_hash FROM hub_idempotency WHERE scope = ? AND actor_key = ? AND request_id = ?",
       )
-      .get(scope, actorKey, requestId) as { status_code: number; response_json: string } | null;
+      .get(scope, actorKey, requestId) as { status_code: number; response_json: string; request_hash: string } | null;
     if (!row) return null;
-    return { statusCode: row.status_code, responseJson: row.response_json };
+    return { statusCode: row.status_code, responseJson: row.response_json, requestHash: row.request_hash };
   }
 
   putIdempotencyRecord(
@@ -3782,14 +3805,15 @@ export class HubStore {
     requestId: string,
     statusCode: number,
     responseJson: string,
+    requestHash: string,
     at = nowIso(),
   ): void {
     this.raw
       .query(
-        `INSERT OR IGNORE INTO hub_idempotency (scope, actor_key, request_id, status_code, response_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO hub_idempotency (scope, actor_key, request_id, status_code, response_json, request_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(scope, actorKey, requestId, statusCode, responseJson, at);
+      .run(scope, actorKey, requestId, statusCode, responseJson, requestHash, at);
   }
 
   /** Remove idempotency records older than 30 days (same retention window as done events). */

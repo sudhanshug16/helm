@@ -297,7 +297,7 @@ const SCRIPT = `
   // Company setup tab state.
   var setup = { loading: false, error: "", offline: false, release: 0, at: null, author: null, words: "", saved: [], draft: [], peopleCounts: { everybody: 0, byRole: {} }, canEdit: false, canLock: false, releases: [], releasesLoading: false, candidates: [], candidatesLoading: false, candidatesError: "", pickerOpen: false, pickerTab: "mine", pickerSearch: "", pickerKind: "all", newItemKind: "site", reviewOpen: false, confirmRemovals: false, releaseWords: "", releaseError: "", releasing: false, previewOpen: false, previewRole: "person", search: "", groupFilter: "all", whoFilter: "all", editOpen: {}, expandedGroups: {}, rollbackConfirm: null, step2Visited: false, notice: "", loaded: false };
   // Company apps & approvals tab state.
-  var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
+  var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], shotData: {}, isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
   // People tab state (filter, offboarding panel, cached users/people/apps).
   var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], error: "", offline: false };
   var root = document.getElementById("app");
@@ -1503,6 +1503,33 @@ const SCRIPT = `
     }
   }
 
+  function hydrateApprovalShots(approvals) {
+    if (!state.key || typeof fetch !== "function" || typeof FileReader !== "function") return;
+    var keyAtStart = state.key;
+    (approvals || []).forEach(function (appr) {
+      (appr.screenshots || []).forEach(function (src) {
+        if (!/^\\/api\\/images\\/[0-9a-f]{64}$/.test(String(src || "")) || appsSt.shotData[src]) return;
+        appsSt.shotData[src] = "";
+        fetch(src, { headers: { Authorization: "Bearer " + keyAtStart } })
+          .then(function (r) { return r.ok ? r.blob() : null; })
+          .then(function (blob) {
+            if (!blob || state.key !== keyAtStart) return;
+            var reader = new FileReader();
+            reader.onload = function () {
+              if (state.key !== keyAtStart) return;
+              var safe = HelmApps.safeImgSrc(reader.result);
+              if (safe) {
+                appsSt.shotData[src] = safe;
+                paintApps();
+              }
+            };
+            reader.readAsDataURL(blob);
+          })
+          .catch(function () {});
+      });
+    });
+  }
+
   async function loadAppsData() {
     appsSt.loading = true;
     appsSt.error = "";
@@ -1520,6 +1547,7 @@ const SCRIPT = `
       var res = await Promise.all(reqs);
       appsSt.apps = res[0].items || [];
       appsSt.approvals = res[1].items || [];
+      hydrateApprovalShots(appsSt.approvals);
       if (res[2] && res[2].users) {
         appsSt.possibleOwners = res[2].users
           .filter(function (u) { return !u.disabled && (u.role === "admin" || u.role === "editor"); })
@@ -2331,7 +2359,9 @@ const SCRIPT = `
         var appr = appsSt.approvals.find(function (a) { return a.id === el.dataset.approval; });
         var idx = Number(el.dataset.shotIdx || 0);
         if (appr && appr.screenshots && appr.screenshots[idx]) {
-          appsSt.lightbox = { title: appr.name + " \u2014 Picture from the author (" + (idx + 1) + ")", src: HelmApps.safeImgSrc(appr.screenshots[idx]) };
+          var rawShot = appr.screenshots[idx];
+          var resolvedShot = (appsSt.shotData && appsSt.shotData[rawShot]) ? appsSt.shotData[rawShot] : rawShot;
+          appsSt.lightbox = { title: appr.name + " \u2014 Picture from the author (" + (idx + 1) + ")", src: HelmApps.safeImgSrc(resolvedShot) };
           paintApps();
         }
         return;
@@ -2514,7 +2544,7 @@ const SCRIPT = `
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         userNames = {};
         setup.saved = []; setup.draft = []; setup.releases = []; setup.candidates = []; setup.loaded = false; setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; setup.notice = "";
-        appsSt.apps = []; appsSt.approvals = []; appsSt.openDrawer = {}; appsSt.releasesByApp = {}; appsSt.decisionDraft = {}; appsSt.lightbox = null;
+        appsSt.apps = []; appsSt.approvals = []; appsSt.shotData = {}; appsSt.openDrawer = {}; appsSt.releasesByApp = {}; appsSt.decisionDraft = {}; appsSt.lightbox = null;
         peopleSt.users = []; peopleSt.people = []; peopleSt.apps = []; peopleSt.offboardOpen = {};
         return renderLogin();
       }

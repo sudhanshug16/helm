@@ -1,4 +1,13 @@
-import { AppDocSchema, HubAppIdSchema, HubAppRecalledErrorSchema, findLocalOnlyAppFields, sha256Hex } from "@helm/protocol";
+import {
+  AppDocSchema,
+  HubAppIdSchema,
+  HubAppRecalledErrorSchema,
+  canonicalJson,
+  findLocalOnlyAppFields,
+  hubCompanyIconPath,
+  hubImageBlobPath,
+  sha256Hex,
+} from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -7,6 +16,7 @@ import {
   AppForbiddenError,
   AppNotFoundError,
   AppValidationError,
+  checkIdempotencyReplay,
   recallAppLocked,
   restoreRecalledAppLocked,
   rollbackAppLocked,
@@ -16,10 +26,10 @@ import {
   withdrawAppLocked,
 } from "../apps-git";
 import { effectiveAppRole, isAdmin, isEditor, principalLabel, principalUser, requireUser, type HubEnv } from "../auth";
-import { extractRequestId, gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
+import { extractRequestId, getCompanyProfile, gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import { type HubAppRecord, type HubUser } from "../db";
 import { readSafeImageBlob } from "../image-blobs";
-import { createHubAppSetupBookkeeper, getCurrentSetupDoc } from "../setup-git";
+import { createHubAppSetupBookkeeper, getCurrentSetupDoc, visibleSetupDocForRole } from "../setup-git";
 
 /**
  * Hub Apps catalogue, release downloads (with HTTP ETag & immutable caching, no git on user pods),
@@ -116,10 +126,16 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     );
   };
 
-  // -- content-addressed safe raster images (/api/images/<64-hex-sha256>) ----
+  // -- public company icon (shown on /join; strictly the active company icon) --
 
-  app.get("/api/images/:hash", (c) => {
-    const blob = readSafeImageBlob(ctx, c.req.param("hash"));
+  app.get("/api/public/company-icon/:hash", (c) => {
+    const hash = c.req.param("hash").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hash)) return c.json({ error: "Image not found." }, 404);
+    const company = getCompanyProfile(ctx);
+    if (company.icon !== hubCompanyIconPath(hash)) {
+      return c.json({ error: "Image not found." }, 404);
+    }
+    const blob = readSafeImageBlob(ctx, hash);
     if (!blob) return c.json({ error: "Image not found." }, 404);
     return new Response(new Uint8Array(blob.bytes), {
       status: 200,
@@ -129,10 +145,66 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'none'; sandbox",
         "Cross-Origin-Resource-Policy": "same-origin",
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": "public, max-age=3600",
       },
     });
   });
+
+  // -- private approval/app pictures (/api/images/<64-hex-sha256>) -----------
+
+  app.get(
+    "/api/images/:hash",
+    async (c, next) => {
+      c.header("Cache-Control", "private, no-store");
+      await next();
+    },
+    ctx.auth.requireAuth(),
+    (c) => {
+      c.header("Cache-Control", "private, no-store");
+      const hash = c.req.param("hash").toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(hash)) return c.json({ error: "Image not found." }, 404);
+
+      const principal = c.get("principal");
+      const imgPath = hubImageBlobPath(hash);
+      const approvals = ctx.store.listHubAppApprovalsByScreenshotPath(imgPath);
+      if (approvals.length === 0) return c.json({ error: "Image not found." }, 404);
+
+      let allowed = false;
+      if (isAdmin(principal)) {
+        allowed = true;
+      } else {
+        const user = principalUser(principal);
+        if (user) {
+          for (const apr of approvals) {
+            const appRec = ctx.store.getHubApp(apr.appId);
+            if (apr.authorId === user.id && (!appRec || !appRec.recalled)) {
+              allowed = true;
+              break;
+            }
+            if (apr.status === "approved" && appRec && appRec.state === "live" && !appRec.recalled) {
+              allowed = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!allowed) return c.json({ error: "Image not found." }, 404);
+
+      const blob = readSafeImageBlob(ctx, hash);
+      if (!blob) return c.json({ error: "Image not found." }, 404);
+      return new Response(new Uint8Array(blob.bytes), {
+        status: 200,
+        headers: {
+          "Content-Type": blob.mime,
+          "Content-Length": String(blob.bytes.byteLength),
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+          "Cross-Origin-Resource-Policy": "same-origin",
+          "Cache-Control": "private, no-store",
+        },
+      });
+    },
+  );
 
   // -- catalogue -------------------------------------------------------------
 
@@ -144,8 +216,13 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const limit = Math.max(1, intParam(c.req.query("limit"), 200, 1000));
     const offset = intParam(c.req.query("offset"), 0);
 
+    const { doc: rawSetupDoc } = getCurrentSetupDoc(ctx);
+    const visibleSetup = visibleSetupDocForRole(rawSetupDoc, role);
+    const appsInSetup = new Set(visibleSetup.items.filter((i) => i.kind === "app").map((i) => i.id));
+    const setupAppsKey = [...appsInSetup].sort().join(",");
+
     const fp = ctx.store.hubAppsCatalogFingerprint({ includeHidden: adminView, userId: user?.id ?? null });
-    const etag = `"apps-cat:${sha256Hex(`${fp}|${limit}|${offset}`).slice(0, 24)}"`;
+    const etag = `"apps-cat:${sha256Hex(`${fp}|${setupAppsKey}|${limit}|${offset}`).slice(0, 24)}"`;
     c.header("ETag", etag);
     c.header("Cache-Control", "private, no-cache");
     if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
@@ -155,8 +232,6 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       (user ? ctx.store.listUserHubInstalls(user.id) : []).map((i) => [i.appId, i]),
     );
     const recalls = user ? ctx.store.listRecalledAppsForUser(user.id) : [];
-    const { doc: setupDoc } = getCurrentSetupDoc(ctx);
-    const appsInSetup = new Set(setupDoc.items.filter((i) => i.kind === "app").map((i) => i.id));
     const userDisabledById = new Map(ctx.store.listUsers().map((u) => [u.id, u.disabled]));
 
     const items = records.map((r) => {
@@ -404,6 +479,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       return c.json({ error: "This app is not available to install." }, 403);
     }
     let release = record.release;
+    let requestedRelease: number | null = null;
     let bodyRequestId: string | undefined;
     const rawText = await c.req.text();
     if (rawText.trim()) {
@@ -417,6 +493,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       if (!parsed.success) return c.json({ error: "invalid request body", issues: parsed.error.issues }, 400);
       bodyRequestId = parsed.data.requestId;
       if (parsed.data.release !== undefined) {
+        requestedRelease = parsed.data.release;
         if (!ctx.store.getHubAppReleaseMeta(record.id, parsed.data.release)) {
           return c.json({ error: `Release ${parsed.data.release} does not exist.` }, 404);
         }
@@ -424,14 +501,22 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
     const requestId = extractRequestId(c.req.raw, bodyRequestId);
+    const reqHash = requestId
+      ? sha256Hex(canonicalJson({ op: "install", appId: record.id, release: requestedRelease }))
+      : "";
     if (requestId) {
-      const prev = ctx.store.getIdempotencyRecord(`app.install:${record.id}`, user.id, requestId);
-      if (prev) return c.json(JSON.parse(prev.responseJson));
+      try {
+        const replay = checkIdempotencyReplay<unknown>(ctx, `app.install:${record.id}`, user.id, requestId, reqHash);
+        if (replay.hit) return c.json(replay.payload);
+      } catch (err) {
+        if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
+        throw err;
+      }
     }
     const install = ctx.store.upsertHubInstall(record.id, user.id, release);
     const payload = { ok: true, install };
     if (requestId) {
-      ctx.store.putIdempotencyRecord(`app.install:${record.id}`, user.id, requestId, 200, JSON.stringify(payload));
+      ctx.store.putIdempotencyRecord(`app.install:${record.id}`, user.id, requestId, 200, JSON.stringify(payload), reqHash);
     }
     return c.json(payload);
   });

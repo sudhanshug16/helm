@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   decodeSafeRasterImageDataUri,
   detectSafeImageMime,
+  extractHubCompanyIconHash,
+  extractHubImageHash,
+  hubCompanyIconPath,
   hubImageBlobPath,
   safeImageSrc,
 } from "../index";
@@ -44,12 +47,22 @@ describe("Shared safe image validator", () => {
     expect(decodeSafeRasterImageDataUri(REAL_PNG_URI, { maxBytes: 4 })).toBeNull();
   });
 
-  test("safeImageSrc allows only the canonical image blob path or real PNG/JPEG/WebP data URIs", () => {
+  test("safeImageSrc allows only canonical Hub image/company-icon paths or real PNG/JPEG/WebP data URIs", () => {
     const validHash = "a".repeat(64);
     const blobPath = hubImageBlobPath(validHash);
+    const iconPath = hubCompanyIconPath(validHash);
+    expect(extractHubImageHash(blobPath)).toBe(validHash);
+    expect(extractHubCompanyIconHash(iconPath)).toBe(validHash);
+    expect(extractHubImageHash(iconPath)).toBeNull();
+    expect(extractHubCompanyIconHash(blobPath)).toBeNull();
+
     expect(safeImageSrc(blobPath)).toBe(blobPath);
     expect(safeImageSrc(blobPath, { baseUrl: "https://hub.company.test/" })).toBe(
       `https://hub.company.test${blobPath}`,
+    );
+    expect(safeImageSrc(iconPath)).toBe(iconPath);
+    expect(safeImageSrc(iconPath, { baseUrl: "https://hub.company.test/" })).toBe(
+      `https://hub.company.test${iconPath}`,
     );
     expect(safeImageSrc(REAL_PNG_URI)).toBe(REAL_PNG_URI);
 
@@ -57,6 +70,7 @@ describe("Shared safe image validator", () => {
     expect(safeImageSrc("/api/admin/users")).toBe("");
     expect(safeImageSrc("/api/approvals/apr_1/shots/0")).toBe("");
     expect(safeImageSrc(`/api/images/${validHash}?x=1`)).toBe("");
+    expect(safeImageSrc(`/api/public/company-icon/${validHash}?x=1`)).toBe("");
     expect(safeImageSrc(`/api/images/../admin/users`)).toBe("");
     expect(safeImageSrc("https://evil.example.test/pixel.png")).toBe("");
     expect(safeImageSrc("javascript:alert(1)")).toBe("");

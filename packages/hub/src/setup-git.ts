@@ -32,6 +32,7 @@ import {
   ZERO_OID,
   appRepoPath,
   buildAppCommitMessage,
+  checkIdempotencyReplay,
   commitFilesFastImport,
   ensureHookedBareRepo,
   getCommitSealKey,
@@ -626,24 +627,18 @@ export class SetupMergeConflictError extends Error {
 }
 
 function findItemChangeAttribution(
-  ctx: HubContext,
+  history: readonly ProjectedSetupRelease[],
   baseRelease: number,
   latestRelease: number,
 ): Map<string, { changedBy: string; changedAt: string; changedInRelease: number }> {
   const attribution = new Map<string, { changedBy: string; changedAt: string; changedInRelease: number }>();
-  let prevDoc: SetupDoc =
-    baseRelease > 0
-      ? (() => {
-          const r = ctx.store.getHubSetupReleaseWithDoc(baseRelease);
-          return r ? canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(r.setupJson))) : emptySetupDoc();
-        })()
-      : emptySetupDoc();
+  const baseEntry = baseRelease > 0 ? history.find((r) => r.number === baseRelease) : undefined;
+  let prevDoc: SetupDoc = baseEntry ? baseEntry.doc : emptySetupDoc();
   let prevMap = new Map(prevDoc.items.map((i) => [setupItemKey(i), i]));
 
-  for (let n = baseRelease + 1; n <= latestRelease; n++) {
-    const rel = ctx.store.getHubSetupReleaseWithDoc(n);
-    if (!rel) continue;
-    const doc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(rel.setupJson)));
+  for (const rel of history) {
+    if (rel.number <= baseRelease || rel.number > latestRelease) continue;
+    const doc = rel.doc;
     const curMap = new Map(doc.items.map((i) => [setupItemKey(i), i]));
     const who = {
       changedBy: rel.authorName || "Another admin",
@@ -665,9 +660,9 @@ function findItemChangeAttribution(
 }
 
 function mergeSetupDocsThreeWay(
-  ctx: HubContext,
+  history: readonly ProjectedSetupRelease[],
   baseRelease: number,
-  latestMeta: HubSetupReleaseRecord,
+  latestEntry: ProjectedSetupRelease,
   baseDoc: SetupDoc,
   mineDoc: SetupDoc,
   theirsDoc: SetupDoc,
@@ -677,11 +672,11 @@ function mergeSetupDocsThreeWay(
   const theirsMap = new Map(theirsDoc.items.map((i) => [setupItemKey(i), i]));
   const allKeys = [...new Set([...baseMap.keys(), ...mineMap.keys(), ...theirsMap.keys()])].sort();
 
-  const attribution = findItemChangeAttribution(ctx, baseRelease, latestMeta.number);
+  const attribution = findItemChangeAttribution(history, baseRelease, latestEntry.number);
   const fallbackActor = {
-    changedBy: latestMeta.authorName || "Another admin",
-    changedAt: latestMeta.at,
-    changedInRelease: latestMeta.number,
+    changedBy: latestEntry.authorName || "Another admin",
+    changedAt: latestEntry.at,
+    changedInRelease: latestEntry.number,
   };
 
   const mergedItems: SetupItem[] = [];
@@ -790,6 +785,164 @@ function mergeSetupDocsThreeWay(
   return { ok: true, doc: canonicalMerged };
 }
 
+export function visibleSetupDocForRole(doc: SetupDoc, role: HubUserRole): SetupDoc {
+  if (role === "admin") return canonicalSetupDoc(doc);
+  if (role === "editor") return filterSetupVisibleToEditor(doc);
+  return canonicalSetupDoc({ ...doc, items: filterSetupForRole(doc, "person") });
+}
+
+function hashHiddenSetupItemsForRole(doc: SetupDoc, role: HubUserRole): string {
+  if (role === "admin") return "";
+  const visibleKeys = new Set(visibleSetupDocForRole(doc, role).items.map((i) => setupItemKey(i)));
+  const hidden = doc.items.filter((i) => !visibleKeys.has(setupItemKey(i)));
+  return sha256Hex(canonicalJson(hidden));
+}
+
+export interface ProjectedSetupRelease {
+  /** Role-local sequential release number (1..M; equals DB release number for admins). */
+  number: number;
+  /** Underlying DB release number. */
+  dbNumber: number;
+  /** Git commit SHA (admin only; null for non-admin because commit SHA incorporates hidden items). */
+  commitSha: string | null;
+  /** Hash of the role-visible canonical SetupDoc. */
+  hash: string;
+  /** Release words guaranteed never to mention hidden items or hidden release numbers. */
+  words: string;
+  authorId: string | null;
+  authorName: string;
+  /** Count of role-visible items in this release. */
+  itemCount: number;
+  /** Role-local release number rolled back from, if applicable. */
+  rolledBackFrom: number | null;
+  at: string;
+  doc: SetupDoc;
+}
+
+export interface ProjectedSetupHistory {
+  role: HubUserRole;
+  releases: ProjectedSetupRelease[];
+  byNumber: Map<number, ProjectedSetupRelease>;
+  latest: ProjectedSetupRelease | null;
+  currentDoc: SetupDoc;
+}
+
+const AUTO_RELEASE_WORDS_RE = /^Company setup release \d+(?:: .*)?\.$/;
+const AUTO_ROLLBACK_WORDS_RE = /^Rolled back company setup to release \d+\.?$/;
+
+/**
+ * Project the full Company Setup history strictly onto what `role` may see.
+ *
+ * Non-interference invariant: for `editor` and `person`, every count, size, date, hash,
+ * ETag, release number, words summary, and error depends ONLY on items visible to that role
+ * — adding, editing, or removing hidden items/releases leaves the projected history untouched.
+ */
+export function projectSetupHistoryForRole(ctx: HubContext, role: HubUserRole): ProjectedSetupHistory {
+  const rows = ctx.store.listHubSetupReleasesWithDocsAsc();
+  const releases: ProjectedSetupRelease[] = [];
+  const byNumber = new Map<number, ProjectedSetupRelease>();
+
+  if (role === "admin") {
+    for (const row of rows) {
+      let doc: SetupDoc;
+      try {
+        doc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(row.setupJson)));
+      } catch {
+        doc = emptySetupDoc();
+      }
+      const entry: ProjectedSetupRelease = {
+        number: row.number,
+        dbNumber: row.number,
+        commitSha: row.commitSha,
+        hash: row.hash,
+        words: row.words,
+        authorId: row.authorId,
+        authorName: row.authorName,
+        itemCount: doc.items.length,
+        rolledBackFrom: row.rolledBackFrom,
+        at: row.at,
+        doc,
+      };
+      releases.push(entry);
+      byNumber.set(entry.number, entry);
+    }
+    const latest = releases.at(-1) ?? null;
+    return { role, releases, byNumber, latest, currentDoc: latest?.doc ?? emptySetupDoc() };
+  }
+
+  let prevVisibleDoc = emptySetupDoc();
+  let prevVisibleHash = hashSetupDoc(prevVisibleDoc);
+  let prevHiddenHash = hashHiddenSetupItemsForRole(emptySetupDoc(), role);
+  let visibleNum = 0;
+  const dbToVisible = new Map<number, number>();
+
+  for (const row of rows) {
+    let fullDoc: SetupDoc;
+    try {
+      fullDoc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(row.setupJson)));
+    } catch {
+      fullDoc = emptySetupDoc();
+    }
+    const visDoc = visibleSetupDocForRole(fullDoc, role);
+    const visHash = hashSetupDoc(visDoc);
+    const hidHash = hashHiddenSetupItemsForRole(fullDoc, role);
+
+    if (visHash === prevVisibleHash) {
+      // No visible change for this role: omit completely so dates, counts, and release numbers stay invariant.
+      prevHiddenHash = hidHash;
+      dbToVisible.set(row.number, visibleNum);
+      continue;
+    }
+
+    visibleNum += 1;
+    const visibleKeys = new Set(visDoc.items.map((i) => setupItemKey(i)));
+    const hiddenItems = fullDoc.items.filter((i) => !visibleKeys.has(setupItemKey(i)));
+    const hiddenChanged = hidHash !== prevHiddenHash;
+    const authorUser = row.authorId ? ctx.store.getUser(row.authorId) : null;
+    const authorIsHigherRole =
+      !authorUser ||
+      authorUser.role === "admin" ||
+      (role === "person" && authorUser.role === "editor");
+    const visDiff = diffSetupDocs(prevVisibleDoc, visDoc);
+    const visRolledBackFrom = row.rolledBackFrom !== null ? (dbToVisible.get(row.rolledBackFrom) ?? null) : null;
+
+    let safeWords: string;
+    if (hiddenChanged || (hiddenItems.length > 0 && authorIsHigherRole)) {
+      // Never expose release words authored by a higher-privilege role while hidden items exist or changed.
+      safeWords = summarizeSetupDiffWords(visDiff, visibleNum);
+    } else if (AUTO_RELEASE_WORDS_RE.test(row.words)) {
+      safeWords = summarizeSetupDiffWords(visDiff, visibleNum);
+    } else if (AUTO_ROLLBACK_WORDS_RE.test(row.words) && visRolledBackFrom !== null) {
+      safeWords = `Rolled back company setup to release ${visRolledBackFrom}.`;
+    } else {
+      safeWords = row.words;
+    }
+
+    const entry: ProjectedSetupRelease = {
+      number: visibleNum,
+      dbNumber: row.number,
+      commitSha: null,
+      hash: visHash,
+      words: safeWords,
+      authorId: row.authorId,
+      authorName: row.authorName,
+      itemCount: visDoc.items.length,
+      rolledBackFrom: visRolledBackFrom,
+      at: row.at,
+      doc: visDoc,
+    };
+    releases.push(entry);
+    byNumber.set(entry.number, entry);
+    prevVisibleDoc = visDoc;
+    prevVisibleHash = visHash;
+    prevHiddenHash = hidHash;
+    dbToVisible.set(row.number, visibleNum);
+  }
+
+  const latest = releases.at(-1) ?? null;
+  return { role, releases, byNumber, latest, currentDoc: latest?.doc ?? emptySetupDoc() };
+}
+
 export function getCurrentSetupDoc(ctx: HubContext): { release: HubSetupReleaseRecord | null; doc: SetupDoc } {
   const latest = ctx.store.getLatestHubSetupReleaseMeta();
   if (!latest) return { release: null, doc: emptySetupDoc() };
@@ -838,6 +991,8 @@ interface ReleaseSetupInput {
   description?: string;
   baseRelease?: number;
   requestId?: string;
+  /** Optional explicit idempotency fingerprint (used by rollback so rollback & release never collide). */
+  requestHashOverride?: string;
   words?: string;
   confirmRemovals?: boolean;
   principal: Principal;
@@ -849,6 +1004,15 @@ interface ReleaseSetupInput {
 
 interface ReleaseSetupResult {
   release: HubSetupReleaseRecord;
+  /** Projected release metadata computed strictly from what the caller's role may see. */
+  visibleRelease: {
+    number: number;
+    commitSha: string | null;
+    hash: string;
+    words: string;
+    itemCount: number;
+    at: string;
+  };
   doc: SetupDoc;
   diff: SetupDiff;
   merged?: boolean;
@@ -862,13 +1026,32 @@ function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): Releas
   }
   const actorKey = input.authorUser?.id ?? "admin_key";
   const reqId = input.requestId?.trim() || undefined;
+  const reqHash = reqId
+    ? input.requestHashOverride ??
+      sha256Hex(
+        canonicalJson({
+          op: input.rolledBackFrom ? "rollback" : "release",
+          rolledBackFrom: input.rolledBackFrom ?? null,
+          doc: input.doc ?? null,
+          items: input.items ?? null,
+          name: input.name ?? null,
+          description: input.description ?? null,
+          baseRelease: input.baseRelease ?? null,
+          words: input.words?.trim() ?? "",
+          confirmRemovals: Boolean(input.confirmRemovals),
+        }),
+      )
+    : "";
 
   if (reqId) {
-    const prev = ctx.store.getIdempotencyRecord("setup.release", actorKey, reqId);
-    if (prev) {
-      const cached = JSON.parse(prev.responseJson) as Omit<ReleaseSetupResult, "replayed">;
-      return { ...cached, replayed: true };
-    }
+    const replay = checkIdempotencyReplay<Omit<ReleaseSetupResult, "replayed">>(
+      ctx,
+      "setup.release",
+      actorKey,
+      reqId,
+      reqHash,
+    );
+    if (replay.hit) return { ...replay.payload, replayed: true };
   }
 
   const repoPath = setupRepoPath(ctx);
@@ -876,14 +1059,20 @@ function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): Releas
   reconcileSetupRepoUnlocked(ctx);
 
   const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
+  const callerIsAdmin = isAdmin(input.principal);
+  const callerRole: HubUserRole = callerIsAdmin ? "admin" : "editor";
+  const callerProj = projectSetupHistoryForRole(ctx, callerRole);
+  const callerLatest = callerProj.latest;
+  const callerLatestNum = callerLatest?.number ?? 0;
+
   const rawDoc =
     input.doc !== undefined
       ? input.doc
       : input.items !== undefined
         ? {
             schemaVersion: 1,
-            name: input.name ?? prevDoc.name,
-            description: input.description ?? prevDoc.description,
+            name: input.name ?? callerProj.currentDoc.name,
+            description: input.description ?? callerProj.currentDoc.description,
             items: input.items,
           }
         : null;
@@ -893,7 +1082,6 @@ function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): Releas
   const validated = validateSetupDoc(rawDoc);
   if (!validated.ok) throw new AppValidationError(validated.errors);
 
-  const callerIsAdmin = isAdmin(input.principal);
   const existingAdminItems = prevDoc.items.filter((i) => isAdminOnlySetupItem(i));
   const existingAdminKeys = new Set(existingAdminItems.map((i) => setupItemKey(i)));
 
@@ -909,55 +1097,64 @@ function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): Releas
   let merged = false;
   let mergedFromRelease: number | undefined;
 
-  if (prevMeta && !input.rolledBackFrom) {
-    if (input.baseRelease === undefined) {
-      const visiblePrev = callerIsAdmin ? prevDoc : filterSetupVisibleToEditor(prevDoc);
-      throw new SetupMergeConflictError(
-        prevMeta.number,
-        null,
-        [],
-        visiblePrev,
-        visiblePrev.items,
-        `Company setup is currently at Release ${prevMeta.number}. Include baseRelease (the version you started from) so changes are never overwritten silently.`,
-      );
-    }
-    if (input.baseRelease < 0 || input.baseRelease > prevMeta.number) {
-      throw new AppValidationError([`Invalid baseRelease ${input.baseRelease} (current release is ${prevMeta.number}).`]);
-    }
-    if (input.baseRelease !== prevMeta.number) {
-      const rawBaseDoc =
-        input.baseRelease === 0
-          ? emptySetupDoc()
-          : (() => {
-              const row = ctx.store.getHubSetupReleaseWithDoc(input.baseRelease!);
-              if (!row) throw new AppValidationError([`Setup release ${input.baseRelease} was not found.`]);
-              return canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(row.setupJson)));
-            })();
-      if (!callerIsAdmin) {
-        const baseAdminKeys = new Set(rawBaseDoc.items.filter((i) => isAdminOnlySetupItem(i)).map((i) => setupItemKey(i)));
-        for (const item of validated.doc.items) {
-          if (baseAdminKeys.has(setupItemKey(item))) {
-            throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
-          }
-        }
-      }
-      // Editors never see admin-only items: merge in the editor-visible projection so an old base
-      // never deletes or reveals hidden admin-only items, then re-attach current admin-only items below.
-      const mergeBase = callerIsAdmin ? rawBaseDoc : filterSetupVisibleToEditor(rawBaseDoc);
-      const mergePrev = callerIsAdmin ? prevDoc : filterSetupVisibleToEditor(prevDoc);
-      const mergeRes = mergeSetupDocsThreeWay(ctx, input.baseRelease, prevMeta, mergeBase, validated.doc, mergePrev);
-      if (!mergeRes.ok) {
+  if (!input.rolledBackFrom) {
+    if (callerLatest && callerLatestNum > 0) {
+      if (input.baseRelease === undefined) {
+        const visiblePrev = callerProj.currentDoc;
         throw new SetupMergeConflictError(
-          prevMeta.number,
-          input.baseRelease,
-          mergeRes.clashes,
-          mergePrev,
-          mergeRes.mergedNonConflictingItems,
+          callerLatestNum,
+          null,
+          [],
+          visiblePrev,
+          visiblePrev.items,
+          `Company setup is currently at Release ${callerLatestNum}. Include baseRelease (the version you started from) so changes are never overwritten silently.`,
         );
       }
-      targetDoc = mergeRes.doc;
-      merged = true;
-      mergedFromRelease = input.baseRelease;
+      if (input.baseRelease < 0 || input.baseRelease > callerLatestNum) {
+        throw new AppValidationError([`Invalid baseRelease ${input.baseRelease} (current release is ${callerLatestNum}).`]);
+      }
+      if (input.baseRelease !== callerLatestNum) {
+        const baseEntry = input.baseRelease === 0 ? null : callerProj.byNumber.get(input.baseRelease) ?? null;
+        if (input.baseRelease > 0 && !baseEntry) {
+          throw new AppValidationError([`Setup release ${input.baseRelease} was not found.`]);
+        }
+        if (!callerIsAdmin && baseEntry) {
+          const rawBaseRow = ctx.store.getHubSetupReleaseWithDoc(baseEntry.dbNumber);
+          if (rawBaseRow) {
+            const rawBaseDoc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(rawBaseRow.setupJson)));
+            const baseAdminKeys = new Set(rawBaseDoc.items.filter((i) => isAdminOnlySetupItem(i)).map((i) => setupItemKey(i)));
+            for (const item of validated.doc.items) {
+              if (baseAdminKeys.has(setupItemKey(item))) {
+                throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
+              }
+            }
+          }
+        }
+        const mergeBase = baseEntry ? baseEntry.doc : emptySetupDoc();
+        const mergePrev = callerProj.currentDoc;
+        const mergeRes = mergeSetupDocsThreeWay(
+          callerProj.releases,
+          input.baseRelease,
+          callerLatest,
+          mergeBase,
+          validated.doc,
+          mergePrev,
+        );
+        if (!mergeRes.ok) {
+          throw new SetupMergeConflictError(
+            callerLatestNum,
+            input.baseRelease,
+            mergeRes.clashes,
+            mergePrev,
+            mergeRes.mergedNonConflictingItems,
+          );
+        }
+        targetDoc = mergeRes.doc;
+        merged = true;
+        mergedFromRelease = input.baseRelease;
+      }
+    } else if (input.baseRelease !== undefined && input.baseRelease !== 0) {
+      throw new AppValidationError([`Invalid baseRelease ${input.baseRelease} (current release is 0).`]);
     }
   }
 
@@ -971,18 +1168,21 @@ function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): Releas
   // Never let company setup re-activate a recalled app or distribute an app that is still waiting for approval.
   assertSetupAppsAllowed(ctx, targetDoc);
 
-  const diff = diffSetupDocs(prevDoc, targetDoc);
+  const fullDiff = diffSetupDocs(prevDoc, targetDoc);
+  const visibleDiff = callerIsAdmin
+    ? fullDiff
+    : diffSetupDocs(callerProj.currentDoc, filterSetupVisibleToEditor(targetDoc));
 
-  if (!callerIsAdmin && diff.adminOnlyChanged) {
+  if (!callerIsAdmin && fullDiff.adminOnlyChanged) {
     throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
   }
-  if (!callerIsAdmin && diff.lockedChanged) {
+  if (!callerIsAdmin && fullDiff.lockedChanged) {
     throw new AppForbiddenError(
-      diff.lockedViolationReason ?? "Only admins can add, remove, or change locked fields in the company setup.",
+      fullDiff.lockedViolationReason ?? "Only admins can add, remove, or change locked fields in the company setup.",
     );
   }
-  if (diff.removedCount > 0 && !input.confirmRemovals && !input.rolledBackFrom) {
-    throw new SetupRemovalConfirmError(diff);
+  if (visibleDiff.removedCount > 0 && !input.confirmRemovals && !input.rolledBackFrom) {
+    throw new SetupRemovalConfirmError(visibleDiff);
   }
 
   const parentOid = readRefOidFast(repoPath, "refs/heads/main");
@@ -995,7 +1195,7 @@ function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): Releas
     input.words?.trim() ||
     (input.rolledBackFrom
       ? `Rolled back company setup to release ${input.rolledBackFrom}`
-      : summarizeSetupDiffWords(diff, nextNumber));
+      : summarizeSetupDiffWords(fullDiff, nextNumber));
 
   const prevChanges = parentOid
     ? (() => {
@@ -1049,14 +1249,38 @@ function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): Releas
 
       syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
 
+      const visibleDocAfter = callerIsAdmin ? canonical : filterSetupVisibleToEditor(canonical);
+      const visibleAfter = callerIsAdmin
+        ? {
+            number: record.number,
+            commitSha: record.commitSha,
+            hash: record.hash,
+            words: record.words,
+            itemCount: record.itemCount,
+            at: record.at,
+          }
+        : (() => {
+            const projAfter = projectSetupHistoryForRole(ctx, "editor");
+            const lat = projAfter.latest;
+            return {
+              number: lat?.number ?? callerLatestNum,
+              commitSha: null,
+              hash: hashSetupDoc(visibleDocAfter),
+              words: lat?.words ?? words,
+              itemCount: visibleDocAfter.items.length,
+              at: lat?.at ?? at,
+            };
+          })();
+
       result = {
         release: record,
+        visibleRelease: visibleAfter,
         doc: canonical,
-        diff,
+        diff: visibleDiff,
         ...(merged ? { merged: true, mergedFromRelease } : {}),
       };
       if (reqId) {
-        ctx.store.putIdempotencyRecord("setup.release", actorKey, reqId, 200, JSON.stringify(result), at);
+        ctx.store.putIdempotencyRecord("setup.release", actorKey, reqId, 200, JSON.stringify(result), reqHash, at);
       }
     })();
   } catch (err) {
@@ -1094,7 +1318,14 @@ export async function giveSetupItemLocked(
     principal: Principal;
     authorUser: HubUser | null;
   },
-): Promise<{ release: HubSetupReleaseRecord; item: SetupItem; strippedSecrets: string[]; doc: SetupDoc; replayed?: boolean }> {
+): Promise<{
+  release: HubSetupReleaseRecord;
+  visibleRelease: { number: number; commitSha: string | null; hash: string; words: string };
+  item: SetupItem;
+  strippedSecrets: string[];
+  doc: SetupDoc;
+  replayed?: boolean;
+}> {
   if (!isEditor(input.principal)) {
     throw new AppForbiddenError("Only editors or admins can change the company setup.");
   }
@@ -1105,19 +1336,26 @@ export async function giveSetupItemLocked(
   }
   const actorKey = input.authorUser?.id ?? "admin_key";
   const reqId = input.requestId?.trim() || undefined;
+  const reqHash = reqId
+    ? sha256Hex(
+        canonicalJson({
+          op: "give",
+          item: input.item,
+          words: input.words?.trim() ?? "",
+        }),
+      )
+    : "";
 
   return withRepoLock(ctx, "setup", async () => {
     if (reqId) {
-      const prev = ctx.store.getIdempotencyRecord("setup.give", actorKey, reqId);
-      if (prev) {
-        const cached = JSON.parse(prev.responseJson) as {
-          release: HubSetupReleaseRecord;
-          item: SetupItem;
-          strippedSecrets: string[];
-          doc: SetupDoc;
-        };
-        return { ...cached, replayed: true };
-      }
+      const replay = checkIdempotencyReplay<{
+        release: HubSetupReleaseRecord;
+        visibleRelease: { number: number; commitSha: string | null; hash: string; words: string };
+        item: SetupItem;
+        strippedSecrets: string[];
+        doc: SetupDoc;
+      }>(ctx, "setup.give", actorKey, reqId, reqHash);
+      if (replay.hit) return { ...replay.payload, replayed: true };
     }
 
     const repoPath = setupRepoPath(ctx);
@@ -1185,7 +1423,13 @@ export async function giveSetupItemLocked(
       sealScope: { kind: "setup" },
     });
 
-    let result!: { release: HubSetupReleaseRecord; item: SetupItem; strippedSecrets: string[]; doc: SetupDoc };
+    let result!: {
+      release: HubSetupReleaseRecord;
+      visibleRelease: { number: number; commitSha: string | null; hash: string; words: string };
+      item: SetupItem;
+      strippedSecrets: string[];
+      doc: SetupDoc;
+    };
     try {
       ctx.store.raw.transaction(() => {
         const record = ctx.store.insertHubSetupRelease({
@@ -1202,9 +1446,24 @@ export async function giveSetupItemLocked(
 
         syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
 
-        result = { release: record, item: parsed.data, strippedSecrets: stripped, doc: canonical };
+        const callerIsAdmin = isAdmin(input.principal);
+        const visibleDocAfter = callerIsAdmin ? canonical : filterSetupVisibleToEditor(canonical);
+        const visibleRelease = callerIsAdmin
+          ? { number: record.number, commitSha: record.commitSha, hash: record.hash, words: record.words }
+          : (() => {
+              const projAfter = projectSetupHistoryForRole(ctx, "editor");
+              const lat = projAfter.latest;
+              return {
+                number: lat?.number ?? 0,
+                commitSha: null,
+                hash: hashSetupDoc(visibleDocAfter),
+                words: lat?.words ?? words,
+              };
+            })();
+
+        result = { release: record, visibleRelease, item: parsed.data, strippedSecrets: stripped, doc: canonical };
         if (reqId) {
-          ctx.store.putIdempotencyRecord("setup.give", actorKey, reqId, 201, JSON.stringify(result), at);
+          ctx.store.putIdempotencyRecord("setup.give", actorKey, reqId, 201, JSON.stringify(result), reqHash, at);
         }
       })();
     } catch (err) {
@@ -1391,26 +1650,68 @@ export async function rollbackSetupLocked(
     principal: Principal;
     authorUser: HubUser | null;
   },
-): Promise<{ release: HubSetupReleaseRecord; rolledBackTo: number; doc: SetupDoc; diff: SetupDiff; replayed?: boolean }> {
+): Promise<ReleaseSetupResult & { rolledBackTo: number }> {
   if (!isEditor(input.principal)) {
     throw new AppForbiddenError("Only editors or admins can change the company setup.");
   }
+  const actorKey = input.authorUser?.id ?? "admin_key";
+  const reqId = input.requestId?.trim() || undefined;
+  const reqHash = reqId
+    ? sha256Hex(
+        canonicalJson({
+          op: "rollback",
+          targetRelease: input.targetRelease,
+          words: input.words?.trim() ?? "",
+        }),
+      )
+    : undefined;
+
   return withRepoLock(ctx, "setup", async () => {
+    if (reqId && reqHash) {
+      const replay = checkIdempotencyReplay<Omit<ReleaseSetupResult, "replayed">>(
+        ctx,
+        "setup.release",
+        actorKey,
+        reqId,
+        reqHash,
+      );
+      if (replay.hit) return { ...replay.payload, replayed: true, rolledBackTo: input.targetRelease };
+    }
     const repoPath = setupRepoPath(ctx);
     ensureHookedBareRepo(repoPath);
     reconcileSetupRepoUnlocked(ctx);
 
-    const target = ctx.store.getHubSetupReleaseWithDoc(input.targetRelease);
-    if (!target) throw new AppNotFoundError(`Company setup release ${input.targetRelease} was not found.`);
-    const targetDoc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(target.setupJson)));
+    const callerIsAdmin = isAdmin(input.principal);
+    if (callerIsAdmin) {
+      const target = ctx.store.getHubSetupReleaseWithDoc(input.targetRelease);
+      if (!target) throw new AppNotFoundError(`Company setup release ${input.targetRelease} was not found.`);
+      const targetDoc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(target.setupJson)));
+      const res = releaseSetupUnlocked(ctx, {
+        doc: targetDoc,
+        requestId: reqId,
+        requestHashOverride: reqHash,
+        words: input.words?.trim() || `Rolled back company setup to release ${input.targetRelease}.`,
+        confirmRemovals: true,
+        principal: input.principal,
+        authorUser: input.authorUser,
+        rolledBackFrom: input.targetRelease,
+      });
+      return { ...res, rolledBackTo: input.targetRelease };
+    }
+
+    const editorProj = projectSetupHistoryForRole(ctx, "editor");
+    const targetEntry = editorProj.byNumber.get(input.targetRelease);
+    if (!targetEntry) throw new AppNotFoundError(`Company setup release ${input.targetRelease} was not found.`);
     const res = releaseSetupUnlocked(ctx, {
-      doc: targetDoc,
-      requestId: input.requestId,
+      doc: targetEntry.doc,
+      requestId: reqId,
+      requestHashOverride: reqHash,
       words: input.words?.trim() || `Rolled back company setup to release ${input.targetRelease}.`,
       confirmRemovals: true,
       principal: input.principal,
       authorUser: input.authorUser,
-      rolledBackFrom: input.targetRelease,
+      rolledBackFrom: targetEntry.dbNumber,
+      preserveAdminOnlyItems: true,
     });
     return { ...res, rolledBackTo: input.targetRelease };
   });

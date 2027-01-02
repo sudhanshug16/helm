@@ -1,7 +1,8 @@
 import {
-  HUB_IMAGE_BLOB_PATH_RE,
+  HUB_COMPANY_ICON_PATH_RE,
   MAX_COMPANY_ICON_BYTES,
   decodeSafeRasterImageDataUri,
+  hubCompanyIconPath,
   type HubActiveTransfer,
   type HubProviderType,
 } from "@helm/protocol";
@@ -121,12 +122,12 @@ export interface CompanyProfile {
   configured: boolean;
 }
 
-/** Validate a company picture: a stored `/api/images/<hash>` path, a small real PNG/JPEG/WebP data URI, or a short emoji/glyph. */
+/** Validate a company picture: a stored `/api/public/company-icon/<hash>` path, a small real PNG/JPEG/WebP data URI, or a short emoji/glyph. */
 export function sanitizeCompanyIcon(raw: unknown): string {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
   if (!trimmed) return "";
-  if (HUB_IMAGE_BLOB_PATH_RE.test(trimmed)) return trimmed;
+  if (HUB_COMPANY_ICON_PATH_RE.test(trimmed)) return trimmed;
   if (trimmed.startsWith("data:")) {
     return decodeSafeRasterImageDataUri(trimmed, { maxBytes: MAX_COMPANY_ICON_BYTES }) ? trimmed : "";
   }
@@ -157,7 +158,7 @@ export function setCompanyProfile(ctx: HubContext, input: { name: string; icon?:
   let icon = input.icon !== undefined ? sanitizeCompanyIcon(input.icon) : sanitizeCompanyIcon(current?.icon);
   if (icon.startsWith("data:")) {
     const stored = storeSafeImageBlob(ctx, icon, MAX_COMPANY_ICON_BYTES);
-    icon = stored ? stored.path : "";
+    icon = stored ? hubCompanyIconPath(stored.hash) : "";
   }
   ctx.store.setSetting(COMPANY_PROFILE_KEY, { name, icon, updatedAt: new Date().toISOString() });
   return { name, icon, configured: true };

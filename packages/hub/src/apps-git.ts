@@ -16,7 +16,10 @@ import {
   type NormalizedWriteActionCap,
   canonicalAppDoc,
   canonicalAppJson,
+  canonicalJson,
   changes,
+  extractHubCompanyIconHash,
+  extractHubImageHash,
   findLocalOnlyAppFields,
   findAddressSecretsInText,
   findLockedChanges,
@@ -1089,19 +1092,34 @@ export async function shareAppLocked(ctx: HubContext, input: ShareAppInput): Pro
   }
   const actorKey = input.authorUser?.id ?? "admin_key";
   const reqId = input.requestId?.trim() || undefined;
+  const reqHash = reqId
+    ? sha256Hex(
+        canonicalJson({
+          op: "share",
+          hubAppId: input.hubAppId ?? null,
+          name: input.name,
+          about: input.about,
+          icon: input.icon,
+          audience: input.audience,
+          words: input.words,
+          doc: canonicalAppDoc(input.doc),
+          screenshots: input.screenshots ?? [],
+        }),
+      )
+    : "";
 
   const execute = async (): Promise<ShareAppResult> => {
     if (reqId) {
-      const prev = ctx.store.getIdempotencyRecord("app.share", actorKey, reqId);
-      if (prev) return JSON.parse(prev.responseJson) as ShareAppResult;
+      const replay = checkIdempotencyReplay<ShareAppResult>(ctx, "app.share", actorKey, reqId, reqHash);
+      if (replay.hit) return replay.payload;
     }
 
     const hubAppId = allocateUniqueHubAppId(ctx, input.hubAppId, input.name);
 
     return withRepoLock(ctx, `app:${hubAppId}`, async () => {
       if (reqId) {
-        const prev = ctx.store.getIdempotencyRecord("app.share", actorKey, reqId);
-        if (prev) return JSON.parse(prev.responseJson) as ShareAppResult;
+        const replay = checkIdempotencyReplay<ShareAppResult>(ctx, "app.share", actorKey, reqId, reqHash);
+        if (replay.hit) return replay.payload;
       }
 
       const repoPath = appRepoPath(ctx, hubAppId);
@@ -1239,7 +1257,7 @@ export async function shareAppLocked(ctx: HubContext, input: ShareAppInput): Pro
             at,
           });
           if (reqId) {
-            ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(liveResult), at);
+            ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(liveResult), reqHash, at);
           }
         };
 
@@ -1371,7 +1389,7 @@ export async function shareAppLocked(ctx: HubContext, input: ShareAppInput): Pro
           createdAt: at,
         });
         if (reqId) {
-          ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(waitingResult), at);
+          ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(waitingResult), reqHash, at);
         }
       })();
 
@@ -1401,14 +1419,30 @@ export async function decideApprovalLocked(
   if (!initial) throw new AppNotFoundError("Approval request not found.");
   const reqId = input.requestId?.trim() || undefined;
   const actorKey = input.actorKey ?? input.decidedBy;
+  const reqHash = reqId
+    ? sha256Hex(
+        canonicalJson({
+          op: "decide",
+          approvalId: input.approvalId,
+          approve: input.approve,
+          word: input.word,
+          trustAuthor: Boolean(input.trustAuthor),
+        }),
+      )
+    : "";
 
   return withRepoLock(ctx, `app:${initial.appId}`, async () => {
     if (reqId) {
-      const prev = ctx.store.getIdempotencyRecord(`approval.decide:${input.approvalId}`, actorKey, reqId);
-      if (prev) {
-        const cached = JSON.parse(prev.responseJson) as { state: "live" | "rejected"; hubAppId: string; release?: number };
+      const replay = checkIdempotencyReplay<{ state: "live" | "rejected"; hubAppId: string; release?: number }>(
+        ctx,
+        `approval.decide:${input.approvalId}`,
+        actorKey,
+        reqId,
+        reqHash,
+      );
+      if (replay.hit) {
         const approval = ctx.store.getHubAppApproval(input.approvalId) ?? initial;
-        return { ...cached, approval, replayed: true };
+        return { ...replay.payload, approval, replayed: true };
       }
     }
 
@@ -1442,6 +1476,7 @@ export async function decideApprovalLocked(
             reqId,
             200,
             JSON.stringify({ state: "rejected", hubAppId: approval.appId }),
+            reqHash,
           );
         }
         return decided;
@@ -1540,6 +1575,7 @@ export async function decideApprovalLocked(
           reqId,
           200,
           JSON.stringify({ state: "live", hubAppId: approval.appId, release: nextRelease }),
+          reqHash,
           at,
         );
       }
@@ -1794,15 +1830,24 @@ export async function rollbackAppLocked(
 ): Promise<{ appName: string; result: ShareAppResult }> {
   const actorKey = input.authorUser?.id ?? "admin_key";
   const reqId = input.requestId?.trim() || undefined;
+  const reqHash = reqId
+    ? sha256Hex(
+        canonicalJson({
+          op: "rollback",
+          appId: input.appId,
+          targetRelease: input.targetRelease,
+          words: input.words?.trim() ?? "",
+        }),
+      )
+    : "";
 
   const execute = async (): Promise<{ appName: string; result: ShareAppResult }> =>
     withRepoLock(ctx, `app:${input.appId}`, async () => {
       if (reqId) {
-        const prev = ctx.store.getIdempotencyRecord("app.share", actorKey, reqId);
-        if (prev) {
-          const cached = JSON.parse(prev.responseJson) as ShareAppResult;
+        const replay = checkIdempotencyReplay<ShareAppResult>(ctx, "app.share", actorKey, reqId, reqHash);
+        if (replay.hit) {
           const rec = ctx.store.getHubApp(input.appId);
-          return { appName: rec?.name ?? input.appId, result: cached };
+          return { appName: rec?.name ?? input.appId, result: replay.payload };
         }
       }
       const repoPath = appRepoPath(ctx, input.appId);
@@ -1920,7 +1965,7 @@ export async function rollbackAppLocked(
           at,
         });
         if (reqId) {
-          ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(liveResult), at);
+          ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(liveResult), reqHash, at);
         }
       };
 
@@ -2338,23 +2383,42 @@ export function reconcileAllAppRepos(ctx: HubContext): number {
   const waitingApprovals = ctx.store.listHubAppApprovals({ status: "waiting", limit: 500 });
   for (const apr of waitingApprovals) {
     for (const shot of apr.screenshots) {
-      if (shot.startsWith("/api/images/")) {
-        const hash = shot.slice("/api/images/".length);
-        if (!readSafeImageBlob(ctx, hash)) {
-          throw new Error(`Approval "${apr.id}" references a missing or corrupt image blob (${hash.slice(0, 12)}).`);
-        }
+      const hash = extractHubImageHash(shot);
+      if (hash && !readSafeImageBlob(ctx, hash)) {
+        throw new Error(`Approval "${apr.id}" references a missing or corrupt image blob (${hash.slice(0, 12)}).`);
       }
     }
   }
   const companySetting = ctx.store.getSetting<{ icon?: unknown }>("company_profile")?.value;
-  if (typeof companySetting?.icon === "string" && companySetting.icon.startsWith("/api/images/")) {
-    const hash = companySetting.icon.slice("/api/images/".length);
-    if (!readSafeImageBlob(ctx, hash)) {
+  if (typeof companySetting?.icon === "string") {
+    const hash = extractHubCompanyIconHash(companySetting.icon) ?? extractHubImageHash(companySetting.icon);
+    if (hash && !readSafeImageBlob(ctx, hash)) {
       throw new Error(`Company picture references a missing or corrupt image blob (${hash.slice(0, 12)}).`);
     }
   }
 
   return reconciled;
+}
+
+/**
+ * Look up a stored idempotency record and enforce that a reused `requestId` carries the exact
+ * same canonical request content (otherwise throws `AppConflictError` -> HTTP 409).
+ */
+export function checkIdempotencyReplay<T>(
+  ctx: HubContext,
+  scope: string,
+  actorKey: string,
+  requestId: string,
+  requestHash: string,
+): { hit: true; statusCode: number; payload: T } | { hit: false } {
+  const prev = ctx.store.getIdempotencyRecord(scope, actorKey, requestId);
+  if (!prev) return { hit: false };
+  if (prev.requestHash !== requestHash) {
+    throw new AppConflictError(
+      "This requestId was already used with different content. Use a new requestId for a different change.",
+    );
+  }
+  return { hit: true, statusCode: prev.statusCode, payload: JSON.parse(prev.responseJson) as T };
 }
 
 // ---------------------------------------------------------------------------

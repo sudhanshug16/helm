@@ -9,6 +9,7 @@ import {
   type QueryId,
   canonicalAppDoc,
   createBlankApp,
+  hubCompanyIconPath,
   newStudioId,
 } from "@helm/protocol";
 import {
@@ -173,7 +174,7 @@ function seedLegacyHubData(dataDir: string): { adminKey: string; appIds: string[
     // Store a real company icon blob too
     const storedIcon = storeSafeImageBlob(hub.ctx, REAL_PNG_DATA_URI);
     expect(storedIcon).not.toBeNull();
-    hub.store.setSetting("company_profile", { name: "Acme Co", icon: storedIcon!.path, updatedAt: new Date().toISOString() });
+    hub.store.setSetting("company_profile", { name: "Acme Co", icon: hubCompanyIconPath(storedIcon!.hash), updatedAt: new Date().toISOString() });
   } finally {
     void hub.close();
   }
@@ -421,7 +422,7 @@ describe("Hub startup crash recovery, repo hygiene, and degraded health reportin
     const dir = makeTempDir("helm-hub-corrupt-");
     const hub1 = makeHub(dir);
     const stored = storeSafeImageBlob(hub1.ctx, REAL_PNG_DATA_URI)!;
-    hub1.store.setSetting("company_profile", { name: "Broken Blob Co", icon: stored.path, updatedAt: new Date().toISOString() });
+    hub1.store.setSetting("company_profile", { name: "Broken Blob Co", icon: hubCompanyIconPath(stored.hash), updatedAt: new Date().toISOString() });
     await hub1.close();
     activeHubs.pop();
 
