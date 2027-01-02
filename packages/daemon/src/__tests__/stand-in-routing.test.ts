@@ -10,7 +10,7 @@ import {
   type ModelConfig,
   type PodId,
 } from "@helm/protocol";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
@@ -21,6 +21,8 @@ import {
   allowsStandIn,
   canStandInFor,
   Computers,
+  isValidCloudRoot,
+  resolveInsideCloudRoot,
   standInConfig,
   standInOrder,
   standInRunModel,
@@ -150,6 +152,22 @@ async function waitHarnessesSynced(observer: BootedPod, expected: [BootedPod, re
   12_000);
 }
 
+/** Replicate a genuine self-authored `run_pod.<podId>` record into `target`. */
+function seedSelfAuthoredRunPod(
+  target: HelmCore,
+  podId: PodId,
+  record: { harnesses: string[]; folders: string[]; cloudFolder?: string; alwaysOn?: true },
+): void {
+  const peer = new HelmCore({ path: ":memory:", podId });
+  try {
+    peer.settings.set(`run_pod.${podId}`, record);
+    const res = target.applyRemoteOps(peer.exportOpsPage({}).ops);
+    expect(res.rejected).toEqual([]);
+  } finally {
+    peer.close();
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Pure stand-in selection rules                                              */
 /* -------------------------------------------------------------------------- */
@@ -226,13 +244,14 @@ describe("stand-in selection rules", () => {
     const selfId = core.podId;
     const remoteA = newId("pod") as PodId;
     const remoteB = newId("pod") as PodId;
-    core.settings.set(`run_pod.${remoteA}`, { harnesses: ["claude-acp", "codex-acp"], folders: [], alwaysOn: true });
-    core.settings.set(`run_pod.${remoteB}`, { harnesses: ["claude-acp", "gemini-acp"], folders: [] });
+    seedSelfAuthoredRunPod(core, remoteA, { harnesses: ["claude-acp", "codex-acp"], folders: [], alwaysOn: true });
+    seedSelfAuthoredRunPod(core, remoteB, { harnesses: ["claude-acp", "gemini-acp"], folders: [] });
 
     const computers = new Computers({
       core,
       canRun: () => false,
       cloudFolder: () => undefined,
+      knownPod: (id) => id === remoteA || id === remoteB,
       alwaysOn: false,
     });
     const role: AgentRole = {
@@ -426,6 +445,10 @@ describe("stand-in selection rules", () => {
       };
     };
 
+    // Reuse 4 peer cores across seeds so we replicate real self-authored ops without 175 DB migrations.
+    const peerCores = Array.from({ length: 4 }, () => new HelmCore({ path: ":memory:" }));
+    cleanups.push(() => { for (const p of peerCores) p.close(); });
+
     for (let seed = 1; seed <= 50; seed++) {
       const next = rng(seed * 9973);
       const podCount = 2 + Math.floor(next() * 4); // 2..5 computers
@@ -433,17 +456,20 @@ describe("stand-in selection rules", () => {
 
       const core = new HelmCore({ path: ":memory:", seedDefaults: true });
       try {
-        const podIds: PodId[] = [core.podId];
-        for (let i = 1; i < podCount; i++) podIds.push(newId("pod") as PodId);
+        const peers = peerCores.slice(0, podCount - 1);
+        const podIds: PodId[] = [core.podId, ...peers.map((p) => p.podId)];
 
         // Assign each pod a random non-empty subset of harnesses (all of which will fail at runtime).
         const podHarnesses = new Map<PodId, Harness[]>();
-        for (const podId of podIds) {
+        for (let i = 0; i < podIds.length; i++) {
+          const podId = podIds[i]!;
           const subset = ALL_HARNESSES.filter(() => next() < 0.55);
           if (!subset.length) subset.push(ALL_HARNESSES[Math.floor(next() * ALL_HARNESSES.length)]!);
           podHarnesses.set(podId, subset);
-          if (podId !== core.podId) {
-            core.settings.set(`run_pod.${podId}`, { harnesses: subset, folders: [] });
+          if (i > 0) {
+            const peer = peers[i - 1]!;
+            peer.settings.set(`run_pod.${podId}`, { harnesses: subset, folders: [] });
+            expect(core.applyRemoteOps(peer.exportOpsPage({}).ops).rejected).toEqual([]);
           }
         }
 
@@ -451,6 +477,7 @@ describe("stand-in selection rules", () => {
           core,
           canRun: (cfg) => cfg.provider === "acp" && !!cfg.acpPreset && (podHarnesses.get(core.podId) ?? []).includes(cfg.acpPreset as Harness),
           cloudFolder: () => undefined,
+          knownPod: (id) => podIds.includes(id as PodId),
           alwaysOn: false,
         });
 
@@ -545,6 +572,81 @@ describe("stand-in selection rules", () => {
     for (const [label, err, opts] of falsePositives) {
       expect({ label, match: isLoginError(err, opts) }).toEqual({ label, match: false });
     }
+  });
+
+  test("run_pod.* requires self-authorship and a known pod; cloud folder mapping blocks unsafe roots, traversal, and symlink escapes", () => {
+    const work = mkdtempSync(join(tmpdir(), "helm-f5-cloud-"));
+    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+    const localCloud = join(work, "local-cloud");
+    const outsideDir = join(work, "outside-secret");
+    mkdirSync(join(localCloud, "project-a"), { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(outsideDir, join(localCloud, "escape-link"));
+    symlinkSync(join(work, "does-not-exist-outside"), join(localCloud, "dangling-link"));
+    symlinkSync(join(localCloud, "project-a"), join(localCloud, "safe-link"));
+
+    // 1. Unsafe cloud folder roots are rejected.
+    const fakeHome = "/Users/alice";
+    for (const bad of ["/", "/Users", "/home", "/Users/alice", "/home/bob", "/tmp", "/private/tmp", "/var", "/etc", "relative/cloud", "/Users/alice/cloud/../x", "C:\\", "C:\\Users", "C:\\Users\\alice"]) {
+      expect({ bad, valid: isValidCloudRoot(bad, fakeHome) }).toEqual({ bad, valid: undefined });
+    }
+    expect(isValidCloudRoot("/Users/alice/Helm Cloud", fakeHome)).toBe("/Users/alice/Helm Cloud");
+    expect(isValidCloudRoot(localCloud, fakeHome)).toBe(localCloud);
+
+    // 2. Traversal and symlinks escaping localCloud are refused; normal and in-root paths succeed.
+    expect(resolveInsideCloudRoot(localCloud, "project-a", fakeHome)).toBe(join(localCloud, "project-a"));
+    expect(resolveInsideCloudRoot(localCloud, "safe-link", fakeHome)).toBe(join(localCloud, "safe-link"));
+    expect(resolveInsideCloudRoot(localCloud, "../outside-secret", fakeHome)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "project-a/../../outside-secret", fakeHome)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "escape-link", fakeHome)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "escape-link/sub", fakeHome)).toBeUndefined();
+    expect(resolveInsideCloudRoot(localCloud, "dangling-link", fakeHome)).toBeUndefined();
+
+    // 3. OpLogEngine rejects remote ops where a pod tries to write another pod's run_pod.* / mesh.podFacts.* / run_hub_left.*.
+    const receiver = new HelmCore({ path: ":memory:", seedDefaults: true });
+    const attacker = new HelmCore({ path: ":memory:" });
+    cleanups.push(() => receiver.close(), () => attacker.close());
+    const victimPod = newId("pod") as PodId;
+    attacker.settings.set(`run_pod.${victimPod}`, { harnesses: ["claude-acp"], folders: [], alwaysOn: true });
+    const applyRes = receiver.applyRemoteOps(attacker.exportOpsPage({}).ops);
+    expect(applyRes.applied).toBe(0);
+    expect(applyRes.rejected.length).toBeGreaterThan(0);
+
+    // 4. Unknown pod (even self-authored!) and forged local row both count for nothing; known self-authored peer works.
+    const unknownPod = newId("pod") as PodId;
+    const knownPeer = newId("pod") as PodId;
+    seedSelfAuthoredRunPod(receiver, unknownPod, { harnesses: ["codex-acp"], cloudFolder: "/Users/alice/Peer Cloud", folders: [] });
+    seedSelfAuthoredRunPod(receiver, knownPeer, { harnesses: ["codex-acp"], cloudFolder: "/Users/alice/Peer Cloud", folders: [] });
+    receiver.settings.set(`run_pod.${victimPod}`, { harnesses: ["codex-acp"], cloudFolder: "/Users", folders: ["/Users/alice/private"], alwaysOn: true });
+
+    const computers = new Computers({
+      core: receiver,
+      canRun: (cfg) => cfg.provider === "acp" && cfg.acpPreset === "claude-acp",
+      cloudFolder: () => localCloud,
+      knownPod: (id) => id === knownPeer || id === victimPod,
+      alwaysOn: false,
+    });
+
+    const cloudRole: AgentRole = {
+      ...receiver.getRole(receiver.getDefaultRoleId()!)!,
+      modelConfig: { provider: "acp", acpPreset: "codex-acp", model: "default", acpCwd: "/Users/alice/Peer Cloud/project-a" },
+    };
+    const escapeRole: AgentRole = {
+      ...cloudRole,
+      modelConfig: { ...cloudRole.modelConfig, acpCwd: "/Users/alice/Peer Cloud/escape-link" },
+    };
+    const forgedRole: AgentRole = {
+      ...cloudRole,
+      modelConfig: { ...cloudRole.modelConfig, acpCwd: "/Users/alice/private" },
+    };
+
+    // Unknown pod and forged victimPod are ignored; knownPeer maps validly inside localCloud.
+    expect(computers.bestCandidates([unknownPod, victimPod], cloudRole)).toBeUndefined();
+    expect(computers.bestCandidates([unknownPod, victimPod, knownPeer], cloudRole)).toEqual({ tier: 0, podIds: [knownPeer] });
+    expect(computers.resolveStandIn(receiver.podId, cloudRole)?.config.acpCwd).toBe(join(localCloud, "project-a"));
+    // Symlink escape and forged `/Users` root are refused.
+    expect(computers.resolveStandIn(receiver.podId, escapeRole)).toBeUndefined();
+    expect(computers.resolveStandIn(receiver.podId, forgedRole)).toBeUndefined();
   });
 });
 

@@ -926,6 +926,7 @@ export class HelmDaemon {
         const cloud = this.hubSync.getStatus();
         return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
       },
+      knownPod: (podId) => this.isKnownPod(podId),
       alwaysOn: env.HELM_CLOUD_POD === "1",
     });
     this.computers = computers;
@@ -1156,9 +1157,18 @@ export class HelmDaemon {
     }
   }
 
+  /** True when `podId` is this pod, a registered mesh peer, a Hub-announced peer, or a pod seen on Hub continuity. */
+  private isKnownPod(podId: string): boolean {
+    if (podId === this.core.podId) return true;
+    if (this.hubMeshPeers.has(podId)) return true;
+    if (this.core.mesh.listPods().pods.some((p) => p.id === podId)) return true;
+    return this.continuity?.knowsPod(podId) === true;
+  }
+
   /**
-   * Resolve facts for every known computer (local pod, direct mesh pods, Hub-only computers such as
-   * the always-on container, and computers seen via `run_pod.*` / `mesh.podFacts.*`).
+   * Resolve facts for every known computer (local pod, direct mesh pods, and Hub-known computers such as
+   * the always-on container). Replicated `run_pod.<id>` and `mesh.podFacts.<id>` rows are believed ONLY
+   * when authored by `<id>` itself and `<id>` is a known computer.
    * Unknown fields stay `undefined` so no surface ever shows an unknown as "none".
    */
   computerFacts(knownPods: readonly PodNode[] = this.core.listPods().pods): Record<string, ComputerFacts> {
@@ -1170,14 +1180,19 @@ export class HelmDaemon {
     for (const pod of knownPods) ids.add(pod.id);
     for (const peer of this.mesh.peerStates()) if (peer.podId) ids.add(peer.podId);
     for (const podId of this.hubMeshPeers.keys()) ids.add(podId);
-    for (const key of Object.keys(replicatedFacts)) ids.add(key.slice(POD_FACTS_SETTING_PREFIX.length));
-    for (const key of Object.keys(replicatedRunPods)) ids.add(key.slice(RUN_POD_SETTING_PREFIX.length));
+    for (const c of this.core.listPods().computers) ids.add(c.podId);
 
     const out: Record<string, ComputerFacts> = {};
     for (const podId of ids) {
       if (!podId) continue;
-      const parsedFacts = ComputerFacts.safeParse(replicatedFacts[`${POD_FACTS_SETTING_PREFIX}${podId}`]).data;
-      const runPod = replicatedRunPods[`${RUN_POD_SETTING_PREFIX}${podId}`];
+      const factsKey = `${POD_FACTS_SETTING_PREFIX}${podId}`;
+      const runPodKey = `${RUN_POD_SETTING_PREFIX}${podId}`;
+      const parsedFacts = this.core.settings.authorOf(factsKey) === podId
+        ? ComputerFacts.safeParse(replicatedFacts[factsKey]).data
+        : undefined;
+      const runPod = this.core.settings.authorOf(runPodKey) === podId
+        ? replicatedRunPods[runPodKey]
+        : undefined;
       const hubPeer = this.hubMeshPeers.get(podId);
       out[podId] = resolveComputerFacts({
         podId,

@@ -734,6 +734,11 @@ export class RunContinuity {
     return this.computers().some((c) => c.podId !== this.deps.core.podId);
   }
 
+  /** True when `podId` is this pod or a computer reported by the Hub or local mesh registry. */
+  knowsPod(podId: string): boolean {
+    return podId === this.deps.core.podId || this.met.has(podId) || this.online().includes(podId);
+  }
+
   /** For lists: every computer this pod knows, also one that only the Hub connects and that sleeps now. */
   private computers(): RunComputer[] {
     const { core } = this.deps;

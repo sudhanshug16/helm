@@ -1,3 +1,4 @@
+import { decodeHlc, type Hlc } from "@helm/protocol";
 import { settingEntityId } from "../oplog/sync";
 import { parseJson, toJson } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
@@ -12,6 +13,25 @@ export class SettingsRepository {
   get<T>(key: string, fallback: T): T {
     const row = this.ctx.db.get<{ value_json: string }>("SELECT value_json FROM settings WHERE key = ?", key);
     return row ? parseJson<T>(row.value_json, fallback) : fallback;
+  }
+
+  /**
+   * The `podId` that authored the current replicated value of `key` (from `sync_entity_state`'s LWW clock),
+   * or `undefined` when missing, local-only, or unverified.
+   */
+  authorOf(key: string): string | undefined {
+    const row = this.ctx.db.get<{ clocks_json: string }>(
+      "SELECT clocks_json FROM sync_entity_state WHERE tbl = 'settings' AND entity_id = ? AND deleted_hlc IS NULL",
+      settingEntityId(key),
+    );
+    if (!row) return undefined;
+    try {
+      const clocks = JSON.parse(row.clocks_json) as Record<string, string>;
+      const clock = clocks.value_json ?? clocks.key;
+      return clock ? decodeHlc(clock as Hlc).podId : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   set<T>(key: string, value: T): T {

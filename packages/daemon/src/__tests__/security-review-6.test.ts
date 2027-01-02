@@ -499,7 +499,7 @@ rl.on("line", (line) => {
     // Security invariant: a peer's `run_pod.*.cloudFolder` MUST NOT let non-Cloud folders match `inCloud()`
     // and remap `acpCwd` into an arbitrary directory on this pod!
     expect(standIn).toBeUndefined();
-    expect(best?.podIds).not.toContain(evilPod);
+    expect(best?.podIds ?? []).not.toContain(evilPod);
   });
 
   test("F6 [MEDIUM]: unsanitized podName and Hub error text in helm-continuity system notes inject directly into subsequent LLM prompts", () => {

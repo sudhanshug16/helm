@@ -227,6 +227,9 @@ const OP_ENVELOPE_BYTES = 330;
 const SETTING_ENTITY_PREFIX = "setting:";
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 
+/** Setting key prefixes that carry a pod's own facts: only `<podId>` may author `<prefix><podId>`. */
+export const SELF_AUTHORED_SETTING_PREFIXES = ["run_pod.", "mesh.podFacts.", "run_hub_left."] as const;
+
 export const settingEntityId = (key: string): string => `${SETTING_ENTITY_PREFIX}${key}`;
 
 /** `hash = sha256(prevHash + canonicalJSON(entry sans hash))` — see `OpLogEntry` in @helm/protocol. */
@@ -683,6 +686,21 @@ export class OpLogEngine {
     }
     const state = this.db.get<{ tbl: string }>("SELECT tbl FROM sync_entity_state WHERE entity_id = ?", op.entityId);
     if (state && state.tbl !== payload.table) return `entity ${op.entityId} belongs to ${state.tbl}`;
+    if (payload.table === "settings") {
+      const key = typeof payload.fields.key === "string"
+        ? payload.fields.key
+        : op.entityId.startsWith("set:") ? op.entityId.slice(4) : undefined;
+      if (key) {
+        for (const prefix of SELF_AUTHORED_SETTING_PREFIXES) {
+          if (key.startsWith(prefix)) {
+            const ownerPodId = key.slice(prefix.length);
+            if (!ownerPodId || op.podId !== ownerPodId) {
+              return `setting ${key} may only be written by pod ${ownerPodId || "(unknown)"}`;
+            }
+          }
+        }
+      }
+    }
     return undefined;
   }
 

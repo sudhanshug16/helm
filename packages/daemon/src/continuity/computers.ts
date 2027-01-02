@@ -14,8 +14,9 @@ import {
   type ModelConfig,
   type PodHarness,
 } from "@helm/protocol";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { Harness } from "../acp/access";
 import { findExecutable, type Env } from "../acp/presets";
@@ -234,6 +235,135 @@ export function standInConfig(
   } as ModelConfig;
 }
 
+/** Top-level system/user parent directories that may never be treated as a synced Cloud folder root. */
+const FORBIDDEN_TOP_LEVEL_DIRS = new Set([
+  "users", "home", "root", "tmp", "var", "etc", "opt", "usr", "bin", "sbin", "lib",
+  "private", "system", "library", "applications", "volumes", "mnt", "proc", "sys", "dev",
+]);
+
+/**
+ * Validate a Cloud folder root path:
+ * - Must be absolute, normalized, no NUL bytes, no `..` traversal segments.
+ * - Never `/`, any top-level system/user parent (`/Users`, `/home`, `/tmp`, `/var`, `/etc`, …),
+ *   any user home directory (`/Users/<user>`, `/home/<user>`, `C:/Users/<user>`, or `homeDir`),
+ *   or any ancestor of `homeDir`.
+ */
+export function isValidCloudRoot(rawPath: string | undefined, homeDir = homedir()): string | undefined {
+  if (!rawPath || rawPath.includes("\0")) return undefined;
+  const slash = rawPath.replaceAll("\\", "/");
+  const isPosixAbs = slash.startsWith("/");
+  const isWinAbs = /^[a-zA-Z]:\//.test(slash);
+  if (!isPosixAbs && !isWinAbs) return undefined;
+  if (slash.split("/").includes("..")) return undefined;
+
+  const normalized = isPosixAbs
+    ? posix.resolve(slash).replace(/\/+$/, "") || "/"
+    : `${slash.slice(0, 2).toUpperCase()}${posix.resolve(slash.slice(2)).replace(/\/+$/, "")}`;
+  const body = isWinAbs ? normalized.slice(2) : normalized;
+  const parts = body.split("/").filter(Boolean);
+  if (parts.length < 2) return undefined;
+  const first = parts[0]!.toLowerCase();
+  const second = parts[1]!.toLowerCase();
+  if ((first === "users" || first === "home") && parts.length === 2) return undefined;
+  if (first === "private" && parts.length === 2 && FORBIDDEN_TOP_LEVEL_DIRS.has(second)) return undefined;
+
+  const homeRoots = new Set<string>();
+  const addHome = (p: string) => {
+    const hSlash = p.replaceAll("\\", "/");
+    const hNorm = hSlash.startsWith("/")
+      ? posix.resolve(hSlash).replace(/\/+$/, "") || "/"
+      : /^[a-zA-Z]:\//.test(hSlash)
+        ? `${hSlash.slice(0, 2).toUpperCase()}${posix.resolve(hSlash.slice(2)).replace(/\/+$/, "")}`
+        : undefined;
+    if (hNorm) homeRoots.add(hNorm);
+  };
+  addHome(homeDir);
+  try {
+    if (existsSync(homeDir)) addHome(realpathSync(homeDir));
+  } catch {
+    // ignore unreadable homeDir
+  }
+  const candSet = new Set<string>([normalized]);
+  try {
+    if (isPosixAbs && existsSync(normalized)) {
+      candSet.add(realpathSync(normalized).replaceAll("\\", "/").replace(/\/+$/, "") || "/");
+    }
+  } catch {
+    // ignore unreadable candidate
+  }
+  for (const h of homeRoots) {
+    for (const c of candSet) {
+      if (c === h || h.startsWith(`${c}/`)) return undefined;
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Resolve a relative path strictly inside `localCloudRoot`, refusing `..` traversal and any
+ * symlink (intermediate, leaf, or dangling) that escapes `localCloudRoot`.
+ */
+export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, homeDir = homedir()): string | undefined {
+  const validRoot = isValidCloudRoot(localCloudRoot, homeDir);
+  if (!validRoot || !existsSync(validRoot)) return undefined;
+  if (rel.includes("\0")) return undefined;
+  const parts = rel ? rel.replaceAll("\\", "/").split("/") : [];
+  if (parts.some((p) => !p || p === "." || p === "..")) return undefined;
+
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(validRoot);
+  } catch {
+    return undefined;
+  }
+  const target = parts.length ? resolve(validRoot, ...parts) : validRoot;
+  if (target !== validRoot && !target.startsWith(`${validRoot}${sep}`)) return undefined;
+
+  let cur = validRoot;
+  for (const part of parts) {
+    cur = join(cur, part);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        const realCur = realpathSync(cur);
+        if (realCur !== realRoot && !realCur.startsWith(`${realRoot}${sep}`)) return undefined;
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+        try {
+          if (lstatSync(cur).isSymbolicLink()) return undefined;
+        } catch {
+          // genuinely absent path component
+        }
+        break;
+      }
+      return undefined;
+    }
+  }
+  if (existsSync(target)) {
+    try {
+      const realTarget = realpathSync(target);
+      if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${sep}`)) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return target;
+}
+
+/** Normalize an absolute folder path for cloud-root comparison; returns `undefined` if relative, NUL, or contains `..`. */
+function normalizeAbsoluteFolder(folder: string): string | undefined {
+  if (!folder || folder.includes("\0")) return undefined;
+  const slash = folder.replaceAll("\\", "/");
+  const isPosixAbs = slash.startsWith("/");
+  const isWinAbs = /^[a-zA-Z]:\//.test(slash);
+  if (!isPosixAbs && !isWinAbs) return undefined;
+  if (slash.split("/").includes("..")) return undefined;
+  return isPosixAbs
+    ? posix.resolve(slash).replace(/\/+$/, "") || "/"
+    : `${slash.slice(0, 2).toUpperCase()}${posix.resolve(slash.slice(2)).replace(/\/+$/, "")}`;
+}
+
 /** A stand-in selected for one turn on this computer (never written back to the role). */
 export interface StandIn {
   key: string;
@@ -257,6 +387,8 @@ export class Computers {
     knownModels?: (preset: Harness) => readonly string[] | undefined;
     /** This pod's Cloud folder, while it is synced. */
     cloudFolder: () => string | undefined;
+    /** Whether `podId` is a known computer (Hub peer list / continuity / mesh). Unknown pods' `run_pod.*` rows count for nothing. */
+    knownPod?: (podId: string) => boolean;
     /** This pod is a container in the cloud. */
     alwaysOn: boolean;
   }) {}
@@ -414,7 +546,9 @@ export class Computers {
     if (!config.acpCwd) return true;
     if (podId === this.deps.core.podId) return !!this.folderHere(config.acpCwd);
     const computer = this.computer(podId);
-    return !!computer && (computer.folders.includes(config.acpCwd) || (!!computer.cloudFolder && this.inCloud(config.acpCwd) !== undefined));
+    if (!computer) return false;
+    if (computer.folders.includes(config.acpCwd)) return true;
+    return Boolean(isValidCloudRoot(computer.cloudFolder) && this.inCloud(config.acpCwd) !== undefined);
   }
 
   private podHasExact(podId: string, config: ModelConfig): boolean {
@@ -431,30 +565,52 @@ export class Computers {
   }
 
   private folderHere(folder: string): string | undefined {
+    const normalized = normalizeAbsoluteFolder(folder);
+    if (!normalized) return undefined;
     if (existsSync(folder)) return folder;
-    const cloud = this.deps.cloudFolder();
-    const inside = this.inCloud(folder);
-    return cloud && inside !== undefined ? join(cloud, inside) : undefined;
+    const cloud = isValidCloudRoot(this.deps.cloudFolder());
+    if (!cloud) return undefined;
+    const inside = this.inCloud(normalized);
+    return inside !== undefined ? resolveInsideCloudRoot(cloud, inside) : undefined;
   }
 
-  /** The path of `folder` inside the Cloud folder of whichever pod it belongs to. */
+  /**
+   * Relative path of `folder` inside a known, self-authored peer's valid Cloud folder.
+   * Only matches when BOTH computers declare valid Cloud roots by their own word.
+   */
   private inCloud(folder: string): string | undefined {
-    const path = folder.replaceAll("\\", "/");
-    for (const id of Object.keys(this.deps.core.settings.list(COMPUTER_PREFIX))) {
-      const root = this.computer(id.slice(COMPUTER_PREFIX.length))?.cloudFolder?.replaceAll("\\", "/").replace(/\/+$/, "");
-      if (root && (path === root || path.startsWith(`${root}/`))) return path.slice(root.length + 1);
+    const path = normalizeAbsoluteFolder(folder);
+    if (!path) return undefined;
+    for (const key of Object.keys(this.deps.core.settings.list(COMPUTER_PREFIX))) {
+      const podId = key.slice(COMPUTER_PREFIX.length);
+      const root = isValidCloudRoot(this.computer(podId)?.cloudFolder);
+      if (!root) continue;
+      if (path === root) return "";
+      if (path.startsWith(`${root}/`)) {
+        const rel = path.slice(root.length + 1);
+        if (!rel.split("/").some((p) => !p || p === "." || p === "..")) return rel;
+      }
     }
     return undefined;
   }
 
+  private isKnownPod(podId: string): boolean {
+    if (podId === this.deps.core.podId) return true;
+    if (this.deps.core.mesh.listPods().pods.some((p) => p.id === podId)) return true;
+    return this.deps.knownPod?.(podId) === true;
+  }
+
   private computer(podId: string): Computer | undefined {
-    return Computer.safeParse(this.deps.core.settings.get(COMPUTER_PREFIX + podId, undefined)).data;
+    if (!this.isKnownPod(podId)) return undefined;
+    const key = COMPUTER_PREFIX + podId;
+    if (this.deps.core.settings.authorOf(key) !== podId) return undefined;
+    return Computer.safeParse(this.deps.core.settings.get(key, undefined)).data;
   }
 
   private own(): Computer {
     const { core, canRun, canPublish = canRun, cloudFolder, alwaysOn } = this.deps;
     const configs = core.listRoles().map((role) => configOn(core.podId, role));
-    const cloud = cloudFolder();
+    const cloud = isValidCloudRoot(cloudFolder());
     return {
       harnesses: [...new Set([...COMMON_HARNESSES, ...configs].filter(canPublish).map(harnessKey))].sort(),
       ...(cloud && { cloudFolder: cloud }),
