@@ -7,7 +7,6 @@
       "baseUrl": "http://127.0.0.1:<PORT>",
       "daemonVersion": "0.1.0",
       "desktopInstalled": "<BOOL>",
-      "desktopVersion": "<VER>",
       "phase": "idle",
       "podId": "<ID:pod>",
       "podName": "<POD_NAME>",

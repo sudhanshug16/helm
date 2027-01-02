@@ -554,7 +554,14 @@ export function normalizeWire(value: unknown, key?: string): unknown {
       } else if (k === "desktopInstalled") {
         out[k] = "<BOOL>";
       } else if (k === "desktopVersion") {
-        out[k] = "<VER>";
+        // Optional field only emitted when desktop app binary happens to be installed on host
+        continue;
+      } else if (k === "available" && "running" in (value as Record<string, unknown>)) {
+        out[k] = "<BOOL>";
+      } else if (k === "capabilities" && "managedPlaywright" in (value as Record<string, unknown>)) {
+        out[k] = "<BROWSER_CAPS>";
+      } else if (k === "browsers" && "status" in (value as Record<string, unknown>)) {
+        out[k] = "<BROWSER_CAPS>";
       } else {
         out[k] = normalizeWire(v, k);
       }

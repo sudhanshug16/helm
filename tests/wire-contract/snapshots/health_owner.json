@@ -8,11 +8,9 @@
       "delegatedTabs": 0,
       "sessions": []
     },
-    "capabilities": [
-      "managed_playwright"
-    ],
+    "capabilities": "<BROWSER_CAPS>",
     "managedPlaywright": {
-      "available": true,
+      "available": "<BOOL>",
       "running": false
     }
   },
@@ -37,9 +35,7 @@
   "podId": "<ID:pod>",
   "pods": [
     {
-      "browsers": [
-        "managed_playwright"
-      ],
+      "browsers": "<BROWSER_CAPS>",
       "id": "<ID:pod>",
       "name": "<HOST>",
       "status": "online"
