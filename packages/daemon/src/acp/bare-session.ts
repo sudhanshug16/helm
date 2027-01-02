@@ -29,6 +29,8 @@ export interface InternalCompletionRequest {
   system: string;
   user: string;
   signal: AbortSignal;
+  /** Hidden internal thread id, sent in `x-helm-chat` when routed to the connected Hub. */
+  chatId?: string;
 }
 
 export interface InternalCompletionUsage {
@@ -159,7 +161,7 @@ export class BareAcpSession {
     const harness = this.config.acpCommand ? undefined : this.config.acpPreset;
     let launch: HarnessLaunch | undefined;
     try {
-      const pendingLaunch = this.opts.access.launch(harness);
+      const pendingLaunch = this.opts.access.launch(harness, { chatId: req.chatId });
       let active = await race(pendingLaunch.then((l) => {
         if (req.signal.aborted) l.release?.();
         return l;
@@ -177,7 +179,7 @@ export class BareAcpSession {
         return await this.askOn(active, req, race, stop);
       } catch (e) {
         const refused = harness && harness !== "custom" && !req.signal.aborted && !(e instanceof InternalToolUseError) && isLoginError(e);
-        const next = refused ? await race(this.opts.access.afterRefusedLogin(harness, active)) : undefined;
+        const next = refused ? await race(this.opts.access.afterRefusedLogin(harness, active, { chatId: req.chatId })) : undefined;
         if (!next) throw e;
         this.recycle();
         this.launch = launch = active = next;
