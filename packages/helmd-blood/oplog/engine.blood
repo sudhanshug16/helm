@@ -1,0 +1,964 @@
+namespace helmd_oplog
+
+pub struct OpEntry {
+    pub seq: i64
+    pub pod_id: str
+    pub hlc: str
+    pub op_id: str
+    pub kind: str
+    pub entity_id: str
+    pub payload_json: str
+    pub prev_hash: str
+    pub hash: str
+}
+
+pub fn encode_op_entry_json(e: OpEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(e.payload_json.len() + 340u64)
+    out.push_str("{\"seq\":")
+    out.push_str(std.text.show(e.seq))
+    out.push_str(",\"podId\":")
+    out.push_str(std.json.encode(e.pod_id))
+    out.push_str(",\"hlc\":")
+    out.push_str(std.json.encode(e.hlc))
+    out.push_str(",\"opId\":")
+    out.push_str(std.json.encode(e.op_id))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(e.kind))
+    out.push_str(",\"entityId\":")
+    out.push_str(std.json.encode(e.entity_id))
+    out.push_str(",\"payload\":")
+    out.push_str(e.payload_json)
+    out.push_str(",\"prevHash\":")
+    out.push_str(std.json.encode(e.prev_hash))
+    out.push_str(",\"hash\":")
+    out.push_str(std.json.encode(e.hash))
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}
+
+pub struct RejectedOp {
+    pub op_id: Option<str>
+    pub pod_id: Option<str>
+    pub seq: Option<i64>
+    pub reason: str
+}
+
+pub struct ApplyResult {
+    pub applied: i64
+    pub duplicates: i64
+    pub skipped: i64
+    pub rejected: Vec<RejectedOp>
+}
+
+pub fn encode_apply_result_json(r: ApplyResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + r.rejected.len() * 128u64)
+    out.push_str("{\"applied\":")
+    out.push_str(std.text.show(r.applied))
+    out.push_str(",\"duplicates\":")
+    out.push_str(std.text.show(r.duplicates))
+    if r.skipped > 0i64 {
+        out.push_str(",\"skipped\":")
+        out.push_str(std.text.show(r.skipped))
+    }
+    out.push_str(",\"rejected\":[")
+    for i in 0u64..r.rejected.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let rej = r.rejected[i].clone()
+        out.push_byte(123u8)
+        let first = true
+        if rej.op_id is .Some(oid) {
+            out.push_str("\"opId\":")
+            out.push_str(std.json.encode(oid))
+            first = false
+        }
+        if rej.pod_id is .Some(pid) {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\"podId\":")
+            out.push_str(std.json.encode(pid))
+            first = false
+        }
+        if rej.seq is .Some(sq) {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\"seq\":")
+            out.push_str(std.text.show(sq))
+            first = false
+        }
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"reason\":")
+        out.push_str(std.json.encode(rej.reason))
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}
+
+pub struct BrokenLink {
+    pub pod_id: str
+    pub seq: i64
+    pub reason: str
+}
+
+pub struct VerifyResult {
+    pub ok: bool
+    pub broken: Vec<BrokenLink>
+}
+
+pub fn encode_verify_result_json(r: VerifyResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + r.broken.len() * 96u64)
+    out.push_str("{\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str(",\"broken\":[")
+    for i in 0u64..r.broken.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let b = r.broken[i].clone()
+        out.push_str("{\"podId\":")
+        out.push_str(std.json.encode(b.pod_id))
+        out.push_str(",\"seq\":")
+        out.push_str(std.text.show(b.seq))
+        out.push_str(",\"reason\":")
+        out.push_str(std.json.encode(b.reason))
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}
+
+pub struct OpLogEngine {
+    pub db: helmd_sqlite.Db
+    pub pod_id: str
+    pub hlc_state: HlcParts
+    pub col_cache: Map<str, Map<str, bool>>
+}
+
+pub fn OpLogEngine.open(path: str, pod_id: str) -> Result<OpLogEngine, str> needs { helmd_sqlite.Sqlite } {
+    let db = match (try helmd_sqlite.Db.open(path.clone(), false)) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e.message),
+    }
+    let _ = db.exec("PRAGMA journal_mode = WAL")
+    let _ = db.exec("PRAGMA synchronous = NORMAL")
+    let _ = db.exec("PRAGMA foreign_keys = ON")
+    let _ = db.exec("PRAGMA busy_timeout = 5000")
+
+    let hlc_state = HlcParts { wall_ms: 0i64, counter: 0i64, pod_id: pod_id.clone() }
+    if db.query_rows_bin("SELECT MAX(hlc) FROM op_log", "[]") is .Some(bv) {
+        let v = bv.view_of()
+        if v.len() >= 8u64 && bin_u32(v, 0u64) > 0u32 {
+            let (max_opt, _) = bin_opt_str(v, 8u64)
+            if max_opt is .Some(mh) {
+                if decode_hlc(mh) is .Some(parts) {
+                    hlc_state = HlcParts { wall_ms: parts.wall_ms, counter: parts.counter, pod_id: pod_id.clone() }
+                }
+            }
+        }
+    }
+    .Ok(OpLogEngine {
+        db,
+        pod_id: pod_id.clone(),
+        hlc_state,
+        col_cache: Map.new(),
+    })
+}
+
+pub fn OpLogEngine.close(eng: OpLogEngine) needs { helmd_sqlite.Sqlite } {
+    helmd_sqlite.Db.close(eng.db)
+}
+
+priv fn last_of(db: helmd_sqlite.Db, pod_id: str) -> Option<(i64, str)> needs { helmd_sqlite.Sqlite } {
+    let p = "[${std.json.encode(pod_id)}]"
+    if db.query_rows_bin("SELECT pod_seq, hash FROM op_log WHERE pod_id = ? ORDER BY pod_seq DESC LIMIT 1", p) is .Some(bv) {
+        let v = bv.view_of()
+        if v.len() >= 8u64 && bin_u32(v, 0u64) > 0u32 {
+            let (sq, p1) = bin_i64(v, 8u64)
+            let (hs, _) = bin_str(v, p1)
+            return .Some((sq, hs))
+        }
+    }
+    .None
+}
+
+priv fn insert_op_row(db: helmd_sqlite.Db, e: OpEntry, created_at_iso: str) -> bool needs { helmd_sqlite.Sqlite } {
+    let pb = std.bytes.Bytes.with_capacity(e.payload_json.len() + 340u64)
+    pb.push_byte(91u8)
+    pb.push_str(std.json.encode(e.pod_id))
+    pb.push_byte(44u8)
+    pb.push_str(std.text.show(e.seq))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(e.hlc))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(e.op_id))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(e.kind))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(e.entity_id))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(e.payload_json))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(e.prev_hash))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(e.hash))
+    pb.push_byte(44u8)
+    pb.push_str(std.json.encode(created_at_iso))
+    pb.push_byte(93u8)
+    let rc = db.exec_params(
+        "INSERT INTO op_log (pod_id, pod_seq, hlc, op_id, kind, entity_id, payload_json, prev_hash, hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        bytes_to_str(pb),
+    )
+    rc == 0i32
+}
+
+/// Commit a local op atomically inside `BEGIN IMMEDIATE`, materialize into its table, and return the `OpEntry`.
+pub fn OpLogEngine.commit(
+    mut eng: OpLogEngine,
+    table: str,
+    entity_id: str,
+    kind: str,
+    fields_json: str,
+    seed: bool,
+    now_ms_opt: Option<i64>,
+    op_id_opt: Option<str>,
+) -> Result<OpEntry, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    if !(synced_table_pk(table.clone()) is .Some(_)) {
+        return .Err("not a synced table: ${table}")
+    }
+    if !is_valid_op_kind(kind.clone()) {
+        return .Err("invalid op kind: ${kind}")
+    }
+    let fb = std.bytes.of_str(fields_json)
+    let fields = match parse_fields_map(std.json.Cursor.new(fb.view_of()), true) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let known = columns_of(eng.db, mut eng.col_cache, table.clone())
+    let fkeys = fields.keys()
+    for i in 0u64..fkeys.len() {
+        let fk = fkeys[i].clone()
+        if !((try known.get(fk.clone())) is .Ok(_)) {
+            return .Err("unknown column ${table}.${fk}")
+        }
+    }
+
+    let now_ms = match now_ms_opt {
+        .Some(v) => v,
+        .None => std.sys.Clock.wall().ns / 1_000_000i64,
+    }
+    let op_id = match op_id_opt {
+        .Some(oid) => oid.clone(),
+        .None => {
+            let rbytes: Vec<u8> = match (try std.sys.Random.bytes(10u64)) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    let z: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                    z
+                },
+            }
+            let u = make_ulid(now_ms, rbytes.view_of())
+            "op_${u}"
+        },
+    }
+
+    let nested_tx = false
+    if eng.db.exec("BEGIN IMMEDIATE") != 0i32 {
+        if eng.db.exec("SAVEPOINT helmd_oplog_commit") != 0i32 {
+            return .Err("failed to begin immediate transaction")
+        }
+        nested_tx = true
+    }
+    let saved_hlc = eng.hlc_state.clone()
+    if !seed {
+        eng.hlc_state = tick_hlc_with_overflow(eng.hlc_state.clone(), now_ms, .None)
+    }
+    let (prev_seq, prev_hash) = match last_of(eng.db, eng.pod_id.clone()) {
+        .Some((s, h)) => (s, h),
+        .None => (0i64, GENESIS_HASH),
+    }
+    let seq = prev_seq + 1i64
+    let hlc_str = if seed {
+        encode_hlc(HlcParts { wall_ms: 0i64, counter: 0i64, pod_id: eng.pod_id.clone() })
+    } else {
+        encode_hlc(eng.hlc_state.clone())
+    }
+    // Canonical payload JSON: {"fields":{...sorted...},"table":"..."}
+    let fields_canon = encode_fields_map_canonical(fields.clone())
+    let pb = std.bytes.Bytes.with_capacity(fields_canon.len() + table.len() + 32u64)
+    pb.push_str("{\"fields\":")
+    pb.push_str(fields_canon)
+    pb.push_str(",\"table\":")
+    pb.push_str(std.json.encode(table.clone()))
+    pb.push_byte(125u8)
+    let payload_canon = bytes_to_str(pb)
+
+    let hash = hash_op_entry(seq, eng.pod_id.clone(), hlc_str.clone(), op_id.clone(), kind.clone(), entity_id.clone(), payload_canon.clone(), prev_hash.clone())
+    let entry = OpEntry {
+        seq,
+        pod_id: eng.pod_id.clone(),
+        hlc: hlc_str.clone(),
+        op_id,
+        kind: kind.clone(),
+        entity_id: entity_id.clone(),
+        payload_json: payload_canon,
+        prev_hash,
+        hash,
+    }
+    if !insert_op_row(eng.db, entry.clone(), format_iso_utc_ms(now_ms)) {
+        if nested_tx { let _ = eng.db.exec("ROLLBACK TO SAVEPOINT helmd_oplog_commit; RELEASE SAVEPOINT helmd_oplog_commit") }
+        else { let _ = eng.db.exec("ROLLBACK") }
+        eng.hlc_state = saved_hlc
+        return .Err("failed to insert op_log row")
+    }
+    let projected = materialize_op(eng.db, mut eng.col_cache, hlc_str, kind.clone(), entity_id.clone(), table.clone(), fields)
+    if !projected {
+        if nested_tx { let _ = eng.db.exec("ROLLBACK TO SAVEPOINT helmd_oplog_commit; RELEASE SAVEPOINT helmd_oplog_commit") }
+        else { let _ = eng.db.exec("ROLLBACK") }
+        eng.hlc_state = saved_hlc
+        return .Err("could not materialize ${kind} on ${table}/${entity_id}")
+    }
+    let commit_sql = if nested_tx { "RELEASE SAVEPOINT helmd_oplog_commit" } else { "COMMIT" }
+    if eng.db.exec(commit_sql) != 0i32 {
+        if nested_tx { let _ = eng.db.exec("ROLLBACK TO SAVEPOINT helmd_oplog_commit; RELEASE SAVEPOINT helmd_oplog_commit") }
+        else { let _ = eng.db.exec("ROLLBACK") }
+        eng.hlc_state = saved_hlc
+        return .Err("failed to commit transaction")
+    }
+    .Ok(entry)
+}
+
+priv struct ParsedRemoteOp {
+    pub seq: i64
+    pub pod_id: str
+    pub hlc: str
+    pub hlc_parts: HlcParts
+    pub op_id: str
+    pub kind: str
+    pub entity_id: str
+    pub payload_canon: str
+    pub payload_raw: str
+    pub prev_hash: str
+    pub hash: str
+}
+
+priv fn parse_raw_remote_op(c: std.json.Cursor) -> Result<ParsedRemoteOp, (Option<str>, str)> {
+    let cur = c
+    let .Ok(k) = (try cur.kind()) else { return .Err((.None, "invalid entry: not an object")) }
+    if !(k is .Object) { return .Err((.None, "invalid entry: not an object")) }
+    let op_id_opt: Option<str> = match (try cur.opt_str("opId")) { .Ok(v) => v, .Err(_) => .None }
+    let seq = match (try cur.opt_i64("seq")) {
+        .Ok(.Some(v)) => {
+            if v < 0i64 { return .Err((op_id_opt, "invalid entry: seq must be nonnegative integer")) }
+            v
+        },
+        _ => return .Err((op_id_opt, "invalid entry: missing or invalid seq")),
+    }
+    let pod_id = match (try cur.opt_str("podId")) {
+        .Ok(.Some(v)) => {
+            if !is_valid_pod_id(v.clone()) { return .Err((op_id_opt, "invalid entry: invalid podId")) }
+            v
+        },
+        _ => return .Err((op_id_opt, "invalid entry: missing podId")),
+    }
+    let hlc = match (try cur.opt_str("hlc")) {
+        .Ok(.Some(v)) => v,
+        _ => return .Err((op_id_opt, "invalid entry: missing hlc")),
+    }
+    let .Some(hlc_parts) = decode_hlc(hlc.clone()) else {
+        return .Err((op_id_opt, "invalid entry: invalid hlc"))
+    }
+    let op_id = match op_id_opt.clone() {
+        .Some(v) => {
+            if !is_valid_op_id(v.clone()) { return .Err((op_id_opt, "invalid entry: invalid opId")) }
+            v
+        },
+        .None => return .Err((.None, "invalid entry: missing opId")),
+    }
+    let kind = match (try cur.opt_str("kind")) {
+        .Ok(.Some(v)) => {
+            if !is_valid_op_kind(v.clone()) { return .Err((.Some(op_id), "invalid entry: invalid kind")) }
+            v
+        },
+        _ => return .Err((.Some(op_id), "invalid entry: missing kind")),
+    }
+    let entity_id = match (try cur.opt_str("entityId")) {
+        .Ok(.Some(v)) => {
+            if v.len() == 0u64 { return .Err((.Some(op_id), "invalid entry: empty entityId")) }
+            v
+        },
+        _ => return .Err((.Some(op_id), "invalid entry: missing entityId")),
+    }
+    let prev_hash = match (try cur.opt_str("prevHash")) {
+        .Ok(.Some(v)) => {
+            if !is_valid_hex64(v.clone()) { return .Err((.Some(op_id), "invalid entry: invalid prevHash")) }
+            v
+        },
+        _ => return .Err((.Some(op_id), "invalid entry: missing prevHash")),
+    }
+    let hash = match (try cur.opt_str("hash")) {
+        .Ok(.Some(v)) => {
+            if !is_valid_hex64(v.clone()) { return .Err((.Some(op_id), "invalid entry: invalid hash")) }
+            v
+        },
+        _ => return .Err((.Some(op_id), "invalid entry: missing hash")),
+    }
+    let .Ok(.Some(pay_cur)) = (try cur.opt_field("payload")) else {
+        return .Err((.Some(op_id), "invalid entry: missing payload"))
+    }
+    let .Ok(pk) = (try pay_cur.kind()) else {
+        return .Err((.Some(op_id), "invalid entry: invalid payload"))
+    }
+    if !(pk is .Object) {
+        return .Err((.Some(op_id), "invalid entry: payload must be object"))
+    }
+    let pb = std.bytes.Bytes.with_capacity(128u64)
+    if !write_canonical_cursor(pay_cur, mut pb) {
+        return .Err((.Some(op_id), "invalid entry: malformed payload"))
+    }
+    let payload_canon = bytes_to_str(pb)
+    .Ok(ParsedRemoteOp {
+        seq,
+        pod_id,
+        hlc,
+        hlc_parts,
+        op_id,
+        kind,
+        entity_id,
+        payload_canon: payload_canon.clone(),
+        payload_raw: payload_canon,
+        prev_hash,
+        hash,
+    })
+}
+
+/// Validate remote op payload (table, columns, scalar values, entity table immutability, release-28 settings rules).
+priv fn validate_remote_payload(
+    db: helmd_sqlite.Db,
+    mut col_cache: Map<str, Map<str, bool>>,
+    op: ParsedRemoteOp,
+) -> Result<(str, Map<str, FieldVal>), str> needs { helmd_sqlite.Sqlite } {
+    let pb = std.bytes.of_str(op.payload_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let table = match (try pc.opt_str("table")) {
+        .Ok(.Some(t)) => t,
+        _ => return .Err("unknown table: undefined"),
+    }
+    if !(synced_table_pk(table.clone()) is .Some(_)) {
+        return .Err("unknown table: ${table}")
+    }
+    let .Ok(.Some(fc)) = (try pc.opt_field("fields")) else {
+        return .Err("payload.fields must be an object")
+    }
+    let fields = match parse_fields_map(fc, false) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let known = columns_of(db, mut col_cache, table.clone())
+    let fkeys = fields.keys()
+    for i in 0u64..fkeys.len() {
+        let fk = fkeys[i].clone()
+        if !is_valid_ident(fk.clone()) || !((try known.get(fk.clone())) is .Ok(_)) {
+            return .Err("unknown column ${table}.${fk}")
+        }
+    }
+    // Entity table immutability check
+    let sp = "[${std.json.encode(op.entity_id.clone())}]"
+    if db.query_rows_bin("SELECT tbl FROM sync_entity_state WHERE entity_id = ?", sp) is .Some(sb) {
+        let sv = sb.view_of()
+        if sv.len() >= 8u64 && bin_u32(sv, 0u64) > 0u32 {
+            let (etbl, _) = bin_str(sv, 8u64)
+            if etbl != table {
+                return .Err("entity ${op.entity_id} belongs to ${etbl}")
+            }
+        }
+    }
+    // Release-28 settings canonical entityId & self-authored ownership rules
+    if table == "settings" {
+        let .Some(canonical_key) = setting_key_of_op(table.clone(), op.entity_id.clone()) else {
+            return .Err("settings entityId must start with ${SETTING_ENTITY_PREFIX} and name a non-empty key")
+        }
+        if (try fields.get("key")) is .Ok(kv) {
+            let ks = match kv {
+                .Str(s) => s,
+                _ => field_val_to_js_string(kv),
+            }
+            if ks != canonical_key {
+                return .Err("settings fields.key (${ks}) does not match entityId key (${canonical_key})")
+            }
+        } else if op.kind == "upsert" {
+            return .Err("settings upsert must include matching fields.key (${canonical_key})")
+        }
+        if foreign_self_authored_owner(canonical_key.clone(), op.pod_id.clone()) is .Some(owner) {
+            if op.kind == "delete" {
+                let who = if owner.len() > 0u64 { owner } else { "(unknown)" }
+                return .Err("setting ${canonical_key} may only be deleted by pod ${who}")
+            }
+        }
+    }
+    .Ok((table, fields))
+}
+
+/// Exact port of `OpLogEngine.applyRemoteOps` in `packages/core/src/oplog/sync.ts`.
+pub fn OpLogEngine.apply_remote_ops(
+    mut eng: OpLogEngine,
+    ops_json: str,
+    now_ms_opt: Option<i64>,
+) -> ApplyResult needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let applied: i64 = 0i64
+    let duplicates: i64 = 0i64
+    let skipped: i64 = 0i64
+    let rejected: Vec<RejectedOp> = []
+    let parsed: Vec<ParsedRemoteOp> = []
+
+    let ob = std.bytes.of_str(ops_json)
+    let oc = std.json.Cursor.new(ob.view_of())
+    while true {
+        match (try oc.next_elem()) {
+            .Ok(.Some(el)) => {
+                match parse_raw_remote_op(el) {
+                    .Ok(op) => parsed.push(op),
+                    .Err((oid, reason)) => rejected.push(RejectedOp {
+                        op_id: oid,
+                        pod_id: .None,
+                        seq: .None,
+                        reason,
+                    }),
+                }
+            },
+            _ => break,
+        }
+    }
+
+    // Sort by (podId ASC, seq ASC) — insertion sort is fast & stable
+    let np = parsed.len()
+    for i in 1u64..np {
+        let j = i
+        while j > 0u64 {
+            let a = parsed[j - 1u64].clone()
+            let b = parsed[j].clone()
+            let less = if b.pod_id != a.pod_id { b.pod_id < a.pod_id } else { b.seq < a.seq }
+            if less {
+                parsed[j - 1u64] = b
+                parsed[j] = a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let now_ms = match now_ms_opt {
+        .Some(v) => v,
+        .None => std.sys.Clock.wall().ns / 1_000_000i64,
+    }
+    let created_iso = format_iso_utc_ms(now_ms)
+
+    let nested_tx = false
+    if eng.db.exec("BEGIN IMMEDIATE") != 0i32 {
+        if eng.db.exec("SAVEPOINT helmd_oplog_apply") != 0i32 {
+            return ApplyResult { applied: 0i64, duplicates: 0i64, skipped: 0i64, rejected }
+        }
+        nested_tx = true
+    }
+
+    let broken_pods: Map<str, bool> = Map.new()
+    for i in 0u64..np {
+        let op = parsed[i].clone()
+        // Dedup by op_id
+        let ep = "[${std.json.encode(op.op_id.clone())}]"
+        if eng.db.query_rows_bin("SELECT hash FROM op_log WHERE op_id = ?", ep) is .Some(eb) {
+            let ev = eb.view_of()
+            if ev.len() >= 8u64 && bin_u32(ev, 0u64) > 0u32 {
+                let (ehash, _) = bin_str(ev, 8u64)
+                if ehash == op.hash {
+                    duplicates += 1i64
+                } else {
+                    rejected.push(RejectedOp {
+                        op_id: .Some(op.op_id),
+                        pod_id: .Some(op.pod_id),
+                        seq: .Some(op.seq),
+                        reason: "opId already present with a different hash",
+                    })
+                }
+                continue
+            }
+        }
+
+        if (try broken_pods.get(op.pod_id.clone())) is .Ok(_) {
+            rejected.push(RejectedOp {
+                op_id: .Some(op.op_id),
+                pod_id: .Some(op.pod_id),
+                seq: .Some(op.seq),
+                reason: "earlier op from this pod was rejected",
+            })
+            continue
+        }
+
+        let (last_seq, last_hash) = match last_of(eng.db, op.pod_id.clone()) {
+            .Some((s, h)) => (s, h),
+            .None => (0i64, GENESIS_HASH),
+        }
+        let expected_seq = last_seq + 1i64
+        let reason_opt: Option<str> = if op.seq < expected_seq {
+            .Some("fork: pod ${op.pod_id} already has seq ${op.seq} with a different op")
+        } else if op.seq > expected_seq {
+            .Some("gap: expected seq ${expected_seq}, got ${op.seq}")
+        } else if op.prev_hash != last_hash {
+            .Some("chain break: prevHash does not match")
+        } else {
+            let computed = hash_op_entry(
+                op.seq,
+                op.pod_id.clone(),
+                op.hlc.clone(),
+                op.op_id.clone(),
+                op.kind.clone(),
+                op.entity_id.clone(),
+                op.payload_canon.clone(),
+                op.prev_hash.clone(),
+            )
+            if computed != op.hash {
+                .Some("hash mismatch")
+            } else if op.hlc_parts.pod_id != op.pod_id {
+                .Some("HLC pod id does not match op pod id")
+            } else {
+                .None
+            }
+        }
+
+        if reason_opt is .Some(r) {
+            broken_pods.insert(op.pod_id.clone(), true)
+            rejected.push(RejectedOp {
+                op_id: .Some(op.op_id),
+                pod_id: .Some(op.pod_id),
+                seq: .Some(op.seq),
+                reason: r,
+            })
+            continue
+        }
+
+        let (table, fields) = match validate_remote_payload(eng.db, mut eng.col_cache, op.clone()) {
+            .Ok(pair) => pair,
+            .Err(r) => {
+                broken_pods.insert(op.pod_id.clone(), true)
+                rejected.push(RejectedOp {
+                    op_id: .Some(op.op_id),
+                    pod_id: .Some(op.pod_id),
+                    seq: .Some(op.seq),
+                    reason: r,
+                })
+                continue
+            },
+        }
+
+        eng.hlc_state = tick_hlc_with_overflow(eng.hlc_state.clone(), now_ms, .Some(op.hlc_parts.clone()))
+        let entry = OpEntry {
+            seq: op.seq,
+            pod_id: op.pod_id.clone(),
+            hlc: op.hlc.clone(),
+            op_id: op.op_id.clone(),
+            kind: op.kind.clone(),
+            entity_id: op.entity_id.clone(),
+            payload_json: op.payload_canon.clone(),
+            prev_hash: op.prev_hash.clone(),
+            hash: op.hash.clone(),
+        }
+        let _ = insert_op_row(eng.db, entry, created_iso.clone())
+
+        // Release-28: legacy cross-pod self-authored settings stay in op_log to advance cursor, never materialize!
+        if setting_key_of_op(table.clone(), op.entity_id.clone()) is .Some(ck) {
+            if foreign_self_authored_owner(ck, op.pod_id.clone()) is .Some(_) {
+                skipped += 1i64
+                continue
+            }
+        }
+
+        let _ = materialize_op(eng.db, mut eng.col_cache, op.hlc, op.kind, op.entity_id, table, fields)
+        applied += 1i64
+    }
+
+    if applied > 0i64 {
+        reproject_pending(eng.db, mut eng.col_cache)
+    }
+    let _ = eng.db.exec(if nested_tx { "RELEASE SAVEPOINT helmd_oplog_apply" } else { "COMMIT" })
+    ApplyResult { applied, duplicates, skipped, rejected }
+}
+
+/// Recompute every pod's hash chain from genesis.
+pub fn OpLogEngine.verify_chain(eng: OpLogEngine, pod_id_opt: Option<str>) -> VerifyResult needs { helmd_sqlite.Sqlite } {
+    let broken: Vec<BrokenLink> = []
+    let pods: Vec<str> = []
+    match pod_id_opt {
+        .Some(p) => pods.push(p.clone()),
+        .None => {
+            if eng.db.query_rows_bin("SELECT DISTINCT pod_id FROM op_log ORDER BY pod_id", "[]") is .Some(pb) {
+                let pv = pb.view_of()
+                if pv.len() >= 8u64 {
+                    let nrows = bin_u32(pv, 0u64).to_u64()
+                    let pos: u64 = 8u64
+                    for _r in 0u64..nrows {
+                        let (pid, p1) = bin_str(pv, pos)
+                        pos = p1
+                        pods.push(pid)
+                    }
+                }
+            }
+        },
+    }
+
+    for i in 0u64..pods.len() {
+        let pod = pods[i].clone()
+        let prev = GENESIS_HASH
+        let expected: i64 = 1i64
+        let sp = "[${std.json.encode(pod.clone())}]"
+        if eng.db.query_rows_bin(
+            "SELECT pod_seq, hlc, op_id, kind, entity_id, payload_json, prev_hash, hash FROM op_log WHERE pod_id = ? ORDER BY pod_seq",
+            sp,
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for _r in 0u64..nrows {
+                    let (sq, p1) = bin_i64(rv, pos)
+                    let (hlc, p2) = bin_str(rv, p1)
+                    let (oid, p3) = bin_str(rv, p2)
+                    let (kd, p4) = bin_str(rv, p3)
+                    let (eid, p5) = bin_str(rv, p4)
+                    let (pay, p6) = bin_str(rv, p5)
+                    let (ph, p7) = bin_str(rv, p6)
+                    let (hs, p8) = bin_str(rv, p7)
+                    pos = p8
+                    let reason: Option<str> = if sq != expected {
+                        .Some("gap")
+                    } else if ph != prev {
+                        .Some("prevHash mismatch")
+                    } else {
+                        let pay_c = canonical_json_str(pay) ?? ""
+                        let calc = hash_op_entry(sq, pod.clone(), hlc, oid, kd, eid, pay_c, ph)
+                        if calc != hs { .Some("hash mismatch") } else { .None }
+                    }
+                    if reason is .Some(rs) {
+                        broken.push(BrokenLink { pod_id: pod.clone(), seq: sq, reason: rs })
+                        break
+                    }
+                    prev = hs
+                    expected += 1i64
+                }
+            }
+        }
+    }
+    VerifyResult { ok: broken.len() == 0u64, broken }
+}
+
+/// Skip-scan over `UNIQUE(pod_id, pod_seq)` returning sorted `(pod_id, max_pod_seq)` pairs.
+pub fn OpLogEngine.get_cursor_pairs(eng: OpLogEngine) -> Vec<(str, i64)> needs { helmd_sqlite.Sqlite } {
+    let out: Vec<(str, i64)> = []
+    let sql = "WITH RECURSIVE known(pod_id) AS (SELECT MIN(pod_id) FROM op_log UNION ALL SELECT (SELECT MIN(o.pod_id) FROM op_log o WHERE o.pod_id > known.pod_id) FROM known WHERE known.pod_id IS NOT NULL) SELECT pod_id, (SELECT MAX(o.pod_seq) FROM op_log o WHERE o.pod_id = known.pod_id) AS s FROM known WHERE pod_id IS NOT NULL ORDER BY pod_id"
+    if eng.db.query_rows_bin(sql, "[]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (pid, p1) = bin_str(rv, pos)
+                let (s, p2) = bin_i64(rv, p1)
+                pos = p2
+                out.push((pid, s))
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_cursor_json(pairs: Vec<(str, i64)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(pairs.len() * 48u64 + 8u64)
+    out.push_byte(123u8)
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode(pairs[i].0.clone()))
+        out.push_byte(58u8)
+        out.push_str(std.text.show(pairs[i].1))
+    }
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}
+
+/// Parse a peer-supplied `SyncCursor` JSON object, keeping only safe positive integer values (matching `cursorSeq`).
+pub fn parse_cursor_map(cursor_json: str) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    let bv = std.bytes.of_str(cursor_json)
+    let cur = std.json.Cursor.new(bv.view_of())
+    while true {
+        match (try cur.next_field()) {
+            .Ok(.Some(f)) => {
+                if decode_key_raw(f.key_raw) is .Some(k) {
+                    if (try f.value.kind()) is .Ok(.Number) {
+                        if (try f.value.as_i64()) is .Ok(iv) {
+                            if iv > 0i64 { out.insert(k, iv) }
+                        }
+                    }
+                }
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn cursor_seq(cursor: Map<str, i64>, pod_id: str) -> i64 {
+    match (try cursor.get(pod_id)) {
+        .Ok(v) => if v > 0i64 { v } else { 0i64 },
+        .Err(_) => 0i64,
+    }
+}
+
+pub fn OpLogEngine.count_ops_since(eng: OpLogEngine, cursor: Map<str, i64>) -> i64 needs { helmd_sqlite.Sqlite } {
+    let pairs = eng.get_cursor_pairs()
+    let total: i64 = 0i64
+    for i in 0u64..pairs.len() {
+        let pod = pairs[i].0.clone()
+        let cs = cursor_seq(cursor.clone(), pod.clone())
+        let sp = "[${std.json.encode(pod)},${std.text.show(cs)}]"
+        if eng.db.query_rows_bin("SELECT COUNT(*) FROM op_log WHERE pod_id = ? AND pod_seq > ?", sp) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 && bin_u32(rv, 0u64) > 0u32 {
+                let (cnt, _) = bin_i64(rv, 8u64)
+                total += cnt
+            }
+        }
+    }
+    total
+}
+
+priv fn first_missing_row(eng: OpLogEngine, cursor: Map<str, i64>) -> Option<i64> needs { helmd_sqlite.Sqlite } {
+    let pairs = eng.get_cursor_pairs()
+    let first: Option<i64> = .None
+    for i in 0u64..pairs.len() {
+        let pod = pairs[i].0.clone()
+        let cs = cursor_seq(cursor.clone(), pod.clone())
+        let sp = "[${std.json.encode(pod)},${std.text.show(cs)}]"
+        if eng.db.query_rows_bin("SELECT seq FROM op_log WHERE pod_id = ? AND pod_seq > ? ORDER BY pod_seq LIMIT 1", sp) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 && bin_u32(rv, 0u64) > 0u32 {
+                let (sq, _) = bin_i64(rv, 8u64)
+                first = match first {
+                    .None => .Some(sq),
+                    .Some(prev) => .Some(if sq < prev { sq } else { prev }),
+                }
+            }
+        }
+    }
+    first
+}
+
+priv fn read_ops_since(
+    eng: OpLogEngine,
+    cursor: Map<str, i64>,
+    limit: i64,
+    max_bytes_opt: Option<i64>,
+) -> (Vec<OpEntry>, bool) needs { helmd_sqlite.Sqlite } {
+    let ops: Vec<OpEntry> = []
+    let .Some(from_seq) = first_missing_row(eng.clone(), cursor.clone()) else {
+        return (ops, false)
+    }
+    let max_lim = if limit < 1i64 { 1i64 } else { limit }
+    let entries = cursor.entries()
+    let sql = std.bytes.Bytes.with_capacity(256u64 + entries.len() * 32u64)
+    let params = std.bytes.Bytes.with_capacity(128u64 + entries.len() * 48u64)
+    sql.push_str("SELECT pod_id, pod_seq, hlc, op_id, kind, entity_id, payload_json, prev_hash, hash FROM op_log WHERE seq >= ?")
+    params.push_byte(91u8)
+    params.push_str(std.text.show(from_seq))
+    if entries.len() > 0u64 {
+        sql.push_str(" AND CASE pod_id ")
+        for i in 0u64..entries.len() {
+            sql.push_str("WHEN ? THEN pod_seq > ? ")
+            params.push_byte(44u8)
+            params.push_str(std.json.encode(entries[i].0.clone()))
+            params.push_byte(44u8)
+            params.push_str(std.text.show(entries[i].1))
+        }
+        sql.push_str("ELSE 1 END")
+    }
+    sql.push_str(" ORDER BY seq LIMIT ?")
+    params.push_byte(44u8)
+    params.push_str(std.text.show(max_lim))
+    params.push_byte(93u8)
+
+    let bytes: i64 = 0i64
+    let full = false
+    if eng.db.query_rows_bin(bytes_to_str(sql), bytes_to_str(params)) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (pid, p1) = bin_str(rv, pos)
+                let (psq, p2) = bin_i64(rv, p1)
+                let (hlc, p3) = bin_str(rv, p2)
+                let (oid, p4) = bin_str(rv, p3)
+                let (kd, p5) = bin_str(rv, p4)
+                let (eid, p6) = bin_str(rv, p5)
+                let (pay, p7) = bin_str(rv, p6)
+                let (ph, p8) = bin_str(rv, p7)
+                let (hs, p9) = bin_str(rv, p8)
+                pos = p9
+                let pay_bytes = std.bytes.of_str(pay.clone()).view_of().len().to_i64()
+                bytes += pay_bytes + OP_ENVELOPE_BYTES
+                if max_bytes_opt is .Some(cap) {
+                    if ops.len() > 0u64 && bytes > cap {
+                        full = true
+                        break
+                    }
+                }
+                ops.push(OpEntry {
+                    seq: psq,
+                    pod_id: pid,
+                    hlc,
+                    op_id: oid,
+                    kind: kd,
+                    entity_id: eid,
+                    payload_json: pay,
+                    prev_hash: ph,
+                    hash: hs,
+                })
+            }
+        }
+    }
+    (ops, full || ops.len().to_i64() >= max_lim)
+}
+
+pub fn OpLogEngine.export_ops_since_json(eng: OpLogEngine, cursor: Map<str, i64>, limit: i64) -> str needs { helmd_sqlite.Sqlite } {
+    let (ops, _) = read_ops_since(eng, cursor, limit, .None)
+    let out = std.bytes.Bytes.with_capacity(ops.len() * 384u64 + 8u64)
+    out.push_byte(91u8)
+    for i in 0u64..ops.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(encode_op_entry_json(ops[i].clone()))
+    }
+    out.push_byte(93u8)
+    bytes_to_str(out)
+}
+
+pub fn OpLogEngine.export_page_json(
+    eng: OpLogEngine,
+    cursor: Map<str, i64>,
+    limit: i64,
+    max_bytes_opt: Option<i64>,
+) -> str needs { helmd_sqlite.Sqlite } {
+    let (ops, full) = read_ops_since(eng.clone(), cursor.clone(), limit, max_bytes_opt)
+    let nops = ops.len().to_i64()
+    let total_avail = if full { eng.count_ops_since(cursor) } else { nops }
+    let remaining = if total_avail > nops { total_avail - nops } else { 0i64 }
+    let more = remaining > 0i64
+
+    let out = std.bytes.Bytes.with_capacity(ops.len() * 384u64 + 96u64)
+    out.push_str("{\"ops\":[")
+    for i in 0u64..ops.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(encode_op_entry_json(ops[i].clone()))
+    }
+    out.push_str("],\"totalAvailable\":")
+    out.push_str(std.text.show(total_avail))
+    out.push_str(",\"remaining\":")
+    out.push_str(std.text.show(remaining))
+    out.push_str(",\"more\":")
+    out.push_str(if more { "true" } else { "false" })
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}

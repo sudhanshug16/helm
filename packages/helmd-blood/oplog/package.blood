@@ -1,0 +1,7 @@
+Package {
+    name: "helmd_oplog"
+    entry: "helmd_oplog.main"
+    deps: [
+        Dep { name: "helmd_sqlite", source: .Path { path: "../sqlite" }, caps: [.Fs], allow_ffi: true }
+    ]
+}

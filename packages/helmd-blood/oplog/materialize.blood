@@ -1,0 +1,827 @@
+namespace helmd_oplog
+
+/// All 32 synced tables and their primary-key column (exact match for `SYNCED_TABLES` in `packages/core/src/oplog/sync.ts`).
+pub fn synced_table_pk(table: str) -> Option<str> {
+    if table == "settings" { return .Some("key") }
+    if table == "agent_roles"
+        || table == "tasks"
+        || table == "task_breadcrumbs"
+        || table == "task_messages"
+        || table == "threads"
+        || table == "thread_messages"
+        || table == "thread_links"
+        || table == "chat_uis"
+        || table == "agent_runs"
+        || table == "decisions"
+        || table == "allowances"
+        || table == "allowance_uses"
+        || table == "memory_episodes"
+        || table == "memory_facts"
+        || table == "working_memory_blocks"
+        || table == "boundary_proposals"
+        || table == "event_routing_rules"
+        || table == "connectors"
+        || table == "projects"
+        || table == "matters"
+        || table == "matter_events"
+        || table == "matter_event_links"
+        || table == "matter_associations"
+        || table == "matter_links"
+        || table == "skills"
+        || table == "user_habits"
+        || table == "triggers"
+        || table == "apps"
+        || table == "app_versions"
+        || table == "conflict_answers"
+        || table == "setup_items"
+    {
+        return .Some("id")
+    }
+    .None
+}
+
+pub fn pk_value(table: str, entity_id: str) -> str {
+    if table == "settings" && entity_id.starts_with(SETTING_ENTITY_PREFIX) {
+        let bv = std.bytes.of_str(entity_id)
+        let b = bv.view_of()
+        return match (try std.text.from_utf8_slice(b[8u64..b.len()])) {
+            .Ok(s) => s,
+            .Err(_) => entity_id.clone(),
+        }
+    }
+    entity_id.clone()
+}
+
+pub fn setting_key_of_op(table: str, entity_id: str) -> Option<str> {
+    if table != "settings" { return .None }
+    if !entity_id.starts_with(SETTING_ENTITY_PREFIX) { return .None }
+    let bv = std.bytes.of_str(entity_id)
+    let b = bv.view_of()
+    if b.len() <= 8u64 { return .None }
+    match (try std.text.from_utf8_slice(b[8u64..b.len()])) {
+        .Ok(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// Returns `.Some(owner_pod_id)` (possibly `""` if missing owner) when `key` is a self-authored pod setting
+/// authored by a different pod (`op_pod_id != owner_pod_id`).
+pub fn foreign_self_authored_owner(key: str, op_pod_id: str) -> Option<str> {
+    let prefixes: Vec<str> = ["run_pod.", "mesh.podFacts.", "run_hub_left."]
+    for i in 0u64..prefixes.len() {
+        let pref = prefixes[i].clone()
+        if key.starts_with(pref.clone()) {
+            let kb = std.bytes.of_str(key.clone())
+            let pb = std.bytes.of_str(pref)
+            let plen = pb.view_of().len()
+            let kv = kb.view_of()
+            let owner = match (try std.text.from_utf8_slice(kv[plen..kv.len()])) {
+                .Ok(s) => s,
+                .Err(_) => "",
+            }
+            if owner.len() == 0u64 || op_pod_id != owner {
+                return .Some(owner)
+            }
+        }
+    }
+    .None
+}
+
+/// Exact SQLite scalar value carried in `op_log` payloads and `sync_entity_state.doc_json`.
+pub enum FieldVal {
+    Null,
+    Int(i64),
+    Float(f64),
+    Str(str),
+}
+
+pub fn push_field_val_json(mut out: std.bytes.Bytes, v: FieldVal) {
+    match v {
+        .Null => out.push_str("null"),
+        .Int(iv) => out.push_str(std.text.show(iv)),
+        .Float(fv) => out.push_str(js_format_f64(fv)),
+        .Str(sv) => out.push_str(std.json.encode(sv)),
+    }
+}
+
+pub fn field_val_as_str(v: FieldVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn field_val_to_js_string(v: FieldVal) -> str {
+    match v {
+        .Null => "",
+        .Int(iv) => std.text.show(iv),
+        .Float(fv) => js_format_f64(fv),
+        .Str(sv) => sv.clone(),
+    }
+}
+
+pub fn field_val_is_truthy_str(v: FieldVal) -> bool {
+    match v {
+        .Str(s) => s.len() > 0u64,
+        .Int(i) => i != 0i64,
+        .Float(f) => f != 0.0f64,
+        .Null => false,
+    }
+}
+
+/// Parse a JSON object `{ col: scalar, ... }` into `Map<str, FieldVal>`.
+/// If `allow_bool` is true (local `commit`), booleans convert to `Int(1)/Int(0)`.
+/// If `allow_bool` is false (remote `applyRemoteOps`), non-scalar values fail with `.Err(col_name)`.
+pub fn parse_fields_map(c: std.json.Cursor, allow_bool: bool) -> Result<Map<str, FieldVal>, str> {
+    let cur = c
+    let .Ok(k) = (try cur.kind()) else { return .Err("payload.fields must be an object") }
+    if !(k is .Object) { return .Err("payload.fields must be an object") }
+    let out: Map<str, FieldVal> = Map.new()
+    while true {
+        match (try cur.next_field()) {
+            .Ok(.Some(f)) => {
+                let .Some(key) = decode_key_raw(f.key_raw) else { return .Err("invalid field key") }
+                let vc = f.value
+                let .Ok(vk) = (try vc.kind()) else { return .Err("non-scalar value for ${key}") }
+                match vk {
+                    .Null => out.insert(key, .Null),
+                    .Str => {
+                        let .Ok(sv) = (try vc.as_str()) else { return .Err("non-scalar value for ${key}") }
+                        out.insert(key, .Str(sv))
+                    },
+                    .Number => {
+                        if (try vc.as_i64()) is .Ok(iv) {
+                            out.insert(key, .Int(iv))
+                        } else if (try vc.as_f64()) is .Ok(fv) {
+                            let tr = std.f64.trunc(fv)
+                            if tr == fv && fv >= -9007199254740991.0f64 && fv <= 9007199254740991.0f64 {
+                                out.insert(key, .Int(fv.to_i64()))
+                            } else {
+                                out.insert(key, .Float(fv))
+                            }
+                        } else {
+                            return .Err("non-scalar value for ${key}")
+                        }
+                    },
+                    .Bool => {
+                        if !allow_bool { return .Err("non-scalar value for ${key}") }
+                        let .Ok(bv) = (try vc.as_bool()) else { return .Err("non-scalar value for ${key}") }
+                        out.insert(key, .Int(if bv { 1i64 } else { 0i64 }))
+                    },
+                    .Array | .Object => return .Err("non-scalar value for ${key}"),
+                }
+            },
+            .Ok(.None) => break,
+            .Err(_) => return .Err("payload.fields must be an object"),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn encode_fields_map_canonical(fields: Map<str, FieldVal>) -> str {
+    let entries = fields.entries()
+    let n = entries.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            if js_str_lt(entries[j].0.clone(), entries[j - 1u64].0.clone()) {
+                let tmp = entries[j - 1u64].clone()
+                entries[j - 1u64] = entries[j].clone()
+                entries[j] = tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n * 32u64 + 8u64)
+    out.push_byte(123u8)
+    for i in 0u64..n {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode(entries[i].0.clone()))
+        out.push_byte(58u8)
+        push_field_val_json(mut out, entries[i].1.clone())
+    }
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}
+
+pub fn encode_clocks_map_json(clocks: Map<str, str>) -> str {
+    let entries = clocks.entries()
+    let n = entries.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            if js_str_lt(entries[j].0.clone(), entries[j - 1u64].0.clone()) {
+                let tmp = entries[j - 1u64].clone()
+                entries[j - 1u64] = entries[j].clone()
+                entries[j] = tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n * 64u64 + 8u64)
+    out.push_byte(123u8)
+    for i in 0u64..n {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode(entries[i].0.clone()))
+        out.push_byte(58u8)
+        out.push_str(std.json.encode(entries[i].1.clone()))
+    }
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}
+
+pub fn parse_clocks_map(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let bv = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bv.view_of())
+    while true {
+        match (try cur.next_field()) {
+            .Ok(.Some(f)) => {
+                if decode_key_raw(f.key_raw) is .Some(k) {
+                    if (try f.value.as_str()) is .Ok(v) {
+                        out.insert(k, v)
+                    }
+                }
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Exact port of `canonicalizeRoleRefs(table, doc)` in `packages/core/src/oplog/sync.ts`.
+pub fn canonicalize_role_refs(table: str, doc_in: Map<str, FieldVal>) -> Map<str, FieldVal> {
+    let doc = doc_in.clone()
+    let role_col: Option<str> = if table == "threads" || table == "decisions" || table == "allowances" || table == "memory_episodes" {
+        .Some("role_id")
+    } else if table == "agent_runs" {
+        .Some("agent_id")
+    } else if table == "tasks" {
+        .Some("assigned_role_id")
+    } else if table == "memory_facts" {
+        .Some("scope_role_id")
+    } else if table == "event_routing_rules" {
+        .Some("target_role_id")
+    } else {
+        .None
+    }
+    if role_col is .Some(col) {
+        if (try doc.get(col.clone())) is .Ok(.Str(sv)) {
+            if sv != DEFAULT_MAIN_AGENT_ID {
+                doc.insert(col, .Str(DEFAULT_MAIN_AGENT_ID))
+            }
+        }
+    }
+    if table == "tasks" {
+        if (try doc.get("assignee_role_ids_json")) is .Ok(.Str(sv)) {
+            if sv != "[]" {
+                doc.insert("assignee_role_ids_json", .Str("[\"${DEFAULT_MAIN_AGENT_ID}\"]"))
+            }
+        }
+    }
+    if table == "working_memory_blocks" {
+        let is_role = match (try doc.get("scope")) { .Ok(.Str(s)) => s == "role", _ => false }
+        if is_role {
+            if (try doc.get("scope_id")) is .Ok(.Str(_)) {
+                doc.insert("scope_id", .Str(DEFAULT_MAIN_AGENT_ID))
+            }
+        }
+    }
+    if table == "settings" {
+        let is_def = match (try doc.get("key")) { .Ok(.Str(k)) => k == DEFAULT_AGENT_SETTING_KEY, _ => false }
+        if is_def {
+            if (try doc.get("value_json")) is .Ok(v) {
+                if !(v is .Null) {
+                    doc.insert("value_json", .Str("\"${DEFAULT_MAIN_AGENT_ID}\""))
+                }
+            }
+        }
+    }
+    doc
+}
+
+/// Exact match for `words = (s) => s.replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim()`.
+priv fn habit_words(s: str) -> str {
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let prev_space = true
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let is_sep = c == 46u8 || c == 95u8 || c == 45u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+        if is_sep {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_space = false
+        }
+    }
+    let res = bytes_to_str(out)
+    res.trim().clone()
+}
+
+priv fn action_rule_text(doc: Map<str, FieldVal>) -> str {
+    let key = match (try doc.get("action_key")) {
+        .Ok(v) => field_val_to_js_string(v).trim().clone(),
+        .Err(_) => "",
+    }
+    let action = if key == "context" {
+        ""
+    } else if key == "*" {
+        "any action"
+    } else if key.ends_with(".*") {
+        let kb = std.bytes.of_str(key.clone())
+        let kv = kb.view_of()
+        let pre = match (try std.text.from_utf8_slice(kv[0u64..(kv.len() - 2u64)])) { .Ok(s) => s, .Err(_) => "" }
+        let w = habit_words(pre)
+        "${w} actions"
+    } else {
+        habit_words(key)
+    }
+    if action.len() == 0u64 { return "" }
+    let target = match (try doc.get("target_pattern")) {
+        .Ok(.Null) | .Err(_) => "*",
+        .Ok(v) => field_val_to_js_string(v).trim().clone(),
+    }
+    let what = if target == "*" { action } else { "${action} on ${target}" }
+    let is_ask = match (try doc.get("stance")) { .Ok(.Str(s)) => s == "always_ask", _ => false }
+    if is_ask {
+        "Always ask me in chat before ${what}."
+    } else {
+        "You don't need to ask before ${what}."
+    }
+}
+
+/// Exact port of `withoutApprovals(table, doc)` in `packages/core/src/oplog/sync.ts`.
+pub fn apply_without_approvals(table: str, doc_in: Map<str, FieldVal>) -> Map<str, FieldVal> {
+    let doc = doc_in.clone()
+    if table == "agent_runs" {
+        let is_wait = match (try doc.get("status")) { .Ok(.Str(s)) => s == "waiting_decision", _ => false }
+        if is_wait {
+            doc.insert("status", .Str("failed"))
+            let err_v = match (try doc.get("error")) {
+                .Ok(.Null) | .Err(_) => FieldVal.Str(APPROVALS_GONE),
+                .Ok(v) => v,
+            }
+            doc.insert("error", err_v)
+            let fin_v = match (try doc.get("finished_at")) {
+                .Ok(.Null) | .Err(_) => match (try doc.get("started_at")) {
+                    .Ok(.Null) | .Err(_) => match (try doc.get("created_at")) {
+                        .Ok(v) => v,
+                        .Err(_) => FieldVal.Null,
+                    },
+                    .Ok(v) => v,
+                },
+                .Ok(v) => v,
+            }
+            doc.insert("finished_at", fin_v)
+        }
+    } else if table == "user_habits" {
+        let cs_trimmed = match (try doc.get("context_summary")) {
+            .Ok(.Null) | .Err(_) => "",
+            .Ok(v) => field_val_to_js_string(v).trim().clone(),
+        }
+        if cs_trimmed.len() == 0u64 {
+            let txt = action_rule_text(doc.clone())
+            if txt.len() > 0u64 {
+                doc.insert("context_summary", .Str(txt))
+            }
+        }
+    }
+    doc
+}
+
+/// Exact port of `mergeRun` for `agent_runs`.
+pub fn merge_run(
+    op_hlc: str,
+    fields: Map<str, FieldVal>,
+    mut doc: Map<str, FieldVal>,
+    mut clocks: Map<str, str>,
+) {
+    let epoch: i64 = match (try fields.get("epoch")) {
+        .Ok(.Int(iv)) => iv,
+        .Ok(.Float(fv)) => fv.to_i64(),
+        _ => 1i64,
+    }
+    let pod_id: str = if epoch > 1i64 {
+        match (try fields.get("pod_id")) {
+            .Ok(.Str(s)) => s,
+            _ => "",
+        }
+    } else {
+        ""
+    }
+    let clock = RunClock { hlc: op_hlc.clone(), epoch, pod_id }
+    let clock_txt = run_clock_text(clock.clone())
+    let entries = fields.entries()
+    for i in 0u64..entries.len() {
+        let (field, val) = entries[i].clone()
+        if field == "id" || field == "status" || field == "finished_at" { continue }
+        if (try clocks.get(field.clone())) is .Ok(prev_c) {
+            if prev_c.len() > 0u64 && !later_run_write(clock.clone(), parse_run_clock(prev_c)) {
+                continue
+            }
+        }
+        doc.insert(field.clone(), val)
+        clocks.insert(field, clock_txt.clone())
+    }
+    if (try fields.get("status")) is .Ok(new_st_val) {
+        let new_st = field_val_to_js_string(new_st_val.clone())
+        if (try clocks.get("status")) is .Ok(prev_c) {
+            if prev_c.len() > 0u64 {
+                let prev_st = match (try doc.get("status")) {
+                    .Ok(v) => field_val_to_js_string(v),
+                    .Err(_) => "",
+                }
+                if !run_status_wins(new_st, clock.clone(), prev_st, parse_run_clock(prev_c)) {
+                    return
+                }
+            }
+        }
+        doc.insert("status", new_st_val)
+        let fin_val = match (try fields.get("finished_at")) {
+            .Ok(v) => v,
+            .Err(_) => FieldVal.Null,
+        }
+        doc.insert("finished_at", fin_val)
+        clocks.insert("status", clock_txt.clone())
+        clocks.insert("finished_at", clock_txt)
+    }
+}
+
+/// Binary SQLite row decoding helpers (same wire format as `hdb_query_rows_bin`).
+pub fn bin_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn bin_u64(b: [u8], off: u64) -> u64 {
+    bin_u32(b, off).to_u64() | (bin_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+pub fn bin_skip(b: [u8], pos: u64) -> u64 {
+    if pos >= b.len() { return b.len() }
+    let tag = b[pos]
+    if tag == 0u8 { return pos + 1u64 }
+    if tag == 1u8 || tag == 2u8 { return pos + 9u64 }
+    if (tag == 3u8 || tag == 4u8) && pos + 5u64 <= b.len() {
+        return pos + 5u64 + bin_u32(b, pos + 1u64).to_u64()
+    }
+    b.len()
+}
+
+pub fn bin_str(b: [u8], pos: u64) -> (str, u64) {
+    if pos + 5u64 <= b.len() && b[pos] == 3u8 {
+        let len = bin_u32(b, pos + 1u64).to_u64()
+        let end = pos + 5u64 + len
+        if end <= b.len() {
+            let s = match (try std.text.from_utf8_slice(b[(pos + 5u64)..end])) { .Ok(v) => v, .Err(_) => "" }
+            return (s, end)
+        }
+    }
+    ("", bin_skip(b, pos))
+}
+
+pub fn bin_opt_str(b: [u8], pos: u64) -> (Option<str>, u64) {
+    if pos < b.len() && b[pos] == 0u8 { return (.None, pos + 1u64) }
+    if pos + 5u64 <= b.len() && b[pos] == 3u8 {
+        let len = bin_u32(b, pos + 1u64).to_u64()
+        let end = pos + 5u64 + len
+        if end <= b.len() {
+            let s = match (try std.text.from_utf8_slice(b[(pos + 5u64)..end])) { .Ok(v) => v, .Err(_) => "" }
+            return (.Some(s), end)
+        }
+    }
+    (.None, bin_skip(b, pos))
+}
+
+pub fn bin_i64(b: [u8], pos: u64) -> (i64, u64) {
+    if pos + 9u64 <= b.len() && b[pos] == 1u8 {
+        return (bin_u64(b, pos + 1u64).to_i64(), pos + 9u64)
+    }
+    (0i64, bin_skip(b, pos))
+}
+
+pub fn db_exists_row(db: helmd_sqlite.Db, sql: str, params_json: str) -> bool needs { helmd_sqlite.Sqlite } {
+    if db.query_rows_bin(sql, params_json) is .Some(bv) {
+        let v = bv.view_of()
+        if v.len() >= 8u64 {
+            return bin_u32(v, 0u64) > 0u32
+        }
+    }
+    false
+}
+
+/// Load and cache valid column names for a synced table via `PRAGMA table_info(<table>)`.
+pub fn columns_of(
+    db: helmd_sqlite.Db,
+    mut col_cache: Map<str, Map<str, bool>>,
+    table: str,
+) -> Map<str, bool> needs { helmd_sqlite.Sqlite } {
+    if (try col_cache.get(table.clone())) is .Ok(cols) {
+        return cols
+    }
+    let cols: Map<str, bool> = Map.new()
+    if db.query_rows_bin("PRAGMA table_info(${table})", "[]") is .Some(bv) {
+        let v = bv.view_of()
+        if v.len() >= 8u64 {
+            let nrows = bin_u32(v, 0u64).to_u64()
+            let ncols = bin_u32(v, 4u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                // PRAGMA table_info columns: 0:cid, 1:name, 2:type, 3:notnull, 4:dflt_value, 5:pk
+                let p0 = bin_skip(v, pos)
+                let (cname, p1) = bin_str(v, p0)
+                if cname.len() > 0u64 { cols.insert(cname, true) }
+                let cur = p1
+                for _c in 2u64..ncols { cur = bin_skip(v, cur) }
+                pos = cur
+            }
+        }
+    }
+    col_cache.insert(table.clone(), cols.clone())
+    cols
+}
+
+/// Exact port of `OpLogEngine.project` in `packages/core/src/oplog/sync.ts`.
+pub fn project_entity(
+    db: helmd_sqlite.Db,
+    mut col_cache: Map<str, Map<str, bool>>,
+    table: str,
+    entity_id: str,
+    doc_in: Map<str, FieldVal>,
+    clocks: Map<str, str>,
+    deleted_hlc: Option<str>,
+) -> bool needs { helmd_sqlite.Sqlite } {
+    let .Some(pk) = synced_table_pk(table.clone()) else { return false }
+    let max_clock = ""
+    let cvals = clocks.values()
+    for i in 0u64..cvals.len() {
+        let cv = cvals[i].clone()
+        if cv > max_clock { max_clock = cv }
+    }
+    // Legacy multi-role pods may still replicate their other agents: Helm is the only one.
+    if table == "agent_roles" && entity_id != DEFAULT_MAIN_AGENT_ID {
+        return true
+    }
+    if deleted_hlc is .Some(dh) {
+        if dh.len() > 0u64 && dh > max_clock {
+            let pkv = pk_value(table.clone(), entity_id)
+            let pjson = "[${std.json.encode(pkv)}]"
+            let rc = db.exec_params("DELETE FROM ${table} WHERE ${pk} = ?", pjson)
+            return rc == 0i32
+        }
+    }
+
+    let doc = canonicalize_role_refs(table.clone(), doc_in)
+    doc = apply_without_approvals(table.clone(), doc)
+
+    if table == "agent_runs" {
+        let ag_p = match (try doc.get("agent_id")) {
+            .Ok(.Str(s)) => "[${std.json.encode(s)}]",
+            _ => "[null]",
+        }
+        if !db_exists_row(db, "SELECT 1 FROM agent_roles WHERE id = ?", ag_p) { return false }
+        let th_p = match (try doc.get("thread_id")) {
+            .Ok(.Str(s)) => "[${std.json.encode(s)}]",
+            _ => "[null]",
+        }
+        if !db_exists_row(db, "SELECT 1 FROM threads WHERE id = ?", th_p) { return false }
+        if (try doc.get("task_id")) is .Ok(tv) {
+            if field_val_is_truthy_str(tv.clone()) {
+                let pb = std.bytes.Bytes.with_capacity(64u64)
+                pb.push_byte(91u8)
+                push_field_val_json(mut pb, tv)
+                pb.push_byte(93u8)
+                if !db_exists_row(db, "SELECT 1 FROM tasks WHERE id = ?", bytes_to_str(pb)) {
+                    return false
+                }
+            }
+        }
+    }
+
+    let known = columns_of(db, mut col_cache, table.clone())
+
+    // Derive message origin pod locally from the op's HLC when `pod_id` is absent.
+    if (table == "thread_messages" || table == "task_messages") && ((try known.get("pod_id")) is .Ok(_)) {
+        let has_pod = match (try doc.get("pod_id")) {
+            .Ok(v) => field_val_is_truthy_str(v),
+            .Err(_) => false,
+        }
+        if !has_pod {
+            let origin_hlc: Option<str> = if (try clocks.get("created_at")) is .Ok(h) {
+                .Some(h)
+            } else if (try clocks.get("content")) is .Ok(h) {
+                .Some(h)
+            } else {
+                let vals = clocks.values()
+                if vals.len() > 0u64 { .Some(vals[0u64].clone()) } else { .None }
+            }
+            if origin_hlc is .Some(oh) {
+                if decode_hlc_loose_pod(oh) is .Some(pid) {
+                    doc.insert("pod_id", .Str(pid))
+                }
+            }
+        }
+    }
+
+    let entries = doc.entries()
+    // Sort columns deterministically so SQL statement cache gets maximum hits!
+    let cols: Vec<(str, FieldVal)> = []
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i].clone()
+        if (try known.get(k.clone())) is .Ok(_) {
+            cols.push((k, v))
+        }
+    }
+    let nc = cols.len()
+    for i in 1u64..nc {
+        let j = i
+        while j > 0u64 {
+            if js_str_lt(cols[j].0.clone(), cols[j - 1u64].0.clone()) {
+                let tmp = cols[j - 1u64].clone()
+                cols[j - 1u64] = cols[j].clone()
+                cols[j] = tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let sql = std.bytes.Bytes.with_capacity(nc * 32u64 + 128u64)
+    let params = std.bytes.Bytes.with_capacity(nc * 32u64 + 16u64)
+    sql.push_str("INSERT INTO ")
+    sql.push_str(table)
+    sql.push_str(" (")
+    params.push_byte(91u8)
+    for i in 0u64..nc {
+        if i > 0u64 {
+            sql.push_str(", ")
+            params.push_byte(44u8)
+        }
+        sql.push_str(cols[i].0.clone())
+        push_field_val_json(mut params, cols[i].1.clone())
+    }
+    params.push_byte(93u8)
+    sql.push_str(") VALUES (")
+    for i in 0u64..nc {
+        if i > 0u64 { sql.push_str(", ") }
+        sql.push_byte(63u8)
+    }
+    sql.push_str(") ON CONFLICT(")
+    sql.push_str(pk.clone())
+    sql.push_str(") ")
+    let upd_count: u64 = 0u64
+    for i in 0u64..nc {
+        if cols[i].0 != pk { upd_count += 1u64 }
+    }
+    if upd_count > 0u64 {
+        sql.push_str("DO UPDATE SET ")
+        let first_u = true
+        for i in 0u64..nc {
+            let cname = cols[i].0.clone()
+            if cname == pk { continue }
+            if !first_u { sql.push_str(", ") }
+            first_u = false
+            sql.push_str(cname.clone())
+            sql.push_str(" = excluded.")
+            sql.push_str(cname)
+        }
+    } else {
+        sql.push_str("DO NOTHING")
+    }
+    let rc = db.exec_params(bytes_to_str(sql), bytes_to_str(params))
+    rc == 0i32
+}
+
+/// Fold one op into `sync_entity_state` and project into its domain table.
+pub fn materialize_op(
+    db: helmd_sqlite.Db,
+    mut col_cache: Map<str, Map<str, bool>>,
+    op_hlc: str,
+    op_kind: str,
+    entity_id: str,
+    table: str,
+    fields: Map<str, FieldVal>,
+) -> bool needs { helmd_sqlite.Sqlite } {
+    let .Some(pk) = synced_table_pk(table.clone()) else { return false }
+    let doc: Map<str, FieldVal> = Map.new()
+    let clocks: Map<str, str> = Map.new()
+    let deleted_hlc: Option<str> = .None
+
+    let sp = "[${std.json.encode(entity_id.clone())}]"
+    if db.query_rows_bin("SELECT doc_json, clocks_json, deleted_hlc FROM sync_entity_state WHERE entity_id = ?", sp) is .Some(sb) {
+        let sv = sb.view_of()
+        if sv.len() >= 8u64 && bin_u32(sv, 0u64) > 0u32 {
+            let (dj, p1) = bin_str(sv, 8u64)
+            let (cj, p2) = bin_str(sv, p1)
+            let (dh, _) = bin_opt_str(sv, p2)
+            let djb = std.bytes.of_str(dj)
+            if parse_fields_map(std.json.Cursor.new(djb.view_of()), true) is .Ok(dm) {
+                doc = dm
+            }
+            clocks = parse_clocks_map(cj)
+            deleted_hlc = dh
+        }
+    }
+
+    if op_kind == "delete" {
+        let replace = match deleted_hlc.clone() {
+            .None => true,
+            .Some(prev_dh) => prev_dh.len() == 0u64 || op_hlc > prev_dh,
+        }
+        if replace { deleted_hlc = .Some(op_hlc.clone()) }
+    } else if table == "agent_runs" {
+        merge_run(op_hlc, fields, mut doc, mut clocks)
+    } else {
+        let entries = fields.entries()
+        for i in 0u64..entries.len() {
+            let (field, val) = entries[i].clone()
+            if field == pk { continue }
+            let win = match (try clocks.get(field.clone())) {
+                .Err(_) => true,
+                .Ok(prev_c) => prev_c.len() == 0u64 || op_hlc > prev_c,
+            }
+            if win {
+                doc.insert(field.clone(), val)
+                clocks.insert(field, op_hlc.clone())
+            }
+        }
+    }
+    doc.insert(pk, .Str(pk_value(table.clone(), entity_id.clone())))
+
+    let projected = project_entity(db, mut col_cache, table.clone(), entity_id.clone(), doc.clone(), clocks.clone(), deleted_hlc.clone())
+    let doc_json = encode_fields_map_canonical(doc)
+    let clocks_json = encode_clocks_map_json(clocks)
+    let up = std.bytes.Bytes.with_capacity(doc_json.len() + clocks_json.len() + 128u64)
+    up.push_byte(91u8)
+    up.push_str(std.json.encode(entity_id))
+    up.push_byte(44u8)
+    up.push_str(std.json.encode(table))
+    up.push_byte(44u8)
+    up.push_str(std.json.encode(doc_json))
+    up.push_byte(44u8)
+    up.push_str(std.json.encode(clocks_json))
+    up.push_byte(44u8)
+    match deleted_hlc {
+        .Some(dh) => up.push_str(std.json.encode(dh)),
+        .None => up.push_str("null"),
+    }
+    up.push_byte(44u8)
+    up.push_str(if projected { "1" } else { "0" })
+    up.push_byte(93u8)
+    let _ = db.exec_params(
+        "INSERT INTO sync_entity_state (entity_id, tbl, doc_json, clocks_json, deleted_hlc, projected) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(entity_id) DO UPDATE SET doc_json = excluded.doc_json, clocks_json = excluded.clocks_json, deleted_hlc = excluded.deleted_hlc, projected = excluded.projected",
+        bytes_to_str(up),
+    )
+    projected
+}
+
+/// Retry up to 8 passes for entities whose earlier projection failed due to out-of-order FK dependencies.
+pub fn reproject_pending(
+    db: helmd_sqlite.Db,
+    mut col_cache: Map<str, Map<str, bool>>,
+) needs { helmd_sqlite.Sqlite } {
+    for _pass in 0u64..8u64 {
+        let .Some(pb) = db.query_rows_bin("SELECT entity_id, tbl, doc_json, clocks_json, deleted_hlc FROM sync_entity_state WHERE projected = 0", "[]") else {
+            return
+        }
+        let pv = pb.view_of()
+        if pv.len() < 8u64 { return }
+        let nrows = bin_u32(pv, 0u64).to_u64()
+        if nrows == 0u64 { return }
+        let progress = false
+        let pos: u64 = 8u64
+        for _r in 0u64..nrows {
+            let (eid, p1) = bin_str(pv, pos)
+            let (tbl, p2) = bin_str(pv, p1)
+            let (dj, p3) = bin_str(pv, p2)
+            let (cj, p4) = bin_str(pv, p3)
+            let (dh, p5) = bin_opt_str(pv, p4)
+            pos = p5
+            if !(synced_table_pk(tbl.clone()) is .Some(_)) { continue }
+            let djb = std.bytes.of_str(dj)
+            let doc = match parse_fields_map(std.json.Cursor.new(djb.view_of()), true) {
+                .Ok(m) => m,
+                .Err(_) => Map.new(),
+            }
+            let clocks = parse_clocks_map(cj)
+            let ok = project_entity(db, mut col_cache, tbl, eid.clone(), doc, clocks, dh)
+            if ok {
+                let _ = db.exec_params("UPDATE sync_entity_state SET projected = 1 WHERE entity_id = ?", "[${std.json.encode(eid)}]")
+                progress = true
+            }
+        }
+        if !progress { return }
+    }
+}

@@ -4,6 +4,7 @@ pub shareable extern service NativeDb {
     fn open(path: std.ffi.CStr, readonly: i32) -> u64 = "hdb_open"
     fn close(handle: u64) -> i32 = "hdb_close"
     fn exec(handle: u64, sql: std.ffi.CStr) -> i32 = "hdb_exec"
+    fn exec_params(handle: u64, sql: std.ffi.CStr, params_json: std.ffi.CStr) -> i32 = "hdb_exec_params"
     fn query_text1(handle: u64, sql: std.ffi.CStr, p1: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_query_text1"
     fn get_setting(handle: u64, key: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_get_setting"
     fn get_local_meta(handle: u64, key: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_get_local_meta"
@@ -24,6 +25,7 @@ pub shareable service Sqlite {
     fn open_raw(path: str, readonly: bool) -> u64;
     fn close_raw(handle: u64) -> i32;
     fn exec_raw(handle: u64, sql: str) -> i32;
+    fn exec_params_raw(handle: u64, sql: str, params_json: str) -> i32;
     fn query_text1_raw(handle: u64, sql: str, p1: str) -> Option<str>;
     fn get_setting_raw(handle: u64, key: str) -> Option<str>;
     fn get_local_meta_raw(handle: u64, key: str) -> Option<str>;
@@ -49,6 +51,13 @@ pub layer Sqlite.Live: Sqlite needs { NativeDb } {
         provide { std.mem.Arena } {
             let .Ok(cs) = try std.ffi.CStr.from_str(sql) else { return -1i32 }
             NativeDb.exec(handle, cs)
+        }
+    }
+    fn exec_params_raw(handle: u64, sql: str, params_json: str) -> i32 {
+        provide { std.mem.Arena } {
+            let .Ok(csql) = try std.ffi.CStr.from_str(sql) else { return -1i32 }
+            let .Ok(cp) = try std.ffi.CStr.from_str(params_json) else { return -1i32 }
+            NativeDb.exec_params(handle, csql, cp)
         }
     }
     fn query_text1_raw(handle: u64, sql: str, p1: str) -> Option<str> {
@@ -180,6 +189,14 @@ pub fn Db.close(db: Db) needs { Sqlite } {
     if db.raw != 0u64 {
         let _ = Sqlite.close_raw(db.raw)
     }
+}
+
+pub fn Db.exec(db: Db, sql: str) -> i32 needs { Sqlite } {
+    Sqlite.exec_raw(db.raw, sql)
+}
+
+pub fn Db.exec_params(db: Db, sql: str, params_json: str) -> i32 needs { Sqlite } {
+    Sqlite.exec_params_raw(db.raw, sql, params_json)
 }
 
 pub fn Db.query_text(db: Db, sql: str, p1: str) -> Option<str> needs { Sqlite } {

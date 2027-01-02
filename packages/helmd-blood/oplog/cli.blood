@@ -1,0 +1,177 @@
+namespace helmd_oplog
+
+/// Extract raw JSON text of a named top-level field from an object slice (used to forward `fields`/`ops`/`cursor` cleanly).
+priv fn extract_raw_field(raw: [u8], field_name: str) -> Option<str> {
+    let c = std.json.Cursor.new(raw)
+    let .Ok(.Some(fc)) = (try c.opt_field(field_name)) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    if !write_canonical_cursor(fc, mut out) { return .None }
+    .Some(bytes_to_str(out))
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+}
+
+priv fn handle_command(mut eng: OpLogEngine, line: [u8]) -> bool needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let c = std.json.Cursor.new(line)
+    let cmd = match (try c.opt_str("cmd")) {
+        .Ok(.Some(v)) => v,
+        _ => {
+            write_line("{\"ok\":false,\"error\":\"missing cmd\"}")
+            return true
+        },
+    }
+    if cmd == "quit" {
+        write_line("{\"ok\":true}")
+        return false
+    }
+    if cmd == "commit" {
+        let table = match (try c.opt_str("table")) { .Ok(.Some(v)) => v, _ => "" }
+        let entity_id = match (try c.opt_str("entityId")) { .Ok(.Some(v)) => v, _ => "" }
+        let kind = match (try c.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "upsert" }
+        let seed = match (try c.opt_bool("seed")) { .Ok(.Some(v)) => v, _ => false }
+        let now_ms: Option<i64> = match (try c.opt_i64("nowMs")) { .Ok(v) => v, _ => .None }
+        let op_id: Option<str> = match (try c.opt_str("opId")) { .Ok(v) => v, _ => .None }
+        let fields_json = extract_raw_field(line, "fields") ?? "{}"
+        match eng.commit(table, entity_id, kind, fields_json, seed, now_ms, op_id) {
+            .Ok(entry) => write_line("{\"ok\":true,\"entry\":${encode_op_entry_json(entry)}}"),
+            .Err(err) => write_line("{\"ok\":false,\"error\":${std.json.encode(err)}}"),
+        }
+        return true
+    }
+    if cmd == "apply_remote" {
+        let now_ms: Option<i64> = match (try c.opt_i64("nowMs")) { .Ok(v) => v, _ => .None }
+        let ops_json = extract_raw_field(line, "ops") ?? "[]"
+        let res = eng.apply_remote_ops(ops_json, now_ms)
+        write_line("{\"ok\":true,\"result\":${encode_apply_result_json(res)}}")
+        return true
+    }
+    if cmd == "verify_chain" {
+        let pod_id: Option<str> = match (try c.opt_str("podId")) { .Ok(v) => v, _ => .None }
+        let res = eng.verify_chain(pod_id)
+        write_line("{\"ok\":true,\"result\":${encode_verify_result_json(res)}}")
+        return true
+    }
+    if cmd == "cursor" {
+        let pairs = eng.get_cursor_pairs()
+        write_line("{\"ok\":true,\"cursor\":${encode_cursor_json(pairs)}}")
+        return true
+    }
+    if cmd == "count_since" {
+        let cj = extract_raw_field(line, "cursor") ?? "{}"
+        let n = eng.count_ops_since(parse_cursor_map(cj))
+        write_line("{\"ok\":true,\"count\":${std.text.show(n)}}")
+        return true
+    }
+    if cmd == "export_since" {
+        let cj = extract_raw_field(line, "cursor") ?? "{}"
+        let lim = match (try c.opt_i64("limit")) { .Ok(.Some(v)) => v, _ => 10_000i64 }
+        let ops = eng.export_ops_since_json(parse_cursor_map(cj), lim)
+        write_line("{\"ok\":true,\"ops\":${ops}}")
+        return true
+    }
+    if cmd == "export_page" {
+        let cj = extract_raw_field(line, "cursor") ?? "{}"
+        let lim = match (try c.opt_i64("limit")) { .Ok(.Some(v)) => v, _ => 500i64 }
+        let max_b: Option<i64> = match (try c.opt_i64("maxBytes")) { .Ok(v) => v, _ => .None }
+        let page = eng.export_page_json(parse_cursor_map(cj), lim, max_b)
+        write_line("{\"ok\":true,\"page\":${page}}")
+        return true
+    }
+    if cmd == "canonical_hash" {
+        let .Ok(.Some(ec)) = (try c.opt_field("entry")) else {
+            write_line("{\"ok\":false,\"error\":\"missing entry\"}")
+            return true
+        }
+        let seq = match (try ec.opt_i64("seq")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        let pod_id = match (try ec.opt_str("podId")) { .Ok(.Some(v)) => v, _ => "" }
+        let hlc = match (try ec.opt_str("hlc")) { .Ok(.Some(v)) => v, _ => "" }
+        let op_id = match (try ec.opt_str("opId")) { .Ok(.Some(v)) => v, _ => "" }
+        let kind = match (try ec.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
+        let entity_id = match (try ec.opt_str("entityId")) { .Ok(.Some(v)) => v, _ => "" }
+        let prev_hash = match (try ec.opt_str("prevHash")) { .Ok(.Some(v)) => v, _ => "" }
+        let pay_b = std.bytes.Bytes.with_capacity(128u64)
+        if (try ec.opt_field("payload")) is .Ok(.Some(pc)) {
+            let _ = write_canonical_cursor(pc, mut pay_b)
+        } else {
+            pay_b.push_str("{}")
+        }
+        let pay_c = bytes_to_str(pay_b)
+        let h = hash_op_entry(seq, pod_id, hlc, op_id, kind, entity_id, pay_c.clone(), prev_hash)
+        write_line("{\"ok\":true,\"canonicalPayload\":${std.json.encode(pay_c)},\"hash\":${std.json.encode(h)}}")
+        return true
+    }
+    if cmd == "exec_sql" {
+        let sql = match (try c.opt_str("sql")) { .Ok(.Some(v)) => v, _ => "" }
+        let rc = eng.db.exec(sql)
+        write_line("{\"ok\":${if rc == 0i32 { "true" } else { "false" }},\"rc\":${std.text.show(rc)}}")
+        return true
+    }
+    write_line("{\"ok\":false,\"error\":\"unknown cmd\"}")
+    true
+}
+
+pub fn main() {
+    provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live } {
+        let args = std.os.args()
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: helmd-oplog-driver <db_path> <pod_id>")
+            return
+        }
+        let db_path = args[0u64].clone()
+        let pod_id = args[1u64].clone()
+        let eng = match OpLogEngine.open(db_path, pod_id) {
+            .Ok(e) => e,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("helmd-oplog-driver open failed: ${err}")
+                return
+            },
+        }
+        defer eng.close()
+
+        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        let running = true
+        while running {
+            // Drain all complete '\n'-delimited lines in `buf`
+            let start: u64 = 0u64
+            let bv = buf.view_of()
+            let n = bv.len()
+            for i in 0u64..n {
+                if bv[i] == 10u8 {
+                    let end = if i > start && bv[i - 1u64] == 13u8 { i - 1u64 } else { i }
+                    if end > start {
+                        if !handle_command(mut eng, bv[start..end]) {
+                            running = false
+                            break
+                        }
+                    }
+                    start = i + 1u64
+                }
+            }
+            if !running { break }
+            if start > 0u64 {
+                let rem = std.bytes.Bytes.with_capacity(if n > start { n - start + 4096u64 } else { 4096u64 })
+                if start < n { rem.push_bytes(bv[start..n]) }
+                buf = rem
+            }
+            let chunk = std.bytes.Bytes.with_capacity(16384u64)
+            let got = match (try std.sys.Stdio.read_in(mut chunk)) {
+                .Ok(g) => g,
+                .Err(_) => 0u64,
+            }
+            if got == 0u64 {
+                // Process trailing line without newline if any
+                let tail = buf.view_of()
+                if tail.len() > 0u64 {
+                    let _ = handle_command(mut eng, tail)
+                }
+                break
+            }
+            buf.push_bytes(chunk.view_of())
+        }
+    }
+}

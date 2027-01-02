@@ -717,6 +717,23 @@ static void *hdb_kqueue_pdeath_thread(void *arg) {
 #include <signal.h>
 #endif
 
+int32_t hdb_exec_params(uint64_t handle, const char *sql, const char *params_json) {
+    if (!handle || !sql) return -1;
+    HdbHandle *h = (HdbHandle *)(uintptr_t)handle;
+    int is_cached = 0;
+    sqlite3_stmt *stmt = get_or_prepare_stmt(h, sql, &is_cached);
+    if (!stmt) return sqlite3_errcode(h->db);
+    if (!bind_params_json(stmt, params_json)) {
+        if (is_cached) sqlite3_reset(stmt);
+        else sqlite3_finalize(stmt);
+        return SQLITE_MISUSE;
+    }
+    int rc = sqlite3_step(stmt);
+    if (is_cached) sqlite3_reset(stmt);
+    else sqlite3_finalize(stmt);
+    return (rc == SQLITE_DONE || rc == SQLITE_ROW) ? 0 : rc;
+}
+
 int32_t hdb_getpid(void) {
     return (int32_t)getpid();
 }

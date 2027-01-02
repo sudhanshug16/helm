@@ -1,0 +1,346 @@
+namespace helmd_oplog
+
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    match (try b.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub fn sha256_hex(input: str) -> str {
+    let bv = std.bytes.of_str(input)
+    let digest = std.crypto.sha256(bv.view_of())
+    std.enc.hex_str(digest)
+}
+
+/// Compare two UTF-8 strings in JavaScript UTF-16 code-unit order (matching `Array.prototype.sort()`).
+/// For all ASCII and BMP strings this is identical to byte order; for astral characters (> U+FFFF)
+/// UTF-16 surrogate pairs (0xD800..0xDFFF) sort BEFORE U+E000..U+FFFF whereas UTF-8 sorts them after.
+pub fn js_str_lt(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let av = ab.view_of()
+    let bv = bb.view_of()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let na = av.len()
+    let nb = bv.len()
+    // Fast path for identical ASCII prefix
+    while ia < na && ib < nb && av[ia] < 128u8 && bv[ib] < 128u8 {
+        if av[ia] != bv[ib] { return av[ia] < bv[ib] }
+        ia += 1u64
+        ib += 1u64
+    }
+    let ua = utf8_to_utf16_units(av, ia)
+    let ub = utf8_to_utf16_units(bv, ib)
+    let m = if ua.len() < ub.len() { ua.len() } else { ub.len() }
+    for i in 0u64..m {
+        if ua[i] != ub[i] { return ua[i] < ub[i] }
+    }
+    ua.len() < ub.len()
+}
+
+priv fn utf8_to_utf16_units(b: [u8], start: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = start
+    let n = b.len()
+    while i < n {
+        let c0 = b[i].to_u32()
+        if c0 < 0x80u32 {
+            out.push(c0)
+            i += 1u64
+        } else if (c0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let cp = ((c0 & 0x1Fu32) << 6u32) | (b[i + 1u64].to_u32() & 0x3Fu32)
+            out.push(cp)
+            i += 2u64
+        } else if (c0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let cp = ((c0 & 0x0Fu32) << 12u32)
+                | ((b[i + 1u64].to_u32() & 0x3Fu32) << 6u32)
+                | (b[i + 2u64].to_u32() & 0x3Fu32)
+            out.push(cp)
+            i += 3u64
+        } else if (c0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let cp = ((c0 & 0x07u32) << 18u32)
+                | ((b[i + 1u64].to_u32() & 0x3Fu32) << 12u32)
+                | ((b[i + 2u64].to_u32() & 0x3Fu32) << 6u32)
+                | (b[i + 3u64].to_u32() & 0x3Fu32)
+            let adj = cp - 0x10000u32
+            out.push(0xD800u32 + (adj >> 10u32))
+            out.push(0xDC00u32 + (adj & 0x3FFu32))
+            i += 4u64
+        } else {
+            out.push(c0)
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Format an `f64` matching JavaScript `JSON.stringify` for finite numbers.
+pub fn js_format_f64(v: f64) -> str {
+    if v == 0.0f64 { return "0" }
+    // If exact safe integer, format without `.0`
+    let tr = std.f64.trunc(v)
+    if tr == v && v >= -9007199254740991.0f64 && v <= 9007199254740991.0f64 {
+        return std.text.show(v.to_i64())
+    }
+    std.json.encode(v)
+}
+
+/// Decode `std.json.Field.key_raw` (raw JSON string interior without surrounding quotes),
+/// handling any `\uXXXX` or backslash escapes cleanly.
+pub fn decode_key_raw(key_raw: [u8]) -> Option<str> {
+    let has_esc = false
+    for i in 0u64..key_raw.len() {
+        if key_raw[i] == 92u8 {
+            has_esc = true
+            break
+        }
+    }
+    if !has_esc {
+        return match (try std.text.from_utf8_slice(key_raw)) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        }
+    }
+    let wrapped = std.bytes.Bytes.with_capacity(key_raw.len() + 2u64)
+    wrapped.push_byte(34u8)
+    wrapped.push_bytes(key_raw)
+    wrapped.push_byte(34u8)
+    match (try std.json.Cursor.new(wrapped.view_of()).as_str()) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Canonicalize a JSON value at cursor `c` into `out` (recursively sorted object keys, no whitespace).
+pub fn write_canonical_cursor(c: std.json.Cursor, mut out: std.bytes.Bytes) -> bool {
+    let cur = c
+    let .Ok(k) = (try cur.kind()) else { return false }
+    match k {
+        .Null => {
+            out.push_str("null")
+            true
+        },
+        .Bool => {
+            let .Ok(b) = (try cur.as_bool()) else { return false }
+            out.push_str(if b { "true" } else { "false" })
+            true
+        },
+        .Number => {
+            // Try exact integer first, else f64
+            if (try cur.as_i64()) is .Ok(iv) {
+                out.push_str(std.text.show(iv))
+                return true
+            }
+            let .Ok(fv) = (try cur.as_f64()) else { return false }
+            out.push_str(js_format_f64(fv))
+            true
+        },
+        .Str => {
+            let .Ok(s) = (try cur.as_str()) else { return false }
+            out.push_str(std.json.encode(s))
+            true
+        },
+        .Array => {
+            out.push_byte(91u8) // '['
+            let first = true
+            while true {
+                match (try cur.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        if !first { out.push_byte(44u8) }
+                        first = false
+                        if !write_canonical_cursor(el, mut out) { return false }
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => return false,
+                }
+            }
+            out.push_byte(93u8) // ']'
+            true
+        },
+        .Object => {
+            let entries: Vec<(str, str)> = []
+            while true {
+                match (try cur.next_field()) {
+                    .Ok(.Some(f)) => {
+                        let .Some(key_str) = decode_key_raw(f.key_raw) else { return false }
+                        let vb = std.bytes.Bytes.with_capacity(64u64)
+                        if !write_canonical_cursor(f.value, mut vb) { return false }
+                        let val_s = bytes_to_str(vb)
+                        // Deduplicate last-wins (matching JSON.parse object semantics)
+                        let replaced = false
+                        for idx in 0u64..entries.len() {
+                            if entries[idx].0 == key_str {
+                                entries[idx] = (key_str.clone(), val_s.clone())
+                                replaced = true
+                                break
+                            }
+                        }
+                        if !replaced {
+                            entries.push((key_str, val_s))
+                        }
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => return false,
+                }
+            }
+            // Insertion sort by JS UTF-16 code-unit order
+            let n = entries.len()
+            for i in 1u64..n {
+                let j = i
+                while j > 0u64 {
+                    if js_str_lt(entries[j].0.clone(), entries[j - 1u64].0.clone()) {
+                        let tmp = entries[j - 1u64].clone()
+                        entries[j - 1u64] = entries[j].clone()
+                        entries[j] = tmp
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            out.push_byte(123u8) // '{'
+            for i in 0u64..n {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str(std.json.encode(entries[i].0.clone()))
+                out.push_byte(58u8) // ':'
+                out.push_str(entries[i].1.clone())
+            }
+            out.push_byte(125u8) // '}'
+            true
+        },
+    }
+}
+
+pub fn canonical_json_bytes(raw: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    if !write_canonical_cursor(std.json.Cursor.new(raw), mut out) { return .None }
+    .Some(bytes_to_str(out))
+}
+
+pub fn canonical_json_str(raw: str) -> Option<str> {
+    let bv = std.bytes.of_str(raw)
+    canonical_json_bytes(bv.view_of())
+}
+
+/// Compute `hash = sha256(prevHash + canonicalJSON({ seq, podId, hlc, opId, kind, entityId, payload, prevHash }))`.
+/// Keys in canonical alphabetical order: entityId, hlc, kind, opId, payload, podId, prevHash, seq.
+pub fn hash_op_entry(
+    seq: i64,
+    pod_id: str,
+    hlc: str,
+    op_id: str,
+    kind: str,
+    entity_id: str,
+    canonical_payload_json: str,
+    prev_hash: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(canonical_payload_json.len() + 360u64)
+    out.push_str(prev_hash.clone())
+    out.push_str("{\"entityId\":")
+    out.push_str(std.json.encode(entity_id))
+    out.push_str(",\"hlc\":")
+    out.push_str(std.json.encode(hlc))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(kind))
+    out.push_str(",\"opId\":")
+    out.push_str(std.json.encode(op_id))
+    out.push_str(",\"payload\":")
+    out.push_str(canonical_payload_json)
+    out.push_str(",\"podId\":")
+    out.push_str(std.json.encode(pod_id))
+    out.push_str(",\"prevHash\":")
+    out.push_str(std.json.encode(prev_hash))
+    out.push_str(",\"seq\":")
+    out.push_str(std.text.show(seq))
+    out.push_byte(125u8)
+    sha256_hex(bytes_to_str(out))
+}
+
+/// Generate a Crockford Base32 ULID string (10-char ms timestamp + 16-char random tail).
+pub fn make_ulid(now_ms: i64, rand10: [u8]) -> str {
+    let alpha = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let ab = std.bytes.of_str(alpha)
+    let av = ab.view_of()
+    let chars: [u8; 26] = [48u8; 26]
+    let t: u64 = if now_ms > 0i64 { now_ms.to_u64() } else { 0u64 }
+    let idx: u64 = 10u64
+    while idx > 0u64 {
+        idx -= 1u64
+        chars[idx] = av[t & 31u64]
+        t = t >> 5u64
+    }
+    // 10 random bytes = 80 bits -> 16 base32 chars
+    let bits: u64 = 0u64
+    let nbits: u64 = 0u64
+    let out_i: u64 = 10u64
+    let ri: u64 = 0u64
+    while out_i < 26u64 {
+        while nbits < 5u64 && ri < rand10.len() {
+            bits = (bits << 8u64) | rand10[ri].to_u64()
+            nbits += 8u64
+            ri += 1u64
+        }
+        if nbits >= 5u64 {
+            nbits -= 5u64
+            let sym = (bits >> nbits) & 31u64
+            chars[out_i] = av[sym]
+        }
+        out_i += 1u64
+    }
+    match (try std.text.from_utf8_slice(chars[0u64..26u64])) {
+        .Ok(s) => s,
+        .Err(_) => "00000000000000000000000000",
+    }
+}
+
+/// Format epoch milliseconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`), matching JS `Date.toISOString()`.
+pub fn format_iso_utc_ms(ms: i64) -> str {
+    let sec = if ms >= 0i64 { ms / 1000i64 } else { (ms - 999i64) / 1000i64 }
+    let rem_ms = ms - sec * 1000i64
+    let days = if sec >= 0i64 { sec / 86400i64 } else { (sec - 86399i64) / 86400i64 }
+    let sod = sec - days * 86400i64
+    let hh = sod / 3600i64
+    let mm = (sod % 3600i64) / 60i64
+    let ss = sod % 60i64
+    // Howard Hinnant civil_from_days
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let yr = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    let out = std.bytes.Bytes.with_capacity(28u64)
+    push_pad_dec(mut out, yr, 4u64)
+    out.push_byte(45u8)
+    push_pad_dec(mut out, m, 2u64)
+    out.push_byte(45u8)
+    push_pad_dec(mut out, d, 2u64)
+    out.push_byte(84u8)
+    push_pad_dec(mut out, hh, 2u64)
+    out.push_byte(58u8)
+    push_pad_dec(mut out, mm, 2u64)
+    out.push_byte(58u8)
+    push_pad_dec(mut out, ss, 2u64)
+    out.push_byte(46u8)
+    push_pad_dec(mut out, rem_ms, 3u64)
+    out.push_byte(90u8)
+    bytes_to_str(out)
+}
+
+pub fn push_pad_dec(mut out: std.bytes.Bytes, v: i64, width: u64) {
+    let s = std.text.show(if v < 0i64 { 0i64 } else { v })
+    let sb = std.bytes.of_str(s.clone())
+    let n = sb.view_of().len()
+    let k = n
+    while k < width {
+        out.push_byte(48u8)
+        k += 1u64
+    }
+    out.push_str(s)
+}

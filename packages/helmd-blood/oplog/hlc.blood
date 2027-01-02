@@ -1,0 +1,223 @@
+namespace helmd_oplog
+
+pub const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+pub const DEFAULT_MAIN_AGENT_ID: str = "agt_00000000000000000000000001"
+pub const DEFAULT_AGENT_SETTING_KEY: str = "agents.defaultRoleId"
+pub const SETTING_ENTITY_PREFIX: str = "setting:"
+pub const APPROVALS_GONE: str = "approval cards were retired; ask again in chat"
+pub const OP_ENVELOPE_BYTES: i64 = 330i64
+
+pub struct HlcParts {
+    pub wall_ms: i64
+    pub counter: i64
+    pub pod_id: str
+}
+
+pub fn is_crockford_upper(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8)
+        || (c >= 65u8 && c <= 72u8)
+        || c == 74u8 || c == 75u8
+        || c == 77u8 || c == 78u8
+        || (c >= 80u8 && c <= 84u8)
+        || (c >= 86u8 && c <= 90u8)
+}
+
+pub fn is_lower_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+pub fn is_valid_hex64(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    if b.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        if !is_lower_hex(b[i]) { return false }
+    }
+    true
+}
+
+pub fn is_valid_prefixed_ulid(s: str, prefix: str) -> bool {
+    if !s.starts_with(prefix.clone()) { return false }
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    let plen = std.bytes.of_str(prefix).view_of().len()
+    if b.len() != plen + 26u64 { return false }
+    for i in plen..(plen + 26u64) {
+        if !is_crockford_upper(b[i]) { return false }
+    }
+    true
+}
+
+pub fn is_valid_pod_id(s: str) -> bool {
+    is_valid_prefixed_ulid(s, "pod_")
+}
+
+pub fn is_valid_op_id(s: str) -> bool {
+    is_valid_prefixed_ulid(s, "op_")
+}
+
+/// Exact match for `IDENT = /^[a-z_][a-z0-9_]*$/` in `packages/core/src/oplog/sync.ts`.
+pub fn is_valid_ident(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    if b.len() == 0u64 { return false }
+    let c0 = b[0u64]
+    if !((c0 >= 97u8 && c0 <= 122u8) || c0 == 95u8) { return false }
+    for i in 1u64..b.len() {
+        let c = b[i]
+        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_op_kind(s: str) -> bool {
+    s == "upsert" || s == "patch" || s == "delete" || s == "append"
+}
+
+/// Encode HLC as `<wallMs:13d>.<counter:4x>.<podId>`.
+pub fn encode_hlc(p: HlcParts) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_pad_dec(mut out, p.wall_ms, 13u64)
+    out.push_byte(46u8) // '.'
+    let hex_chars = "0123456789abcdef"
+    let hb = std.bytes.of_str(hex_chars)
+    let hv = hb.view_of()
+    let c = if p.counter < 0i64 { 0u64 } else { p.counter.to_u64() }
+    out.push_byte(hv[(c >> 12u64) & 15u64])
+    out.push_byte(hv[(c >> 8u64) & 15u64])
+    out.push_byte(hv[(c >> 4u64) & 15u64])
+    out.push_byte(hv[c & 15u64])
+    out.push_byte(46u8) // '.'
+    out.push_str(p.pod_id)
+    bytes_to_str(out)
+}
+
+/// Strict HLC decode matching `HLC_REGEX = /^\d{13}\.[0-9a-f]{4}\.pod_[0-9A-HJKMNP-TV-Z]{26}$/`.
+pub fn decode_hlc(hlc: str) -> Option<HlcParts> {
+    let bv = std.bytes.of_str(hlc)
+    let b = bv.view_of()
+    // 13 + 1 + 4 + 1 + 4 + 26 = 49 bytes exact
+    if b.len() != 49u64 { return .None }
+    if b[13u64] != 46u8 || b[18u64] != 46u8 { return .None }
+    let wall: i64 = 0i64
+    for i in 0u64..13u64 {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        wall = wall * 10i64 + (ch - 48u8).to_i64()
+    }
+    let cnt: i64 = 0i64
+    for i in 14u64..18u64 {
+        let ch = b[i]
+        let d: i64 = if ch >= 48u8 && ch <= 57u8 {
+            (ch - 48u8).to_i64()
+        } else if ch >= 97u8 && ch <= 102u8 {
+            (ch - 97u8 + 10u8).to_i64()
+        } else {
+            return .None
+        }
+        cnt = (cnt << 4i64) | d
+    }
+    let .Ok(pod_id) = (try std.text.from_utf8_slice(b[19u64..49u64])) else { return .None }
+    if !is_valid_pod_id(pod_id.clone()) { return .None }
+    .Some(HlcParts { wall_ms: wall, counter: cnt, pod_id })
+}
+
+/// Relaxed decode used ONLY for existing `op_log` / `clocks` rows (e.g. `decodeHlc` in `project`).
+pub fn decode_hlc_loose_pod(hlc: str) -> Option<str> {
+    let parts = hlc.split(".")
+    if parts.len() != 3u64 { return .None }
+    let p = parts[2u64].clone()
+    if p.len() == 0u64 { return .None }
+    .Some(p)
+}
+
+/// Advance local HLC, optionally merging remote HLC, with 16-bit counter overflow rollover.
+pub fn tick_hlc_with_overflow(local: HlcParts, now_ms: i64, remote: Option<HlcParts>) -> HlcParts {
+    let r_wall: i64 = match remote {
+        .Some(ref_r) => ref_r.wall_ms,
+        .None => 0i64,
+    }
+    let max_wall = if now_ms > local.wall_ms { now_ms } else { local.wall_ms }
+    if r_wall > max_wall { max_wall = r_wall }
+
+    let counter: i64 = 0i64
+    match remote {
+        .Some(r) => {
+            if max_wall == local.wall_ms && max_wall == r.wall_ms {
+                let hi = if local.counter > r.counter { local.counter } else { r.counter }
+                counter = hi + 1i64
+            } else if max_wall == local.wall_ms {
+                counter = local.counter + 1i64
+            } else if max_wall == r.wall_ms {
+                counter = r.counter + 1i64
+            }
+        },
+        .None => {
+            if max_wall == local.wall_ms {
+                counter = local.counter + 1i64
+            }
+        },
+    }
+    if counter > 0xffffi64 {
+        return HlcParts { wall_ms: max_wall + 1i64, counter: 0i64, pod_id: local.pod_id.clone() }
+    }
+    HlcParts { wall_ms: max_wall, counter, pod_id: local.pod_id.clone() }
+}
+
+// ============================================================================
+// RunClock & agent_runs conflict resolution (exact port of sync.ts)
+// ============================================================================
+
+pub struct RunClock {
+    pub hlc: str
+    pub epoch: i64
+    pub pod_id: str
+}
+
+pub fn run_clock_text(c: RunClock) -> str {
+    if c.epoch > 1i64 {
+        "${c.hlc}@${c.epoch}@${c.pod_id}"
+    } else {
+        c.hlc.clone()
+    }
+}
+
+pub fn parse_run_clock(text: str) -> RunClock {
+    let parts = text.split("@")
+    if parts.len() >= 2u64 && parts[1u64].len() > 0u64 {
+        let ep_opt: Option<i64> = try std.text.parse_i64(parts[1u64].clone())
+        let ep = ep_opt ?? 1i64
+        let pid = if parts.len() >= 3u64 { parts[2u64].clone() } else { "" }
+        return RunClock { hlc: parts[0u64].clone(), epoch: ep, pod_id: pid }
+    }
+    let h = if parts.len() >= 1u64 { parts[0u64].clone() } else { "" }
+    RunClock { hlc: h, epoch: 1i64, pod_id: "" }
+}
+
+pub fn outranks(a: RunClock, b: RunClock) -> bool {
+    a.epoch > b.epoch || (a.epoch == b.epoch && a.pod_id > b.pod_id)
+}
+
+pub fn later_run_write(a: RunClock, b: RunClock) -> bool {
+    outranks(a.clone(), b.clone()) || (!outranks(b.clone(), a.clone()) && a.hlc > b.hlc)
+}
+
+pub fn is_terminal_run_status(s: str) -> bool {
+    s == "completed" || s == "failed" || s == "cancelled" || s == "skipped"
+}
+
+pub fn run_status_wins(a_status: str, a_clock: RunClock, b_status: str, b_clock: RunClock) -> bool {
+    let a_can: i64 = if a_status == "cancelled" { 1i64 } else { 0i64 }
+    let b_can: i64 = if b_status == "cancelled" { 1i64 } else { 0i64 }
+    let cancelled = a_can - b_can
+    if cancelled != 0i64 { return cancelled > 0i64 }
+    if outranks(a_clock.clone(), b_clock.clone()) || outranks(b_clock.clone(), a_clock.clone()) {
+        return outranks(a_clock, b_clock)
+    }
+    let a_end: i64 = if is_terminal_run_status(a_status) { 1i64 } else { 0i64 }
+    let b_end: i64 = if is_terminal_run_status(b_status) { 1i64 } else { 0i64 }
+    let ended = a_end - b_end
+    if ended != 0i64 { ended > 0i64 } else { a_clock.hlc > b_clock.hlc }
+}
