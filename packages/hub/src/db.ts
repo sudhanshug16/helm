@@ -1482,6 +1482,9 @@ export function sanitizeProviderAccount(account: HubProviderAccount): HubProvide
     lastUsedAt: account.lastUsedAt,
     lastError: account.lastError,
     disabled: account.disabled,
+    chats: 0,
+    limits: [],
+    inUse: 0,
     createdAt: account.createdAt,
     updatedAt: account.updatedAt,
   };
