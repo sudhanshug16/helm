@@ -71,6 +71,7 @@ import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, networkInterfaces, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HARNESS_LABEL, HARNESS_SETUP, HarnessAccess, type Harness } from "./acp/access";
+import { ANTIGRAVITY_PROXY_PREFIX, AntigravityHubProxy } from "./acp/antigravity-proxy";
 import { discoverAcpAgents } from "./acp/discover";
 import { runTiming, RunContinuity, type RunTiming } from "./continuity";
 import { Computers, harnessRuns } from "./continuity/computers";
@@ -294,6 +295,7 @@ export class HelmDaemon {
   /** Which computers can run which harnesses and folders. */
   private readonly computers: Computers;
   /** Which login each harness runs with, and which harnesses can run here. */
+  readonly antigravityProxy: AntigravityHubProxy;
   readonly harnessAccess: HarnessAccess;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
   readonly acpModels: AcpModelRegistry;
@@ -412,12 +414,19 @@ export class HelmDaemon {
 
     const env = opts.env ?? process.env;
     this.env = env;
+    this.antigravityProxy = new AntigravityHubProxy({
+      baseUrl: () => `${httpUrl(localConnectHost(this.config.host), this.port)}${ANTIGRAVITY_PROXY_PREFIX}`,
+      fetch: opts.fetch,
+      isHubKeyValid: (apiKey) => this.hubClient.agentMode() !== "never" && this.hubClient.getActiveConnection()?.apiKey === apiKey,
+      logger: this.logger,
+    });
     this.harnessAccess = new HarnessAccess({
       env, clientVersion: HELMD_VERSION, logger: this.logger,
       hub: {
         agentMode: () => this.hubClient.agentMode(),
         agentProvider: (type, maxAgeMs, prefer) => this.hubClient.agentProvider(type, maxAgeMs, prefer),
       },
+      antigravityProxy: this.antigravityProxy,
       dataDir: this.config.dataDir,
       onRefused: () => void this.checkHarnesses(),
     });
@@ -489,7 +498,12 @@ export class HelmDaemon {
         });
         if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
       },
-      onProviders: () => void this.checkHarnesses(),
+      onProviders: () => {
+        this.antigravityProxy.revokeExceptKey(
+          this.hubClient.agentMode() === "never" ? undefined : this.hubClient.getActiveConnection()?.apiKey,
+        );
+        void this.checkHarnesses();
+      },
     });
     this.automationRunner = new AutomationRunner({
       store: this.automationStore,
@@ -1030,6 +1044,7 @@ export class HelmDaemon {
 
   /** Single offboarding / leave-company cleanup used by sign-out, account disable, and disconnect. */
   private async leaveCompany(reason?: string, opts: { publishSignedOut?: boolean } = {}): Promise<void> {
+    this.antigravityProxy.revokeAll();
     this.apps?.runtime.purgeCache();
     try {
       await this.apps?.sync.onLeaveCompany(reason);
@@ -2237,6 +2252,14 @@ export class HelmDaemon {
       if (!check.ok) return { ok: false, res: c.json({ error: check.error }, check.status) };
       return { ok: true, auth: check.auth };
     };
+
+    /* -------------- Internal loopback Gemini proxy for `agy` -------------- */
+    const handleAntigravityProxy = (c: Context<Env>) => {
+      c.env?.bodyArriving?.();
+      return this.antigravityProxy.handle(c.req.raw, c.env?.ip, { onActivity: () => c.env?.bodyArriving?.() });
+    };
+    app.all(ANTIGRAVITY_PROXY_PREFIX, handleAntigravityProxy);
+    app.all(`${ANTIGRAVITY_PROXY_PREFIX}/*`, handleAntigravityProxy);
 
     /* ---------------------- One-time pairing exchange --------------------- */
     const isHelmPairOrigin = (origin: string | null, host: string | null): boolean =>

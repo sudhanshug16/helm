@@ -6,6 +6,7 @@ import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
 import { HarnessAccess } from "../acp/access";
+import { ANTIGRAVITY_PROXY_PREFIX, AntigravityHubProxy } from "../acp/antigravity-proxy";
 import { setupTool, unsetupTool, type ToolSetupInput } from "../hub/tool-config";
 import { LlmRouter, type HubLlm } from "../llm/router";
 import { silentLogger } from "../util/log";
@@ -127,7 +128,10 @@ describe("agents on the Hub's accounts", () => {
     expect(codex.args.join(" ")).toContain(`base_url="${url}/p/team-codex/v1"`);
     expect(codex.env.HELM_CODEX_HUB_TOKEN).toBe(s.key);
     expect(gemini.env).toMatchObject({ GOOGLE_GEMINI_BASE_URL: `${url}/p/team-gemini`, GEMINI_API_KEY: s.key });
-    expect(agy.env).toMatchObject({ GOOGLE_GEMINI_BASE_URL: `${url}/p/team-gemini`, GEMINI_API_KEY: s.key });
+    expect(agy.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`);
+    expect(agy.env.GEMINI_API_KEY).toBeTruthy();
+    expect(agy.env.GEMINI_API_KEY).not.toBe(s.key);
+    expect(JSON.stringify(agy.env)).not.toContain(s.key);
     const gemDirIdx = agy.args.indexOf("--gemini-dir");
     expect(gemDirIdx).toBeGreaterThanOrEqual(0);
     const agySettings = readFileSync(join(agy.args[gemDirIdx + 1]!, "antigravity-cli", "settings.json"), "utf8");
@@ -776,11 +780,15 @@ describe("Antigravity (agy) via Helm Hub", () => {
     await s.later();
     const chat = s.thread("agy");
     expect((await s.say(chat, "first")).replies).toEqual(["paid by subscription"]);
-    expect(s.turns("agy").at(-1)!.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.hub.ctx.publicUrl}/p/agy-a`);
+    expect(s.turns("agy").at(-1)!.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`);
+    expect(s.turns("agy").at(-1)!.env.GEMINI_API_KEY).not.toBe(s.key);
+    const agyUsed = (slug: string) => s.hub.store.listProviderAccounts(s.hub.store.getProviderBySlug(slug)!.id)[0]?.lastUsedAt;
+    expect(agyUsed("agy-a")).toBeTruthy();
+    expect(agyUsed("agy-b")).toBeNull();
 
     await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["agy-b"] });
     expect((await s.say(chat, "second")).replies).toEqual(["paid by subscription"]);
-    expect(s.turns("agy").at(-1)!.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.hub.ctx.publicUrl}/p/agy-b`);
+    expect(agyUsed("agy-b")).toBeTruthy();
 
     // Exclude Antigravity from allowed providers -> not offered and chat explains why.
     await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["only-other"] });
@@ -849,12 +857,14 @@ for await (const chunk of Bun.stdin.stream()) {
     const countProbes = () => (existsSync(log) ? (readFileSync(log, "utf8").match(/probe/g) ?? []).length : 0);
     let clock = 1_000_000;
     let hubReady = true;
+    const proxy = new AntigravityHubProxy({ baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}` });
     const access = new HarnessAccess({
       env: { PATH: bin, HOME: home },
       dataDir,
       clientVersion: "test",
       logger: silentLogger,
       now: () => clock,
+      antigravityProxy: proxy,
       hub: {
         agentMode: () => "own_first",
         agentProvider: async (type) => type === "antigravity"
@@ -865,9 +875,10 @@ for await (const chunk of Bun.stdin.stream()) {
     cleanups.push(() => access.stop());
     const agyEntry = async () => (await access.refresh()).find((h) => h.preset === "antigravity-acp");
 
-    // 1. Even if startup probe times out (cannot say), Hub-backed Antigravity is accepted.
+    // 1. Even if startup probe times out (cannot say), Hub-backed Antigravity is accepted, and refresh leaves zero dangling proxy tokens.
     writeFileSync(modeFile, "timeout");
     expect(await agyEntry()).toEqual({ preset: "antigravity-acp", via: "hub" });
+    expect(proxy.activeCount()).toBe(0);
     expect(countProbes()).toBe(1);
 
     // 2. Repeated checks within the hour do not spawn `agy acp` again.
@@ -909,12 +920,14 @@ for await (const chunk of Bun.stdin.stream()) {
     installFakeCli(bin, "agy");
     setupTool("antigravity", { homeDir: home, env: { HOME: home, SHELL: "/bin/zsh", HELM_DATA_DIR: dataDir }, hubUrl: "https://hub.test", slug: "gone", apiKey: "hk_PERSON" });
 
+    const proxy = new AntigravityHubProxy({ baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}` });
     const launchFor = async (mode: HubAgentMode) => {
       const access = new HarnessAccess({
         env: { PATH: bin, HOME: home, GEMINI_API_KEY: "hk_PERSON", GOOGLE_GEMINI_BASE_URL: "https://hub.test/p/gone" },
         dataDir,
         clientVersion: "1",
         logger: silentLogger,
+        antigravityProxy: proxy,
         hub: { agentMode: () => mode, agentProvider: async () => ({ ready: true, url: "https://hub.test/p/team", apiKey: "hk_PERSON" }) },
       });
       cleanups.push(() => access.stop());
@@ -922,8 +935,13 @@ for await (const chunk of Bun.stdin.stream()) {
     };
     const viaHub = await launchFor("own_first");
     expect(viaHub.via).toBe("hub");
-    expect(viaHub.env.GOOGLE_GEMINI_BASE_URL).toBe("https://hub.test/p/team");
+    expect(viaHub.login).toBe("hub:https://hub.test/p/team");
+    expect(viaHub.env.GOOGLE_GEMINI_BASE_URL).toBe(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`);
+    expect(viaHub.env.GEMINI_API_KEY).toBeTruthy();
+    expect(viaHub.env.GEMINI_API_KEY).not.toBe("hk_PERSON");
     expect(viaHub.args).toEqual(["--gemini-dir", join(dataDir, "antigravity-hub")]);
+    viaHub.release?.();
+    expect(proxy.activeCount()).toBe(0);
 
     const never = await launchFor("never");
     expect(never.via).toBe("own");

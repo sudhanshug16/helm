@@ -508,7 +508,10 @@ export const DaemonMethods = {
     const existed = d.secrets.names().includes(p.name);
     if (existed) {
       d.secrets.delete(p.name);
-      if (d.hubClient.getConfig().apiKeyRef === `secret:${p.name}`) void d.refreshHarnesses();
+      if (d.hubClient.getConfig().apiKeyRef === `secret:${p.name}`) {
+        d.antigravityProxy.revokeAll();
+        void d.refreshHarnesses();
+      }
     }
     return { deleted: existed };
   }),
