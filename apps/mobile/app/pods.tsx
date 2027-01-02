@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { toPlainError, type DaemonSystemOutput } from "@helm/protocol";
+import { formatComputerFacts, resolveComputerFacts, toPlainError, type DaemonSystemOutput } from "@helm/protocol";
 import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, OfflineBanner, Panel, SectionHeader, StatusDot, monoFont, useUi, type Tone,
 } from "../src/components/ui";
@@ -218,17 +218,58 @@ export default function PodsScreen() {
                       <Text style={s.label}>{mesh.podName}</Text>
                     </View>
                     <Text style={[s.muted, { fontFamily: monoFont, fontSize: 12 }]}>{mesh.advertiseUrl}</Text>
-                    {mesh.peers.length === 0 ? <Text style={s.muted}>No other computers yet. Add another computer from Settings › Computers on your desktop.</Text> : mesh.peers.map((peer) => (
-                      <View key={peer.baseUrl} style={[s.spread, s.divider]}>
-                        <View style={{ flex: 1, gap: 2 }}>
-                          <View style={s.row}>
-                            <StatusDot tone={peer.lastError ? "red" : peer.lastOkAt ? "green" : "neutral"} />
-                            <Text style={s.label} numberOfLines={1}>{peer.podName ?? host(peer.baseUrl)}</Text>
+                    {(() => {
+                      const selfFacts = formatComputerFacts(resolveComputerFacts({
+                        podId: mesh.podId,
+                        pod: mesh.pods.find((item) => item.id === mesh.podId),
+                        facts: mesh.computerFacts?.[mesh.podId],
+                      }));
+                      return selfFacts.summary ? <Text style={s.muted}>{selfFacts.summary}</Text> : null;
+                    })()}
+                    {(() => {
+                      const shownIds = new Set<string>([mesh.podId]);
+                      const peerItems = mesh.peers.map((peer) => {
+                        if (peer.podId) shownIds.add(peer.podId);
+                        const podNode = peer.podId ? mesh.pods.find((item) => item.id === peer.podId) : undefined;
+                        const facts = peer.podId
+                          ? formatComputerFacts(resolveComputerFacts({ podId: peer.podId, pod: podNode, facts: mesh.computerFacts?.[peer.podId] }))
+                          : undefined;
+                        return {
+                          key: peer.baseUrl,
+                          name: peer.podName ?? host(peer.baseUrl),
+                          tone: (peer.lastError ? "red" : peer.lastOkAt ? "green" : "neutral") as Tone,
+                          status: peer.lastError ? peer.lastError : `Last synced ${ago(peer.lastOkAt)}`,
+                          summary: facts?.summary,
+                        };
+                      });
+                      for (const [podId, fact] of Object.entries(mesh.computerFacts ?? {})) {
+                        if (shownIds.has(podId)) continue;
+                        shownIds.add(podId);
+                        const formatted = formatComputerFacts(resolveComputerFacts({ podId, facts: fact }));
+                        peerItems.push({
+                          key: podId,
+                          name: fact.podName || podId,
+                          tone: fact.alwaysOn ? "green" : "neutral",
+                          status: fact.alwaysOn ? "Always on" : fact.lastSeenAt ? `Last seen ${ago(fact.lastSeenAt)}` : "Via company",
+                          summary: formatted.summary,
+                        });
+                      }
+                      if (peerItems.length === 0) {
+                        return <Text style={s.muted}>No other computers yet. Add another computer from Settings › Computers on your desktop.</Text>;
+                      }
+                      return peerItems.map((item) => (
+                        <View key={item.key} style={[s.spread, s.divider]}>
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <View style={s.row}>
+                              <StatusDot tone={item.tone} />
+                              <Text style={s.label} numberOfLines={1}>{item.name}</Text>
+                            </View>
+                            <Text style={s.muted} numberOfLines={2}>{item.status}</Text>
+                            {item.summary ? <Text style={s.muted} numberOfLines={2}>{item.summary}</Text> : null}
                           </View>
-                          <Text style={s.muted} numberOfLines={2}>{peer.lastError ? peer.lastError : `Last synced ${ago(peer.lastOkAt)}`}</Text>
                         </View>
-                      </View>
-                    ))}
+                      ));
+                    })()}
                     <View style={s.actions}>
                       <Button size="sm" label="Sync now" disabled={mesh.peers.length === 0} loading={busy === "mesh"}
                         onPress={() => void act("mesh", async () => {

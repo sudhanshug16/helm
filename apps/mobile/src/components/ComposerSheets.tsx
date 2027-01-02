@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Switch, Text, View } from "react-native";
-import type { RunComputer, RunOn } from "@helm/protocol";
+import { formatComputerFacts, resolveComputerFacts, type ComputerFacts, type PodNode, type RunComputer, type RunOn } from "@helm/protocol";
 import type { LocalFile } from "../lib/outbox";
 import { MAX_ATTACHMENT_BYTES, pickFiles } from "../lib/device-files";
 import { errorText, useHelm, usePodNames } from "../lib/helm";
@@ -18,11 +18,20 @@ export function RunOnSheet({ visible, value, onPick, onClose, noun = "chat" }: {
   const names = usePodNames();
   const live = connection.state === "online";
   const [computers, setComputers] = useState<RunComputer[]>(() => pod.cached("mesh.pods.list", {})?.computers ?? []);
+  const [podNodes, setPodNodes] = useState<PodNode[]>(() => pod.cached("mesh.pods.list", {})?.pods ?? []);
+  const [computerFacts, setComputerFacts] = useState<Record<string, ComputerFacts>>(() => pod.cached("mesh.pods.list", {})?.computerFacts ?? {});
   const [error, setError] = useState<string>();
   useEffect(() => {
     if (!visible || !live) return;
     let active = true;
-    void pod.rpc("mesh.pods.list", {}).then((result) => { if (active) { setComputers(result.computers); setError(undefined); } })
+    void pod.rpc("mesh.pods.list", {}).then((result) => {
+      if (active) {
+        setComputers(result.computers);
+        setPodNodes(result.pods);
+        setComputerFacts(result.computerFacts ?? {});
+        setError(undefined);
+      }
+    })
       .catch((failure) => { if (active) setError(errorText(failure)); });
     return () => { active = false; };
   }, [connection.revision, live, pod, visible]);
@@ -32,18 +41,26 @@ export function RunOnSheet({ visible, value, onPick, onClose, noun = "chat" }: {
   return (
     <ModalSheet visible={visible} onClose={onClose} title="Run on">
       <ListRow title="Auto" subtitle="Helm picks the computer, and another one goes on when it sleeps" right={mark(!value)} onPress={() => pick(null)} />
-      {computers.filter(({ podId, off }) => !off || podId === value?.podId).map(({ podId, online, off }) => (
-        <ListRow
-          key={podId} title={resolveMobilePodLabel(podId, names, pods)!} left={<StatusDot tone={online ? "green" : "neutral"} />}
-          subtitle={
-            off ? "Runs no agents now. Choose another computer."
-            : online ? undefined
-            : strict ? `Offline. The ${noun} waits for this computer.`
-            : "Offline. Another computer starts if this one is offline."
-          }
-          right={mark(value?.podId === podId)} onPress={() => pick({ podId, only: strict })}
-        />
-      ))}
+      {computers.filter(({ podId, off }) => !off || podId === value?.podId).map(({ podId, online, off }) => {
+        const facts = formatComputerFacts(resolveComputerFacts({
+          podId,
+          pod: podNodes.find((item) => item.id === podId),
+          facts: computerFacts[podId],
+        }));
+        const onlineInfo = facts.aiText && facts.aiText !== "No AI signed in" ? facts.aiText : undefined;
+        return (
+          <ListRow
+            key={podId} title={resolveMobilePodLabel(podId, names, pods)!} left={<StatusDot tone={online ? "green" : "neutral"} />}
+            subtitle={
+              off ? "Runs no agents now. Choose another computer."
+              : online ? onlineInfo
+              : strict ? `Offline. The ${noun} waits for this computer.`
+              : "Offline. Another computer starts if this one is offline."
+            }
+            right={mark(value?.podId === podId)} onPress={() => pick({ podId, only: strict })}
+          />
+        );
+      })}
       {value ? (
         <View style={[s.spread, s.divider, { paddingTop: 10 }]}>
           <View style={{ flex: 1, gap: 2 }}>
