@@ -11,13 +11,13 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { ARDIA_PROTOCOL_VERSION, HELM_ARDIA_BROWSER, mergePhoneDevices } from "@helm/protocol";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveConfig } from "../config";
 import { PairingStore, REPLICATED_DEVICE_PREFIX } from "../mesh/pairing";
-import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 afterEach(async () => {
@@ -73,7 +73,7 @@ function rawTcpRequest(port: number, payload: string, timeoutMs = 1500): Promise
       sock.destroy();
       resolve(Buffer.concat(chunks).toString("utf8"));
     }, timeoutMs);
-    sock.on("data", (d) => chunks.push(d));
+    sock.on("data", (d) => chunks.push(typeof d === "string" ? Buffer.from(d) : d));
     sock.on("end", () => {
       clearTimeout(timer);
       resolve(Buffer.concat(chunks).toString("utf8"));
@@ -310,7 +310,6 @@ describe("Round 7 Daemon — Failing Security Proofs (Computers, Phones & Main-K
 
   test("R7-F4 [HIGH]: rogue paired phone spoofs victim phone's clientId via mesh.devices.rename to hide in its row, overwrite its name, and hijack Sign out", async () => {
     const { t } = await startUnpinnedDaemon("clientid-spoof");
-    const ownerToken = t.daemon.config.ownerToken;
 
     // 1. Victim Phone A pairs honestly with a generic name ("iPhone") and its own clientId.
     const tktA = t.daemon.pairingStore.createTicket("phone");
@@ -356,7 +355,6 @@ describe("Round 7 Daemon — Failing Security Proofs (Computers, Phones & Main-K
 
   test("R7-F5 [MEDIUM]: paired device names accept raw control characters (CRLF, ANSI escapes, BiDi RLO, NUL)", async () => {
     const { t } = await startUnpinnedDaemon("ctrl-chars");
-    const ownerToken = t.daemon.config.ownerToken;
     const tkt = t.daemon.pairingStore.createTicket("phone");
 
     const hostileName = "iPhone\r\n\x1b[31mFAKE\x1b[0m\u202egnp.exe\x00";

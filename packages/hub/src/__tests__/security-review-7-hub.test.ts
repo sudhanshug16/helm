@@ -68,7 +68,7 @@ async function call(
 describe("Round 7 Hub — Failing Security Proofs (Devices, Stealth & Cloud Facts)", () => {
   test("R7-F7 [HIGH]: rogue Hub phone hides itself completely from Phones and Other sign-ins by self-patching kind='computer' via PATCH /api/me/keys/current", async () => {
     const hub = makeHub();
-    const user = hub.ctx.store.createUser({ email: "alice@example.com", name: "Alice", role: "member", allowedProviders: [] });
+    const user = hub.ctx.store.createUser({ email: "alice@example.com", name: "Alice", role: "member", allowedProviders: [], monthlyTokenLimit: null });
     const laptop = issueApiKey(hub.ctx.store, user.id, "Alice MacBook", "device", { deviceKind: "computer" });
     const roguePhone = issueApiKey(hub.ctx.store, user.id, "Stolen Phone", "device", {
       deviceKind: "phone",
@@ -109,9 +109,9 @@ describe("Round 7 Hub — Failing Security Proofs (Devices, Stealth & Cloud Fact
 
   test("R7-F8 [HIGH]: rogue Hub phone spoofs another phone's clientId AND hijacks user's Cloud Container facts via POST /api/mesh/announce with alwaysOn=true", async () => {
     const hub = makeHub();
-    const user = hub.ctx.store.createUser({ email: "bob@example.com", name: "Bob", role: "member", allowedProviders: [] });
+    const user = hub.ctx.store.createUser({ email: "bob@example.com", name: "Bob", role: "member", allowedProviders: [], monthlyTokenLimit: null });
     const laptop = issueApiKey(hub.ctx.store, user.id, "Bob MacBook", "device", { deviceKind: "computer" });
-    const victimPhone = issueApiKey(hub.ctx.store, user.id, "iPhone", "device", {
+    issueApiKey(hub.ctx.store, user.id, "iPhone", "device", {
       deviceKind: "phone",
       clientId: "mob_bob_victim",
     });
@@ -134,12 +134,10 @@ describe("Round 7 Hub — Failing Security Proofs (Devices, Stealth & Cloud Fact
       label: "US East",
       endpointUrl: "http://127.0.0.1:9999",
       agentToken: "secret_host_agent_tok",
-      maxPods: 10,
       enabled: true,
     });
     const cloudKey = issueApiKey(hub.ctx.store, user.id, "cloud-pod-us-east-1", "cloud");
     hub.ctx.store.syncCloud.upsertCloudPod({
-      id: "cpod_1",
       userId: user.id,
       hostId: cloudHost.id,
       region: "us-east-1",
@@ -186,7 +184,7 @@ describe("Round 7 Hub — Failing Security Proofs (Devices, Stealth & Cloud Fact
 
   test("R7-F9 [MEDIUM]: Hub key labels accept raw control characters (CRLF, ANSI escapes, BiDi RLO, NUL)", async () => {
     const hub = makeHub();
-    const user = hub.ctx.store.createUser({ email: "carol@example.com", name: "Carol", role: "member", allowedProviders: [] });
+    const user = hub.ctx.store.createUser({ email: "carol@example.com", name: "Carol", role: "member", allowedProviders: [], monthlyTokenLimit: null });
     const phone = issueApiKey(hub.ctx.store, user.id, "Carol Phone", "device", { deviceKind: "phone" });
 
     const hostileLabel = "Phone\r\n\x1b[31mFAKE\x1b[0m\u202egnp.exe\x00";
@@ -209,8 +207,8 @@ describe("Round 7 Hub — Failing Security Proofs (Devices, Stealth & Cloud Fact
 describe("Round 7 Hub — Soundness Proofs (Multi-user Isolation, Cloud Facts Hygiene & Migration 22)", () => {
   test("H-Sound 1: multi-user Hub isolation — User B cannot list, rename, or sign out User A's devices, nor see User A's cloud container secrets/addresses; cloud key blocked from device admin", async () => {
     const hub = makeHub();
-    const alice = hub.ctx.store.createUser({ email: "alice@example.com", name: "Alice", role: "member", allowedProviders: [] });
-    const bob = hub.ctx.store.createUser({ email: "bob@example.com", name: "Bob", role: "member", allowedProviders: [] });
+    const alice = hub.ctx.store.createUser({ email: "alice@example.com", name: "Alice", role: "member", allowedProviders: [], monthlyTokenLimit: null });
+    const bob = hub.ctx.store.createUser({ email: "bob@example.com", name: "Bob", role: "member", allowedProviders: [], monthlyTokenLimit: null });
 
     const alicePhone = issueApiKey(hub.ctx.store, alice.id, "Alice iPhone", "device", {
       deviceKind: "phone",
@@ -224,11 +222,9 @@ describe("Round 7 Hub — Soundness Proofs (Multi-user Isolation, Cloud Facts Hy
       label: "US West",
       endpointUrl: "http://10.0.0.99:9999",
       agentToken: "super_secret_host_agent_token",
-      maxPods: 5,
       enabled: true,
     });
     hub.ctx.store.syncCloud.upsertCloudPod({
-      id: "cpod_alice",
       userId: alice.id,
       hostId: host.id,
       region: "us-west-2",

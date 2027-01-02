@@ -686,7 +686,7 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     });
     expect(studioBack.daemon.config.ownerToken).toBe(studioToken2);
     await rpcWithLiveOwner(air, "mesh.sync");
-    await rpcWithLiveOwner(studioBack, "mesh.sync");
+    await studioBack.daemon.mesh.syncNow();
     await rpcWithLiveOwner(air, "mesh.sync");
 
     // Studio automatically rotated its ownerToken upon receiving the replicated revocation!
