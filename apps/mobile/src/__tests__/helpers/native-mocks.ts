@@ -127,18 +127,49 @@ mock.module("react-native-gesture-handler", () => {
     Gesture: { Pan: chain, Tap: chain, LongPress: chain, Simultaneous: () => chain(), Race: () => chain() },
   };
 });
+mock.module("react-native-gesture-handler/ReanimatedSwipeable", () => ({
+  default: host("ReanimatedSwipeable"),
+}));
 mock.module("react-native-reanimated", () => {
   const AnimatedView = host("AnimatedView");
   return {
     default: { View: AnimatedView, Text: host("AnimatedText"), ScrollView: host("AnimatedScrollView") },
     Easing: { out: (fn: unknown) => fn, cubic: (x: number) => x, quad: (x: number) => x },
+    Extrapolation: { CLAMP: "clamp", EXTEND: "extend", IDENTITY: "identity" },
+    interpolate: (v: number, input: number[], output: number[]) => {
+      if (v <= input[0]!) return output[0]!;
+      if (v >= input[input.length - 1]!) return output[output.length - 1]!;
+      return output[0]!;
+    },
     runOnJS: (fn: (...args: unknown[]) => unknown) => fn,
+    useAnimatedReaction: () => undefined,
     useSharedValue: <T,>(initial: T) => ({ value: initial }),
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
     withTiming: <T,>(value: T, _config?: unknown, cb?: () => void) => { cb?.(); return value; },
     withSpring: <T,>(value: T) => value,
   };
 });
+mock.module("@legendapp/list/react-native", () => ({
+  LegendList: ({ data = [], renderItem, keyExtractor, ListHeaderComponent, ListFooterComponent, ListEmptyComponent }: {
+    data?: readonly unknown[];
+    renderItem?: (info: { item: unknown; index: number }) => ReactNode;
+    keyExtractor?: (item: unknown, index: number) => string;
+    ListHeaderComponent?: ReactNode;
+    ListFooterComponent?: ReactNode;
+    ListEmptyComponent?: ReactNode;
+  }) =>
+    createElement(
+      "div",
+      { "data-view": "LegendList" },
+      ListHeaderComponent ?? null,
+      data.length
+        ? data.map((item, index) =>
+            createElement("div", { key: keyExtractor ? keyExtractor(item, index) : String(index) }, renderItem?.({ item, index }) ?? null),
+          )
+        : (ListEmptyComponent ?? null),
+      ListFooterComponent ?? null,
+    ),
+}));
 mock.module("react-native-keyboard-controller", () => ({
   KeyboardProvider: host("KeyboardProvider"),
   KeyboardStickyView: host("KeyboardStickyView"),
