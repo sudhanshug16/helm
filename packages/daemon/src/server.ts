@@ -1406,7 +1406,10 @@ export class HelmDaemon {
       directory.meshToken !== this.config.meshToken
     ) {
       this.config.meshToken = directory.meshToken;
-      storeMeshToken(this.config.dataDir, directory.meshToken);
+      storeMeshToken(this.config.dataDir, directory.meshToken, {
+        ownerToken: this.config.ownerToken,
+        chromeToken: this.config.chromeToken,
+      });
       tokenChanged = true;
       this.logger.info("adopted canonical mesh token from Helm Hub account");
     }
@@ -1642,7 +1645,10 @@ export class HelmDaemon {
     if (this.config.ownerTokenPinned) throw new HelmError("conflict", "This computer's key is set from outside (HELM_TOKEN). Change it there.");
     const oldToken = this.config.ownerToken;
     const newToken = randomToken();
-    storeOwnerToken(this.config.dataDir, newToken);
+    storeOwnerToken(this.config.dataDir, newToken, {
+      chromeToken: this.config.chromeToken,
+      meshToken: this.config.meshToken,
+    });
 
     this.retiredAgentMcpTokens.add(oldToken);
     this.config.ownerToken = newToken;
@@ -1857,7 +1863,10 @@ export class HelmDaemon {
       run.done.catch((e) => this.logger.warn("initial mesh backfill failed", { peer: peerUrl, error: errorMessage(e) }));
     }
     if (meshTokenChanged) {
-      storeMeshToken(this.config.dataDir, this.config.meshToken);
+      storeMeshToken(this.config.dataDir, this.config.meshToken, {
+        ownerToken: this.config.ownerToken,
+        chromeToken: this.config.chromeToken,
+      });
       if (this.config.meshTokenPinned) {
         this.logger.warn("joined a mesh with a new token, but HELM_MESH_TOKEN pins the old one at startup; update it to keep this pairing after a restart");
       }
