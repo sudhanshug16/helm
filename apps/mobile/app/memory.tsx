@@ -260,12 +260,6 @@ export default function MemoryScreen() {
                     icon="memory"
                     title="No matters yet"
                     body="Helm remembers ongoing things — deals, trips, projects — as matters with a timeline."
-                    actionLabel="New matter"
-                    onAction={() => {
-                      setSheetError(undefined);
-                      setNewMatter({ title: "", summary: "", body: "" });
-                      setCreatingMatter(true);
-                    }}
                   />
                 ) : (
                   <Section>

@@ -16,7 +16,7 @@ import { VoiceWaveform } from "../src/components/TaskPrimitives";
 import { copyText } from "../src/lib/clipboard";
 import type { DictationMode } from "../src/lib/dictation";
 import { useDictation, useHelm, useToday } from "../src/lib/helm";
-import { layout, radius, space, useThemeColors } from "../src/lib/theme";
+import { layout, space, useThemeColors } from "../src/lib/theme";
 
 const PROVIDERS: readonly DictationProvider[] = ["auto", "sarvam", "groq", "openai", "gemini", "local-http", "local-cli"];
 const SARVAM_MODES: readonly SarvamOutputMode[] = ["translit", "transcribe", "translate", "codemix"];
@@ -284,16 +284,14 @@ export default function VoiceScreen() {
               </View>
             ) : null}
 
-            {/* Live tester — single elevated surface */}
+            {/* Live tester — flat on canvas, zero unnecessary box */}
             <Section title="Tester">
-              <View style={[styles.testerCard, { backgroundColor: c.surface, borderRadius: radius.md }]}>
-                <FilterStrip
-                  options={MODES}
-                  value={dictation.mode}
-                  onChange={(mode: DictationMode) => { if (!recording && !working) controller.setMode(mode); }}
-                  style={styles.noPad}
-                />
-
+              <FilterStrip
+                options={MODES}
+                value={dictation.mode}
+                onChange={(mode: DictationMode) => { if (!recording && !working) controller.setMode(mode); }}
+              />
+              <View style={styles.testerBlock}>
                 <View style={styles.micStage}>
                   <Pressable
                     accessibilityRole="button"
@@ -862,13 +860,9 @@ const styles = StyleSheet.create({
   gutterPad: {
     paddingHorizontal: space.gutter,
   },
-  testerCard: {
-    marginHorizontal: space.gutter,
-    padding: space.gutter,
+  testerBlock: {
+    paddingHorizontal: space.gutter,
     gap: space.md,
-  },
-  noPad: {
-    paddingHorizontal: 0,
   },
   micStage: {
     alignItems: "center",

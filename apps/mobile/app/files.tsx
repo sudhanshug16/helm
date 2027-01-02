@@ -349,8 +349,8 @@ export default function CloudFilesScreen() {
 
               {fleetStatus ? (
                 <View style={styles.gutterPad}>
-                  <Text variant="caption" tone="subtle" mono>
-                    {formatBytes(fleetStatus.usedBytes)} / {(fleetStatus.quotaBytes / 1024 ** 3).toFixed(0)} GB · {fleetStatus.storageBackend.toUpperCase()}
+                  <Text variant="caption" tone="subtle" tabular>
+                    {formatBytes(fleetStatus.usedBytes)} of {(fleetStatus.quotaBytes / 1024 ** 3).toFixed(0)} GB used
                   </Text>
                 </View>
               ) : null}
@@ -361,9 +361,7 @@ export default function CloudFilesScreen() {
                 <EmptyState
                   icon="files"
                   title="No files in this folder yet"
-                  body="Drop files in ~/Helm/Cloud on your computer or upload from this phone."
-                  actionLabel={canUseFiles ? "Upload files" : "New note"}
-                  onAction={() => (canUseFiles ? void uploadPicked("files") : setCreating("file"))}
+                  body="Drop files in ~/Helm/Cloud on your computer or add one above."
                 />
               ) : (
                 <Section detail={`${entries.length} item${entries.length === 1 ? "" : "s"}`}>

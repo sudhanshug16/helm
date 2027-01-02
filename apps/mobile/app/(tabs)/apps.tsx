@@ -590,8 +590,6 @@ export default function AppsScreen() {
                   icon="apps"
                   title="No apps yet"
                   body="Describe what you want — like “Today's late orders with a button to message the driver” — and Helm will build it."
-                  actionLabel={online ? "New app" : undefined}
-                  onAction={online ? () => setNewAppOpen(true) : undefined}
                 />
               ) : !hasMatches ? (
                 <EmptyState

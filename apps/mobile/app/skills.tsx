@@ -227,8 +227,6 @@ export default function SkillsScreen() {
                       icon="skills"
                       title="No custom skills yet"
                       body="Write a runbook for how you like vendor payments, travel booking, or deploys handled."
-                      actionLabel="New skill"
-                      onAction={startNew}
                     />
                   ) : (
                     <Section title="Custom" detail={String(custom.length)}>
