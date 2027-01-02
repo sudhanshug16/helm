@@ -536,6 +536,113 @@ int64_t hdb_buf_len(uint64_t buf_handle) {
     return (int64_t)b->len;
 }
 
+static int hdb_buf_append_u32_le(HdbBuf *b, uint32_t v) {
+    char tmp[4];
+    tmp[0] = (char)(v & 0xFFu);
+    tmp[1] = (char)((v >> 8) & 0xFFu);
+    tmp[2] = (char)((v >> 16) & 0xFFu);
+    tmp[3] = (char)((v >> 24) & 0xFFu);
+    return hdb_buf_append(b, tmp, 4);
+}
+
+static int hdb_buf_append_u64_le(HdbBuf *b, uint64_t v) {
+    char tmp[8];
+    for (int i = 0; i < 8; i++) tmp[i] = (char)((v >> (i * 8)) & 0xFFu);
+    return hdb_buf_append(b, tmp, 8);
+}
+
+/*
+ * Execute a parameterized read query and return an HdbBuf in compact little-endian
+ * binary row framing (zero JSON escaping, zero hex encoding for BLOBs):
+ *   Header: [u32_le nrows][u32_le ncols]
+ *   Cell:   [u8 tag]
+ *     tag 0 = NULL
+ *     tag 1 = INTEGER (i64_le, 8 bytes)
+ *     tag 2 = FLOAT   (f64_le IEEE-754 bits, 8 bytes)
+ *     tag 3 = TEXT    (u32_le byte_len + raw UTF-8 bytes)
+ *     tag 4 = BLOB    (u32_le byte_len + raw bytes)
+ */
+uint64_t hdb_query_rows_bin(uint64_t handle, const char *sql, const char *params_json) {
+    if (!handle || !sql) return 0;
+    HdbHandle *h = (HdbHandle *)(uintptr_t)handle;
+    int is_cached = 0;
+    sqlite3_stmt *stmt = get_or_prepare_stmt(h, sql, &is_cached);
+    if (!stmt) return 0;
+    if (!bind_params_json(stmt, params_json)) {
+        if (is_cached) sqlite3_reset(stmt);
+        else sqlite3_finalize(stmt);
+        return 0;
+    }
+    HdbBuf *out = (HdbBuf *)calloc(1, sizeof(HdbBuf));
+    if (!out) {
+        if (is_cached) sqlite3_reset(stmt);
+        else sqlite3_finalize(stmt);
+        return 0;
+    }
+    uint32_t ncols = (uint32_t)sqlite3_column_count(stmt);
+    if (!hdb_buf_append_u32_le(out, 0) || !hdb_buf_append_u32_le(out, ncols)) goto fail;
+
+    uint32_t nrows = 0;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        for (int c = 0; c < (int)ncols; c++) {
+            int t = sqlite3_column_type(stmt, c);
+            switch (t) {
+                case SQLITE_NULL:
+                    if (!hdb_buf_putc(out, 0)) goto fail;
+                    break;
+                case SQLITE_INTEGER: {
+                    int64_t iv = sqlite3_column_int64(stmt, c);
+                    if (!hdb_buf_putc(out, 1) || !hdb_buf_append_u64_le(out, (uint64_t)iv)) goto fail;
+                    break;
+                }
+                case SQLITE_FLOAT: {
+                    double dv = sqlite3_column_double(stmt, c);
+                    uint64_t bits = 0;
+                    memcpy(&bits, &dv, sizeof(bits));
+                    if (!hdb_buf_putc(out, 2) || !hdb_buf_append_u64_le(out, bits)) goto fail;
+                    break;
+                }
+                case SQLITE_TEXT: {
+                    const char *txt = (const char *)sqlite3_column_text(stmt, c);
+                    uint32_t len = (uint32_t)sqlite3_column_bytes(stmt, c);
+                    if (!hdb_buf_putc(out, 3) || !hdb_buf_append_u32_le(out, len)) goto fail;
+                    if (len > 0 && txt && !hdb_buf_append(out, txt, len)) goto fail;
+                    break;
+                }
+                case SQLITE_BLOB: {
+                    const char *blob = (const char *)sqlite3_column_blob(stmt, c);
+                    uint32_t len = (uint32_t)sqlite3_column_bytes(stmt, c);
+                    if (!hdb_buf_putc(out, 4) || !hdb_buf_append_u32_le(out, len)) goto fail;
+                    if (len > 0 && blob && !hdb_buf_append(out, blob, len)) goto fail;
+                    break;
+                }
+                default:
+                    if (!hdb_buf_putc(out, 0)) goto fail;
+                    break;
+            }
+        }
+        nrows++;
+    }
+    if (rc != SQLITE_DONE) goto fail;
+    /* Patch nrows into first 4 bytes */
+    out->data[0] = (char)(nrows & 0xFFu);
+    out->data[1] = (char)((nrows >> 8) & 0xFFu);
+    out->data[2] = (char)((nrows >> 16) & 0xFFu);
+    out->data[3] = (char)((nrows >> 24) & 0xFFu);
+
+    if (is_cached) sqlite3_reset(stmt);
+    else sqlite3_finalize(stmt);
+    return (uint64_t)(uintptr_t)out;
+
+fail:
+    if (is_cached) sqlite3_reset(stmt);
+    else sqlite3_finalize(stmt);
+    free(out->data);
+    free(out);
+    return 0;
+}
+
 int64_t hdb_buf_read(uint64_t buf_handle, uint64_t offset, uint8_t *out_buf, size_t out_cap) {
     if (!buf_handle) return -1;
     HdbBuf *b = (HdbBuf *)(uintptr_t)buf_handle;

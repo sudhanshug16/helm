@@ -208,6 +208,55 @@ priv fn format_matter_event_row(mut out: std.bytes.Bytes, cols: Vec<str>, max_ch
     out.push_byte(125u8)
 }
 
+priv fn format_matter_event_fields(
+    mut out: std.bytes.Bytes,
+    e_id: str,
+    e_skind: str,
+    e_skey: str,
+    full_body: str,
+    e_meta: Option<str>,
+    e_occ: str,
+    e_dec: str,
+    e_cre: str,
+    e_act: Option<str>,
+    e_role: Option<str>,
+    e_just: Option<str>,
+    max_chars: i64,
+) {
+    let fb_v = std.bytes.of_str(full_body.clone())
+    let fb = fb_v.view_of()
+    let cut = max_chars > 0i64 && fb.len() > max_chars.to_u64()
+    let body_out = if cut {
+        let keep = max_chars.to_u64() - 1u64
+        let p = keep
+        while p > 0u64 && p < fb.len() && (fb[p] & 192u8) == 128u8 { p -= 1u64 }
+        let pre = (try std.text.from_utf8_slice(fb[0u64..p]))
+        let pre_s = match pre { .Ok(s) => s, .Err(_) => "" }
+        "${pre_s}…"
+    } else {
+        full_body.clone()
+    }
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", e_id, true)
+    json_push_kv_str(mut out, "sourceKind", e_skind, false)
+    json_push_kv_str(mut out, "sourceKey", e_skey, false)
+    json_push_kv_str(mut out, "body", body_out, false)
+    json_push_kv_raw(mut out, "metadata", json_or_fallback(e_meta, "{}"), false)
+    json_push_kv_str(mut out, "occurredAt", e_occ, false)
+    json_push_kv_str(mut out, "decision", e_dec, false)
+    json_push_kv_str(mut out, "createdAt", e_cre, false)
+    if e_act is .Some(act) { json_push_kv_str(mut out, "action", act, false) }
+    if e_role is .Some(rl) { json_push_kv_str(mut out, "role", rl, false) }
+    if e_just is .Some(jst) {
+        if jst.len() > 0u64 { json_push_kv_str(mut out, "justification", jst, false) }
+    }
+    if cut {
+        json_push_kv_i64(mut out, "bodyLength", fb.len().to_i64(), false)
+        json_push_kv_bool(mut out, "truncated", true, false)
+    }
+    out.push_byte(125u8)
+}
+
 priv fn hydrate_matter_maps(db: helmd_sqlite.Db, ids: Vec<str>) -> (Map<str, str>, Map<str, i64>) needs { helmd_sqlite.Sqlite } {
     let assoc_json_map: Map<str, str> = Map.new()
     let count_map: Map<str, i64> = Map.new()
@@ -219,20 +268,37 @@ priv fn hydrate_matter_maps(db: helmd_sqlite.Db, ids: Vec<str>) -> (Map<str, str
         sp1.push_str(ids[i].clone())
         sp2.push_str(ids[i].clone())
     }
-    let arj = db.query_rows_json(
+    if db.query_rows_bin(
         "SELECT id, matter_id, entity_type, entity_id, state, origin, ended_at, ended_reason, created_at FROM matter_associations WHERE ended_at IS NULL AND matter_id IN (${ph}) ORDER BY created_at, id",
         sp1.finish(),
-    ) ?? "[]"
-    let ab_v = std.bytes.of_str(arj)
-    let ac = std.json.Cursor.new(ab_v.view_of())
-    while true {
-        match (try ac.next_elem()) {
-            .Ok(.Some(row)) => {
-                let cols = row_cols(row)
-                if cols.len() < 9u64 { continue }
-                let mid = col_str(cols[1u64])
+    ) is .Some(abin) {
+        let av = abin.view_of()
+        if av.len() >= 8u64 {
+            let nrows = read_le_u32(av, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (a_id, p1) = read_bin_str(av, pos)
+                let (mid, p2) = read_bin_str(av, p1)
+                let (a_et, p3) = read_bin_str(av, p2)
+                let (a_ei, p4) = read_bin_str(av, p3)
+                let (a_st, p5) = read_bin_str(av, p4)
+                let (a_or, p6) = read_bin_str(av, p5)
+                let (a_ea, p7) = read_bin_opt_str(av, p6)
+                let (a_er, p8) = read_bin_opt_str(av, p7)
+                let (a_cr, p9) = read_bin_str(av, p8)
+                pos = p9
                 let item_b = std.bytes.Bytes.with_capacity(128u64)
-                format_assoc_row(mut item_b, cols)
+                item_b.push_byte(123u8)
+                json_push_kv_str(mut item_b, "id", a_id, true)
+                json_push_kv_str(mut item_b, "matterId", mid.clone(), false)
+                json_push_kv_str(mut item_b, "entityType", a_et, false)
+                json_push_kv_str(mut item_b, "entityId", a_ei, false)
+                json_push_kv_str(mut item_b, "state", a_st, false)
+                json_push_kv_str(mut item_b, "origin", a_or, false)
+                if a_ea is .Some(ea) { json_push_kv_str(mut item_b, "endedAt", ea, false) }
+                if a_er is .Some(er) { json_push_kv_str(mut item_b, "endedReason", er, false) }
+                json_push_kv_str(mut item_b, "createdAt", a_cr, false)
+                item_b.push_byte(125u8)
                 let item_s = bytes_to_str(item_b)
                 let prev = match (try assoc_json_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
                 if prev.len() == 0u64 {
@@ -240,29 +306,177 @@ priv fn hydrate_matter_maps(db: helmd_sqlite.Db, ids: Vec<str>) -> (Map<str, str
                 } else {
                     assoc_json_map.insert(mid, "${prev},${item_s}")
                 }
-            },
-            _ => break,
+            }
         }
     }
 
-    let crj = db.query_rows_json(
+    if db.query_rows_bin(
         "SELECT matter_id, COUNT(*) FROM matter_event_links WHERE matter_id IN (${ph}) GROUP BY matter_id",
         sp2.finish(),
-    ) ?? "[]"
-    let cb_v = std.bytes.of_str(crj)
-    let cc = std.json.Cursor.new(cb_v.view_of())
-    while true {
-        match (try cc.next_elem()) {
-            .Ok(.Some(row)) => {
-                let cols = row_cols(row)
-                if cols.len() >= 2u64 {
-                    count_map.insert(col_str(cols[0u64]), col_i64(cols[1u64]))
-                }
-            },
-            _ => break,
+    ) is .Some(cbin) {
+        let cv = cbin.view_of()
+        if cv.len() >= 8u64 {
+            let nrows = read_le_u32(cv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (mid, p1) = read_bin_str(cv, pos)
+                let (cnt, p2) = read_bin_i64(cv, p1)
+                pos = p2
+                count_map.insert(mid, cnt)
+            }
         }
     }
     (assoc_json_map, count_map)
+}
+
+priv fn hydrate_matter_events_and_links_batch(
+    db: helmd_sqlite.Db,
+    ids: Vec<str>,
+    use_window: bool,
+) -> (Map<str, str>, Map<str, i64>, Map<str, str>) needs { helmd_sqlite.Sqlite } {
+    let ev_json_map: Map<str, str> = Map.new()
+    let omit_map: Map<str, i64> = Map.new()
+    let link_json_map: Map<str, str> = Map.new()
+    if ids.len() == 0u64 { return (ev_json_map, omit_map, link_json_map) }
+    let ph = placeholders_sql(ids.len())
+    let sp1 = SqlParams.new()
+    let sp2 = SqlParams.new()
+    for i in 0u64..ids.len() { sp1.push_str(ids[i].clone()) }
+    for i in 0u64..ids.len() { sp2.push_str(ids[i].clone()) }
+    for i in 0u64..ids.len() { sp2.push_str(ids[i].clone()) }
+
+    let max_chars: i64 = if use_window { 600i64 } else { 0i64 }
+    let per_matter_ev: Map<str, Vec<str>> = Map.new()
+    if db.query_rows_bin(
+        "SELECT l.matter_id, e.id, e.source_kind, e.source_key, e.body, e.metadata_json, e.occurred_at, e.decision, e.created_at, l.action, l.role, l.justification FROM matter_event_links l JOIN matter_events e ON e.id = l.event_id WHERE l.matter_id IN (${ph}) ORDER BY e.occurred_at, l.created_at, e.id",
+        sp1.finish(),
+    ) is .Some(ebin) {
+        let ev = ebin.view_of()
+        if ev.len() >= 8u64 {
+            let nrows = read_le_u32(ev, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (mid, p0) = read_bin_str(ev, pos)
+                let (e_id, p1) = read_bin_str(ev, p0)
+                let (e_sk, p2) = read_bin_str(ev, p1)
+                let (e_sky, p3) = read_bin_str(ev, p2)
+                let (e_bd, p4) = read_bin_str(ev, p3)
+                let (e_mt, p5) = read_bin_opt_str(ev, p4)
+                let (e_oc, p6) = read_bin_str(ev, p5)
+                let (e_dc, p7) = read_bin_str(ev, p6)
+                let (e_cr, p8) = read_bin_str(ev, p7)
+                let (e_ac, p9) = read_bin_opt_str(ev, p8)
+                let (e_rl, p10) = read_bin_opt_str(ev, p9)
+                let (e_js, p11) = read_bin_opt_str(ev, p10)
+                pos = p11
+                let eb = std.bytes.Bytes.with_capacity(256u64)
+                format_matter_event_fields(mut eb, e_id, e_sk, e_sky, e_bd, e_mt, e_oc, e_dc, e_cr, e_ac, e_rl, e_js, max_chars)
+                let es = bytes_to_str(eb)
+                let list = match (try per_matter_ev.get(mid)) { .Ok(v) => v, .Err(_) => [] }
+                list.push(es)
+                per_matter_ev.insert(mid, list)
+            }
+        }
+    }
+    for i in 0u64..ids.len() {
+        let mid = ids[i].clone()
+        let list = match (try per_matter_ev.get(mid)) { .Ok(v) => v, .Err(_) => [] }
+        let n = list.len()
+        let eb = std.bytes.Bytes.with_capacity(n * 192u64 + 16u64)
+        if use_window && n > 12u64 {
+            omit_map.insert(mid.clone(), (n - 12u64).to_i64())
+            let idx: u64 = 0u64
+            for k in 0u64..2u64 {
+                if idx > 0u64 { eb.push_byte(44u8) }
+                eb.push_str(list[k].clone())
+                idx += 1u64
+            }
+            for k in (n - 10u64)..n {
+                if idx > 0u64 { eb.push_byte(44u8) }
+                eb.push_str(list[k].clone())
+                idx += 1u64
+            }
+        } else {
+            for k in 0u64..n {
+                if k > 0u64 { eb.push_byte(44u8) }
+                eb.push_str(list[k].clone())
+            }
+        }
+        ev_json_map.insert(mid, bytes_to_str(eb))
+    }
+
+    let id_set: Map<str, bool> = Map.new()
+    for i in 0u64..ids.len() { id_set.insert(ids[i].clone(), true) }
+    if db.query_rows_bin(
+        "SELECT id, from_matter_id, to_matter_id, kind, justification, ended_at, created_at FROM matter_links WHERE (from_matter_id IN (${ph}) OR to_matter_id IN (${ph})) AND ended_at IS NULL ORDER BY created_at, id",
+        sp2.finish(),
+    ) is .Some(lbin) {
+        let lv = lbin.view_of()
+        if lv.len() >= 8u64 {
+            let nrows = read_le_u32(lv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (l_id, p1) = read_bin_str(lv, pos)
+                let (l_fr, p2) = read_bin_str(lv, p1)
+                let (l_to, p3) = read_bin_str(lv, p2)
+                let (l_kd, p4) = read_bin_str(lv, p3)
+                let (l_js, p5) = read_bin_str(lv, p4)
+                let (l_ea, p6) = read_bin_opt_str(lv, p5)
+                let (l_cr, p7) = read_bin_str(lv, p6)
+                pos = p7
+                let lb = std.bytes.Bytes.with_capacity(128u64)
+                lb.push_byte(123u8)
+                json_push_kv_str(mut lb, "id", l_id, true)
+                json_push_kv_str(mut lb, "fromMatterId", l_fr.clone(), false)
+                json_push_kv_str(mut lb, "toMatterId", l_to.clone(), false)
+                json_push_kv_str(mut lb, "kind", l_kd, false)
+                json_push_kv_str(mut lb, "justification", l_js, false)
+                if l_ea is .Some(ea) { json_push_kv_str(mut lb, "endedAt", ea, false) }
+                json_push_kv_str(mut lb, "createdAt", l_cr, false)
+                lb.push_byte(125u8)
+                let ls = bytes_to_str(lb)
+                if (try id_set.get(l_fr)) is .Ok(_) {
+                    let prev = match (try link_json_map.get(l_fr)) { .Ok(v) => v, .Err(_) => "" }
+                    if prev.len() == 0u64 { link_json_map.insert(l_fr.clone(), ls.clone()) }
+                    else { link_json_map.insert(l_fr.clone(), "${prev},${ls}") }
+                }
+                if l_to != l_fr && ((try id_set.get(l_to)) is .Ok(_)) {
+                    let prev = match (try link_json_map.get(l_to)) { .Ok(v) => v, .Err(_) => "" }
+                    if prev.len() == 0u64 { link_json_map.insert(l_to, ls) }
+                    else { link_json_map.insert(l_to, "${prev},${ls}") }
+                }
+            }
+        }
+    }
+    (ev_json_map, omit_map, link_json_map)
+}
+
+priv fn format_matter_detail_preloaded(
+    mut out: std.bytes.Bytes,
+    m: MatterRowData,
+    assoc_inner: str,
+    ev_count: i64,
+    ev_inner: str,
+    omitted: i64,
+    links_inner: str,
+    score_opt: Option<f64>,
+) {
+    out.push_byte(123u8)
+    format_matter_fields(mut out, m, assoc_inner, ev_count)
+    out.push_str(",\"events\":[")
+    out.push_str(ev_inner)
+    out.push_byte(93u8)
+    if omitted > 0i64 {
+        json_push_kv_i64(mut out, "omittedEvents", omitted, false)
+    }
+    out.push_str(",\"links\":[")
+    out.push_str(links_inner)
+    out.push_byte(93u8)
+    if score_opt is .Some(sc) {
+        out.push_str(",\"score\":")
+        out.push_str(std.json.encode(sc))
+    }
+    out.push_byte(125u8)
 }
 
 priv fn format_matter_fields(mut out: std.bytes.Bytes, m: MatterRowData, assoc_inner: str, ev_count: i64) {
@@ -684,6 +898,92 @@ priv fn hex_blob_to_vec(hex: str) -> Vec<f64> {
     out
 }
 
+priv fn read_le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_le_u64(b: [u8], off: u64) -> u64 {
+    let lo = read_le_u32(b, off).to_u64()
+    let hi = read_le_u32(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn read_bin_i64(b: [u8], pos: u64) -> (i64, u64) {
+    if pos + 9u64 <= b.len() && b[pos] == 1u8 {
+        return (read_le_u64(b, pos + 1u64).to_i64(), pos + 9u64)
+    }
+    (0i64, skip_bin_cell(b, pos))
+}
+
+priv fn read_bin_f64(b: [u8], pos: u64) -> (f64, u64) {
+    if pos + 9u64 <= b.len() && b[pos] == 2u8 {
+        return (std.f64.from_bits(read_le_u64(b, pos + 1u64)), pos + 9u64)
+    }
+    if pos + 9u64 <= b.len() && b[pos] == 1u8 {
+        return (read_le_u64(b, pos + 1u64).to_i64().to_f64(), pos + 9u64)
+    }
+    (0.0f64, skip_bin_cell(b, pos))
+}
+
+priv fn read_bin_opt_str(b: [u8], pos: u64) -> (Option<str>, u64) {
+    if pos < b.len() && b[pos] == 0u8 { return (.None, pos + 1u64) }
+    if pos + 5u64 <= b.len() && b[pos] == 3u8 {
+        let len = read_le_u32(b, pos + 1u64).to_u64()
+        let end = pos + 5u64 + len
+        if end <= b.len() {
+            let s = match (try std.text.from_utf8_slice(b[(pos + 5u64)..end])) { .Ok(v) => v, .Err(_) => "" }
+            return (.Some(s), end)
+        }
+    }
+    (.None, skip_bin_cell(b, pos))
+}
+
+/// Zero-copy cosine similarity between query vector `qv` (with precomputed `q_na`) and a raw
+/// little-endian Float32 BLOB slice directly inside the binary SQLite row buffer.
+priv fn cosine_sim_blob_le(qv: view Vec<f64>, q_na: f64, blob: [u8], off: u64, byte_len: u64) -> f64 {
+    if q_na == 0.0f64 { return 0.0f64 }
+    let n_floats = byte_len / 4u64
+    let n = if qv.len() < n_floats { qv.len() } else { n_floats }
+    let dot: f64 = 0.0f64
+    let nb: f64 = 0.0f64
+    for i in 0u64..n {
+        let x = qv[i]
+        let bits = read_le_u32(blob, off + i * 4u64)
+        let y = std.f32.from_bits(bits).to_f64()
+        dot = dot + x * y
+        nb = nb + y * y
+    }
+    if nb == 0.0f64 { return 0.0f64 }
+    dot / f64_sqrt(q_na * nb)
+}
+
+priv fn skip_bin_cell(b: [u8], pos: u64) -> u64 {
+    if pos >= b.len() { return b.len() }
+    let tag = b[pos]
+    if tag == 0u8 { return pos + 1u64 }
+    if tag == 1u8 || tag == 2u8 { return pos + 9u64 }
+    if (tag == 3u8 || tag == 4u8) && pos + 5u64 <= b.len() {
+        let len = read_le_u32(b, pos + 1u64).to_u64()
+        return pos + 5u64 + len
+    }
+    b.len()
+}
+
+priv fn read_bin_str(b: [u8], pos: u64) -> (str, u64) {
+    if pos + 5u64 <= b.len() && b[pos] == 3u8 {
+        let len = read_le_u32(b, pos + 1u64).to_u64()
+        let end = pos + 5u64 + len
+        if end <= b.len() {
+            let s = match (try std.text.from_utf8_slice(b[(pos + 5u64)..end])) { .Ok(v) => v, .Err(_) => "" }
+            return (s, end)
+        }
+    }
+    ("", skip_bin_cell(b, pos))
+}
+
 priv fn cosine_sim(a: Vec<f64>, b: Vec<f64>) -> f64 {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
     let dot: f64 = 0.0f64
@@ -789,71 +1089,93 @@ pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16
                 _ => break,
             }
         }
-        let (assoc_map, count_map) = hydrate_matter_maps(db, ids)
-        let out = std.bytes.Bytes.with_capacity(rows.len() * 512u64 + 32u64)
-        out.push_str("{\"matters\":[")
-        for i in 0u64..rows.len() {
-            if i > 0u64 { out.push_byte(44u8) }
-            let m = rows[i].clone()
-            let mid = m.id.clone()
-            let as_inner = match (try assoc_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
-            let ec = match (try count_map.get(mid)) { .Ok(v) => v, .Err(_) => 0i64 }
-            format_matter_detail(db, mut out, m, as_inner, ec, true, .None)
-        }
-        out.push_str("]}")
-        return (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))
+    let (assoc_map, count_map) = hydrate_matter_maps(db, ids.clone())
+    let (ev_map, omit_map, link_map) = hydrate_matter_events_and_links_batch(db, ids, true)
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 512u64 + 32u64)
+    out.push_str("{\"matters\":[")
+    for i in 0u64..rows.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = rows[i].clone()
+        let mid = m.id.clone()
+        let as_inner = match (try assoc_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
+        let ec = match (try count_map.get(mid)) { .Ok(v) => v, .Err(_) => 0i64 }
+        let ev_inner = match (try ev_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
+        let om = match (try omit_map.get(mid)) { .Ok(v) => v, .Err(_) => 0i64 }
+        let lk_inner = match (try link_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
+        format_matter_detail_preloaded(mut out, m, as_inner, ec, ev_inner, om, lk_inner, .None)
+    }
+    out.push_str("]}")
+    return (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))
     }
 
-    // Load filtered candidates
-    let rj = db.query_rows_json("SELECT ${MATTER_SELECT_COLS} FROM matters m${where_s}", sp.finish()) ?? "[]"
+    // Load filtered candidates via BINARY rows (zero JSON encode/decode!)
     let cands: Vec<MatterRowData> = []
-    let by_id: Map<str, MatterRowData> = Map.new()
+    let by_id: Map<str, u64> = Map.new()
     let cand_ids: Vec<str> = []
-    let rb = std.bytes.of_str(rj)
-    let rc = std.json.Cursor.new(rb.view_of())
-    while true {
-        match (try rc.next_elem()) {
-            .Ok(.Some(row)) => {
-                let cols = row_cols(row)
-                if cols.len() < 10u64 { continue }
-                let m = parse_matter_row(cols)
-                cand_ids.push(m.id.clone())
-                by_id.insert(m.id.clone(), m.clone())
-                cands.push(m)
-            },
-            _ => break,
+    if db.query_rows_bin("SELECT ${MATTER_SELECT_COLS} FROM matters m${where_s}", sp.finish()) is .Some(mbin) {
+        let mv = mbin.view_of()
+        if mv.len() >= 8u64 {
+            let nrows = read_le_u32(mv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (c_id, p1) = read_bin_str(mv, pos)
+                let (c_title, p2) = read_bin_str(mv, p1)
+                let (c_summary, p3) = read_bin_str(mv, p2)
+                let (c_first, p4) = read_bin_str(mv, p3)
+                let (c_last, p5) = read_bin_str(mv, p4)
+                let (c_lock, p6) = read_bin_i64(mv, p5)
+                let (c_rev, p7) = read_bin_i64(mv, p6)
+                let (c_arch, p8) = read_bin_opt_str(mv, p7)
+                let (c_cre, p9) = read_bin_str(mv, p8)
+                let (c_upd, p10) = read_bin_str(mv, p9)
+                pos = p10
+                let idx = cands.len()
+                cand_ids.push(c_id.clone())
+                by_id.insert(c_id.clone(), idx)
+                cands.push(MatterRowData {
+                    id: c_id,
+                    title: c_title,
+                    summary: c_summary,
+                    first_occurred_at: c_first,
+                    last_occurred_at: c_last,
+                    lock_version: c_lock,
+                    search_revision: c_rev,
+                    archived_at: c_arch,
+                    created_at: c_cre,
+                    updated_at: c_upd,
+                })
+            }
         }
     }
     if cands.len() == 0u64 {
         return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"matters\":[]}"))
     }
 
-    // 1. FTS5 BM25 scores
+    // 1. FTS5 BM25 scores via BINARY rows (zero JSON roundtrip!)
     let fts_scores: Map<str, f64> = Map.new()
     if matter_fts_query(qtrim.clone()) is .Some(fq) {
         // Source 1: matters_fts (weight 1.0)
         let fsp1 = SqlParams.new()
         fsp1.push_str(fq.clone())
-        let frj1 = db.query_rows_json(
-            "SELECT m.id, bm25(matters_fts, 2.0, 1.0) FROM matters_fts JOIN matters m ON m.rowid = matters_fts.rowid WHERE matters_fts MATCH ? ORDER BY 2 LIMIT 500",
-            fsp1.finish(),
-        ) ?? "[]"
         let hits1: Vec<(str, f64)> = []
         let best1: f64 = 0.0f64
-        let fb1 = std.bytes.of_str(frj1)
-        let fc1 = std.json.Cursor.new(fb1.view_of())
-        while true {
-            match (try fc1.next_elem()) {
-                .Ok(.Some(row)) => {
-                    let cols = row_cols(row)
-                    if cols.len() < 2u64 { continue }
-                    let mid = col_str(cols[0u64])
+        if db.query_rows_bin(
+            "SELECT m.id, bm25(matters_fts, 2.0, 1.0) FROM matters_fts JOIN matters m ON m.rowid = matters_fts.rowid WHERE matters_fts MATCH ? ORDER BY 2 LIMIT 500",
+            fsp1.finish(),
+        ) is .Some(fbin1) {
+            let fv1 = fbin1.view_of()
+            if fv1.len() >= 8u64 {
+                let nrows = read_le_u32(fv1, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for _r in 0u64..nrows {
+                    let (mid, p1) = read_bin_str(fv1, pos)
+                    let (raw_rk, p2) = read_bin_f64(fv1, p1)
+                    pos = p2
                     if !((try by_id.get(mid)) is .Ok(_)) { continue }
-                    let rk = -col_f64(cols[1u64])
+                    let rk = -raw_rk
                     if rk > best1 { best1 = rk }
                     hits1.push((mid, rk))
-                },
-                _ => break,
+                }
             }
         }
         for i in 0u64..hits1.len() {
@@ -866,26 +1188,25 @@ pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16
         // Source 2: matter_events_fts (weight 0.8)
         let fsp2 = SqlParams.new()
         fsp2.push_str(fq)
-        let frj2 = db.query_rows_json(
-            "SELECT l.matter_id, MIN(h.rank) FROM (SELECT rowid AS rid, bm25(matter_events_fts) AS rank FROM matter_events_fts WHERE matter_events_fts MATCH ? ORDER BY rank LIMIT 2000) h JOIN matter_events e ON e.rowid = h.rid JOIN matter_event_links l ON l.event_id = e.id GROUP BY l.matter_id",
-            fsp2.finish(),
-        ) ?? "[]"
         let hits2: Vec<(str, f64)> = []
         let best2: f64 = 0.0f64
-        let fb2 = std.bytes.of_str(frj2)
-        let fc2 = std.json.Cursor.new(fb2.view_of())
-        while true {
-            match (try fc2.next_elem()) {
-                .Ok(.Some(row)) => {
-                    let cols = row_cols(row)
-                    if cols.len() < 2u64 { continue }
-                    let mid = col_str(cols[0u64])
+        if db.query_rows_bin(
+            "SELECT l.matter_id, MIN(h.rank) FROM (SELECT rowid AS rid, bm25(matter_events_fts) AS rank FROM matter_events_fts WHERE matter_events_fts MATCH ? ORDER BY rank LIMIT 2000) h JOIN matter_events e ON e.rowid = h.rid JOIN matter_event_links l ON l.event_id = e.id GROUP BY l.matter_id",
+            fsp2.finish(),
+        ) is .Some(fbin2) {
+            let fv2 = fbin2.view_of()
+            if fv2.len() >= 8u64 {
+                let nrows = read_le_u32(fv2, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for _r in 0u64..nrows {
+                    let (mid, p1) = read_bin_str(fv2, pos)
+                    let (raw_rk, p2) = read_bin_f64(fv2, p1)
+                    pos = p2
                     if !((try by_id.get(mid)) is .Ok(_)) { continue }
-                    let rk = -col_f64(cols[1u64])
+                    let rk = -raw_rk
                     if rk > best2 { best2 = rk }
                     hits2.push((mid, rk))
-                },
-                _ => break,
+                }
             }
         }
         for i in 0u64..hits2.len() {
@@ -896,9 +1217,11 @@ pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16
         }
     }
 
-    // 2. Load cached embeddings from memory_embeddings (read-only)
+    // 2. Load cached embeddings from memory_embeddings via BINARY rows (zero hex, zero JSON!)
+    let emb_bufs: Vec<Vec<u8>> = []
     let cached_hash: Map<str, str> = Map.new()
-    let cached_hex: Map<str, str> = Map.new()
+    // Maps entity_id -> (buf_index, byte_offset, byte_len) inside `emb_bufs`
+    let cached_blob: Map<str, (u64, u64, u64)> = Map.new()
     let i0: u64 = 0u64
     while i0 < cand_ids.len() {
         let end = if i0 + 500u64 < cand_ids.len() { i0 + 500u64 } else { cand_ids.len() }
@@ -907,40 +1230,51 @@ pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16
         let esp = SqlParams.new()
         esp.push_str("helm-hash-v1-384")
         for k in i0..end { esp.push_str(cand_ids[k].clone()) }
-        let erj = db.query_rows_json(
+        if db.query_rows_bin(
             "SELECT entity_id, text_hash, vector FROM memory_embeddings WHERE model = ? AND entity_id IN (${ph})",
             esp.finish(),
-        ) ?? "[]"
-        let eb = std.bytes.of_str(erj)
-        let ec = std.json.Cursor.new(eb.view_of())
-        while true {
-            match (try ec.next_elem()) {
-                .Ok(.Some(row)) => {
-                    let cols = row_cols(row)
-                    if cols.len() >= 3u64 {
-                        let eid = col_str(cols[0u64])
-                        cached_hash.insert(eid.clone(), col_str(cols[1u64]))
-                        cached_hex.insert(eid, col_str(cols[2u64]))
+        ) is .Some(bin_vec) {
+            let buf_idx = emb_bufs.len()
+            let bv = bin_vec.view_of()
+            if bv.len() >= 8u64 {
+                let nrows = read_le_u32(bv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for _r in 0u64..nrows {
+                    let (eid, p1) = read_bin_str(bv, pos)
+                    let (thash, p2) = read_bin_str(bv, p1)
+                    if p2 + 5u64 <= bv.len() && bv[p2] == 4u8 {
+                        let blen = read_le_u32(bv, p2 + 1u64).to_u64()
+                        let boff = p2 + 5u64
+                        pos = boff + blen
+                        if pos <= bv.len() {
+                            cached_hash.insert(eid.clone(), thash)
+                            cached_blob.insert(eid, (buf_idx, boff, blen))
+                        }
+                    } else {
+                        pos = skip_bin_cell(bv, p2)
                     }
-                },
-                _ => break,
+                }
             }
+            emb_bufs.push(bin_vec)
         }
         i0 = end
     }
 
-    // 3. Score candidates (FTS 0.45 + Vector 0.45 + Recency 0.1)
+    // 3. Score candidates (FTS 0.45 + Vector 0.45 + Recency 0.1) — zero-copy Float32 BLOB cosine!
     let qv = hash_embed_384(qtrim)
+    let q_na: f64 = 0.0f64
+    for k in 0u64..qv.len() { q_na = q_na + qv[k] * qv[k] }
     let now_ms: f64 = (std.sys.Clock.wall().ns / 1_000_000i64).to_f64()
     let scored: Vec<ScoredMatter> = []
     for i in 0u64..cands.len() {
-        let m = cands[i].clone()
-        let mid = m.id.clone()
+        let mid = cands[i].id.clone()
         let f = match (try fts_scores.get(mid)) { .Ok(v) => v, .Err(_) => 0.0f64 }
-        let want_hash = "rev:${m.search_revision}:${m.lock_version}"
-        let mv: Vec<f64> = if (match (try cached_hash.get(mid)) { .Ok(h) => h == want_hash, .Err(_) => false }) {
-            let hx = match (try cached_hex.get(mid)) { .Ok(v) => v, .Err(_) => "" }
-            hex_blob_to_vec(hx)
+        let want_hash = "rev:${cands[i].search_revision}:${cands[i].lock_version}"
+        let cos: f64 = if (match (try cached_hash.get(mid)) { .Ok(h) => h == want_hash, .Err(_) => false }) {
+            match (try cached_blob.get(mid)) {
+                .Ok((bidx, boff, blen)) => cosine_sim_blob_le(qv, q_na, emb_bufs[bidx].view_of(), boff, blen),
+                .Err(_) => 0.0f64,
+            }
         } else {
             // Compute embedding text (title + summary + latest 5 evidence bodies, each <= 1000 bytes) in memory
             let bsp = SqlParams.new()
@@ -950,9 +1284,9 @@ pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16
                 bsp.finish(),
             ) ?? "[]"
             let txt = std.bytes.Bytes.with_capacity(512u64)
-            txt.push_str(m.title.clone())
+            txt.push_str(cands[i].title.clone())
             txt.push_byte(10u8)
-            txt.push_str(m.summary.clone())
+            txt.push_str(cands[i].summary.clone())
             let bb = std.bytes.of_str(brj)
             let bc = std.json.Cursor.new(bb.view_of())
             while true {
@@ -967,12 +1301,12 @@ pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16
                     _ => break,
                 }
             }
-            hash_embed_384(bytes_to_str(txt))
+            let mv = hash_embed_384(bytes_to_str(txt))
+            cosine_sim(qv.clone(), mv)
         }
-        let cos = cosine_sim(qv.clone(), mv)
         let vec_score = if cos >= 0.12f64 { cos } else { 0.0f64 }
         if f == 0.0f64 && vec_score == 0.0f64 { continue }
-        let last_ms = (parse_iso_ms(m.last_occurred_at) ?? 0i64).to_f64()
+        let last_ms = (parse_iso_ms(cands[i].last_occurred_at.clone()) ?? 0i64).to_f64()
         let age_days = if now_ms > last_ms { (now_ms - last_ms) / 86_400_000.0f64 } else { 0.0f64 }
         let recency = std.f64.exp2(-age_days / 30.0f64)
         let raw_score = 0.45f64 * f + 0.45f64 * vec_score + 0.1f64 * recency
@@ -1001,17 +1335,22 @@ pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16
     let take = if sn < limit.to_u64() { sn } else { limit.to_u64() }
     let top_ids: Vec<str> = []
     for i in 0u64..take { top_ids.push(scored[i].id.clone()) }
-    let (assoc_map, count_map) = hydrate_matter_maps(db, top_ids)
+    let (assoc_map, count_map) = hydrate_matter_maps(db, top_ids.clone())
+    let (ev_map, omit_map, link_map) = hydrate_matter_events_and_links_batch(db, top_ids, true)
 
     let out = std.bytes.Bytes.with_capacity(take * 512u64 + 32u64)
     out.push_str("{\"matters\":[")
     for i in 0u64..take {
         let sc = scored[i].clone()
-        let .Ok(m) = (try by_id.get(sc.id)) else { continue }
+        let .Ok(idx) = (try by_id.get(sc.id)) else { continue }
+        let m = cands[idx].clone()
         if i > 0u64 { out.push_byte(44u8) }
         let as_inner = match (try assoc_map.get(sc.id)) { .Ok(v) => v, .Err(_) => "" }
         let ec = match (try count_map.get(sc.id)) { .Ok(v) => v, .Err(_) => 0i64 }
-        format_matter_detail(db, mut out, m, as_inner, ec, true, .Some(sc.score))
+        let ev_inner = match (try ev_map.get(sc.id)) { .Ok(v) => v, .Err(_) => "" }
+        let om = match (try omit_map.get(sc.id)) { .Ok(v) => v, .Err(_) => 0i64 }
+        let lk_inner = match (try link_map.get(sc.id)) { .Ok(v) => v, .Err(_) => "" }
+        format_matter_detail_preloaded(mut out, m, as_inner, ec, ev_inner, om, lk_inner, .Some(sc.score))
     }
     out.push_str("]}")
     (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))

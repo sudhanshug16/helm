@@ -166,4 +166,31 @@ Measured via `bun run tests/wire-contract/wave1-scale-bench.ts` (under `nice`) o
 5. **Orphaned child processes on `SIGKILL`:** If the supervisor is killed with `SIGKILL` (untrappable), the `--worker` and TS upstream children remain alive until reaped externally; Wave 2 should add a parent-death watch (`kqueue` `EVFILT_PROC NOTE_EXIT` on macOS, `PR_SET_PDEATHSIG` on Linux) inside the worker.
 6. **Supervisor trap surface:** While zero SQLite, zero business logic, and zero user scripts run in the supervisor, a Blood runtime trap (`bounds_check`, overflow, OOM) inside `pkg/http`, `supervisor.blood`, or `ws_mux.blood` would still terminate the supervisor process (exit `101`).
 
+---
+
+## Round 3 / Part 2: 1-Hop UDS Media Plan + Binary SQLite Rows for Vector & Memory Search (macOS `darwin/arm64`)
+
+Replaced the two remaining Round 2 bottlenecks:
+- **1-hop media over persistent Unix-domain socket (`<dataDir>/worker.sock`, mode `0600`):** Supervisor exchanges a ~250 B JSON auth/path/Range plan with `--worker` over one persistent AF_UNIX socket (`daemon/media_uds.blood`), then opens (`O_NOFOLLOW`) and reads `[offset..offset+length]` directly once onto the client socket (eliminating the second TCP hop and double-buffering).
+- **Compact binary SQLite row framing (`hdb_query_rows_bin` in `sqlite/shim.c` + `Db.query_rows_bin`):** `[u32 nrows][u32 ncols]` + tagged little-endian cells (`0=NULL, 1=i64, 2=f64, 3=TEXT, 4=BLOB`). `rpc_matters_search` computes cosine similarity directly over raw little-endian Float32 BLOB slices (`cosine_sim_blob_le`) with zero hex decoding, zero query-vector cloning, and batched binary hydration for associations, events, and links.
+
+Measured via `nice bun run tests/wire-contract/wave1-scale-bench.ts` on the exact same realistic-scale dataset (**25/26 exact byte-for-byte, 1/26 exact JSON, 0 failures**):
+
+| Endpoint | Round 2 Blood p50 (ms) | Round 3 Blood p50 / p95 (ms) | TS p50 / p95 (ms) | Speedup vs TS (p50) |
+| --- | ---: | ---: | ---: | ---: |
+| `GET /api/files/content` (128 KiB) | 1.031 | **0.535 / 0.888** | 0.750 / 2.358 | **1.40x** |
+| `GET /api/attachments/:id` (256 KiB) | 1.251 | **0.690 / 1.749** | 0.776 / 2.027 | **1.13x** |
+| `GET /clips/:id/video` (512 KiB) | 2.449 | **0.852 / 1.347** | 2.012 / 3.261 | **2.36x** |
+| `GET /clips/:id/video` `Range` 64 KiB | 0.536 | **0.424 / 0.714** | 0.583 / 4.005 | **1.38x** |
+| `GET /clips/:id/thumb` | 0.244 | **0.187 / 0.407** | 0.195 / 0.355 | **1.04x** |
+| `memory.matters.list` (100 matters) | 0.642 | **0.557 / 0.764** | 1.935 / 4.479 | **3.48x** |
+| `memory.matters.get` (15 events) | 0.345 | **0.304 / 0.746** | 0.743 / 1.889 | **2.44x** |
+| `memory.matters.search` (no query) | 0.614 | **0.363 / 0.441** | 0.646 / 1.324 | **1.78x** |
+| `memory.matters.search` (hybrid FTS5+vec) | 1.882 | **0.646 / 0.732** | 1.088 / 2.095 | **1.69x** (2.86x p95) |
+| `triggers.list` (30 triggers, IANA DST) | 1.323 | **1.270 / 1.922** | 2.247 / 4.922 | **1.77x** |
+| `threads.changes` (72.7 KiB snapshot) | 1.403 | **1.505 / 1.865** | 2.763 / 4.571 | **1.84x** |
+
+Memory after realistic-scale workload: Blood front door + worker total **`11.61 MiB` `phys_footprint` / `17.55 MiB` RSS** vs standalone TS `helmd` **`97.00 MiB` `phys_footprint` / `168.48 MiB` RSS** (~8.4x smaller footprint).
+
+
 

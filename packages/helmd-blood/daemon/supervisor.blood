@@ -562,6 +562,7 @@ pub layer FrontDoorExchange(
     shared: SupervisorShared,
     worker_sup: view WorkerSupervisor,
     ws_mux: view WsMux,
+    media_uds: view MediaUdsClient,
 ): http.Exchange needs { std.sys.Host, http.HostLookup, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let pol = http.RoutePolicy {
@@ -637,13 +638,26 @@ pub layer FrontDoorExchange(
             }
         }
 
-        // 2b. Wave 1 Group 4A read HTTP routes: files list/content, attachments get, clips video (+Range) & thumb
+        // 2b. Wave 1 media reads:
+        //   - Binary media (`files/content`, `attachments/:id`, `clips/:id/video`, `clips/:id/thumb`)
+        //     use the persistent Unix-domain socket media plan + 1-hop direct `Fs.read_exact_at`
+        //     (eliminates 2nd TCP hop & double buffering while keeping auth/SQLite inside `--worker`).
+        //   - Directory listing (`files/list`) and >4 MiB fallbacks pipe to `--worker`.
         if req.method() is .Get {
-            let is_media_read = path == "/api/files/list"
-                || path == "/api/files/content"
+            let is_binary_media = path == "/api/files/content"
                 || path.starts_with("/api/attachments/")
                 || (path.starts_with("/clips/") && (path.ends_with("/video") || path.ends_with("/thumb")))
-            if is_media_read {
+            if is_binary_media {
+                if std.sync.Shared.with(worker_sup.alive, |a| a.load(.Acquire)) == 0u64 {
+                    let _ = worker_sup.ensure_started()
+                }
+                if try_serve_media_1hop(media_uds, req, path.clone()) is .Some(resp) {
+                    return http.Outcome.Reply(move resp)
+                }
+                let cr = build_worker_piped_request(req, shared.worker_port, false)
+                return http.Outcome.Pipe { upstream: move cr, flight: http.FlightId.new(WORKER_FLIGHT_TAG) }
+            }
+            if path == "/api/files/list" {
                 if std.sync.Shared.with(worker_sup.alive, |a| a.load(.Acquire)) == 0u64 {
                     let _ = worker_sup.ensure_started()
                 }

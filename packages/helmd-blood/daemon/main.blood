@@ -209,7 +209,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
         return
     }
     if opts.worker_mode {
-        provide { std.sys.Host, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        provide { std.sys.Host, std.sys.Threads.Live, helmd_sqlite.NativeDb, helmd_sqlite.Sqlite.Live, crypto.awslc.Sys, crypto.awslc.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
             if opts.parent_pid > 1i32 {
                 let _ = helmd_sqlite.watch_parent_death(opts.parent_pid)
             }
@@ -240,6 +240,13 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
             }
             defer helmd_sqlite.Db.close(helm_db)
             let pod_id = read_pod_id_once(helm_db)
+
+            // Start Unix-domain socket media plan server (`<dataDir>/worker.sock`, mode 0600)
+            let media_uds_srv = MediaUdsServer.start("${opts.data_dir}/worker.sock", cfg.clone(), opts.db_path.clone())
+            defer match move media_uds_srv {
+                .Some(s) => MediaUdsServer.shutdown(move s),
+                .None => (),
+            }
 
             let sigs = std.sys.Signals.open([.Int, .Term])?
             defer sigs.close() ?? ()
@@ -375,7 +382,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
             max_in_flight: 1024u64,
         }
 
-        run_front_door_loop(move srv_cfg, pipe_cfg, shared, worker_sup, ws_mux)?
+        let media_uds = MediaUdsClient.new("${opts.data_dir}/worker.sock")
+        defer MediaUdsClient.shutdown(move media_uds)
+
+        run_front_door_loop(move srv_cfg, pipe_cfg, shared, worker_sup, ws_mux, media_uds)?
     }
 }
 
@@ -385,6 +395,7 @@ priv fn run_front_door_loop(
     shared: view SupervisorShared,
     worker_sup: view WorkerSupervisor,
     ws_mux: view WsMux,
+    media_uds: view MediaUdsClient,
 ) needs { std.sys.Host, http.HostLookup, tls.Tls } fails { std.sys.IoError, http.RouteConflict } {
     let sigs_res = try std.sys.Signals.open([.Int, .Term])
     let sigs = match move sigs_res {
@@ -398,7 +409,7 @@ priv fn run_front_door_loop(
     let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
     defer http.ServerHandle.release(move handle)
     provide {
-        FrontDoorExchange(shared, worker_sup, ws_mux),
+        FrontDoorExchange(shared, worker_sup, ws_mux, media_uds),
         http.Ticker.None,
         http.SseHub.None,
         http.WorkerLane.None,

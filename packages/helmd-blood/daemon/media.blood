@@ -4,11 +4,9 @@ priv const MAX_MEDIA_READ_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 /// Resolve the local Cloud folder path matching `defaultCloudFolderPath`:
 /// `HELM_CLOUD_WORKSPACE_DIR` env -> `<HOME>/Helm/Cloud`.
-pub fn resolve_cloud_folder(helm_db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite, std.sys.Env } {
-    if std.sys.Env.var("HELM_CLOUD_WORKSPACE_DIR") is .Some(v) {
-        let t = v.trim()
-        if t.len() > 0u64 { return t.clone() }
-    }
+pub fn resolve_cloud_folder_with_env(helm_db: helmd_sqlite.Db, env_cloud_dir: str, home_dir: str) -> str needs { helmd_sqlite.Sqlite } {
+    let ec = env_cloud_dir.trim()
+    if ec.len() > 0u64 { return ec.clone() }
     if helm_db.get_setting("local.hub.config") is .Some(raw) {
         let cf: Option<str> = try {
             .Some(std.json.Cursor.new(raw).field("cloudFolderPath")?.as_str()?)
@@ -20,8 +18,14 @@ pub fn resolve_cloud_folder(helm_db: helmd_sqlite.Db) -> str needs { helmd_sqlit
             if pt.len() > 0u64 { return pt.clone() }
         }
     }
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let home = if home_dir.len() > 0u64 { home_dir.clone() } else { "/tmp" }
     "${home}/Helm/Cloud"
+}
+
+pub fn resolve_cloud_folder(helm_db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite, std.sys.Env } {
+    let env_cloud = std.sys.Env.var("HELM_CLOUD_WORKSPACE_DIR") ?? ""
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    resolve_cloud_folder_with_env(helm_db, env_cloud, home)
 }
 
 /// Canonicalize a relative POSIX path matching `normalizeRelativePosixPath` (rejects `..`, `.`, leading `/`, drive letters, controls).
@@ -460,6 +464,38 @@ pub fn handle_clip_video(data_dir: str, clip_id: str, range_hdr: Option<str>) ->
         .with_content_type(mime_eff)
         .with_header("accept-ranges", "bytes")
         .with_header("cache-control", "private, max-age=3600")
+}
+
+pub fn is_safe_id_pub(s: str, prefix: str) -> bool {
+    is_safe_id(s, prefix)
+}
+
+pub fn resolve_cloud_root_pub(helm_db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite, std.sys.Env } {
+    resolve_cloud_folder(helm_db)
+}
+
+pub fn normalize_rel_posix_path_pub(raw: str) -> Option<str> {
+    normalize_rel_posix_path(raw)
+}
+
+pub fn check_no_symlink_components_pub(root: str, clean_rel: str) -> bool needs { std.sys.Fs } {
+    check_no_symlink_components(root, clean_rel)
+}
+
+pub fn mime_for_filename_pub(name: str) -> str {
+    mime_for_filename(name)
+}
+
+pub fn is_inline_safe_mime_pub(mime: str) -> bool {
+    is_inline_safe_mime(mime)
+}
+
+pub fn sanitize_ascii_filename_pub(name: str) -> str {
+    sanitize_ascii_filename(name)
+}
+
+pub fn rfc5987_encode_pub(name: str) -> str {
+    rfc5987_encode(name)
 }
 
 /// `GET /clips/:id/thumb` — reads `<dataDir>/clips/<id>/thumb.png`.

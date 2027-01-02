@@ -1,0 +1,533 @@
+namespace helmd_blood
+
+// ============================================================================
+// Round 3 / Part 2: 1-Hop Media Fast Path over Persistent Unix-Domain Socket
+//   - Worker listens on `<dataDir>/worker.sock` (mode 0600) on a dedicated
+//     read-only SQLite handle and evaluates 100% of auth, path normalization,
+//     symlink checks, clip/attachment metadata, Range parsing, and headers.
+//   - Worker returns a tiny (~250 B) JSON plan `{ ok, status, absPath, offset,
+//     length, ct, headers }` instead of copying 128 KiB–4 MiB bodies over TCP.
+//   - Supervisor executes ONE `Fs.read_exact_at` directly into `Outcome.Reply`,
+//     eliminating the 2nd loopback TCP hop & double buffering while keeping
+//     SQLite + auth + parsing isolated inside `--worker`!
+// ============================================================================
+
+priv const UDS_DIRECT_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+priv fn write_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 255u32).to_u8())
+    out.push_byte(((v >> 8u32) & 255u32).to_u8())
+    out.push_byte(((v >> 16u32) & 255u32).to_u8())
+    out.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn uds_send_frame(fd: std.os.Fd, payload: [u8]) -> bool needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    write_u32_le(mut hdr, payload.len().to_u32())
+    if (try std.sys.Net.send(fd, hdr.view_of())) is .Err(_) { return false }
+    if payload.len() > 0u64 {
+        if (try std.sys.Net.send(fd, payload)) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn uds_recv_frame(fd: std.os.Fd, max_len: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    while hdr.len() < 4u64 {
+        match (try std.sys.Net.recv_upto(fd, mut hdr, 4u64 - hdr.len())) {
+            .Ok(0u64) => return .None,
+            .Ok(_) => (),
+            .Err(_) => return .None,
+        }
+    }
+    let hv = hdr.view_of()
+    let len = (hv[0u64].to_u32()
+        | (hv[1u64].to_u32() << 8u32)
+        | (hv[2u64].to_u32() << 16u32)
+        | (hv[3u64].to_u32() << 24u32)).to_u64()
+    if len > max_len { return .None }
+    let body = std.bytes.Bytes.with_capacity(len)
+    while body.len() < len {
+        match (try std.sys.Net.recv_upto(fd, mut body, len - body.len())) {
+            .Ok(0u64) => return .None,
+            .Ok(_) => (),
+            .Err(_) => return .None,
+        }
+    }
+    .Some(body.view_of().to_vec())
+}
+
+priv fn plan_err_json(status: u16, ct: str, body: str, xfo_deny: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 128u64)
+    out.push_str("{\"ok\":false,\"status\":")
+    out.push_str(std.text.show(status))
+    out.push_str(",\"ct\":")
+    out.push_str(std.json.encode(ct))
+    out.push_str(",\"body\":")
+    out.push_str(std.json.encode(body))
+    if xfo_deny {
+        out.push_str(",\"headers\":[[\"x-frame-options\",\"DENY\"]]")
+    } else {
+        out.push_str(",\"headers\":[]")
+    }
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}
+
+priv fn plan_file_json(status: u16, abs_path: str, offset: u64, length: u64, ct: str, hdrs: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(abs_path.len() + 256u64)
+    out.push_str("{\"ok\":true,\"status\":")
+    out.push_str(std.text.show(status))
+    out.push_str(",\"absPath\":")
+    out.push_str(std.json.encode(abs_path))
+    out.push_str(",\"offset\":")
+    out.push_str(std.text.show(offset))
+    out.push_str(",\"length\":")
+    out.push_str(std.text.show(length))
+    out.push_str(",\"ct\":")
+    out.push_str(std.json.encode(ct))
+    out.push_str(",\"headers\":[")
+    for i in 0u64..hdrs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let (k, v) = hdrs[i].clone()
+        out.push_byte(91u8)
+        out.push_str(std.json.encode(k))
+        out.push_byte(44u8)
+        out.push_str(std.json.encode(v))
+        out.push_byte(93u8)
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}
+
+priv fn attachment_plan_headers(name: str, mime: str) -> (str, Vec<(str, str)>) {
+    let ct = if mime.starts_with("text/") { "${mime}; charset=utf-8" } else { mime.clone() }
+    let disp_kind = if is_inline_safe_mime_pub(mime) { "inline" } else { "attachment" }
+    let ascii = sanitize_ascii_filename_pub(name.clone())
+    let enc = rfc5987_encode_pub(name)
+    let disp = "${disp_kind}; filename=\"${ascii}\"; filename*=UTF-8''${enc}"
+    let hdrs: Vec<(str, str)> = [
+        ("content-disposition", disp),
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", "private, max-age=86400"),
+        ("x-frame-options", "DENY"),
+    ]
+    (ct, hdrs)
+}
+
+/// Evaluates auth + path/metadata/Range rules inside `--worker` and returns a compact JSON media plan.
+pub fn compute_media_plan(cfg: AuthConfig, helm_db: helmd_sqlite.Db, env_cloud_dir: str, home_dir: str, req_json: [u8]) -> str needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    let c = std.json.Cursor.new(req_json)
+    let path = match (try c.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
+    let query = match (try c.opt_str("query")) { .Ok(.Some(v)) => v, _ => "" }
+    let auth_h: Option<str> = match (try c.opt_str("auth")) { .Ok(v) => v, _ => .None }
+    let host_h: Option<str> = match (try c.opt_str("host")) { .Ok(v) => v, _ => .None }
+    let orig_h: Option<str> = match (try c.opt_str("origin")) { .Ok(v) => v, _ => .None }
+    let sfs_h: Option<str> = match (try c.opt_str("sfs")) { .Ok(v) => v, _ => .None }
+    let range_h: Option<str> = match (try c.opt_str("range")) { .Ok(v) => v, _ => .None }
+    let qb = std.bytes.of_str(query)
+    let qv = qb.view_of()
+
+    // 1. GET /api/files/content
+    if path == "/api/files/content" {
+        let .Some(_) = authenticate_allow_query_token(cfg, helm_db, qv, auth_h, host_h, orig_h, sfs_h) else {
+            return plan_err_json(401u16, "application/json", r#"{"error":"unauthorized"}"#, true)
+        }
+        let raw_path = query_param(qv, "path") ?? ""
+        let .Some(clean) = normalize_rel_posix_path_pub(raw_path) else {
+            return plan_err_json(400u16, "application/json", r#"{"error":"invalid file path"}"#, true)
+        }
+        let root = resolve_cloud_folder_with_env(helm_db, env_cloud_dir, home_dir)
+        if !check_no_symlink_components_pub(root.clone(), clean.clone()) {
+            return plan_err_json(400u16, "application/json", r#"{"error":"invalid file path"}"#, true)
+        }
+        let abs = "${root}/${clean}"
+        let .Ok(st) = (try std.sys.Fs.stat(abs.clone())) else {
+            return plan_err_json(404u16, "application/json", r#"{"error":"file not found"}"#, true)
+        }
+        if !(st.kind is .File) || st.len > UDS_DIRECT_MAX_BYTES {
+            return plan_err_json(404u16, "application/json", r#"{"error":"file not found"}"#, true)
+        }
+        let parts = clean.split("/")
+        let leaf = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { "file" }
+        let mime = mime_for_filename_pub(leaf.clone())
+        let (ct, hdrs) = attachment_plan_headers(leaf, mime)
+        return plan_file_json(200u16, abs, 0u64, st.len, ct, hdrs)
+    }
+
+    // 2. GET /api/attachments/:id
+    if path.starts_with("/api/attachments/") {
+        let .Some(_) = authenticate_allow_query_token(cfg, helm_db, qv, auth_h, host_h, orig_h, sfs_h) else {
+            return plan_err_json(401u16, "application/json", r#"{"error":"unauthorized"}"#, true)
+        }
+        let pb = std.bytes.of_str(path)
+        let id = match (try std.text.from_utf8_slice(pb.view_of()[17u64..pb.len()])) { .Ok(s) => s, .Err(_) => "" }
+        if !is_safe_id_pub(id.clone(), "att_") {
+            return plan_err_json(404u16, "application/json", r#"{"error":"attachment not found"}"#, true)
+        }
+        let meta_path = "${cfg.data_dir}/attachments/${id}.meta.json"
+        let raw_meta_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
+        let .Some(raw_meta) = raw_meta_opt else {
+            return plan_err_json(404u16, "application/json", r#"{"error":"attachment not found"}"#, true)
+        }
+        let file_name: str = try { std.json.Cursor.new(raw_meta).field("file")?.as_str()? } catch { _ => "" }
+        let disp_name: str = try { std.json.Cursor.new(raw_meta).field("name")?.as_str()? } catch { _ => "attachment.bin" }
+        let mime: str = try { std.json.Cursor.new(raw_meta).field("mimeType")?.as_str()? } catch { _ => "application/octet-stream" }
+        if file_name.len() == 0u64 || file_name.contains("/") || file_name.contains("\\") || file_name.contains("..") {
+            return plan_err_json(404u16, "application/json", r#"{"error":"attachment not found"}"#, true)
+        }
+        let abs = "${cfg.data_dir}/attachments/${file_name}"
+        let .Ok(st) = (try std.sys.Fs.stat(abs.clone())) else {
+            return plan_err_json(404u16, "application/json", r#"{"error":"attachment not found"}"#, true)
+        }
+        if !(st.kind is .File) || st.len > UDS_DIRECT_MAX_BYTES {
+            return plan_err_json(404u16, "application/json", r#"{"error":"attachment not found"}"#, true)
+        }
+        let (ct, hdrs) = attachment_plan_headers(disp_name, mime)
+        return plan_file_json(200u16, abs, 0u64, st.len, ct, hdrs)
+    }
+
+    // 3. GET /clips/:id/video & 4. GET /clips/:id/thumb
+    if path.starts_with("/clips/") && (path.ends_with("/video") || path.ends_with("/thumb")) {
+        let is_video = path.ends_with("/video")
+        let pb = std.bytes.of_str(path)
+        let clip_id = if pb.len() > 13u64 {
+            match (try std.text.from_utf8_slice(pb.view_of()[7u64..(pb.len() - 6u64)])) { .Ok(s) => s, .Err(_) => "" }
+        } else {
+            ""
+        }
+        if verify_clip_access(cfg, helm_db, clip_id.clone(), qv, auth_h, host_h, orig_h, sfs_h) is .Some(err_r) {
+            if err_r.status == 403u16 {
+                return plan_err_json(403u16, "application/json", r#"{"error":"A paired phone cannot do this."}"#, true)
+            }
+            return plan_err_json(401u16, "application/json", r#"{"error":"unauthorized"}"#, true)
+        }
+        if !is_safe_id_pub(clip_id.clone(), "clp_") {
+            let msg = if is_video { "Clip video not found" } else { "Thumbnail not found" }
+            return plan_err_json(404u16, "text/plain", msg, true)
+        }
+        let dir = "${cfg.data_dir}/clips/${clip_id}"
+        if !is_video {
+            let p = "${dir}/thumb.png"
+            let .Ok(st) = (try std.sys.Fs.stat(p.clone())) else {
+                return plan_err_json(404u16, "text/plain", "Thumbnail not found", true)
+            }
+            if !(st.kind is .File) || st.len > UDS_DIRECT_MAX_BYTES {
+                return plan_err_json(404u16, "text/plain", "Thumbnail not found", true)
+            }
+            let hdrs: Vec<(str, str)> = [("cache-control", "private, max-age=3600")]
+            return plan_file_json(200u16, p, 0u64, st.len, "image/png", hdrs)
+        }
+
+        let meta_opt: Option<str> = try std.sys.Fs.read_text("${dir}/meta.json")
+        let .Some(raw_meta) = meta_opt else {
+            return plan_err_json(404u16, "text/plain", "Clip video not found", true)
+        }
+        let mime: str = try { std.json.Cursor.new(raw_meta).field("mimeType")?.as_str()? } catch { _ => "video/webm" }
+        let mime_eff = if mime.len() > 0u64 { mime } else { "video/webm" }
+        let video_path = ""
+        if mime_eff.contains("mp4") {
+            let p = "${dir}/video.mp4"
+            if (try std.sys.Fs.stat(p.clone())) is .Ok(st) && st.kind is .File { video_path = p }
+        }
+        if video_path.len() == 0u64 {
+            let p1 = "${dir}/video.webm"
+            if (try std.sys.Fs.stat(p1.clone())) is .Ok(st) && st.kind is .File {
+                video_path = p1
+            } else {
+                let p2 = "${dir}/video.mp4"
+                if (try std.sys.Fs.stat(p2.clone())) is .Ok(st) && st.kind is .File { video_path = p2 }
+            }
+        }
+        if video_path.len() == 0u64 {
+            return plan_err_json(404u16, "text/plain", "Clip video not found", true)
+        }
+        let .Ok(st) = (try std.sys.Fs.stat(video_path.clone())) else {
+            return plan_err_json(404u16, "text/plain", "Clip video not found", true)
+        }
+        let size = st.len
+        if range_h is .Some(rh) {
+            match http.parse_byte_range(rh, size) {
+                .Satisfied(br) => {
+                    let chunk_len = br.end - br.start
+                    if chunk_len <= UDS_DIRECT_MAX_BYTES {
+                        let end_incl = br.end - 1u64
+                        let hdrs: Vec<(str, str)> = [
+                            ("accept-ranges", "bytes"),
+                            ("cache-control", "private, max-age=3600"),
+                            ("content-range", "bytes ${br.start}-${end_incl}/${size}"),
+                        ]
+                        return plan_file_json(206u16, video_path, br.start, chunk_len, mime_eff, hdrs)
+                    }
+                },
+                .Unsatisfiable | .Ignore => {
+                    let out = std.bytes.Bytes.with_capacity(128u64)
+                    out.push_str("{\"ok\":false,\"status\":416,\"ct\":\"text/plain\",\"body\":\"Range Not Satisfiable\",\"headers\":[[\"content-range\",")
+                    out.push_str(std.json.encode("bytes */${size}"))
+                    out.push_str("]]}")
+                    return bytes_to_str(out)
+                },
+                .None => (),
+            }
+        }
+        if size <= UDS_DIRECT_MAX_BYTES {
+            let hdrs: Vec<(str, str)> = [
+                ("accept-ranges", "bytes"),
+                ("cache-control", "private, max-age=3600"),
+            ]
+            return plan_file_json(200u16, video_path, 0u64, size, mime_eff, hdrs)
+        }
+        // Fallback signal for files > 4 MiB
+        return r#"{"fallback":true}"#
+    }
+
+    r#"{"fallback":true}"#
+}
+
+/// Worker-side persistent Unix-domain socket media plan server.
+pub linear struct MediaUdsServer {
+    sock_path: str
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<u64>
+}
+
+linear struct MediaUdsThreadArgs {
+    listener: std.os.Fd
+    sock_path: str
+    cfg: AuthConfig
+    db_path: str
+    env_cloud_dir: str
+    home_dir: str
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn run_media_uds_loop(move args: MediaUdsThreadArgs) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, helmd_sqlite.Sqlite, crypto.Crypto } {
+    let MediaUdsThreadArgs { listener, sock_path, cfg, db_path, env_cloud_dir, home_dir, stop } = move args
+    let db_res = try helmd_sqlite.Db.open(db_path.clone(), true)
+    let db = match db_res {
+        .Ok(d) => d,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = try std.sys.Fs.remove(sock_path)
+            std.sync.Shared.release_atomic(move stop)
+            return 1u64
+        },
+    }
+    while std.sync.Shared.with(stop, |a| a.load(.Acquire)) == 0u64 {
+        let ares = try std.sys.Net.accept(listener)
+        let conn = match move ares {
+            .Ok(c) => move c,
+            .Err(_) => break,
+        }
+        if std.sync.Shared.with(stop, |a| a.load(.Acquire)) != 0u64 {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        while std.sync.Shared.with(stop, |a| a.load(.Acquire)) == 0u64 {
+            let .Some(req_bytes) = uds_recv_frame(conn, 65_536u64) else { break }
+            let resp_s = compute_media_plan(cfg.clone(), db, env_cloud_dir.clone(), home_dir.clone(), req_bytes.view_of())
+            let rb = std.bytes.of_str(resp_s)
+            if !uds_send_frame(conn, rb.view_of()) { break }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    helmd_sqlite.Db.close(db)
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Fs.remove(sock_path)
+    std.sync.Shared.release_atomic(move stop)
+    0u64
+}
+
+pub fn MediaUdsServer.start(
+    sock_path: str,
+    cfg: AuthConfig,
+    db_path: str,
+) -> Option<MediaUdsServer> needs { std.sys.Threads, std.sys.Unix, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, helmd_sqlite.Sqlite, crypto.Crypto } {
+    let _ = try std.sys.Fs.remove(sock_path.clone())
+    let lres = try std.sys.Unix.listen_with_mode(sock_path.clone(), 16i32, 0o600u32)
+    let listener = match move lres {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    let env_cloud_dir = std.sys.Env.var("HELM_CLOUD_WORKSPACE_DIR") ?? ""
+    let home_dir = std.sys.Env.var("HOME") ?? "/tmp"
+    let stop = std.sync.Shared.new_atomic(0u64)
+    let stop_for_thread = std.sync.Shared.share(stop)
+    let args = MediaUdsThreadArgs {
+        listener: move listener,
+        sock_path: sock_path.clone(),
+        cfg: cfg.clone(),
+        db_path: db_path.clone(),
+        env_cloud_dir,
+        home_dir,
+        stop: move stop_for_thread,
+    }
+    let spawn_res = std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, |move a| {
+        run_media_uds_loop(move a)
+    })
+    match move spawn_res {
+        .Ok(thread) => .Some(MediaUdsServer {
+            sock_path: sock_path.clone(),
+            stop: move stop,
+            thread: move thread,
+        }),
+        .Err(se) => {
+            let MediaUdsThreadArgs { listener: old_l, sock_path: _, cfg: _, db_path: _, env_cloud_dir: _, home_dir: _, stop: old_stop } = move se.arg
+            std.sys.Net.close_quiet(move old_l)
+            std.sync.Shared.release_atomic(move old_stop)
+            std.sync.Shared.release_atomic(move stop)
+            .None
+        },
+    }
+}
+
+pub fn MediaUdsServer.shutdown(move srv: MediaUdsServer) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let MediaUdsServer { sock_path, stop, thread } = move srv
+    std.sync.Shared.with(stop, |a| a.store(1u64, .Release))
+    // Wake blocked accept() with a quick dummy connect
+    if (try std.sys.Unix.connect(sock_path.clone())) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop)
+    let _ = try std.sys.Fs.remove(sock_path)
+}
+
+/// Supervisor-side persistent Unix-domain socket client to the isolated Blood worker.
+pub linear struct MediaUdsClient {
+    pub sock_path: str
+    pub conn: std.sync.Mutex<Option<std.os.Fd>>
+}
+
+pub fn MediaUdsClient.new(sock_path: str) -> MediaUdsClient {
+    MediaUdsClient {
+        sock_path: sock_path.clone(),
+        conn: std.sync.Mutex.new(.None),
+    }
+}
+
+pub fn MediaUdsClient.shutdown(move c: MediaUdsClient) needs { std.sys.Net } {
+    let MediaUdsClient { sock_path: _, conn } = move c
+    let fd_opt = std.sync.Mutex.into_inner(move conn)
+    match move fd_opt {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn media_uds_exchange(client: view MediaUdsClient, req_payload: [u8]) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Unix } {
+    // Try twice: once on cached persistent FD, once after reconnect (e.g. after worker respawn)
+    for _attempt in 0u64..2u64 {
+        let taken: Option<std.os.Fd> = std.sync.Mutex.with(client.conn) { mut slot =>
+            slot.take()
+        }
+        let fd_opt: Option<std.os.Fd> = match move taken {
+            .Some(f) => .Some(move f),
+            .None => match (try std.sys.Unix.connect(client.sock_path.clone())) {
+                .Ok(f) => .Some(move f),
+                .Err(_) => .None,
+            },
+        }
+        let .Some(fd) = (move fd_opt) else { continue }
+        if uds_send_frame(fd, req_payload) {
+            if uds_recv_frame(fd, 65_536u64) is .Some(resp) {
+                let old = std.sync.Mutex.with(client.conn) { mut slot =>
+                    std.mem.replace(mut slot, .Some(move fd))
+                }
+                match move old {
+                    .Some(of) => std.sys.Net.close_quiet(move of),
+                    .None => (),
+                }
+                return .Some(resp)
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    .None
+}
+
+/// Executes a 1-hop media read directly in the supervisor using the worker's UDS media plan.
+/// Returns `.None` to fall back to `PipeLane` (e.g. files > 4 MiB or worker unavailable).
+pub fn try_serve_media_1hop(
+    client: view MediaUdsClient,
+    req: http.Request,
+    path: str,
+) -> Option<http.Response> needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    let q = std.text.from_utf8_slice(req.query()) ?? ""
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "path", path, true)
+    json_push_kv_str(mut out, "query", q, false)
+    if req.header("authorization") is .Some(a) { json_push_kv_str(mut out, "auth", a, false) }
+    if req.header("host") is .Some(h) { json_push_kv_str(mut out, "host", h, false) }
+    if req.header("origin") is .Some(o) { json_push_kv_str(mut out, "origin", o, false) }
+    if req.header("sec-fetch-site") is .Some(s) { json_push_kv_str(mut out, "sfs", s, false) }
+    if req.header("range") is .Some(rg) { json_push_kv_str(mut out, "range", rg, false) }
+    out.push_byte(125u8)
+
+    let .Some(resp_bytes) = media_uds_exchange(client, out.view_of()) else {
+        return .None
+    }
+    let c = std.json.Cursor.new(resp_bytes.view_of())
+    if (try c.opt_bool("fallback")) is .Ok(.Some(true)) {
+        return .None
+    }
+    let ok = match (try c.opt_bool("ok")) { .Ok(.Some(v)) => v, _ => false }
+    let status = (match (try c.opt_i64("status")) { .Ok(.Some(v)) => v, _ => 500i64 }).to_u16()
+    let ct = match (try c.opt_str("ct")) { .Ok(.Some(v)) => v, _ => "application/octet-stream" }
+
+    let hdrs: Vec<(str, str)> = []
+    if (try c.opt_field("headers")) is .Ok(.Some(hc)) {
+        let hcur = hc
+        while true {
+            match (try hcur.next_elem()) {
+                .Ok(.Some(pair)) => {
+                    let pcur = pair
+                    let k_opt: Option<str> = match (try pcur.next_elem()) {
+                        .Ok(.Some(e1)) => match (try e1.as_str()) { .Ok(s) => .Some(s), .Err(_) => .None },
+                        _ => .None,
+                    }
+                    let v_opt: Option<str> = match (try pcur.next_elem()) {
+                        .Ok(.Some(e2)) => match (try e2.as_str()) { .Ok(s) => .Some(s), .Err(_) => .None },
+                        _ => .None,
+                    }
+                    if k_opt is .Some(k) && v_opt is .Some(v) {
+                        hdrs.push((k, v))
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+
+    if !ok {
+        let body = match (try c.opt_str("body")) { .Ok(.Some(v)) => v, _ => "" }
+        let r = http.Response.text(status, move body).with_content_type(ct)
+        for i in 0u64..hdrs.len() {
+            let (k, v) = hdrs[i].clone()
+            r = r.with_header(k, v)
+        }
+        return .Some(move r)
+    }
+
+    let abs_path = match (try c.opt_str("absPath")) { .Ok(.Some(v)) => v, _ => return .None }
+    let offset = (match (try c.opt_i64("offset")) { .Ok(.Some(v)) => v, _ => 0i64 }).to_u64()
+    let length = (match (try c.opt_i64("length")) { .Ok(.Some(v)) => v, _ => 0i64 }).to_u64()
+
+    let fd_res = try std.sys.Fs.open(abs_path, .ReadNonBlockNoFollow)
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    let slice_res = try std.sys.Fs.read_exact_at(fd, offset, length)
+    std.sys.Fs.close_quiet(move fd)
+    let .Ok(bytes) = slice_res else {
+        return .None
+    }
+    let r = http.Response.bytes(status, move bytes).with_content_type(ct)
+    for i in 0u64..hdrs.len() {
+        let (k, v) = hdrs[i].clone()
+        r = r.with_header(k, v)
+    }
+    .Some(move r)
+}
