@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator, AppState, Platform, Pressable, StyleSheet, TextInput, View,
   type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
+import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { KeyboardAwareLegendList, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { KeyboardController, KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
@@ -66,6 +67,12 @@ const SPINNER_DELAY_MS = 300;
 const HISTORY_HEADER_HEIGHT = 28;
 const ESTIMATED_COMPOSER_HEIGHT = 64;
 const FEED_END_GAP = 10;
+const COMPOSER_FADE_HEIGHT = 20;
+const JUMP_LATEST_DISTANCE_PX = 48;
+
+const feedStyles = StyleSheet.create({
+  rowGap: { paddingBottom: 14 },
+});
 
 /**
  * Unified mobile conversation view backed by `@helm/protocol`'s `timeline()` and `xd/phone-data`'s
@@ -162,12 +169,14 @@ export function ThreadConversation({
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
   const [isAtEnd, setIsAtEnd] = useState(true);
+  const [showJumpButton, setShowJumpButton] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
   const [landedListKey, setLandedListKey] = useState<string | null>(null);
   const [anchorMessageId, setAnchorMessageId] = useState<string | null>(null);
   const [sendingWithKeyboard, setSendingWithKeyboard] = useState(false);
+  const composerFadeId = `composer-fade-${useId().replaceAll(":", "")}`;
   if (sendingWithKeyboard && !isKeyboardVisible) {
     setSendingWithKeyboard(false);
   }
@@ -223,6 +232,7 @@ export function ThreadConversation({
   useEffect(() => {
     setShowSpinner(false);
     setIsAtEnd(true);
+    setShowJumpButton(false);
     setDraftNote(undefined);
     setFiles([]);
     setChoice(undefined);
@@ -330,9 +340,14 @@ export function ThreadConversation({
       setAnchorMessageId(nextAnchor);
 
       if (keyboardVisible) {
-        // Hold maintainScrollAtEnd off while the keyboard closes so dismissal and end-scroll never fight.
-        setSendingWithKeyboard(true);
-        composerInputRef.current?.blur();
+        // Hold maintainScrollAtEnd off during keyboard close only on iOS (T3 Code ThreadDetailScreen.tsx:1769):
+        // on Android, disabling maintainScrollAtEnd drops end-following when ActiveRunBar mounts right after send.
+        const useIosKeyboardHandshake = Platform.OS === "ios" && hasUserMessage && isAtEnd;
+        if (useIosKeyboardHandshake) {
+          setSendingWithKeyboard(true);
+        } else {
+          composerInputRef.current?.blur();
+        }
         requestAnimationFrame(() => {
           if (threadIdRef.current !== targetThreadId) return;
           void KeyboardController.dismiss()
@@ -504,10 +519,16 @@ export function ThreadConversation({
     }
     const nextAtEnd = settling || state.isAtEnd || state.isFollowingEnd;
     setIsAtEnd((prev) => (prev === nextAtEnd ? prev : nextAtEnd));
+    const nextShowJump = !settling && !state.isAtEnd && !state.isFollowingEnd && state.distanceFromEnd > JUMP_LATEST_DISTANCE_PX;
+    setShowJumpButton((prev) => (prev === nextShowJump ? prev : nextShowJump));
   }, [feedDataKey, initialScroll.initialScrollAtEnd, settling]);
 
   const reportMetricsRef = useRef(reportMetrics);
   reportMetricsRef.current = reportMetrics;
+  const settlingRef = useRef(settling);
+  settlingRef.current = settling;
+  const showJumpButtonRef = useRef(showJumpButton);
+  showJumpButtonRef.current = showJumpButton;
   const loadedListKeyRef = useRef(loadedListKey);
   loadedListKeyRef.current = loadedListKey;
   const feedDataKeyRef = useRef(feedDataKey);
@@ -718,18 +739,26 @@ export function ThreadConversation({
   }, []);
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
     const { nativeEvent } = event;
-    if (historySnapshotRef.current.hasMore || historyAutoLoadRef.current.phase !== "idle") {
+    if (settlingRef.current) {
+      reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
+      return;
+    }
+    const distanceFromEnd = Math.max(
+      0,
+      nativeEvent.contentSize.height - nativeEvent.layoutMeasurement.height - nativeEvent.contentOffset.y,
+    );
+    if ((distanceFromEnd > JUMP_LATEST_DISTANCE_PX) !== showJumpButtonRef.current) {
+      reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
+    }
+    const nearTop = nativeEvent.contentOffset.y <= Math.max(nativeEvent.layoutMeasurement.height * 3.5, 2200);
+    if (historyAutoLoadRef.current.phase !== "idle" || (historySnapshotRef.current.hasMore && nearTop)) {
       dispatchHistoryAutoLoad(
         isDraggingRef.current && nativeEvent.contentOffset.y <= 2 ? "intent-up" : "scroll",
         nativeEvent,
       );
     }
-    if (!settling) {
-      persistScrollPosition(threadId);
-    }
-  }, [dispatchHistoryAutoLoad, persistScrollPosition, settling, threadId]);
+  }, [dispatchHistoryAutoLoad]);
 
   const preserveDisclosurePosition = useCallback((anchorKey: string, pauseLiveFollow = false) => {
     const list = listRef.current;
@@ -745,6 +774,7 @@ export function ThreadConversation({
   const scrollToBottom = useCallback((animated: boolean) => {
     void listRef.current?.scrollToEnd({ animated });
     setIsAtEnd(true);
+    setShowJumpButton(false);
   }, []);
 
   const openThread = useCallback((targetId: ThreadId) => {
@@ -817,7 +847,7 @@ export function ThreadConversation({
 
   const renderItem = useCallback(
     ({ item }: { item: TranscriptItem }) => (
-      <View style={{ paddingBottom: 14 }}>
+      <View style={feedStyles.rowGap}>
         <TranscriptRowView item={item} callbacks={callbacks} />
       </View>
     ),
@@ -875,9 +905,10 @@ export function ThreadConversation({
   const handleComposerOverlayLayout = useCallback((event: LayoutChangeEvent) => {
     const height = Math.round(event.nativeEvent.layout.height);
     if (height <= 0) return;
-    contentInsetEndAdjustment.set(height + bottomInset + FEED_END_GAP);
+    // The overlay container already includes `paddingBottom: bottomInset`, so `height` is the full bottom inset.
+    contentInsetEndAdjustment.set(height + FEED_END_GAP);
     setComposerOverlayHeight((current) => (Math.abs(current - height) > 1 ? height : current));
-  }, [bottomInset, contentInsetEndAdjustment]);
+  }, [contentInsetEndAdjustment]);
 
   const attachList = useCallback((list: LegendListRef | null) => {
     listRef.current = list;
@@ -896,7 +927,7 @@ export function ThreadConversation({
         ? "This chat is archived"
         : "Message Helm…";
 
-  const showJumpLatest = !isAtEnd && !settling && rows.length > 0;
+  const showJumpLatest = showJumpButton && !settling && rows.length > 0;
   const showSecretJumpBar = !isAtEnd && !settling && pendingSecrets.length > 0;
 
   return (
@@ -926,7 +957,7 @@ export function ThreadConversation({
           maintainScrollAtEndThreshold={CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD}
           maintainVisibleContentPosition
           drawDistance={500}
-          estimatedItemSize={120}
+          estimatedItemSize={200}
           {...(viewportHeight > 0 && viewportWidth > 0
             ? { estimatedListSize: { height: viewportHeight, width: viewportWidth } }
             : {})}
@@ -934,11 +965,11 @@ export function ThreadConversation({
           keyboardShouldPersistTaps="always"
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "none"}
           scrollToOverflowEnabled
-          scrollEventThrottle={16}
+          scrollEventThrottle={32}
           contentContainerStyle={{
             paddingHorizontal: 16,
             paddingTop: 12,
-            paddingBottom: Platform.OS === "web" ? composerOverlayHeight + bottomInset + FEED_END_GAP : 6,
+            paddingBottom: Platform.OS === "web" ? composerOverlayHeight + FEED_END_GAP : 6,
           }}
           ListHeaderComponent={topOfHistory}
           ListFooterComponent={feedFooter}
@@ -967,7 +998,16 @@ export function ThreadConversation({
           }}
           onScrollEndDrag={() => {
             isDraggingRef.current = false;
-            if (!settling) persistScrollPosition(threadId);
+            if (!settling) {
+              reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
+              persistScrollPosition(threadId);
+            }
+          }}
+          onMomentumScrollEnd={() => {
+            if (!settling) {
+              reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
+              persistScrollPosition(threadId);
+            }
           }}
         />
 
@@ -976,7 +1016,7 @@ export function ThreadConversation({
             pointerEvents="box-none"
             style={[
               StyleSheet.absoluteFill,
-              { justifyContent: "center", paddingHorizontal: 16, paddingBottom: composerOverlayHeight + bottomInset },
+              { justifyContent: "center", paddingHorizontal: 16, paddingBottom: composerOverlayHeight },
             ]}
           >
             {loaded || !online ? (
@@ -1005,7 +1045,7 @@ export function ThreadConversation({
       >
         <Animated.View
           pointerEvents="box-none"
-          style={{ position: "absolute", left: 0, right: 0, bottom: bottomInset }}
+          style={{ position: "absolute", left: 0, right: 0, bottom: 0 }}
         >
           {showSecretJumpBar ? (
             <PendingSecretJumpBar
@@ -1016,7 +1056,7 @@ export function ThreadConversation({
               }}
             />
           ) : showJumpLatest ? (
-            <View pointerEvents="box-none" style={{ alignItems: "center", paddingBottom: 8 }}>
+            <View pointerEvents="box-none" style={{ alignItems: "center", paddingBottom: 4 }}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Jump to latest messages"
@@ -1030,9 +1070,14 @@ export function ThreadConversation({
                   borderRadius: 20,
                   alignItems: "center",
                   justifyContent: "center",
-                  borderWidth: StyleSheet.hairlineWidth,
+                  borderWidth: 1,
                   borderColor: c.lineStrong,
-                  backgroundColor: pressed ? c.press : c.surface,
+                  backgroundColor: pressed ? c.surface : (c.sheet === c.surface ? c.press : c.sheet),
+                  shadowColor: "#000000",
+                  shadowOpacity: 0.28,
+                  shadowRadius: 6,
+                  shadowOffset: { width: 0, height: 2 },
+                  elevation: 4,
                 })}
               >
                 <Icon name="arrow-down" size={18} color={c.text} />
@@ -1040,7 +1085,22 @@ export function ThreadConversation({
             </View>
           ) : null}
 
-          <View onLayout={handleComposerOverlayLayout} style={{ backgroundColor: c.canvas }}>
+          <View pointerEvents="none" style={{ height: COMPOSER_FADE_HEIGHT, width: "100%" }}>
+            <Svg width="100%" height={COMPOSER_FADE_HEIGHT}>
+              <Defs>
+                <LinearGradient id={composerFadeId} x1="0%" x2="0%" y1="0%" y2="100%">
+                  <Stop offset={0} stopColor={c.canvas} stopOpacity={0} />
+                  <Stop offset={1} stopColor={c.canvas} stopOpacity={1} />
+                </LinearGradient>
+              </Defs>
+              <Rect width="100%" height={COMPOSER_FADE_HEIGHT} fill={`url(#${composerFadeId})`} />
+            </Svg>
+          </View>
+
+          <View
+            onLayout={handleComposerOverlayLayout}
+            style={{ backgroundColor: c.canvas, paddingBottom: bottomInset }}
+          >
             {composerError ? (
               <View style={{ paddingHorizontal: space.md, paddingTop: 4 }}>
                 <ErrorLine error={composerError} onDismiss={() => setActionError(undefined)} />

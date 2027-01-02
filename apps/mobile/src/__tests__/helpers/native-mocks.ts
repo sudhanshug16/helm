@@ -86,6 +86,7 @@ mock.module("react-native", () => ({
     absoluteFill: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
   },
   useColorScheme: () => "dark",
+  Dimensions: { get: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }) },
   useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
   View: host("View"), Text: host("Text"), Image: host("Image"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
@@ -189,6 +190,7 @@ mock.module("react-native-safe-area-context", () => ({
 export const router = { push: (_href?: unknown) => undefined, back: () => undefined, replace: (_href?: unknown) => undefined, canGoBack: () => true };
 export const routeParams: Record<string, string | undefined> = {};
 mock.module("expo-router", () => ({
+  router,
   useRouter: () => router,
   useLocalSearchParams: () => routeParams,
   useRootNavigationState: () => ({ key: "root" }),

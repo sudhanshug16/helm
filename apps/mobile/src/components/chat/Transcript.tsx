@@ -288,6 +288,8 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
 
   const copyBody = plainText(row.parts, { mode: "copy" });
   const hasBubbleContent = citations.length > 0 || texts.length > 0;
+  const mayExceedFoldHeight =
+    citations.length > 0 || copyBody.length >= 180 || (copyBody.match(/\n/g)?.length ?? 0) > 4;
   const metaTitle = [formatTime(row.message.createdAt), machineLabel].filter(Boolean).join(" · ");
 
   const menuItems = useMemo<MenuItem[]>(() => {
@@ -327,24 +329,32 @@ const OwnerMessageRow = memo(function OwnerMessageRow({
             paddingVertical: 9,
           })}
         >
-          <CollapsibleOwnerBody
-            foldKey={row.key}
-            expanded={expanded}
-            bubbleColor={c.bubble}
-            onToggle={() => {
-              onPreservePosition?.(row.key, true);
-              setExpanded((prev) => !prev);
-            }}
-          >
+          {mayExceedFoldHeight ? (
+            <CollapsibleOwnerBody
+              foldKey={row.key}
+              expanded={expanded}
+              bubbleColor={c.bubble}
+              onToggle={() => {
+                onPreservePosition?.(row.key, true);
+                setExpanded((prev) => !prev);
+              }}
+            >
+              <View style={{ gap: 8 }}>
+                {citations.map((citation, index) => (
+                  <CitationCard key={citation.id ?? index} citation={citation} onJumpToMessage={onJumpToMessage} />
+                ))}
+                {texts.map((text, index) => (
+                  <MarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
+                ))}
+              </View>
+            </CollapsibleOwnerBody>
+          ) : (
             <View style={{ gap: 8 }}>
-              {citations.map((citation, index) => (
-                <CitationCard key={citation.id ?? index} citation={citation} onJumpToMessage={onJumpToMessage} />
-              ))}
               {texts.map((text, index) => (
                 <MarkdownText key={index} text={text.markdown} cached onOpenLink={onOpenLink} />
               ))}
             </View>
-          </CollapsibleOwnerBody>
+          )}
         </Pressable>
       ) : null}
 

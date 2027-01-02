@@ -129,13 +129,14 @@ describe("incremental streaming markdown & anti-flicker", () => {
     screen = await openScreen(createElement(StreamingHost));
     await until(() => screen!.text().includes("Start"), "initial stream");
     const initialBlocks = markdownParseStats.blocks;
-    expect(initialBlocks).toBe(4); // p1, p2, p3, tail
+    // p1, p2, p3 parse via Markdown; plain single-line "Start" hits the zero-parse fast path.
+    expect(initialBlocks).toBe(3);
 
-    // Now stream 10 more chunks into paragraph 4: ONLY the 1 tail block should parse each time (0 re-parses of p1/p2/p3).
+    // Now stream 10 more Markdown chunks into paragraph 4: ONLY the 1 tail block should parse each time (0 re-parses of p1/p2/p3).
     markdownParseStats.reset();
     for (let i = 0; i < 10; i++) {
-      setText(`${committedPrefix}Start chunk_${i}`);
-      await until(() => screen!.text().includes(`chunk_${i}`), `chunk ${i}`);
+      setText(`${committedPrefix}Start **chunk ${i}**`);
+      await until(() => screen!.text().includes(`chunk ${i}`), `chunk ${i}`);
     }
     expect(markdownParseStats.blocks).toBe(10);
   });

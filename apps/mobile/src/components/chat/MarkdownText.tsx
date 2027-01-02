@@ -1,6 +1,6 @@
 import { Fragment, memo, useCallback, useMemo, useState, type ReactNode } from "react";
-import { Image, Linking, Modal, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
-import { useRouter, type Href } from "expo-router";
+import { Dimensions, Image, Linking, Modal, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { router, type Href } from "expo-router";
 import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
 import { pod } from "../../lib/helm";
@@ -678,7 +678,7 @@ export function resolveImageUri(src: string | null): string | null {
   return src;
 }
 
-function openLinkDefault(url: string, router: ReturnType<typeof useRouter>) {
+function openLinkDefault(url: string) {
   const debug = parseChatDebugUri(url);
   if (debug) {
     if (debug.kind === "thread") router.push(`/thread/${debug.threadId}` as Href);
@@ -691,6 +691,10 @@ function openLinkDefault(url: string, router: ReturnType<typeof useRouter>) {
   }
   void Linking.openURL(url).catch(() => undefined);
 }
+
+/** Fast check for single plain paragraphs with no Markdown or auto-link syntax (zero parser allocation). */
+const HAS_MARKDOWN_OR_LINK = /[\n\r`*_~[\]\\<>]|^\s{0,3}(?:#|[-*+]|\d+[.)])|\b(?:https?|helm|slack):\/\//i;
+const TEXT_SELECTABLE = Platform.OS !== "android";
 
 /* ------------------------------------------------------------------------ */
 /* Renderer                                                                 */
@@ -764,7 +768,7 @@ function Inline({
   );
 }
 
-function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: boolean }) {
+const CodeBlock = memo(function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: boolean }) {
   const c = useThemeColors();
   const [copied, setCopied] = useState(false);
   return (
@@ -798,11 +802,11 @@ function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: b
       </ScrollView>
     </View>
   );
-}
+});
 
 function MarkdownImageBlock({ src, alt, onLink }: { src: string | null; alt: string; onLink: (url: string) => void }) {
   const c = useThemeColors();
-  const { width } = useWindowDimensions();
+  const width = Dimensions.get("window").width;
   const [failed, setFailed] = useState(false);
   const [lightbox, setLightbox] = useState(false);
   const resolved = resolveImageUri(src);
@@ -884,7 +888,7 @@ function MarkdownImageBlock({ src, alt, onLink }: { src: string | null; alt: str
   );
 }
 
-function MarkdownTable({
+const MarkdownTable = memo(function MarkdownTable({
   headers,
   alignments,
   rows,
@@ -896,7 +900,7 @@ function MarkdownTable({
   renderInline: (value: string) => ReactNode;
 }) {
   const c = useThemeColors();
-  const { width } = useWindowDimensions();
+  const width = Dimensions.get("window").width;
   const colWidths = useMemo(() => {
     return headers.map((header, colIdx) => {
       let longest = header.length;
@@ -919,7 +923,7 @@ function MarkdownTable({
             {headers.map((cell, colIdx) => (
               <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
                 <Text
-                  selectable
+                  selectable={TEXT_SELECTABLE}
                   style={{
                     color: c.muted,
                     fontSize: 12,
@@ -945,7 +949,7 @@ function MarkdownTable({
               {row.map((cell, colIdx) => (
                 <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
                   <Text
-                    selectable
+                    selectable={TEXT_SELECTABLE}
                     style={{
                       color: c.text,
                       fontSize: 13,
@@ -963,7 +967,7 @@ function MarkdownTable({
       </ScrollView>
     </View>
   );
-}
+});
 
 const MarkdownDocView = memo(function MarkdownDocView({
   text,
@@ -975,8 +979,14 @@ const MarkdownDocView = memo(function MarkdownDocView({
   onLink: (url: string) => void;
 }) {
   const c = useThemeColors();
-  const doc = useMemo(() => getParsedDoc(text, cached), [text, cached]);
   const base = { color: c.text, fontSize: typeScale.row.fontSize, lineHeight: typeScale.row.lineHeight };
+  // Fast path: plain single-paragraph text with no Markdown or URLs skips block/inline parsing entirely.
+  const isPlain = !HAS_MARKDOWN_OR_LINK.test(text);
+  const doc = useMemo(() => (isPlain ? null : getParsedDoc(text, cached)), [isPlain, text, cached]);
+  if (isPlain || !doc) {
+    const trimmed = text.trim();
+    return trimmed ? <Text selectable={TEXT_SELECTABLE} style={base}>{trimmed}</Text> : null;
+  }
   const renderInline = (value: string): ReactNode => (
     <Inline nodes={doc.inlines.get(value) ?? parseInline(value)} c={c} onLink={onLink} />
   );
@@ -990,7 +1000,7 @@ const MarkdownDocView = memo(function MarkdownDocView({
               <Text
                 key={position}
                 accessibilityRole="header"
-                selectable
+                selectable={TEXT_SELECTABLE}
                 style={[
                   base,
                   {
@@ -1021,7 +1031,7 @@ const MarkdownDocView = memo(function MarkdownDocView({
           case "quote":
             return (
               <View key={position} style={{ borderLeftWidth: 2, borderLeftColor: c.lineStrong, paddingLeft: 12 }}>
-                <Text selectable style={[base, { color: c.muted }]}>{renderInline(block.text)}</Text>
+                <Text selectable={TEXT_SELECTABLE} style={[base, { color: c.muted }]}>{renderInline(block.text)}</Text>
               </View>
             );
           case "list":
@@ -1056,7 +1066,7 @@ const MarkdownDocView = memo(function MarkdownDocView({
                       </Text>
                     )}
                     <Text
-                      selectable
+                      selectable={TEXT_SELECTABLE}
                       style={[
                         base,
                         { flex: 1 },
@@ -1072,7 +1082,7 @@ const MarkdownDocView = memo(function MarkdownDocView({
           case "rule":
             return <View key={position} style={{ height: 1, backgroundColor: c.line, marginVertical: 4 }} />;
           case "paragraph":
-            return <Text key={position} selectable style={base}>{renderInline(block.text)}</Text>;
+            return <Text key={position} selectable={TEXT_SELECTABLE} style={base}>{renderInline(block.text)}</Text>;
         }
       })}
     </View>
@@ -1092,13 +1102,12 @@ export const MarkdownText = memo(function MarkdownText({
   streaming?: boolean;
   onOpenLink?: (url: string) => void;
 }) {
-  const router = useRouter();
   const handleLink = useCallback(
     (url: string) => {
       if (onOpenLink) onOpenLink(url);
-      else openLinkDefault(url, router);
+      else openLinkDefault(url);
     },
-    [onOpenLink, router],
+    [onOpenLink],
   );
 
   if (!streaming) {
