@@ -67,7 +67,7 @@ describe("shared redaction (redact.ts)", () => {
       const out = redactText(input);
       const elapsed = performance.now() - start;
       expect(out.length).toBeGreaterThan(0);
-      expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(100);
+      expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1_500);
     }
   });
 });

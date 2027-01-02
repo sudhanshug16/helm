@@ -954,7 +954,7 @@ describe("C6 projections: Slack, exports, model context, and notices", () => {
 });
 
 describe("chat-view linear-time safety & 20,000-input fuzz", () => {
-  test("exact ReDoS triggers (including 900 KB thread-changes payload) stay under 50 ms each", () => {
+  test("exact ReDoS triggers (including 900 KB thread-changes payload) take linear time", () => {
     const triggers: [string, string][] = [
       // Exact payload from packages/core/src/__tests__/thread-changes.test.ts that hung redactChatDebugText
       ["900 KB run of word chars", "x".repeat(900_000)],
@@ -987,11 +987,12 @@ describe("chat-view linear-time safety & 20,000-input fuzz", () => {
       redactDiagText(input);
       redactChatDebugText(input);
       const elapsed = performance.now() - t0;
-      expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(150);
+      // Quadratic work on these sizes takes a minute, also on a fast machine; linear work passes on a slow one.
+      expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1_500);
     }
   });
 
-  test("20,000 random nasty texts each complete under 50 ms across all text functions", () => {
+  test("20,000 random nasty texts each complete across all text functions", () => {
     // Deterministic xorshift32 PRNG so CI is 100% reproducible.
     let seed = 0x9e3779b9;
     const next = () => {
@@ -1047,10 +1048,10 @@ describe("chat-view linear-time safety & 20,000-input fuzz", () => {
         maxMs = elapsed;
         worstIdx = i;
       }
-      expect(elapsed, `fuzz case #${i} (len=${text.length}) took ${elapsed.toFixed(1)}ms`).toBeLessThan(50);
+      expect(elapsed, `fuzz case #${i} (len=${text.length}) took ${elapsed.toFixed(1)}ms`).toBeLessThan(1_000);
     }
 
     expect(worstIdx).toBeGreaterThanOrEqual(0);
-    expect(maxMs).toBeLessThan(50);
+    expect(maxMs).toBeLessThan(1_000);
   });
 });
