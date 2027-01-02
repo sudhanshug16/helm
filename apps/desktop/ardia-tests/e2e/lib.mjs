@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -21,8 +22,19 @@ export async function until(what, check, ms = 0) {
   }
 }
 export const seed = async (body) => (await fetch(`http://127.0.0.1:${47243 + 10 * slot}/`, { method: "POST", body: JSON.stringify(body) })).json();
+export function ownerToken() {
+  const helmdData = process.env.HELMD_DATA || (existsSync(`${cache}/helmd/data`) ? readFileSync(`${cache}/helmd/data`, "utf8").trim() : "");
+  const credsPath = helmdData ? `${helmdData}/helm/credentials.json` : "";
+  if (credsPath && existsSync(credsPath)) {
+    const parsed = JSON.parse(readFileSync(credsPath, "utf8"));
+    if (typeof parsed.ownerToken === "string") return parsed.ownerToken;
+  }
+  return process.env.HELM_TOKEN ?? "";
+}
 export async function rpc(method, params = {}) {
-  const body = await (await fetch(`${HELM}/api/rpc`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "t", method, params }) })).json();
+  const tok = ownerToken();
+  const headers = { "content-type": "application/json", ...(tok ? { authorization: `Bearer ${tok}` } : {}) };
+  const body = await (await fetch(`${HELM}/api/rpc`, { method: "POST", headers, body: JSON.stringify({ id: "t", method, params }) })).json();
   if (!body.ok) throw new Error(JSON.stringify(body.error));
   return body.result;
 }

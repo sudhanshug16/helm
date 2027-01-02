@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { resolveHomeDir as resolveEnvHomeDir } from "../util/home-dir";
 import { delimiter, dirname, join } from "node:path";
 import type { HarnessAccess, HubAgents } from "../acp/access";
 
@@ -145,7 +145,7 @@ export function maskSecret(value: string): string {
 }
 
 function resolveHomeDir(opts: ToolConfigOptions): string {
-  return opts.homeDir ?? opts.env?.HOME ?? opts.env?.USERPROFILE ?? homedir();
+  return opts.homeDir ?? resolveEnvHomeDir(opts.env);
 }
 
 function resolveEnv(opts: ToolConfigOptions): Record<string, string | undefined> {

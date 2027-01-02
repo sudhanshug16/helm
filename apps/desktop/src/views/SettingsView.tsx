@@ -778,7 +778,7 @@ export const SETTINGS_TABS = [
   { id: "automations", label: "Automations", icon: Workflow, description: "Background scripts that Helm runs on schedules or events." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
-  { id: "secrets", label: "Secrets", icon: KeyRound, description: "Pending secret requests and write-only secrets on this computer." },
+  { id: "secrets", label: "Secrets", icon: KeyRound, description: "Pending secret requests and write-only secrets." },
   { id: "updates", label: "Updates", icon: Download, description: "Helm versions and updates for your computers and phone." },
 ] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; description: string }[];
 

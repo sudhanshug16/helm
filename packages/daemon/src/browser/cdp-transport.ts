@@ -1,5 +1,5 @@
 import { accessSync, chmodSync, constants, mkdirSync, readdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { resolveHomeDir } from "../util/home-dir";
 import { join } from "node:path";
 import { BrowserError } from "./ardia-hub";
 
@@ -50,7 +50,7 @@ export function detectChromiumBinary(env: Env = process.env): string | undefined
   const readDir = (path: string) => {
     try { return readdirSync(path); } catch { return []; }
   };
-  const home = env.HOME ?? homedir();
+  const home = resolveHomeDir(env);
   const caches = [join(home, ".cache", "ms-playwright"), join(home, "Library", "Caches", "ms-playwright")];
   for (const cache of caches) {
     const versions = readDir(cache).filter((name) => /^chromium-\d+$/.test(name));
@@ -67,22 +67,28 @@ export function detectChromiumBinary(env: Env = process.env): string | undefined
   }
 }
 
-export function chromiumArgs(profileDir: string, headless: boolean): string[] {
+export function chromiumArgs(profileDir: string, headless: boolean, opts?: { mockKeychain?: boolean }): string[] {
   return [
     `--user-data-dir=${profileDir}`, "--remote-debugging-port=0",
-    ...(headless ? ["--headless=new", "--use-mock-keychain", "--password-store=basic"] : []),
+    ...(headless ? ["--headless=new"] : []),
+    ...(opts?.mockKeychain ? ["--use-mock-keychain", "--password-store=basic"] : []),
     "--no-first-run", "--no-default-browser-check", "--disable-sync",
     "--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage",
     "--disable-background-networking", "--window-size=1280,800", "about:blank",
   ];
 }
 
-export async function launchChromium(binary: string, profileDir: string, headless: boolean): Promise<CdpTransport> {
+export async function launchChromium(
+  binary: string,
+  profileDir: string,
+  headless: boolean,
+  opts?: { mockKeychain?: boolean },
+): Promise<CdpTransport> {
   mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   chmodSync(profileDir, 0o700);
   // Web pages have no business near helmd's credentials, so its browser doesn't get them either.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^HELM_|TOKEN|SECRET|PASSWORD|KEY/i.test(name)));
-  const proc = Bun.spawn([binary, ...chromiumArgs(profileDir, headless)], {
+  const proc = Bun.spawn([binary, ...chromiumArgs(profileDir, headless, opts)], {
     env,
     stdin: "ignore", stdout: "ignore", stderr: "pipe",
   });

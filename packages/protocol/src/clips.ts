@@ -60,8 +60,12 @@ export const ClipRecord = z.object({
   summary: z.string().optional(),
   actionItems: z.array(z.string()).default([]),
   chapters: z.array(ClipChapter).default([]),
+  /** Per-clip secret authorizing a shared pod clip link (`/clips/<id>?share=<secret>`). */
+  shareSecret: z.string().min(16).max(128).optional(),
   /** Relative watch URL served by the pod (`/clips/<id>`). */
   watchPath: z.string().optional(),
+  /** Relative shared watch URL carrying only this clip's own secret (`/clips/<id>?share=<secret>`). */
+  sharePath: z.string().optional(),
   /** Relative video stream URL served by the pod (`/clips/<id>/video`). */
   videoPath: z.string().optional(),
   /** Relative thumbnail URL served by the pod (`/clips/<id>/thumb`). */

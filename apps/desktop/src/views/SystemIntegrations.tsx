@@ -115,19 +115,25 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
   </Modal>;
 }
 
-/** Local secrets on this pod: names only; values are write-only and never come back over RPC. */
+/** Write-only secrets: names only; values never come back over RPC. Synced secrets travel through your Hub unless marked local-only. */
 function SecretsPanel() {
   const { callSystem, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify })));
   const [names, setNames] = useState<string[]>();
+  const [localOnlyNames, setLocalOnlyNames] = useState<Set<string>>(() => new Set());
   const [loadError, setLoadError] = useState<string>();
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
+  const [localOnly, setLocalOnly] = useState(false);
   const [confirming, setConfirming] = useState<string>();
   const action = useAction();
   const load = async (signal?: AbortSignal) => {
     try {
       const result = await callSystem("secrets.list", {}, signal);
-      if (!signal?.aborted) { setNames(result.names); setLoadError(undefined); }
+      if (!signal?.aborted) {
+        setNames(result.names);
+        setLocalOnlyNames(new Set(result.localOnly ?? []));
+        setLoadError(undefined);
+      }
     } catch (error) {
       if (!signal?.aborted) setLoadError(errorText(error));
     }
@@ -139,11 +145,14 @@ function SecretsPanel() {
   }, [callSystem]);
   const validName = /^[\w./-]+$/.test(name.trim());
   return <Panel title="Secrets" icon={KeyRound} actions={names && <span className="text-xs text-fg-3 tnum">{names.length}</span>}>
+    <p className="border-b border-line px-4 py-2.5 text-xs leading-relaxed text-fg-3">
+      Saved for all your computers (through your Hub) by default. The company server can read synced secrets. Choose &ldquo;Only on this computer&rdquo; for keys you want to keep local.
+    </p>
     <form className="flex flex-wrap items-end gap-2 border-b border-line p-4" onSubmit={(event) => {
       event.preventDefault();
       const key = name.trim();
       void action.run(async () => {
-        const { ref } = await callSystem("secrets.set", { name: key, value });
+        const { ref } = await callSystem("secrets.set", { name: key, value, ...(localOnly ? { localOnly: true } : {}) });
         setValue("");
         setName("");
         await load();
@@ -155,9 +164,14 @@ function SecretsPanel() {
       <label className="label min-w-[180px] flex-[2]">Value<input className="field font-mono text-sm" type="password" value={value} onChange={(e) => setValue(e.target.value)}
         required placeholder="Write-only · never shown again" autoComplete="new-password" spellCheck={false} /></label>
       <button className="btn btn-primary h-8" disabled={action.busy || !validName || !value}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Plus size={12} />} Save</button>
+      <label className="mt-1 inline-flex basis-full cursor-pointer items-center gap-1.5 text-xs text-fg-2">
+        <input type="checkbox" className="size-3.5 accent-[var(--c-fg-2)]" checked={localOnly} onChange={(e) => setLocalOnly(e.target.checked)} />
+        <span>Only on this computer</span>
+      </label>
       {name.trim() && !validName && <p role="alert" className="basis-full text-2xs text-bad">Secret names can use letters, numbers, _, ., /, and - (no spaces).</p>}
     </form>
     {names ? names.length ? names.map((secret) => <Row key={secret} icon={KeyRound} title={secret} detail={`secret:${secret}`} mono>
+      {localOnlyNames.has(secret) && <Pill tone="quiet">Only on this computer</Pill>}
       <span className="font-mono text-2xs text-fg-3" aria-label="Value hidden">••••••••</span>
       <button className="icon-btn size-6" title="Copy reference" aria-label={`Copy reference to ${secret}`} onClick={() => void action.run(async () => {
         await navigator.clipboard.writeText(`secret:${secret}`);

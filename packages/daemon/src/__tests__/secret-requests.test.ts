@@ -7,7 +7,7 @@ import { SecretStore } from "../secrets";
 import { SecretRequestManager } from "../secrets/secret-requests";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
-import { cleanupDirs, openStream, startDaemon } from "./helpers";
+import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon } from "./helpers";
 
 afterAll(cleanupDirs);
 
@@ -178,7 +178,7 @@ test("the role-scoped MCP transport returns only the reference from a submitted 
   try {
     const waiting = fetch(`${t.url}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-helm-role": "helm" },
+      headers: { "content-type": "application/json", authorization: `Bearer ${OWNER_TOKEN}`, "x-helm-role": "helm" },
       body: JSON.stringify({
         jsonrpc: "2.0", id: 1, method: "tools/call",
         params: { name: "helm_request_secret", arguments: card },

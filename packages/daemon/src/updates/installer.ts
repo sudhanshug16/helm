@@ -2,7 +2,8 @@ import { execFile, spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readlink, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
+import { resolveHomeDir } from "../util/home-dir";
 import { basename, dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -101,7 +102,7 @@ export class UpdateInstaller {
     this.os = hooks.platform ?? process.platform;
     this.env = hooks.env ?? process.env;
     this.platform = this.env.HELM_SELF_UPDATE === "0" ? "" : platformKey(this.os, hooks.arch);
-    this.home = hooks.home ?? homedir();
+    this.home = hooks.home ?? resolveHomeDir(this.env);
     this.run = hooks.run ?? run;
     this.detached = hooks.detached ?? detached;
   }

@@ -10,7 +10,7 @@ import { ClipsService } from "../clips/service";
 import { limitBody } from "../util/body-limit";
 import { silentLogger } from "../util/log";
 import { readMultipart } from "../util/multipart";
-import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
 const MB = 1024 * 1024;
 let t: TestDaemon;
@@ -98,7 +98,7 @@ describe("clip uploads", () => {
       const status = await new Promise<number>((resolve, reject) => {
         const req = request(`${t.url}/api/clips/upload`, {
           method: "POST",
-          headers: { "content-type": `multipart/form-data; boundary=${B}`, ...(framing === "declared" && { "content-length": open.length + pieces * MB + rest.length }) },
+          headers: { authorization: `Bearer ${OWNER_TOKEN}`, "content-type": `multipart/form-data; boundary=${B}`, ...(framing === "declared" && { "content-length": open.length + pieces * MB + rest.length }) },
         }, (res) => { res.resume(); resolve(res.statusCode!); });
         req.on("error", reject);
         void (async () => {
@@ -120,7 +120,7 @@ describe("clip uploads", () => {
     const { hostname, port } = new URL(t.url);
     const socket = connect(Number(port), hostname);
     socket.on("error", () => {});
-    socket.write(`POST /api/clips/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=${B}\r\nContent-Length: ${5 * MB}\r\n\r\n`);
+    socket.write(`POST /api/clips/upload HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${OWNER_TOKEN}\r\nContent-Type: multipart/form-data; boundary=${B}\r\nContent-Length: ${5 * MB}\r\n\r\n`);
     socket.write(clipBody(Buffer.alloc(MB)).subarray(0, -40));
     await until(() => leftovers(uploads).length === 1);
     socket.destroy();
@@ -220,7 +220,7 @@ describe("every other route keeps a body limit", () => {
         c.enqueue(new Uint8Array(MB));
       },
     });
-    const res = await fetch(`${t.url}/api/rpc`, { method: "POST", body, duplex: "half" } as RequestInit).catch(() => undefined);
+    const res = await fetch(`${t.url}/api/rpc`, { method: "POST", headers: { authorization: `Bearer ${OWNER_TOKEN}` }, body, duplex: "half" } as RequestInit).catch(() => undefined);
     if (res) expect(res.status).toBe(413);
     expect(sent).toBeLessThan(200 * MB);
   }, 20_000);

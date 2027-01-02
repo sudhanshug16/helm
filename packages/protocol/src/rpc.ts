@@ -409,9 +409,9 @@ export const DaemonSystemMethods = {
     "Refresh an MCP server's OAuth access token now."),
   "mcp.oauth.disconnect": method(z.object({ serverId: z.string().min(1) }), Ok,
     "Sign out of an MCP server: revoke (best effort) and delete its OAuth tokens and registered client."),
-  "secrets.list": method(Empty, z.object({ names: z.array(z.string()) }), "Names of local secrets (never values)."),
-  "secrets.set": method(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1) }), z.object({ ref: z.string() }),
-    "Store a local secret (referenced as secret:<name>)."),
+  "secrets.list": method(Empty, z.object({ names: z.array(z.string()), localOnly: z.array(z.string()).optional() }), "Names of stored secrets (never values)."),
+  "secrets.set": method(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1), localOnly: z.boolean().optional() }), z.object({ ref: z.string() }),
+    "Store a secret (referenced as secret:<name>); set localOnly to keep it only on this computer."),
   "secrets.delete": method(z.object({ name: z.string().regex(/^[\w./-]+$/) }), z.object({ deleted: z.boolean() }), "Delete a local secret."),
   "agents.internal_model.get": method(Empty, z.object({
     config: InternalModelConfig,

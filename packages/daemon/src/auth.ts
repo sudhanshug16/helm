@@ -14,12 +14,59 @@ export function isLoopbackHost(host: string | null): boolean {
   return !!host && /^((?:helm\.)?localhost|\[::1\]|127(?:\.\d{1,3}){3})(:\d{1,5})?$/i.test(host);
 }
 
-const LOCAL_ORIGIN = /^(https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\]|(?:tauri|helm)\.localhost)(:\d+)?|tauri:\/\/localhost)$/i;
+const OWN_LOOPBACK_HOSTS = new Set(["helm.localhost", "localhost", "127.0.0.1", "[::1]"]);
 
-/** Browser origins allowed for CORS and WebSocket upgrades. */
-export function isAllowedOrigin(origin: string | null, config: Pick<DaemonConfig, "allowedOrigins">): boolean {
+function parseHttpPort(u: URL): number {
+  if (u.port) return Number(u.port);
+  return u.protocol === "https:" ? 443 : 80;
+}
+
+/**
+ * True ONLY when `host` names this helmd's own loopback hostname (`helm.localhost`, `localhost`,
+ * `127.0.0.1`, or `[::1]`) on one of the exact ports this helmd is listening on.
+ */
+export function isOwnHelmdHost(host: string | null, ownPorts: readonly number[]): boolean {
+  if (!host || ownPorts.length === 0) return false;
+  try {
+    const u = new URL(`http://${host}`);
+    if (u.username || u.password || u.pathname !== "/" || u.search || u.hash) return false;
+    if (!OWN_LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) return false;
+    return ownPorts.includes(parseHttpPort(u));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True ONLY when `origin` is helmd's own served web origin: exact scheme (`http:`),
+ * own loopback hostname (`helm.localhost`, `localhost`, `127.0.0.1`, `[::1]`), and exact bound port.
+ */
+export function isOwnHelmdOrigin(origin: string | null, ownPorts: readonly number[]): boolean {
+  if (!origin || ownPorts.length === 0) return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== "http:") return false;
+    if (u.origin.toLowerCase() !== origin.toLowerCase()) return false;
+    if (!OWN_LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) return false;
+    return ownPorts.includes(parseHttpPort(u));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Browser origins allowed for CORS and WebSocket upgrades:
+ * - No `Origin` header (non-browser callers — auth still requires a bearer/query token),
+ * - This helmd's exact own origin (`http://(helm.localhost|localhost|127.0.0.1|[::1]):<ownPort>`), or
+ * - Explicitly configured `config.allowedOrigins`.
+ */
+export function isAllowedOrigin(
+  origin: string | null,
+  config: Pick<DaemonConfig, "allowedOrigins">,
+  ownPorts: readonly number[] = [],
+): boolean {
   if (!origin) return true;
-  if (LOCAL_ORIGIN.test(origin)) return true;
+  if (isOwnHelmdOrigin(origin, ownPorts)) return true;
   return config.allowedOrigins.includes(origin);
 }
 
@@ -58,6 +105,8 @@ export interface DeviceTokenMatch {
 export interface OwnerAuthOptions {
   allowQueryToken?: boolean;
   requireBearer?: boolean;
+  /** Exact bound ports of this helmd instance (required for tokenless own-page access). */
+  ownPorts?: readonly number[];
   verifyDeviceToken?: (token: string) => DeviceTokenMatch | null;
 }
 
@@ -68,11 +117,13 @@ export interface OwnerAuthResult {
 
 /**
  * Owner authentication with optional matched per-device metadata:
- * - `Authorization: Bearer <ownerToken | meshToken | pairedDeviceToken>` (mobile, remote desktop, MCP clients);
- * - `?token=` on WebSocket upgrades (browsers cannot set headers);
- * - unauthenticated loopback requests from a local Host/Origin (the desktop
- *   app on the same machine), unless `allowLoopbackNoAuth` is off or
- *   `requireBearer` is set (device routes).
+ * - `Authorization: Bearer <ownerToken | meshToken | pairedDeviceToken>` (CLI, Blood app, Ardia plugin,
+ *   agents' `/mcp`, mobile, remote desktop);
+ * - `?token=` on WebSocket upgrades and browser media/file URLs;
+ * - tokenless access ONLY for helmd's own served web page on loopback: exact scheme (`http:`),
+ *   own loopback host and bound port (`Origin: http://<host>` matching `Host` and `ownPorts`),
+ *   or same-origin browser subresource/navigation without `Origin` carrying `Sec-Fetch-Site: same-origin`.
+ *   Requests with neither a valid token nor own-page headers are rejected (401).
  */
 export function authenticateOwnerInfo(
   req: Request,
@@ -92,14 +143,23 @@ export function authenticateOwnerInfo(
     const t = new URL(req.url).searchParams.get("token");
     if (t) return checkToken(t);
   }
-  if (opts.requireBearer) return { ok: false };
+  if (opts.requireBearer || !config.allowLoopbackNoAuth) return { ok: false };
+  if (!isLoopbackAddress(ip)) return { ok: false };
+
+  const ownPorts = opts.ownPorts ?? (config.port > 0 ? [config.port] : []);
+  const host = req.headers.get("host");
+  if (!isOwnHelmdHost(host, ownPorts)) return { ok: false };
+
   const origin = req.headers.get("origin");
-  const ok =
-    config.allowLoopbackNoAuth &&
-    isLoopbackAddress(ip) &&
-    isLoopbackHost(req.headers.get("host")) &&
-    (!origin || LOCAL_ORIGIN.test(origin));
-  return { ok };
+  if (origin) {
+    const exactMatch =
+      isOwnHelmdOrigin(origin, ownPorts) &&
+      origin.toLowerCase() === `http://${host!.toLowerCase()}`;
+    return { ok: exactMatch };
+  }
+  // No Origin header: allow without a token ONLY for browser same-origin subresources/navigations.
+  const fetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  return { ok: fetchSite === "same-origin" };
 }
 
 export function authenticateOwner(

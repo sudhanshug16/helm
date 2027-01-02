@@ -51,7 +51,7 @@ describe("system.diagnostics_bundle", () => {
   test("requires the owner token like every other system method", async () => {
     const t = await startDaemon({ config: { allowLoopbackNoAuth: false } });
     cleanups.push(() => t.stop());
-    expect((await t.rpcRaw("system.diagnostics_bundle", {})).status).toBe(401);
+    expect((await t.rpcRaw("system.diagnostics_bundle", {}, {})).status).toBe(401);
     const authed = await t.rpcRaw("system.diagnostics_bundle", {}, { authorization: `Bearer ${OWNER_TOKEN}` });
     expect(authed.status).toBe(200);
     expect(authed.body.ok).toBe(true);

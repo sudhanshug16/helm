@@ -21,7 +21,13 @@ afterAll(async () => {
 describe("health + canonical RPC", () => {
   test("GET /health and /api/health report pod, version, runs, browser, peers", async () => {
     for (const path of ["/health", "/api/health"]) {
-      const res = await fetch(`${t.url}${path}`);
+      const anon = await fetch(`${t.url}${path}`);
+      expect(anon.status).toBe(200);
+      const anonBody = (await anon.json()) as Record<string, any>;
+      expect(anonBody.ok).toBe(true);
+      expect(anonBody.peers).toBeUndefined();
+
+      const res = await fetch(`${t.url}${path}`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } });
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, any>;
       expect(body.ok).toBe(true);
@@ -41,9 +47,9 @@ describe("health + canonical RPC", () => {
     expect(task.key).toBe("T-1");
     const list = RpcMethods["tasks.list"].output.parse(await t.rpc("tasks.list", {}));
     expect(list.items.map((x) => x.id)).toContain(task.id);
-    const { body } = await t.rpcRaw("nope.method", {});
+    const { body } = await t.rpcRaw("nope.method", {}, { authorization: `Bearer ${OWNER_TOKEN}` });
     expect(RpcResponse.parse(body)).toMatchObject({ ok: false, error: { code: "not_found" } });
-    const bad = await t.rpcRaw("tasks.create", { title: "" });
+    const bad = await t.rpcRaw("tasks.create", { title: "" }, { authorization: `Bearer ${OWNER_TOKEN}` });
     expect(bad.body.error.code).toBe("bad_request");
   });
 
@@ -59,7 +65,7 @@ describe("health + canonical RPC", () => {
   test("remote clients need the bearer token; loopback no-auth can be disabled", async () => {
     const locked = await startDaemon({ config: { allowLoopbackNoAuth: false } });
     try {
-      const anon = await locked.rpcRaw("system.health", {});
+      const anon = await locked.rpcRaw("system.health", {}, {});
       expect(anon.status).toBe(401);
       const authed = await locked.rpcRaw("system.health", {}, { authorization: `Bearer ${OWNER_TOKEN}` });
       expect(authed.body.ok).toBe(true);
@@ -77,9 +83,11 @@ describe("health + canonical RPC", () => {
   test("foreign browser origins are rejected (CORS + WS upgrade)", async () => {
     const pre = await fetch(`${t.url}/api/rpc`, { method: "OPTIONS", headers: { origin: "https://evil.example", "access-control-request-method": "POST" } });
     expect(pre.status).toBe(403);
-    const ok = await fetch(`${t.url}/api/rpc`, { method: "OPTIONS", headers: { origin: "tauri://localhost", "access-control-request-method": "POST" } });
+    const otherLocal = await fetch(`${t.url}/api/rpc`, { method: "OPTIONS", headers: { origin: "http://localhost:3000", "access-control-request-method": "POST" } });
+    expect(otherLocal.status).toBe(403);
+    const ok = await fetch(`${t.url}/api/rpc`, { method: "OPTIONS", headers: { origin: t.url, "access-control-request-method": "POST" } });
     expect(ok.status).toBe(204);
-    expect(ok.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
+    expect(ok.headers.get("access-control-allow-origin")).toBe(t.url);
     const ws = await fetch(`${t.url}/ws/events`, { headers: { origin: "https://evil.example", upgrade: "websocket", connection: "Upgrade" } });
     expect(ws.status).toBe(403);
   });
@@ -189,7 +197,12 @@ describe("/mcp server", () => {
   const mcp = async (body: unknown, headers: Record<string, string> = {}) => {
     const res = await fetch(`${t.url}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+      headers: {
+        authorization: `Bearer ${OWNER_TOKEN}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...headers,
+      },
       body: JSON.stringify(body),
     });
     return { res, body: res.status === 202 ? undefined : ((await res.json()) as any) };

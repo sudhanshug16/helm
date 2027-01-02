@@ -1,13 +1,13 @@
 import { ACP_PRESETS, type AcpPreset, type ModelConfig } from "@helm/protocol";
 import { existsSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { resolveHomeDir } from "../util/home-dir";
 import { delimiter, isAbsolute, join } from "node:path";
 
 export type Env = Record<string, string | undefined>;
 
 /** Install locations searched in addition to PATH (daemons often start with a minimal PATH). */
 export function knownLocations(env: Env): string[] {
-  const home = env.HOME || homedir();
+  const home = resolveHomeDir(env);
   return [
     join(home, ".local", "bin"),
     join(home, ".bun", "bin"),

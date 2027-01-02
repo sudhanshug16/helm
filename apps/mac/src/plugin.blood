@@ -66,10 +66,20 @@ pub fn copy(p: Places, saved: helm.ardia.Saved) -> Copy needs { std.sys.Fs } {
     .Changed
 }
 
-@derive(std.Json) priv struct Address { url: str = "", key: str = "" }
+@derive(std.Json) priv struct Address { url: str = "", key: str = "", token: str = "" }
 priv fn address(p: Places) -> Address needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(p.address()) catch { _ => return Address {} }
     std.json.decode<Address>(text) catch { std.json.Bad { .. } => Address {} }
+}
+
+/// Update `helm.json` (0600) with helmd's current owner token so the plugin can authenticate over HTTP and WebSocket.
+pub fn sync_token(p: Places, saved: helm.ardia.Saved, token: str) needs { std.sys.Fs } {
+    if !saved.added || token.is_empty() { return }
+    let a = address(p)
+    if a.url != p.page || a.key != saved.key || a.token == token { return }
+    try { helm.ardia.write_private(p.address(), std.json.encode(Address { url: a.url, key: a.key, token: token.clone() }))? } catch {
+        std.sys.IoError { .. } => {}
+    }
 }
 
 /// Ardia still has what this app put there: the plugin, and the file that says where this app's helmd is.

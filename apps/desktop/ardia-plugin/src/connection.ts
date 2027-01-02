@@ -38,16 +38,18 @@ export class Connection {
 
   async start() {
     // Helm's address is the person's choice. Without one the plugin stays quiet instead of guessing a port.
+    let fileToken: string | null = null;
     try {
-      const { url, key } = JSON.parse(await readText(`${paths().configDir}/helm.json`));
+      const { url, key, token } = JSON.parse(await readText(`${paths().configDir}/helm.json`));
       if (typeof url === "string" && /^https?:\/\//.test(url)) {
         this.appKey = typeof key === "string" ? key : "";
+        fileToken = typeof token === "string" && token.trim() ? token.trim() : null;
         this.base = url.replace(/\/+$/, "");
         this.api = this.base.replace(/\/\/helm\.localhost(?=:|$)/, "//127.0.0.1");
       }
     } catch { /* not set up yet */ }
     if (!this.base) { console.log("[helm] no address in helm.json"); this.changed(); return; }
-    this.token = await secret("token").catch(() => null);
+    this.token = fileToken ?? (await secret("token").catch(() => null));
     message.on((event: { id: number; data: string }) => {
       if (event.id === this.socket) this.hear(event.data);
       else if (!this.socket) this.early.push(event);

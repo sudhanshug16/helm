@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { hostname } from "node:os";
+import { resolveHomeDir as resolveEnvHomeDir } from "../util/home-dir";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -362,7 +363,7 @@ const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 /* ----------------------------- Credentials ----------------------------- */
 
 function resolveHomeDir(deps: HubCliDeps): string {
-  return deps.homeDir ?? deps.env?.HOME ?? deps.env?.USERPROFILE ?? homedir();
+  return deps.homeDir ?? resolveEnvHomeDir(deps.env);
 }
 
 function resolveDataDir(deps: HubCliDeps): string {

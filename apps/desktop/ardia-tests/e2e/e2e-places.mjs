@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { ardia, HELM, named, page, rpc, seed, sleep, suite, until } from "./lib.mjs";
+import { ardia, HELM, named, ownerToken, page, rpc, seed, sleep, suite, until } from "./lib.mjs";
 const app = ardia(process.env.NAME ?? named("d1"));
 const ids = await seed({ op: "ids" });
 const { task } = await rpc("tasks.create", { title: "Plan the offsite", status: "working" });
@@ -132,7 +132,7 @@ await suite([
   ["the New Tab gets Clips and the shortcut once there are any", async () => {
     await newTab(); shot("newtab-before"); const area = "1100:500:300:350", before = crop(area);
     const form = new FormData(); form.set("meta", JSON.stringify({ title: "Demo", durationMs: 1000 })); form.set("video", new Blob(["x"], { type: "video/webm" }), "video.webm");
-    assert.equal((await fetch(`${HELM}/api/clips/upload`, { method: "POST", body: form })).status, 201);
+    assert.equal((await fetch(`${HELM}/api/clips/upload`, { method: "POST", headers: { authorization: `Bearer ${ownerToken()}` }, body: form })).status, 201);
     const helm = helmApp(); await sleep(4200); await newTab(); await until("asked", () => helm.calls.length); await sleep(500); shot("newtab-after");
     assert.deepEqual(helm.calls[0], ["pointAsk.get", "scratch-key"]); assert.notEqual(crop(area), before);
     // Work, then All chats, under the search field.
