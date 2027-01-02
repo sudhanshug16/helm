@@ -71,15 +71,29 @@ describe("AntigravityHubProxy (loopback-only scoped Gemini proxy)", () => {
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { "x-goog-api-key": "wrong-token" } })).status).toBe(401);
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { "x-goog-api-key": "hk_real_hub_secret_key" } })).status).toBe(401);
 
-    // Non-loopback TCP IP, non-loopback Host, Origin, or proxy forwarding headers -> 403.
+    // Non-loopback TCP IP, non-loopback or wrong-port Host, Origin, Cookie, Sec-Fetch-Site != "none", or proxy forwarding headers -> 403.
     const auth = { "x-goog-api-key": grant.token };
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { ip: "100.75.158.99", headers: auth })).status).toBe(403);
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { ip: "192.168.1.5", headers: auth })).status).toBe(403);
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { ip: undefined, headers: auth })).status).toBe(403);
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { host: "evil.example:4242", headers: auth })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { host: "127.0.0.1:9999", headers: auth })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { host: "localhost:9999", headers: auth })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { host: "127.0.0.2:4242", headers: auth })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { host: "127.0.0.1", headers: auth })).status).toBe(403);
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, origin: "http://127.0.0.1:4242" } })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, cookie: "helm_session=1" } })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, "sec-fetch-site": "cross-site" } })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, "sec-fetch-site": "same-origin" } })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, "sec-fetch-site": "same-site" } })).status).toBe(403);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, "sec-fetch-site": "" } })).status).toBe(403);
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, "x-forwarded-for": "127.0.0.1" } })).status).toBe(403);
     expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, forwarded: "for=127.0.0.1" } })).status).toBe(403);
+
+    // Sec-Fetch-Site: none and own loopback host aliases on the exact port are allowed.
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { headers: { ...auth, "sec-fetch-site": "none" } })).status).toBe(200);
+    expect((await call(`${ANTIGRAVITY_PROXY_PREFIX}/v1beta/models`, { host: "localhost:4242", headers: auth })).status).toBe(200);
+    upstreamSeen.length = 0;
 
     // Disallowed paths and path-traversal / encoding tricks -> 403.
     for (const badPath of [

@@ -8,7 +8,7 @@
  * forwards to the Hub's Antigravity provider with the real Hub key — streaming both ways and
  * propagating cancellation and idle/body limits.
  */
-import { bearerOf, isLoopbackAddress, isLoopbackHost } from "../auth";
+import { bearerOf, isLoopbackAddress, isOwnHelmdHost } from "../auth";
 import { DEFAULT_MAX_BODY_BYTES } from "../util/body-limit";
 import { randomToken, safeEqual } from "../util/crypto";
 import { errorMessage, type Logger } from "../util/log";
@@ -39,6 +39,8 @@ export interface AntigravityProxyGrant {
 export interface AntigravityHubProxyOptions {
   /** Base loopback URL of this proxy (e.g. `http://127.0.0.1:4242/api/internal/antigravity-proxy`). */
   baseUrl: () => string;
+  /** Exact bound ports of this helmd listener (defaults to the port in `baseUrl()`). */
+  ownPorts?: () => readonly number[];
   fetch?: typeof fetch;
   idleTimeoutMs?: number;
   maxBodyBytes?: number;
@@ -183,12 +185,27 @@ export class AntigravityHubProxy {
     return matched;
   }
 
+  private allowedPorts(): readonly number[] {
+    if (this.opts.ownPorts) return this.opts.ownPorts();
+    try {
+      const u = new URL(this.opts.baseUrl());
+      const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+      return Number.isFinite(port) && port > 0 ? [port] : [];
+    } catch {
+      return [];
+    }
+  }
+
   async handle(req: Request, ip: string | undefined, opts: { onActivity?: () => void } = {}): Promise<Response> {
-    // Strictly loopback: peer TCP address, loopback Host header, no browser Origin, no proxy forwarding headers.
+    // Strictly loopback: peer TCP address, exact own loopback Host+port, no browser Origin/Cookie/Sec-Fetch-Site (other than absent or "none"), no proxy forwarding headers.
+    const secFetchSite = req.headers.get("sec-fetch-site");
+    const badFetchSite = secFetchSite !== null && secFetchSite.trim().toLowerCase() !== "none";
     if (
       !isLoopbackAddress(ip)
-      || !isLoopbackHost(req.headers.get("host"))
+      || !isOwnHelmdHost(req.headers.get("host"), this.allowedPorts())
+      || badFetchSite
       || req.headers.has("origin")
+      || req.headers.has("cookie")
       || req.headers.has("x-forwarded-for")
       || req.headers.has("forwarded")
     ) {

@@ -424,6 +424,7 @@ export class HelmDaemon {
     this.env = env;
     this.antigravityProxy = new AntigravityHubProxy({
       baseUrl: () => `${httpUrl(localConnectHost(this.config.host), this.port)}${ANTIGRAVITY_PROXY_PREFIX}`,
+      ownPorts: () => this.ownPorts(),
       fetch: opts.fetch,
       isHubKeyValid: (apiKey) => this.hubClient.agentMode() !== "never" && this.hubClient.getActiveConnection()?.apiKey === apiKey,
       logger: this.logger,
