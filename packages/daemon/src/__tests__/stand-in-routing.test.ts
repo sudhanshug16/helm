@@ -17,6 +17,7 @@ import { createHubServer } from "../../../hub/src/server";
 import type { Harness } from "../acp/access";
 import {
   allowsStandIn,
+  canStandInFor,
   Computers,
   standInConfig,
   standInOrder,
@@ -244,6 +245,128 @@ describe("stand-in selection rules", () => {
     // Role with a folder remoteA lacks -> no stand-in
     const folderRole: AgentRole = { ...role, modelConfig: { ...role.modelConfig, acpCwd: "/only/on/laptop" } };
     expect(computers.bestCandidates([selfId, remoteA, remoteB], folderRole)).toBeUndefined();
+  });
+
+  test("canStandInFor least-privilege table across every harness x restriction", () => {
+    const acpKeys = ["claude-acp", "codex-acp", "gemini-acp", "antigravity-acp", "opencode"] as const;
+    const apiKeys = ["api:anthropic", "api:openai", "api:gemini", "api:openrouter"] as const;
+    const allCandidates = [...acpKeys, ...apiKeys, "command:/bin/x", "api:openai-compatible", "custom"] as const;
+
+    type OriginSpec = { name: string; key: string; config: ModelConfig };
+    const origins: OriginSpec[] = [
+      ...acpKeys.map((preset) => ({ name: preset, key: preset, config: { provider: "acp" as const, model: "default", acpPreset: preset } })),
+      { name: "custom-cmd", key: "command:/opt/bin/custom", config: { provider: "acp", model: "default", acpPreset: "custom", acpCommand: "/opt/bin/custom" } },
+      { name: "api:anthropic", key: "api:anthropic", config: { provider: "anthropic", model: "claude-sonnet-4-6" } },
+      { name: "api:openai", key: "api:openai", config: { provider: "openai", model: "gpt-5" } },
+      { name: "api:gemini", key: "api:gemini", config: { provider: "gemini", model: "gemini-4-neon" } },
+      { name: "api:openrouter", key: "api:openrouter", config: { provider: "openrouter", model: "openrouter/auto" } },
+    ];
+
+    const restrictions: {
+      name: string;
+      patch: (c: ModelConfig) => ModelConfig;
+      ctx: { folderAvailable?: boolean; fromOutside?: boolean };
+      expectAllowed: (o: OriginSpec, cand: string) => boolean;
+    }[] = [
+      {
+        name: "unrestricted",
+        patch: (c) => c,
+        ctx: {},
+        expectAllowed: (o, cand) => {
+          if (o.name === "custom-cmd" || cand === o.key) return false;
+          if ((apiKeys as readonly string[]).includes(cand)) return true;
+          return (acpKeys as readonly string[]).includes(cand) && o.config.provider === "acp";
+        },
+      },
+      {
+        name: "fromOutside",
+        patch: (c) => c,
+        ctx: { fromOutside: true },
+        expectAllowed: (o, cand) => {
+          if (o.name === "custom-cmd" || cand === o.key) return false;
+          if ((apiKeys as readonly string[]).includes(cand)) return true;
+          return (acpKeys as readonly string[]).includes(cand) && o.config.provider === "acp";
+        },
+      },
+      {
+        name: "acpCwd (folder known)",
+        patch: (c) => (c.provider === "acp" ? { ...c, acpCwd: "/workspace/repo" } : c),
+        ctx: { folderAvailable: true },
+        expectAllowed: (o, cand) => {
+          if (o.name === "custom-cmd" || cand === o.key) return false;
+          if (o.config.provider === "acp") return (acpKeys as readonly string[]).includes(cand);
+          return (apiKeys as readonly string[]).includes(cand);
+        },
+      },
+      {
+        name: "acpCwd (folder missing)",
+        patch: (c) => (c.provider === "acp" ? { ...c, acpCwd: "/workspace/repo" } : c),
+        ctx: { folderAvailable: false },
+        expectAllowed: (o, cand) => {
+          if (o.name === "custom-cmd" || cand === o.key) return false;
+          if (o.config.provider === "acp") return false;
+          return (apiKeys as readonly string[]).includes(cand);
+        },
+      },
+      {
+        name: "acpCwd (folder unknown)",
+        patch: (c) => (c.provider === "acp" ? { ...c, acpCwd: "/workspace/repo" } : c),
+        ctx: {},
+        expectAllowed: (o, cand) => {
+          if (o.name === "custom-cmd" || cand === o.key) return false;
+          if (o.config.provider === "acp") return false;
+          return (apiKeys as readonly string[]).includes(cand);
+        },
+      },
+      {
+        name: "acpArgs (custom sandbox/permission flags)",
+        patch: (c) => (c.provider === "acp" ? { ...c, acpArgs: ["--sandbox", "read-only"] } : c),
+        ctx: { folderAvailable: true },
+        expectAllowed: (o, cand) => {
+          if (o.name === "custom-cmd" || cand === o.key) return false;
+          if (o.config.provider === "acp") return false;
+          return (apiKeys as readonly string[]).includes(cand);
+        },
+      },
+    ];
+
+    for (const r of restrictions) {
+      for (const o of origins) {
+        const cfg = r.patch(o.config);
+        for (const cand of allCandidates) {
+          expect(
+            { restriction: r.name, origin: o.name, cand, allowed: canStandInFor(cfg, cand, r.ctx) },
+          ).toEqual(
+            { restriction: r.name, origin: o.name, cand, allowed: r.expectAllowed(o, cand) },
+          );
+        }
+      }
+    }
+
+    // Direct-API stand-in carries over allowedTools, allowedMcpServers, maxTokens, and temperature verbatim.
+    const core = new HelmCore({ path: ":memory:", seedDefaults: true });
+    cleanups.push(() => core.close());
+    const computers = new Computers({
+      core,
+      canRun: (cfg) => cfg.provider === "anthropic",
+      cloudFolder: () => undefined,
+      alwaysOn: false,
+    });
+    const restricted: AgentRole = {
+      ...core.getRole(core.getDefaultRoleId()!)!,
+      modelConfig: { provider: "openai", model: "gpt-5", maxTokens: 2048, temperature: 0.2 },
+      allowedTools: [],
+      allowedMcpServers: ["srv_readonly"],
+    };
+    const standIn = computers.resolveStandIn(core.podId, restricted)!;
+    expect(standIn).toBeDefined();
+    expect(standIn.key).toBe("api:anthropic");
+    expect(standIn.config).toMatchObject({ provider: "anthropic", maxTokens: 2048, temperature: 0.2 });
+    const ephemeral = computers.roleWithStandIn(restricted, standIn);
+    expect(ephemeral.allowedTools).toEqual([]);
+    expect(ephemeral.allowedMcpServers).toEqual(["srv_readonly"]);
+    // Direct-API config refuses CLI escalation even if standInConfig is called directly.
+    expect(() => standInConfig(restricted.modelConfig, "claude-acp")).toThrow();
   });
 });
 

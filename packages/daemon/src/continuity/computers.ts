@@ -53,12 +53,24 @@ const FAMILY: Readonly<Record<string, "gemini" | "anthropic" | "openai">> = {
 const FAMILY_ORDER: Readonly<Record<string, readonly string[]>> = {
   "antigravity-acp": ["gemini-acp", "api:gemini"],
   "gemini-acp": ["antigravity-acp", "api:gemini"],
-  "api:gemini": ["gemini-acp", "antigravity-acp"],
   "claude-acp": ["api:anthropic"],
-  "api:anthropic": ["claude-acp"],
   "codex-acp": ["api:openai"],
-  "api:openai": ["codex-acp"],
 };
+
+const ACP_STAND_IN_KEYS: ReadonlySet<string> = new Set([
+  "claude-acp",
+  "codex-acp",
+  "gemini-acp",
+  "antigravity-acp",
+  "opencode",
+]);
+
+const API_STAND_IN_KEYS: ReadonlySet<string> = new Set([
+  "api:anthropic",
+  "api:openai",
+  "api:gemini",
+  "api:openrouter",
+]);
 
 const GENERAL_STAND_IN_ORDER: readonly string[] = [
   "claude-acp",
@@ -72,16 +84,58 @@ const GENERAL_STAND_IN_ORDER: readonly string[] = [
   "api:openrouter",
 ];
 
-/** Custom ACP commands get no stand-in: they wait for a computer that has that command. */
-export const allowsStandIn = (config: ModelConfig): boolean =>
-  !(config.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom"));
+/** Extra context evaluated by {@link canStandInFor} on both the handing-over and taking computers. */
+export interface StandInContext {
+  /** Whether `config.acpCwd` (when set) is verified present on the candidate computer. Omitted / false = unknown. */
+  folderAvailable?: boolean;
+  /** True when the turn carries outside-event taint (`fromOutside`). */
+  fromOutside?: boolean;
+}
 
-/** Stand-in harness keys for `config`, best first: same model family, then claude-acp, codex-acp, opencode, other ACP, then api:* providers. */
-export function standInOrder(config: ModelConfig): string[] {
+/** Custom ACP commands and custom CLI args get no stand-in: they wait for a computer that has that exact setup. */
+export const allowsStandIn = (config: ModelConfig): boolean =>
+  !(config.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom" || Boolean(config.acpArgs?.length)));
+
+/**
+ * Single pure least-privilege predicate: may `candidateKey` stand in for `original`?
+ * Used by BOTH the handing-over computer (routing) and the taking computer (`resolveStandIn`).
+ *
+ * A stand-in never has more rights than the original:
+ * - Direct-API roles (`api:*`) are stood in for ONLY by another Direct-API provider (`api:*`),
+ *   keeping the exact same `allowedTools`, `allowedMcpServers`, `fromOutside` mark, `maxTokens`,
+ *   and `temperature`. They NEVER escalate to a local ACP CLI with shell/filesystem access.
+ * - Custom ACP commands, custom presets, and custom `acpArgs` (which may encode sandbox or
+ *   permission flags) get no stand-in.
+ * - An ACP role with `acpCwd` may only be stood in for by another built-in ACP CLI on a computer
+ *   where that folder is verified available (never by `api:*`, and never when the folder is unknown).
+ * - Full-access ACP roles without `acpCwd` or custom `acpArgs` may be stood in for by other
+ *   built-in ACP CLIs (same full-access mode + Helm MCP enforcement) or by `api:*` (fewer rights).
+ */
+export function canStandInFor(
+  original: ModelConfig | Pick<AgentRole, "modelConfig" | "allowedTools" | "allowedMcpServers">,
+  candidateKey: string,
+  ctx: StandInContext = {},
+): boolean {
+  const config = "modelConfig" in original ? original.modelConfig : original;
+  if (!allowsStandIn(config)) return false;
+  const exact = harnessKey(config);
+  if (candidateKey === exact) return false;
+  const candIsApi = API_STAND_IN_KEYS.has(candidateKey);
+  const candIsAcp = ACP_STAND_IN_KEYS.has(candidateKey);
+  if (!candIsApi && !candIsAcp) return false;
+
+  if (config.provider !== "acp") return candIsApi;
+  if (config.acpArgs?.length) return false;
+  if (config.acpCwd) return candIsAcp && ctx.folderAvailable === true;
+  return true;
+}
+
+/** Stand-in harness keys for `config`, best first: same model family, then claude-acp, codex-acp, opencode, other ACP, then api:* providers (filtered by {@link canStandInFor}). */
+export function standInOrder(config: ModelConfig, ctx: StandInContext = { folderAvailable: !config.acpCwd }): string[] {
   if (!allowsStandIn(config)) return [];
   const exact = harnessKey(config);
   const family = FAMILY_ORDER[exact] ?? [];
-  return [...new Set([...family, ...GENERAL_STAND_IN_ORDER])].filter((key) => key !== exact);
+  return [...new Set([...family, ...GENERAL_STAND_IN_ORDER])].filter((key) => canStandInFor(config, key, ctx));
 }
 
 /** Plain-English label for a `harnessKey` (from the canonical label tables). */
@@ -112,6 +166,9 @@ export function standInConfig(
   key: string,
   knownModels?: (preset: Harness) => readonly string[] | undefined,
 ): ModelConfig {
+  if (!canStandInFor(original, key, { folderAvailable: true })) {
+    throw new Error(`refused stand-in ${key} for ${harnessKey(original)}`);
+  }
   const exact = harnessKey(original);
   const sameFamily = FAMILY[exact] !== undefined && FAMILY[exact] === FAMILY[key];
   if (key.startsWith("api:")) {
@@ -125,6 +182,7 @@ export function standInConfig(
       model,
       ...(effort && { effort }),
       ...(original.maxTokens && { maxTokens: original.maxTokens }),
+      ...(original.temperature !== undefined && { temperature: original.temperature }),
     } as ModelConfig;
   }
   const preset = key as Harness;
@@ -142,6 +200,8 @@ export function standInConfig(
     acpPreset: preset,
     model: keepModel ? original.model : ACP_DEFAULT_MODEL,
     ...(original.effort && { effort: original.effort }),
+    ...(original.maxTokens && { maxTokens: original.maxTokens }),
+    ...(original.temperature !== undefined && { temperature: original.temperature }),
     ...(original.acpCwd && { acpCwd: original.acpCwd }),
   } as ModelConfig;
 }
@@ -194,12 +254,16 @@ export class Computers {
     return this.hasFolder(podId, config) && this.podHasExact(podId, config);
   }
 
-  /** The best stand-in harness key `podId` can run for `role`, or `undefined` when off, missing its folder, custom command, or no signed-in AI. */
+  /** The best stand-in harness key `podId` can run for `role`, or `undefined` when off, missing its folder, disallowed, or no signed-in AI. */
   standInKeyFor(podId: string, role: AgentRole): string | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
-    if (!allowsStandIn(config) || !this.hasFolder(podId, config)) return undefined;
-    return standInOrder(config).find((key) => this.podHasKey(podId, config, key));
+    const folderAvailable = this.hasFolder(podId, config);
+    if (!allowsStandIn(config) || !folderAvailable) return undefined;
+    const effective = { ...role, modelConfig: config };
+    return standInOrder(config, { folderAvailable }).find(
+      (key) => canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+    );
   }
 
   /**
@@ -209,10 +273,14 @@ export class Computers {
   tierOf(podId: string, role: AgentRole): number | undefined {
     if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return undefined;
     const config = configOn(podId, role);
-    if (!this.hasFolder(podId, config)) return undefined;
+    const folderAvailable = this.hasFolder(podId, config);
+    if (!folderAvailable) return undefined;
     if (this.podHasExact(podId, config)) return 0;
     if (!allowsStandIn(config)) return undefined;
-    const idx = standInOrder(config).findIndex((key) => this.podHasKey(podId, config, key));
+    const effective = { ...role, modelConfig: config };
+    const idx = standInOrder(config, { folderAvailable }).findIndex(
+      (key) => canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+    );
     return idx >= 0 ? idx + 1 : undefined;
   }
 
@@ -245,8 +313,12 @@ export class Computers {
     for (const podId of podIds) {
       if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) continue;
       const config = configOn(podId, role);
-      if (!allowsStandIn(config) || !this.hasFolder(podId, config)) continue;
-      const idx = standInOrder(config).findIndex((key) => this.podHasKey(podId, config, key));
+      const folderAvailable = this.hasFolder(podId, config);
+      if (!allowsStandIn(config) || !folderAvailable) continue;
+      const effective = { ...role, modelConfig: config };
+      const idx = standInOrder(config, { folderAvailable }).findIndex(
+        (key) => canStandInFor(effective, key, { folderAvailable }) && this.podHasKey(podId, config, key),
+      );
       if (idx < 0) continue;
       const tier = idx + 1;
       if (bestTier === undefined || tier < bestTier) {
@@ -259,14 +331,20 @@ export class Computers {
     return bestTier === undefined ? undefined : { tier: bestTier, podIds: best };
   }
 
-  /** Stand-in config for running `role` on `podId` when `podId` lacks the exact harness. Undefined when exact runs or no stand-in applies. */
+  /**
+   * Stand-in config for running `role` on `podId` when `podId` lacks the exact harness.
+   * Re-verifies {@link canStandInFor} independently on the taking computer with its own folder check.
+   */
   resolveStandIn(podId: string, role: AgentRole): StandIn | undefined {
     if (this.canRun(podId, role)) return undefined;
     const key = this.standInKeyFor(podId, role);
     if (!key) return undefined;
     const base = configOn(podId, role);
     const cwd = base.acpCwd && podId === this.deps.core.podId ? this.folderHere(base.acpCwd) : base.acpCwd;
-    const config = standInConfig({ ...base, ...(cwd ? { acpCwd: cwd } : {}) }, key, this.deps.knownModels);
+    const folderAvailable = !base.acpCwd || (podId === this.deps.core.podId ? Boolean(cwd) : this.hasFolder(podId, base));
+    const effective = { ...role, modelConfig: { ...base, ...(cwd ? { acpCwd: cwd } : {}) } };
+    if (!canStandInFor(effective, key, { folderAvailable })) return undefined;
+    const config = standInConfig(effective.modelConfig, key, this.deps.knownModels);
     return {
       key,
       config,
