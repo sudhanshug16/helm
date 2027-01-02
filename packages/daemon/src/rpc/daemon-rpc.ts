@@ -65,7 +65,7 @@ export const DaemonMethods = {
   }),
   "runs.continue_here": system(DaemonSystemMethods["runs.continue_here"], async (p, d, ctx) => {
     localOnly(ctx);
-    if (!(await d.continuity.continueHereAsync(p.runId))) throw new HelmError("conflict", "This run is not waiting for an offline computer or held still.");
+    if (!(await d.continuity.continueHereAsync(p.runId))) throw new HelmError("conflict", "This run is not held still or waiting for an offline computer.");
     return {};
   }),
   "power.sleeping": system(DaemonSystemMethods["power.sleeping"], async (_p, d, ctx) => {
