@@ -90,9 +90,13 @@ function PreviewBox({ label, text, tone }: { label: string; text: string; tone?:
 const ToolStepRow = memo(function ToolStepRow({
   step,
   onLoadDetails,
+  anchorKey,
+  onBeforeToggle,
 }: {
   step: ToolStep;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
+  anchorKey?: string;
+  onBeforeToggle?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
 }) {
   const c = useThemeColors();
   const { call, count, messageIds } = step;
@@ -117,7 +121,10 @@ const ToolStepRow = memo(function ToolStepRow({
       accessibilityRole="button"
       accessibilityState={{ expanded: open }}
       accessibilityLabel={a11yLabel}
-      onPress={() => setOpen((value) => !value)}
+      onPress={() => {
+        if (anchorKey) onBeforeToggle?.(anchorKey, true);
+        setOpen((value) => !value);
+      }}
       style={({ pressed }) => ({
         paddingVertical: 6,
         paddingHorizontal: 8,
@@ -186,9 +193,13 @@ const ToolStepRow = memo(function ToolStepRow({
 export const ToolGroup = memo(function ToolGroup({
   group,
   onLoadDetails,
+  anchorKey,
+  onBeforeToggle,
 }: {
   group: ToolGroupData;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
+  anchorKey?: string;
+  onBeforeToggle?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
 }) {
   const c = useThemeColors();
   const [expanded, setExpanded] = useState(group.live);
@@ -213,7 +224,10 @@ export const ToolGroup = memo(function ToolGroup({
         accessibilityRole="button"
         accessibilityState={{ expanded }}
         accessibilityLabel={`${group.summary}${group.verbSummary ? `, ${group.verbSummary}` : ""}`}
-        onPress={() => setExpanded((value) => !value)}
+        onPress={() => {
+          if (anchorKey) onBeforeToggle?.(anchorKey, true);
+          setExpanded((value) => !value);
+        }}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
@@ -256,7 +270,7 @@ export const ToolGroup = memo(function ToolGroup({
             </Pressable>
           ) : null}
           {visibleSteps.map((step) => (
-            <ToolStepRow key={step.call.id} step={step} onLoadDetails={onLoadDetails} />
+            <ToolStepRow key={step.call.id} step={step} onLoadDetails={onLoadDetails} anchorKey={anchorKey} onBeforeToggle={onBeforeToggle} />
           ))}
         </View>
       ) : null}

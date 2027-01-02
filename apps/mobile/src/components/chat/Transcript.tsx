@@ -116,14 +116,18 @@ function RunUsagePill({ run, toolCount }: { run: AgentRun; toolCount: number }) 
 function RenderMessageBlocks({
   blocks,
   cached,
+  rowKey,
   onLoadDetails,
+  onPreservePosition,
   onOpenLink,
   onJumpToMessage,
   onDraftMessage,
 }: {
   blocks: readonly MessageBlock[];
   cached: boolean;
+  rowKey?: string;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
+  onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
@@ -144,7 +148,15 @@ function RenderMessageBlocks({
     }
     flushAttachments(`att-before-${index}`);
     if (block.kind === "tools") {
-      elements.push(<ToolGroup key={block.group.key} group={block.group} onLoadDetails={onLoadDetails} />);
+      elements.push(
+        <ToolGroup
+          key={block.group.key}
+          group={block.group}
+          onLoadDetails={onLoadDetails}
+          anchorKey={rowKey}
+          onBeforeToggle={onPreservePosition}
+        />,
+      );
       return;
     }
     const { part } = block;
@@ -274,6 +286,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
   roleName,
   machineLabel,
   onLoadDetails,
+  onPreservePosition,
   onOpenLink,
   onJumpToMessage,
   onDraftMessage,
@@ -282,6 +295,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
   roleName?: string;
   machineLabel?: string;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
+  onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
@@ -307,7 +321,9 @@ const AgentMessageRow = memo(function AgentMessageRow({
         <RenderMessageBlocks
           blocks={row.blocks}
           cached
+          rowKey={row.key}
           onLoadDetails={onLoadDetails}
+          onPreservePosition={onPreservePosition}
           onOpenLink={onOpenLink}
           onJumpToMessage={onJumpToMessage}
           onDraftMessage={onDraftMessage}
@@ -338,12 +354,14 @@ const AgentMessageRow = memo(function AgentMessageRow({
 const LiveMessageRow = memo(function LiveMessageRow({
   row,
   roleName,
+  onPreservePosition,
   onOpenLink,
   onJumpToMessage,
   onDraftMessage,
 }: {
   row: Extract<TimelineRow, { kind: "live" }>;
   roleName?: string;
+  onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
@@ -360,6 +378,8 @@ const LiveMessageRow = memo(function LiveMessageRow({
         <RenderMessageBlocks
           blocks={row.blocks}
           cached={false}
+          rowKey={row.key}
+          onPreservePosition={onPreservePosition}
           onOpenLink={onOpenLink}
           onJumpToMessage={onJumpToMessage}
           onDraftMessage={onDraftMessage}
@@ -381,10 +401,12 @@ const LiveMessageRow = memo(function LiveMessageRow({
 
 const EventRow = memo(function EventRow({
   row,
+  onPreservePosition,
   onOpenThread,
   onOpenLink,
 }: {
   row: Extract<TimelineRow, { kind: "event" }>;
+  onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onOpenThread?: (threadId: ThreadId) => void;
   onOpenLink?: (url: string) => void;
 }) {
@@ -417,7 +439,10 @@ const EventRow = memo(function EventRow({
           accessibilityRole={hasDetail ? "button" : undefined}
           accessibilityState={hasDetail ? { expanded } : undefined}
           accessibilityLabel={`${event.summary}${hasDetail ? ", show details" : ""}`}
-          onPress={() => setExpanded((v) => !v)}
+          onPress={() => {
+            onPreservePosition?.(row.key, true);
+            setExpanded((v) => !v);
+          }}
           style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 1 }}
         >
           <StatusDot color={dotColor} size={6} />
@@ -599,6 +624,7 @@ export interface TranscriptRowCallbacks {
   machineLabelFor: (podId?: string) => string | undefined;
   retryLabelFor: (entry: OutboxEntry) => string | undefined;
   onLoadDetails: (messageId: MessageId) => Promise<void>;
+  onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onRetryRun: () => void;
   onRunMissed: (run: AgentRun) => void;
   onDismissRun: (runId: string) => void;
@@ -635,6 +661,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
         <LiveMessageRow
           row={item}
           roleName={callbacks.roleName}
+          onPreservePosition={callbacks.onPreservePosition}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
           onDraftMessage={callbacks.onDraftMessage}
@@ -644,7 +671,12 @@ export const TranscriptRowView = memo(function TranscriptRowView({
       return (
         <View style={{ alignSelf: "stretch", gap: 4 }}>
           {item.opensTurn ? <AgentHeader name={callbacks.roleName ?? "Helm"} /> : null}
-          <ToolGroup group={item.group} onLoadDetails={callbacks.onLoadDetails} />
+          <ToolGroup
+            group={item.group}
+            onLoadDetails={callbacks.onLoadDetails}
+            anchorKey={item.key}
+            onBeforeToggle={callbacks.onPreservePosition}
+          />
           {item.cutShort ? <MessageNote text={item.cutShort} /> : null}
         </View>
       );
@@ -675,6 +707,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           roleName={callbacks.roleName}
           machineLabel={callbacks.machineLabelFor(item.message.podId)}
           onLoadDetails={callbacks.onLoadDetails}
+          onPreservePosition={callbacks.onPreservePosition}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
           onDraftMessage={callbacks.onDraftMessage}
@@ -689,7 +722,14 @@ export const TranscriptRowView = memo(function TranscriptRowView({
         </View>
       );
     case "event":
-      return <EventRow row={item} onOpenThread={callbacks.onOpenThread} onOpenLink={callbacks.onOpenLink} />;
+      return (
+        <EventRow
+          row={item}
+          onPreservePosition={callbacks.onPreservePosition}
+          onOpenThread={callbacks.onOpenThread}
+          onOpenLink={callbacks.onOpenLink}
+        />
+      );
     case "settled_handoff":
       return <SettledHandoffRow row={item} onOpenThread={callbacks.onOpenThread} />;
     case "settled_t3": {

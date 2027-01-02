@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ActivityIndicator, FlatList, Platform, Pressable, Text, TextInput, View,
-  type NativeScrollEvent, type NativeSyntheticEvent,
+  ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View,
+  type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
+import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
+import type { LegendListRef } from "@legendapp/list/react-native";
 import { useRouter, type Href } from "expo-router";
 import {
   callsInTheWay, NOBODY, runningCommands, timeline, toolCallName, whoWaits,
@@ -23,6 +25,20 @@ import { mergeMessages, mergeRuns, messageDetails, messagePage, runPage } from "
 import { ActiveRunBar } from "./ActiveRunBar";
 import { BackgroundWork } from "./BackgroundWork";
 import { VoiceComposer } from "./Composer";
+import {
+  CHAT_MAINTAIN_SCROLL_AT_END,
+  CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD,
+  getThreadScrollPosition,
+  INITIAL_HISTORY_AUTO_LOAD_STATE,
+  resolveChatReflowAnchor,
+  resolveThreadInitialScroll,
+  sameMessages,
+  sameRuns,
+  saveThreadScrollPosition,
+  transitionHistoryAutoLoad,
+  type ChatReflowAnchor,
+  type HistoryAutoLoadState,
+} from "./feed-scroll";
 import { appendDraftFromView } from "./sandbox-gate";
 import { PinnedSecretsDock } from "./SecretRequestCard";
 import { TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
@@ -42,17 +58,20 @@ function mergeUiRecords(stored: readonly ChatUi[], live: readonly ChatUi[]): Cha
   return [...byId.values()];
 }
 
+function getTranscriptItemType(item: TranscriptItem): string {
+  if (item.kind === "message") return `message:${item.message.authorType}`;
+  return item.kind;
+}
+
 const EMPTY_THREADS: never[] = [];
+const REFLOW_ANCHOR_TTL_MS = 400;
+const SPINNER_DELAY_MS = 300;
+const HISTORY_HEADER_HEIGHT = 28;
 
 /**
  * Unified mobile conversation view backed by `packages/protocol/src/chat-view.ts` (`timeline`).
- * - Borderless editorial prose for agents, soft tinted bubbles for owner
- * - Real GFM Markdown (tables, tasks, strike, images, helm:// links)
- * - Collapsed step groups with repeat folding (`×N`)
- * - Context & citation chips, inline UI parts (`UiPart`), moved/missed/failed/waiting/usage notes
- * - Active background work & pending questions pinned above the composer (outside FlatList)
- * - Non-inverted chronological `FlatList` (nothing upside down) with zero re-parsing of history per streamed word
- * - "Send now" and "Wait" delivery choice while a turn is running
+ * Uses `KeyboardAwareLegendList` with end-anchoring, visible content stabilization, session scroll
+ * restoration, disclosure anchoring, and automatic older-history prefetching.
  */
 export function ThreadConversation({
   threadId,
@@ -87,7 +106,9 @@ export function ThreadConversation({
   const [runsCursor, setRunsCursor] = useState<string>();
   const [storedUis, setStoredUis] = useState<ChatUi[]>(() => chats.uis(threadId));
   const [loaded, setLoaded] = useState(false);
+  const [showSpinner, setShowSpinner] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<string>();
   const [error, setError] = useState<string>();
   const [draft, setDraft, clearComposerDraft] = useDraft(`composer:thread:${threadId}`, "");
   const [draftNote, setDraftNote] = useState<string>();
@@ -109,17 +130,58 @@ export function ThreadConversation({
   const [continuing, setContinuing] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
-  const [showJumpLatest, setShowJumpLatest] = useState(false);
+  const [isAtEnd, setIsAtEnd] = useState(true);
+  const [viewportWidth, setViewportWidth] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
+  const [landedListKey, setLandedListKey] = useState<string | null>(null);
 
-  const listRef = useRef<FlatList<TranscriptItem>>(null);
+  const listRef = useRef<LegendListRef | null>(null);
   const composerInputRef = useRef<TextInput>(null);
-  const nearBottomRef = useRef(true);
-  const didInitialScrollRef = useRef(false);
   const pagedOlder = useRef(false);
   const pagedOlderRuns = useRef(false);
   const latest = useRef({ draft, files, delivery });
   latest.current = { draft, files, delivery };
   const detailLoads = useRef(new Map<string, Promise<void>>());
+  const activeRunRef = useRef<AgentRun | undefined>(undefined);
+  const landingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isDraggingRef = useRef(false);
+  const historyAutoLoadRef = useRef<HistoryAutoLoadState>(INITIAL_HISTORY_AUTO_LOAD_STATE);
+  const autoLoadThreadRef = useRef<string>(threadId);
+  const autoLoadSettleFrameRef = useRef<number | null>(null);
+  const reflowAnchorRef = useRef<(ChatReflowAnchor & { readonly rowTopOffset: number }) | null>(null);
+  const reflowFrameRef = useRef<number | null>(null);
+  const reflowScrollPendingRef = useRef(false);
+  const reflowSettleFrameRef = useRef<number | null>(null);
+  const previousViewportWidthRef = useRef(0);
+  const rowsRef = useRef<TranscriptItem[]>([]);
+
+  // Capture saved scroll position once per threadId for initial mount/switch restoration.
+  const [savedScrollForThread, setSavedScrollForThread] = useState(() => ({
+    threadId,
+    saved: getThreadScrollPosition(threadId),
+  }));
+  if (savedScrollForThread.threadId !== threadId) {
+    setSavedScrollForThread({ threadId, saved: getThreadScrollPosition(threadId) });
+  }
+
+  const persistScrollPosition = useCallback((forThreadId: string) => {
+    const list = listRef.current;
+    if (!list) return;
+    const state = list.getState();
+    if (!state || state.data.length === 0) return;
+    const atEnd = state.isAtEnd || state.isFollowingEnd;
+    if (atEnd) {
+      saveThreadScrollPosition(forThreadId, { atEnd: true, offset: state.scroll });
+      return;
+    }
+    const anchor = list.anchorVisibleContent({ hold: false });
+    saveThreadScrollPosition(forThreadId, {
+      atEnd: false,
+      offset: state.scroll,
+      ...(anchor ? { anchorKey: anchor.key, anchorOffset: anchor.offset } : {}),
+    });
+  }, []);
 
   useEffect(() => {
     setMessages(chats.messages(threadId));
@@ -128,18 +190,45 @@ export function ThreadConversation({
     setRunsCursor(undefined);
     setStoredUis(chats.uis(threadId));
     setLoaded(false);
+    setShowSpinner(false);
+    setLoadingOlder(false);
+    setOlderError(undefined);
     pagedOlder.current = false;
     pagedOlderRuns.current = false;
-    didInitialScrollRef.current = false;
-    nearBottomRef.current = true;
-    setShowJumpLatest(false);
+    setIsAtEnd(true);
     setDraftNote(undefined);
     setFiles([]);
     setDelivery("steer");
     setChoice(undefined);
     setError(undefined);
     setDismissedRunId(undefined);
-  }, [threadId]);
+    if (landingFallbackRef.current !== null) {
+      clearTimeout(landingFallbackRef.current);
+      landingFallbackRef.current = null;
+    }
+    return () => {
+      persistScrollPosition(threadId);
+    };
+  }, [persistScrollPosition, threadId]);
+
+  useEffect(
+    () => () => {
+      if (landingFallbackRef.current !== null) clearTimeout(landingFallbackRef.current);
+      if (autoLoadSettleFrameRef.current !== null) cancelAnimationFrame(autoLoadSettleFrameRef.current);
+      if (reflowFrameRef.current !== null) cancelAnimationFrame(reflowFrameRef.current);
+      if (reflowSettleFrameRef.current !== null) cancelAnimationFrame(reflowSettleFrameRef.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (loaded || !online || messages.length > 0) {
+      setShowSpinner(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowSpinner(true), SPINNER_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [loaded, messages.length, online]);
 
   useEffect(() => {
     if (!online) return;
@@ -147,27 +236,43 @@ export function ThreadConversation({
     void pod.rpc("threads.messages", messagePage(threadId)).then((page) => {
       chats.savePage(threadId, page.items);
       if (!active) return;
-      setMessages((current) => mergeMessages(current, page.items));
+      setMessages((current) => {
+        const merged = mergeMessages(current, page.items);
+        return sameMessages(current, merged) ? current : merged;
+      });
       if (!pagedOlder.current) setCursor(page.nextCursor);
       setLoaded(true);
     }).catch((failure) => { if (active) setError(errorText(failure)); });
     void pod.rpc("runs.list", runPage(threadId)).then((page) => {
       chats.saveRuns(page.items);
       if (!active) return;
-      setRuns((current) => mergeRuns(current, page.items));
+      setRuns((current) => {
+        const merged = mergeRuns(current, page.items);
+        return sameRuns(current, merged) ? current : merged;
+      });
       if (!pagedOlderRuns.current) setRunsCursor(page.nextCursor);
     }).catch(() => undefined);
     void pod.callSystem("chats.uis", { threadId, includePayloads: true }).then((result) => {
       chats.saveUis(result.items);
       if (!active) return;
-      setStoredUis(result.items);
+      setStoredUis((current) => {
+        if (current.length === result.items.length && current.every((u, i) => u.id === result.items[i]?.id && u.createdAt === result.items[i]?.createdAt)) {
+          return current;
+        }
+        return result.items;
+      });
     }).catch(() => undefined);
     return () => { active = false; };
   }, [connection.revision, connection.streaming, online, pod, threadId]);
 
   useEffect(() => chatSync.onMessages((arrived) => {
     const here = arrived.filter((message) => message.threadId === threadId);
-    if (here.length) setMessages((current) => mergeMessages(current, here));
+    if (here.length) {
+      setMessages((current) => {
+        const merged = mergeMessages(current, here);
+        return sameMessages(current, merged) ? current : merged;
+      });
+    }
   }), [threadId]);
 
   useEffect(() => pod.onEvent((event) => {
@@ -188,6 +293,7 @@ export function ThreadConversation({
   }, [online, newestId, pod, threadId]);
 
   const { live: liveStream, activeRun, queuedRuns, lastRun } = threadLive;
+  activeRunRef.current = activeRun;
 
   // Reset delivery back to "steer" when idle.
   useEffect(() => {
@@ -197,22 +303,29 @@ export function ThreadConversation({
   const loadOlder = useCallback(async () => {
     if (!cursor || loadingOlder || !online) return;
     setLoadingOlder(true);
+    setOlderError(undefined);
     try {
       const [page, olderRuns] = await Promise.all([
         pod.rpc("threads.messages", messagePage(threadId, cursor)),
         runsCursor ? pod.rpc("runs.list", runPage(threadId, runsCursor)).catch(() => undefined) : Promise.resolve(undefined),
       ]);
       pagedOlder.current = true;
-      setMessages((current) => mergeMessages(current, page.items));
+      setMessages((current) => {
+        const merged = mergeMessages(current, page.items);
+        return sameMessages(current, merged) ? current : merged;
+      });
       setCursor(page.nextCursor);
       if (olderRuns) {
         chats.saveRuns(olderRuns.items);
         pagedOlderRuns.current = true;
-        setRuns((current) => mergeRuns(current, olderRuns.items));
+        setRuns((current) => {
+          const merged = mergeRuns(current, olderRuns.items);
+          return sameRuns(current, merged) ? current : merged;
+        });
         setRunsCursor(olderRuns.nextCursor);
       }
     } catch (failure) {
-      setError(errorText(failure));
+      setOlderError(errorText(failure));
     } finally {
       setLoadingOlder(false);
     }
@@ -245,7 +358,6 @@ export function ThreadConversation({
       setFiles([]);
       setChoice(undefined);
       setError(undefined);
-      nearBottomRef.current = true;
     } catch (failure) {
       setError(errorText(failure));
     }
@@ -297,7 +409,7 @@ export function ThreadConversation({
     return who && what ? { who, what } : undefined;
   }, [activeRun, liveStream, messages, queuedRuns, threadId]);
 
-  // Keep references stable during streaming so `timeline()` hits its WeakMap history cache on every delta!
+  // Keep references stable during streaming so `timeline()` hits its WeakMap history cache on every delta.
   const knownRuns = useMemo(
     () => mergeRuns(runs, [lastRun, activeRun, ...(queuedRuns ?? [])].filter((run): run is AgentRun => Boolean(run))),
     [activeRun, lastRun, queuedRuns, runs],
@@ -354,49 +466,278 @@ export function ThreadConversation({
       ...threadOutbox.map((entry): TranscriptItem => ({ kind: "unsent", key: `unsent:${entry.id}`, entry })),
     ];
   }, [threadOutbox, timelineRows]);
+  rowsRef.current = rows;
 
-  const scrollToBottom = useCallback((animated: boolean) => {
-    listRef.current?.scrollToEnd({ animated });
-    nearBottomRef.current = true;
-    setShowJumpLatest(false);
+  // Distinguish empty vs populated dataset so opening an uncached chat still triggers initialScrollAtEnd
+  // once its first page arrives.
+  const feedDataKey = rows.length > 0 ? threadId : `${threadId}:empty`;
+  const settling = rows.length > 0 && landedListKey !== feedDataKey;
+  const initialScroll = useMemo(
+    () => resolveThreadInitialScroll(rows, savedScrollForThread.saved),
+    // Resolve once for the initial rows of this thread; later updates use MVCP/end-following.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [feedDataKey, savedScrollForThread],
+  );
+
+  const reportMetrics = useCallback((ready: boolean) => {
+    const state = listRef.current?.getState();
+    if (!state) return;
+    if (
+      settling &&
+      ready &&
+      (!initialScroll.initialScrollAtEnd || state.distanceFromEnd <= 2 || !state.isFollowingEnd)
+    ) {
+      setLandedListKey(feedDataKey);
+      if (landingFallbackRef.current !== null) {
+        clearTimeout(landingFallbackRef.current);
+        landingFallbackRef.current = null;
+      }
+    }
+    const nextAtEnd = settling || state.isAtEnd || state.isFollowingEnd;
+    setIsAtEnd((prev) => (prev === nextAtEnd ? prev : nextAtEnd));
+  }, [feedDataKey, initialScroll.initialScrollAtEnd, settling]);
+
+  const reportMetricsRef = useRef(reportMetrics);
+  reportMetricsRef.current = reportMetrics;
+  const loadedListKeyRef = useRef(loadedListKey);
+  loadedListKeyRef.current = loadedListKey;
+  const feedDataKeyRef = useRef(feedDataKey);
+  feedDataKeyRef.current = feedDataKey;
+
+  const historyHasMore = Boolean(cursor) && online;
+  const historyLeadingItemId = rows[0]?.key ?? null;
+  const historyAutoLoadSuppressed =
+    settling ||
+    loadedListKey !== feedDataKey ||
+    reflowAnchorRef.current !== null ||
+    reflowScrollPendingRef.current;
+
+  const historySnapshotRef = useRef({
+    hasMore: historyHasMore,
+    loading: loadingOlder,
+    error: olderError ?? null,
+    cursor: cursor ?? null,
+    leadingItemId: historyLeadingItemId,
+    suppressed: historyAutoLoadSuppressed,
+    loadOlder,
+  });
+  historySnapshotRef.current = {
+    hasMore: historyHasMore,
+    loading: loadingOlder,
+    error: olderError ?? null,
+    cursor: cursor ?? null,
+    leadingItemId: historyLeadingItemId,
+    suppressed: historyAutoLoadSuppressed,
+    loadOlder,
+  };
+
+  const dispatchHistoryAutoLoad = useCallback(
+    (type: "scroll" | "intent-up" | "sync" | "layout-settled", nativeEvent?: NativeScrollEvent) => {
+      const snap = historySnapshotRef.current;
+      if (!snap.hasMore && historyAutoLoadRef.current.phase === "idle") return;
+      const listState = listRef.current?.getState();
+      if (!listState || (listState.dataKey !== undefined && listState.dataKey !== feedDataKeyRef.current)) return;
+      const scrollOffset = nativeEvent?.contentOffset.y ?? listState.scroll;
+      const viewportSize = Math.max(0, nativeEvent?.layoutMeasurement.height ?? listState.scrollLength);
+      const contentSize = nativeEvent?.contentSize.height ?? listState.contentLength;
+      const next = transitionHistoryAutoLoad(historyAutoLoadRef.current, {
+        type,
+        viewport: {
+          scrollOffset,
+          viewportSize,
+          contentSize,
+          timestampMs: Date.now(),
+          suppressed: snap.suppressed || reflowAnchorRef.current !== null || reflowScrollPendingRef.current,
+        },
+        boundary: {
+          hasMore: snap.hasMore,
+          loading: snap.loading,
+          error: snap.error,
+          cursor: snap.cursor,
+          leadingItemId: snap.leadingItemId,
+        },
+      });
+      historyAutoLoadRef.current = next.state;
+      if (next.shouldLoad) {
+        void snap.loadOlder();
+      }
+    },
+    [],
+  );
+
+  const scheduleHistorySettle = useCallback(() => {
+    if (historyAutoLoadRef.current.phase !== "settling") return;
+    if (autoLoadSettleFrameRef.current !== null) cancelAnimationFrame(autoLoadSettleFrameRef.current);
+    autoLoadSettleFrameRef.current = requestAnimationFrame(() => {
+      autoLoadSettleFrameRef.current = null;
+      if (historyAutoLoadRef.current.phase === "settling") {
+        dispatchHistoryAutoLoad("layout-settled");
+      }
+    });
+  }, [dispatchHistoryAutoLoad]);
+
+  // Subscribe to LegendList's end state and size updates to report metrics and settle history loads.
+  useLayoutEffect(() => {
+    const state = listRef.current?.getState();
+    if (!state) return;
+    const onMetric = () => reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
+    const onTotalSize = () => {
+      onMetric();
+      scheduleHistorySettle();
+    };
+    onMetric();
+    const stops = [
+      state.listen("isAtEnd", onMetric),
+      state.listen("isFollowingEnd", onMetric),
+      state.listen("totalSize", onTotalSize),
+      state.listen("footerSize", onMetric),
+      state.listen("headerSize", onMetric),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  }, [feedDataKey, scheduleHistorySettle]);
+
+  // Sync history auto-loader with thread switches, cursor changes, load completion, and layout settle.
+  useEffect(() => {
+    if (autoLoadThreadRef.current !== threadId) {
+      autoLoadThreadRef.current = threadId;
+      isDraggingRef.current = false;
+      reflowScrollPendingRef.current = false;
+      if (autoLoadSettleFrameRef.current !== null) {
+        cancelAnimationFrame(autoLoadSettleFrameRef.current);
+        autoLoadSettleFrameRef.current = null;
+      }
+      if (reflowSettleFrameRef.current !== null) {
+        cancelAnimationFrame(reflowSettleFrameRef.current);
+        reflowSettleFrameRef.current = null;
+      }
+      historyAutoLoadRef.current = transitionHistoryAutoLoad(historyAutoLoadRef.current, { type: "reset" }).state;
+    }
+    dispatchHistoryAutoLoad("sync");
+    if (historyAutoLoadRef.current.phase === "settling") {
+      scheduleHistorySettle();
+    } else if (autoLoadSettleFrameRef.current !== null) {
+      cancelAnimationFrame(autoLoadSettleFrameRef.current);
+      autoLoadSettleFrameRef.current = null;
+    }
+  }, [cursor, dispatchHistoryAutoLoad, historyAutoLoadSuppressed, historyHasMore, historyLeadingItemId, loadingOlder, olderError, scheduleHistorySettle, threadId]);
+
+  // Anchor reading line across viewport width reflows (orientation / split resize).
+  useLayoutEffect(() => {
+    const prevWidth = previousViewportWidthRef.current;
+    if (viewportWidth <= 0 || prevWidth === viewportWidth) {
+      if (viewportWidth > 0) previousViewportWidthRef.current = viewportWidth;
+      return;
+    }
+    previousViewportWidthRef.current = viewportWidth;
+    if (prevWidth <= 0) return;
+    const list = listRef.current;
+    if (!list) return;
+    reflowAnchorRef.current = null;
+    const state = list.getState();
+    const first =
+      state.isFollowingEnd || state.isAtEnd || state.isAtStart
+        ? undefined
+        : list.anchorVisibleContent({ hold: false });
+    const firstPosition = first && state.positionByKey(first.key);
+    if (!first || firstPosition === undefined) return;
+    const readingLine = state.scrollLength / 2;
+    const reflowAnchor = resolveChatReflowAnchor(rowsRef.current, state, firstPosition + first.offset + readingLine);
+    if (!reflowAnchor) return;
+    list.anchorVisibleContent({ key: reflowAnchor.key });
+    const position = state.positionByKey(reflowAnchor.key);
+    if (position === undefined) return;
+    const anchor = { ...reflowAnchor, rowTopOffset: state.scroll - position };
+    reflowAnchorRef.current = anchor;
+    setTimeout(() => {
+      if (reflowAnchorRef.current === anchor) reflowAnchorRef.current = null;
+    }, REFLOW_ANCHOR_TTL_MS);
+  }, [viewportWidth]);
+
+  const handleItemSizeChanged = useCallback((info: { readonly itemKey: string; readonly size: number }) => {
+    const reflowAnchor = reflowAnchorRef.current;
+    if (reflowAnchor?.key !== info.itemKey) return;
+    if (reflowFrameRef.current !== null) cancelAnimationFrame(reflowFrameRef.current);
+    reflowFrameRef.current = requestAnimationFrame(() => {
+      reflowFrameRef.current = null;
+      const list = listRef.current;
+      if (reflowAnchorRef.current !== reflowAnchor || !list) return;
+      reflowAnchorRef.current = null;
+      const state = list.getState();
+      const position = state.positionByKey(reflowAnchor.key);
+      const size = state.sizes.get(reflowAnchor.key);
+      if (position === undefined || size === undefined) return;
+      reflowScrollPendingRef.current = true;
+      dispatchHistoryAutoLoad("sync");
+      void Promise.resolve(
+        list.scrollToOffset({
+          offset: Math.max(0, position + reflowAnchor.rowTopOffset + reflowAnchor.ratio * (size - reflowAnchor.size)),
+          animated: false,
+        }),
+      ).finally(() => {
+        if (!reflowScrollPendingRef.current) return;
+        reflowSettleFrameRef.current = requestAnimationFrame(() => {
+          reflowSettleFrameRef.current = null;
+          if (!reflowScrollPendingRef.current) return;
+          reflowScrollPendingRef.current = false;
+          if (historyAutoLoadRef.current.phase === "idle") {
+            dispatchHistoryAutoLoad("sync");
+          }
+        });
+      });
+    });
+  }, [dispatchHistoryAutoLoad]);
+
+  const handleViewportLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextW = Math.round(event.nativeEvent.layout.width);
+    const nextH = Math.round(event.nativeEvent.layout.height);
+    setViewportWidth((current) => (Math.abs(current - nextW) > 1 ? nextW : current));
+    setViewportHeight((current) => (Math.abs(current - nextH) > 1 ? nextH : current));
   }, []);
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, layoutMeasurement, contentSize } = event.nativeEvent;
-    const distance = contentSize.height - (contentOffset.y + layoutMeasurement.height);
-    const near = distance <= 96;
-    nearBottomRef.current = near;
-    setShowJumpLatest(!near && rows.length > 4);
-  }, [rows.length]);
+    reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
+    const { nativeEvent } = event;
+    if (historySnapshotRef.current.hasMore || historyAutoLoadRef.current.phase !== "idle") {
+      dispatchHistoryAutoLoad(
+        isDraggingRef.current && nativeEvent.contentOffset.y <= 2 ? "intent-up" : "scroll",
+        nativeEvent,
+      );
+    }
+    if (!settling) {
+      persistScrollPosition(threadId);
+    }
+  }, [dispatchHistoryAutoLoad, persistScrollPosition, settling, threadId]);
 
-  const handleContentSizeChange = useCallback(() => {
-    if (rows.length === 0) return;
-    if (!didInitialScrollRef.current) {
-      didInitialScrollRef.current = true;
-      listRef.current?.scrollToEnd({ animated: false });
-      return;
+  const preserveDisclosurePosition = useCallback((anchorKey: string, pauseLiveFollow = false) => {
+    const list = listRef.current;
+    if (!list) return;
+    const state = list.getState();
+    const working = Boolean(activeRunRef.current);
+    if (pauseLiveFollow || !(working && state.isFollowingEnd)) {
+      list.cancelScroll();
+      list.anchorVisibleContent({ key: anchorKey });
     }
-    if (nearBottomRef.current) {
-      listRef.current?.scrollToEnd({ animated: false });
-    }
-  }, [rows.length]);
+  }, []);
+
+  const scrollToBottom = useCallback((animated: boolean) => {
+    void listRef.current?.scrollToEnd({ animated });
+    setIsAtEnd(true);
+  }, []);
 
   const openThread = useCallback((targetId: ThreadId) => {
     router.push(`/thread/${targetId}` as Href);
   }, [router]);
 
   const jumpToMessage = useCallback((messageId: string) => {
-    const index = rows.findIndex(
+    const index = rowsRef.current.findIndex(
       (row) => (row.kind === "message" && row.message.id === messageId)
         || (row.kind === "tools" && row.group.anchorIds.includes(messageId as MessageId)),
     );
     if (index < 0) return;
-    try {
-      listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.3 });
-    } catch {
-      // Safe no-op if list measurement isn't ready yet.
-    }
-  }, [rows]);
+    void listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.3 }).catch(() => undefined);
+  }, []);
 
   const retryLabelFor = useCallback((entry: OutboxEntry) => retryLabel(entry, online), [online]);
   const retryOutbox = useCallback((id: MessageId) => outbox.retry(id), []);
@@ -410,7 +751,7 @@ export function ThreadConversation({
     setError(undefined);
     composerInputRef.current?.focus();
     requestAnimationFrame(() => composerInputRef.current?.focus());
-  }, [readOnly]);
+  }, [readOnly, setDraft]);
 
   const callbacks = useMemo<TranscriptRowCallbacks>(() => ({
     roleName,
@@ -420,6 +761,7 @@ export function ThreadConversation({
     machineLabelFor,
     retryLabelFor,
     onLoadDetails: loadDetails,
+    onPreservePosition: preserveDisclosurePosition,
     onRetryRun: () => void retry(),
     onRunMissed: (run) => void runMissed(run),
     onDismissRun: setDismissedRunId,
@@ -430,31 +772,37 @@ export function ThreadConversation({
     onDraftMessage: draftFromView,
   }), [
     commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, loadDetails,
-    machineLabelFor, openThread, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
+    machineLabelFor, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
   ]);
 
   const renderItem = useCallback(
-    ({ item }: { item: TranscriptItem }) => <TranscriptRowView item={item} callbacks={callbacks} />,
+    ({ item }: { item: TranscriptItem }) => (
+      <View style={{ paddingBottom: 14 }}>
+        <TranscriptRowView item={item} callbacks={callbacks} />
+      </View>
+    ),
     [callbacks],
   );
 
   const keyExtractor = useCallback((row: TranscriptItem) => row.key, []);
 
+  // Fixed-height history header so toggling the loading indicator never shifts content below.
   const topOfHistory = (
     <View style={{ gap: 12, paddingBottom: 8 }}>
       {topContent}
-      {cursor ? (
-        <View style={{ alignItems: "center" }}>
-          <Button
-            label={loadingOlder ? "Loading…" : "Load older messages"}
-            size="sm"
-            loading={loadingOlder}
-            disabled={!online}
-            onPress={() => void loadOlder()}
-          />
+      {cursor || (loaded && messages.length > 0) ? (
+        <View style={{ minHeight: HISTORY_HEADER_HEIGHT, alignItems: "center", justifyContent: "center" }}>
+          {olderError ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Text style={[s.muted, { fontSize: 12 }]}>Could not load older messages</Text>
+              <Button label="Try again" size="sm" onPress={() => void loadOlder()} />
+            </View>
+          ) : loadingOlder ? (
+            <ActivityIndicator size="small" color={c.muted} />
+          ) : !cursor && loaded && messages.length > 0 ? (
+            <Text style={[s.muted, { textAlign: "center", fontSize: 12 }]}>Beginning of conversation</Text>
+          ) : null}
         </View>
-      ) : loaded && messages.length > 0 ? (
-        <Text style={[s.muted, { textAlign: "center", fontSize: 12 }]}>Beginning of conversation</Text>
       ) : null}
     </View>
   );
@@ -481,51 +829,90 @@ export function ThreadConversation({
     || readOnly,
   );
 
+  const showJumpLatest = !isAtEnd && !settling && rows.length > 0;
+
   return (
     <View style={{ flex: 1 }}>
-      <View style={{ flex: 1 }}>
-        <FlatList
+      <View style={{ flex: 1 }} onLayout={handleViewportLayout}>
+        <KeyboardAwareLegendList
           ref={listRef}
+          dataKey={feedDataKey}
+          style={settling ? { flex: 1, opacity: 0 } : { flex: 1 }}
           data={rows}
+          extraData={callbacks}
           keyExtractor={keyExtractor}
           renderItem={renderItem}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+          getItemType={getTranscriptItemType}
+          applyWorkaroundForContentInsetHitTestBug
+          contentInsetAdjustmentBehavior="never"
+          alignItemsAtEnd
+          initialScrollAtEnd={initialScroll.initialScrollAtEnd}
+          {...(initialScroll.initialScrollIndex ? { initialScrollIndex: initialScroll.initialScrollIndex } : {})}
+          {...(initialScroll.initialScrollOffset !== undefined ? { initialScrollOffset: initialScroll.initialScrollOffset } : {})}
+          maintainScrollAtEnd={CHAT_MAINTAIN_SCROLL_AT_END}
+          maintainScrollAtEndThreshold={CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD}
+          maintainVisibleContentPosition
+          drawDistance={500}
+          estimatedItemSize={120}
+          {...(viewportHeight > 0 && viewportWidth > 0
+            ? { estimatedListSize: { height: viewportHeight, width: viewportWidth } }
+            : {})}
+          {...({ scrollsChildToFocus: false } as object)}
+          keyboardShouldPersistTaps="always"
+          keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "none"}
+          scrollToOverflowEnabled
+          scrollEventThrottle={16}
           contentContainerStyle={{
-            paddingHorizontal: 14,
+            paddingHorizontal: 16,
             paddingTop: 12,
-            paddingBottom: 18,
-            gap: 14,
-            flexGrow: 1,
+            paddingBottom: 6,
           }}
           ListHeaderComponent={topOfHistory}
-          ListEmptyComponent={
-            loaded || !online ? (
-              <View style={{ flex: 1, justifyContent: "center" }}>
-                <EmptyState
-                  title={online ? "No messages yet" : "Offline"}
-                  body={
-                    online
-                      ? `Say hello${roleName ? ` to ${roleName}` : ""} — replies stream in live.`
-                      : "Messages will load when Helm reconnects."
-                  }
-                />
-              </View>
-            ) : (
+          onReady={() => {
+            setLoadedListKey(feedDataKey);
+            reportMetricsRef.current(true);
+            if (landingFallbackRef.current !== null) clearTimeout(landingFallbackRef.current);
+            landingFallbackRef.current = setTimeout(() => {
+              setLandedListKey(feedDataKey);
+              landingFallbackRef.current = null;
+            }, 1000);
+          }}
+          onLayout={() => reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current)}
+          onItemSizeChanged={handleItemSizeChanged}
+          onScroll={handleScroll}
+          onScrollBeginDrag={() => {
+            isDraggingRef.current = true;
+            reflowAnchorRef.current = null;
+            reflowScrollPendingRef.current = false;
+            if (reflowSettleFrameRef.current !== null) {
+              cancelAnimationFrame(reflowSettleFrameRef.current);
+              reflowSettleFrameRef.current = null;
+            }
+          }}
+          onScrollEndDrag={() => {
+            isDraggingRef.current = false;
+            if (!settling) persistScrollPosition(threadId);
+          }}
+        />
+
+        {rows.length === 0 ? (
+          <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, { justifyContent: "center", paddingHorizontal: 16 }]}>
+            {loaded || !online ? (
+              <EmptyState
+                title={online ? "No messages yet" : "Offline"}
+                body={
+                  online
+                    ? `Say hello${roleName ? ` to ${roleName}` : ""} — replies stream in live.`
+                    : "Messages will load when Helm reconnects."
+                }
+              />
+            ) : showSpinner ? (
               <View style={{ paddingVertical: 36, alignItems: "center" }}>
                 <ActivityIndicator color={c.muted} />
               </View>
-            )
-          }
-          onScroll={handleScroll}
-          scrollEventThrottle={64}
-          onContentSizeChange={handleContentSizeChange}
-          onScrollToIndexFailed={() => undefined}
-          initialNumToRender={16}
-          maxToRenderPerBatch={12}
-          windowSize={11}
-          removeClippedSubviews={Platform.OS !== "web"}
-        />
+            ) : null}
+          </View>
+        ) : null}
 
         {showJumpLatest ? (
           <Pressable
@@ -534,18 +921,19 @@ export function ThreadConversation({
             onPress={() => scrollToBottom(true)}
             style={({ pressed }) => ({
               position: "absolute",
-              right: 14,
+              right: 16,
               bottom: 12,
-              paddingHorizontal: 12,
-              paddingVertical: 7,
-              borderRadius: 999,
+              width: 36,
+              height: 36,
+              borderRadius: 18,
+              alignItems: "center",
+              justifyContent: "center",
               borderWidth: 1,
               borderColor: c.line,
-              backgroundColor: c.panel,
-              opacity: pressed ? 0.72 : 0.96,
+              backgroundColor: pressed ? c.panelAlt : c.panel,
             })}
           >
-            <Text style={{ color: c.text, fontSize: 12, fontWeight: "700" }}>↓ Latest</Text>
+            <Text style={{ color: c.text, fontSize: 15, fontWeight: "600" }}>↓</Text>
           </Pressable>
         ) : null}
       </View>

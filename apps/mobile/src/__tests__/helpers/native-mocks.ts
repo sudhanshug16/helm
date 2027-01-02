@@ -3,7 +3,7 @@
  * runs under `bun test`. Import this first, then `await import(...)` the module under test.
  */
 import { mock } from "bun:test";
-import { createElement, useEffect, type ReactNode } from "react";
+import { createElement, forwardRef, Fragment, useEffect, useImperativeHandle, type ReactNode } from "react";
 import { openSql } from "./sql";
 
 export const storage = new Map<string, string>();
@@ -135,6 +135,154 @@ mock.module("expo-device", () => ({
 }));
 mock.module("expo-constants", () => ({
   default: constants,
+}));
+
+const sharedValue = <T,>(initial: T) => ({
+  value: initial,
+  get() { return this.value; },
+  set(next: T) { this.value = next; },
+});
+const AnimatedView = host("Animated.View");
+const AnimatedText = host("Animated.Text");
+const AnimatedScrollView = host("Animated.ScrollView");
+mock.module("react-native-reanimated", () => ({
+  default: { View: AnimatedView, Text: AnimatedText, ScrollView: AnimatedScrollView, createAnimatedComponent: (c: unknown) => c },
+  View: AnimatedView,
+  Text: AnimatedText,
+  ScrollView: AnimatedScrollView,
+  useSharedValue: sharedValue,
+  useDerivedValue: (fn: () => unknown) => sharedValue(fn()),
+  useAnimatedStyle: (fn: () => unknown) => fn(),
+  useAnimatedRef: () => ({ current: null }),
+  useAnimatedReaction: () => undefined,
+  useReducedMotion: () => false,
+  withTiming: <T,>(v: T) => v,
+  withSpring: <T,>(v: T) => v,
+  Easing: { out: (f: unknown) => f, cubic: (t: number) => t, bezier: () => (t: number) => t },
+  ReduceMotion: { System: "system", Always: "always", Never: "never" },
+  runOnJS: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+  runOnUI: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+  measure: () => null,
+}));
+
+mock.module("react-native-keyboard-controller", () => ({
+  KeyboardProvider: ({ children }: { children?: ReactNode }) => createElement(Fragment, null, children),
+  KeyboardStickyView: host("KeyboardStickyView"),
+  KeyboardController: {
+    dismiss: async () => undefined,
+    isVisible: () => false,
+    state: () => ({ height: 0, progress: 0 }),
+  },
+  useKeyboardState: (selector?: (s: { isVisible: boolean; height: number }) => unknown) => {
+    const state = { isVisible: false, height: 0 };
+    return selector ? selector(state) : state;
+  },
+  useReanimatedKeyboardAnimation: () => ({ height: sharedValue(0), progress: sharedValue(0) }),
+  useKeyboardHandler: () => undefined,
+}));
+
+mock.module("react-native-gesture-handler", () => ({
+  GestureHandlerRootView: host("GestureHandlerRootView"),
+}));
+
+mock.module("expo-haptics", () => ({
+  ImpactFeedbackStyle: { Light: "light", Medium: "medium", Heavy: "heavy" },
+  NotificationFeedbackType: { Success: "success", Warning: "warning", Error: "error" },
+  impactAsync: async () => undefined,
+  selectionAsync: async () => undefined,
+  notificationAsync: async () => undefined,
+}));
+
+mock.module("react-native-svg", () => {
+  const svg = (name: string) => host(name);
+  return {
+    default: svg("Svg"),
+    Svg: svg("Svg"),
+    Path: svg("Path"),
+    Circle: svg("Circle"),
+    Rect: svg("Rect"),
+    Line: svg("Line"),
+    Polyline: svg("Polyline"),
+    Defs: svg("Defs"),
+    LinearGradient: svg("LinearGradient"),
+    Stop: svg("Stop"),
+  };
+});
+
+const createMockLegendList = () =>
+  forwardRef(function MockLegendList(
+    props: {
+      data?: unknown[];
+      renderItem?: (info: { item: unknown; index: number }) => ReactNode;
+      keyExtractor?: (item: unknown, index: number) => string;
+      ListHeaderComponent?: ReactNode;
+      ListFooterComponent?: ReactNode;
+      ListEmptyComponent?: ReactNode;
+      onReady?: () => void;
+    },
+    ref: unknown,
+  ) {
+    const data = props.data ?? [];
+    useImperativeHandle(ref as never, () => ({
+      getState: () => ({
+        data,
+        dataKey: undefined,
+        scroll: 0,
+        scrollLength: 800,
+        contentLength: data.length * 100,
+        distanceFromEnd: 0,
+        isAtEnd: true,
+        isFollowingEnd: true,
+        isAtStart: true,
+        start: 0,
+        end: Math.max(0, data.length - 1),
+        positionAtIndex: (i: number) => i * 100,
+        positionByKey: () => 0,
+        sizeAtIndex: () => 100,
+        sizes: new Map(),
+        indexByKey: () => 0,
+        listen: () => () => undefined,
+      }),
+      scrollToEnd: async () => undefined,
+      scrollToIndex: async () => undefined,
+      scrollToKey: async () => undefined,
+      scrollToOffset: async () => undefined,
+      cancelScroll: () => undefined,
+      anchorVisibleContent: () => undefined,
+      reportContentInset: () => undefined,
+      clearCaches: () => undefined,
+    }));
+    useEffect(() => { props.onReady?.(); }, []);
+    return createElement(
+      Fragment,
+      null,
+      props.ListHeaderComponent,
+      data.length && props.renderItem
+        ? data.map((item, index) =>
+            createElement(
+              Fragment,
+              { key: props.keyExtractor ? props.keyExtractor(item, index) : String(index) },
+              props.renderItem!({ item, index }),
+            ))
+        : props.ListEmptyComponent,
+      props.ListFooterComponent,
+    );
+  });
+
+const MockLegendList = createMockLegendList();
+mock.module("@legendapp/list/keyboard", () => ({
+  KeyboardAwareLegendList: MockLegendList,
+  useKeyboardScrollToEnd: () => ({
+    freeze: sharedValue(false),
+    scrollMessageToEnd: async () => undefined,
+  }),
+  useKeyboardChatComposerInset: () => ({
+    contentInsetEndAdjustment: sharedValue(0),
+    onComposerLayout: () => undefined,
+  }),
+}));
+mock.module("@legendapp/list/react-native", () => ({
+  LegendList: MockLegendList,
 }));
 
 export function resetNative() {
