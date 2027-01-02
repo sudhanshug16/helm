@@ -982,6 +982,7 @@ export class HelmDaemon {
         const cloud = this.hubSync.getStatus();
         return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
       },
+      configuredCloudFolder: () => env.HELM_CLOUD_WORKSPACE_DIR?.trim() || this.hubClient.getConfig().cloudFolderPath?.trim() || undefined,
       knownPod: (podId) => this.isKnownPod(podId),
       alwaysOn: env.HELM_CLOUD_POD === "1",
     });

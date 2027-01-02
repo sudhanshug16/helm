@@ -1,11 +1,13 @@
 import {
   AgentRoleTemplate,
+  decodeHlc,
   DEFAULT_MAIN_AGENT_ID,
   HELM_AGENT_NAME,
   HELM_AGENT_SLUG,
   type AgentId,
   type AgentKind,
   type AgentRole,
+  type Hlc,
   type ModelConfig,
   type JsonObject,
   type TaskDomain,
@@ -105,6 +107,25 @@ export class RoleRepository {
   get(id: string): AgentRole | undefined {
     const r = this.ctx.db.get<RoleRow>("SELECT * FROM agent_roles WHERE id = ? AND deleted_at IS NULL", id);
     return r ? roleFromRow(r) : undefined;
+  }
+
+  /**
+   * The `podId` that authored the current `modelConfig` of `id` (from `sync_entity_state`'s LWW clock),
+   * or `undefined` when missing or unverified.
+   */
+  authorOf(id: string): string | undefined {
+    const row = this.ctx.db.get<{ clocks_json: string }>(
+      "SELECT clocks_json FROM sync_entity_state WHERE tbl = 'agent_roles' AND entity_id = ? AND deleted_hlc IS NULL",
+      id,
+    );
+    if (!row) return undefined;
+    try {
+      const clocks = JSON.parse(row.clocks_json) as Record<string, string>;
+      const clock = clocks.model_config_json;
+      return clock ? decodeHlc(clock as Hlc).podId : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   getBySlug(slug: string): AgentRole | undefined {
