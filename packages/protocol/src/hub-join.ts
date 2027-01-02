@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { cleanDeviceName } from "./device-name";
 
 /**
  * Joining a Hub with a link, `<hub>/join#<token>`. The token works once and for a limited time, and is never a key: the
@@ -37,7 +38,7 @@ export type HubDeviceKind = z.infer<typeof HubDeviceKindSchema>;
 
 export const HubInviteReadInputSchema = z.object({ token: z.string().min(20).max(200) });
 export const HubInviteAcceptInputSchema = HubInviteReadInputSchema.extend({
-  deviceName: z.string().trim().min(1).max(80),
+  deviceName: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
   kind: HubDeviceKindSchema.optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
 });

@@ -4,7 +4,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
-  formatComputerFacts, isSyncActive, isTerminalRunStatus, isUpdateActive, mergePhoneDevices, NOBODY, resolveComputerFacts,
+  cleanDeviceName, formatComputerFacts, isSyncActive, isTerminalRunStatus, isUpdateActive, mergePhoneDevices, NOBODY, resolveComputerFacts,
   type AgentRun, type ComputerFacts, type DaemonSystemOutput, type HubDevice, type MeshPeerState, type OtherSignIn, type PairedDevice, type PeerSyncProgress, type PodId, type PodNode, type RunPlacement, type UnifiedPhone,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -354,7 +354,7 @@ export function PodsPanel() {
   }
 
   async function savePhoneRename(phone: UnifiedPhone, rawName: string) {
-    const nextName = rawName.trim().slice(0, 80);
+    const nextName = cleanDeviceName(rawName);
     setRenamingPhone(undefined);
     if (!nextName || nextName === phone.name) return;
     setBusyRow(`phone:${phone.key}`);

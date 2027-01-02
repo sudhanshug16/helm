@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ComputerFacts } from "./computers";
+import { cleanDeviceName } from "./device-name";
 import {
   DictationConfig,
   DictationConfigPatch,
@@ -571,7 +572,7 @@ export const DaemonSystemMethods = {
   "mesh.devices.rename": method(
     z.object({
       id: z.string().min(1),
-      name: z.string().trim().min(1).max(80),
+      name: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
       clientId: z.string().trim().min(1).max(120).optional(),
       auto: z.boolean().optional(),
     }),
@@ -805,7 +806,7 @@ export const DaemonSystemMethods = {
     "Sign one of the person's own devices out of Helm Hub, for good.",
   ),
   "hub.devices.rename": method(
-    z.object({ id: z.string().min(1), label: z.string().trim().min(1).max(80) }),
+    z.object({ id: z.string().min(1), label: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)) }),
     z.object({ device: HubDeviceSchema }),
     "Rename one of the person's own devices on Helm Hub.",
   ),

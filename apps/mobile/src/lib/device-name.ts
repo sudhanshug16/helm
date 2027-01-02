@@ -1,3 +1,4 @@
+import { cleanDeviceName, sanitizeDeviceName } from "@helm/protocol";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
 import * as Device from "expo-device";
@@ -85,21 +86,20 @@ function buildMakerAndModel(info: DeviceNameInfo): string | undefined {
  * 3. Else fallback to whatever name is available, or "Phone".
  */
 export function friendlyPhoneName(info: DeviceNameInfo): string {
-  const given = info.deviceName?.trim() || "";
-  const modelId = info.modelId?.trim() || "";
+  const given = cleanDeviceName(info.deviceName);
+  const modelId = cleanDeviceName(info.modelId);
   const givenUsable =
     given.length > 0 &&
     !GENERIC_DEVICE_NAMES.test(given) &&
     !looksLikeModelCode(given) &&
     (!modelId || given.toLowerCase() !== modelId.toLowerCase());
 
-  if (givenUsable) return given.slice(0, 80);
+  if (givenUsable) return given;
 
   const makerModel = buildMakerAndModel(info);
-  if (makerModel) return makerModel.slice(0, 80);
+  if (makerModel) return sanitizeDeviceName(makerModel, "Phone");
 
-  const fallback = given || info.fallbackName?.trim() || "";
-  return (fallback || "Phone").slice(0, 80);
+  return sanitizeDeviceName(given || info.fallbackName, "Phone");
 }
 
 let deviceInfoOverride: (() => DeviceNameInfo) | undefined;

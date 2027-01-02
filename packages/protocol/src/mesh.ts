@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sanitizeDeviceName } from "./device-name";
 import { AcpPreset } from "./acp";
 import { JsonObject, Timestamp } from "./common";
 import { BrowserActionId, CommandId, OpId, PodId, RunId } from "./ids";
@@ -121,7 +122,7 @@ export type PairedDevice = z.infer<typeof PairedDevice>;
 
 export const PairExchangeInput = z.object({
   ticket: z.string().min(1),
-  deviceName: z.string().trim().min(1).max(80).default("Device"),
+  deviceName: z.string().transform((v) => sanitizeDeviceName(v, "Phone")).default("Phone"),
   kind: PairTicketKind.optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
 });

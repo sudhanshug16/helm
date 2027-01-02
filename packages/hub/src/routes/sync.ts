@@ -12,6 +12,7 @@ import {
   RUN_BEAT_MAX_BYTES,
   RunBeatRequest,
   RunClaimRequest,
+  sanitizeDeviceName,
   type HubActiveTransfer,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
@@ -161,7 +162,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     ctx.store.markKeyAsComputerIfUnset(keyId);
     ctx.store.syncCloud.upsertMeshPeer(user.id, keyId, {
       podId: body.data.podId,
-      podName: body.data.podName,
+      podName: sanitizeDeviceName(body.data.podName, "Computer"),
       advertiseUrl,
       tailscaleIp: body.data.tailscaleIp ?? null,
       os: body.data.os ?? null,

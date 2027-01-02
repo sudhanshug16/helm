@@ -1,3 +1,4 @@
+import { sanitizeDeviceName } from "@helm/protocol";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -55,11 +56,12 @@ export function issueApiKey(
   meta?: { deviceKind?: "phone" | "computer" | null; clientId?: string | null },
 ): { record: HubApiKey; key: string } {
   const key = `${API_KEY_PREFIX}${randomToken()}`;
+  const cleanLabel = sanitizeDeviceName(label, meta?.deviceKind === "phone" ? "Phone" : "Computer");
   return {
     key,
     record: store.insertApiKey({
       userId,
-      label,
+      label: cleanLabel,
       kind,
       ...(meta?.deviceKind !== undefined ? { deviceKind: meta.deviceKind } : {}),
       ...(meta?.clientId !== undefined ? { clientId: meta.clientId } : {}),

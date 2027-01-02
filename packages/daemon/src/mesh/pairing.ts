@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { PairedDevice, PairTicketKind, PairTicketStatus, PodId } from "@helm/protocol";
+import { cleanDeviceName, sanitizeDeviceName, type PairedDevice, type PairTicketKind, type PairTicketStatus, type PodId } from "@helm/protocol";
 
 export const PAIR_TICKET_TTL_MS = 10 * 60_000;
 export const DEVICE_TOKEN_PREFIX = "hp_";
@@ -388,7 +388,7 @@ export class PairingStore {
     if (!trimmedTicket) {
       return { ok: false, code: "invalid", status: 401, error: "This pairing code is not valid. Make a new one on your computer." };
     }
-    const cleanName = deviceName.trim().slice(0, 80) || "Device";
+    const cleanName = sanitizeDeviceName(deviceName, requestedKind === "computer" ? "Computer" : "Phone");
     const cleanClientId = clientId?.trim().slice(0, 120) || null;
     const hash = sha256Hex(trimmedTicket);
     const nowIso = new Date(nowMs).toISOString();
@@ -540,7 +540,7 @@ export class PairingStore {
     if (this.ownerTokenPinned) return;
     const nowMs = opts.nowMs ?? this.now();
     const cleanClientId = opts.clientId?.trim().slice(0, 120) || null;
-    const cleanName = opts.name?.trim().slice(0, 80) || "";
+    const cleanName = cleanDeviceName(opts.name);
     const id = cleanClientId
       ? `legacy_phone_${sha256Hex(`${this.podId ?? "local"}:${cleanClientId}`).slice(0, 16)}`
       : `legacy_phone_${this.podId ?? "local"}`;
@@ -615,7 +615,7 @@ export class PairingStore {
     name: string,
     opts: { auto?: boolean; clientId?: string } = {},
   ): boolean {
-    const cleanName = name.trim().slice(0, 80);
+    const cleanName = cleanDeviceName(name);
     if (!cleanName) return false;
     const cleanClientId = opts.clientId?.trim().slice(0, 120) || undefined;
 

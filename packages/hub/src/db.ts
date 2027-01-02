@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
+  cleanDeviceName,
   HUB_API_KEY_PROVIDER_TYPES,
   HubAccountAccessSchema,
   HubAccountKindSchema,
@@ -2286,7 +2287,9 @@ export class HubStore {
   updateApiKeyLabel(id: string, label: string): HubApiKey | null {
     const existing = this.getApiKey(id);
     if (!existing) return null;
-    this.raw.query("UPDATE hub_api_keys SET label = ?, label_custom = 1 WHERE id = ?").run(label, id);
+    const clean = cleanDeviceName(label);
+    if (!clean) return existing;
+    this.raw.query("UPDATE hub_api_keys SET label = ?, label_custom = 1 WHERE id = ?").run(clean, id);
     return this.getApiKey(id);
   }
 
@@ -2297,8 +2300,9 @@ export class HubStore {
   ): HubApiKey | null {
     const existing = this.getApiKey(id);
     if (!existing || existing.revokedAt !== null) return null;
-    const nextLabel = patch.label && (!patch.auto || !existing.labelCustom) ? patch.label : existing.label;
-    const nextLabelCustom = patch.label && !patch.auto ? 1 : existing.labelCustom ? 1 : 0;
+    const cleanedLabel = patch.label !== undefined ? cleanDeviceName(patch.label) : "";
+    const nextLabel = cleanedLabel && (!patch.auto || !existing.labelCustom) ? cleanedLabel : existing.label;
+    const nextLabelCustom = cleanedLabel && !patch.auto ? 1 : existing.labelCustom ? 1 : 0;
     const nextDeviceKind =
       patch.deviceKind && (!existing.deviceKind || !patch.auto) ? patch.deviceKind : existing.deviceKind;
     const nextClientId = patch.clientId ?? existing.clientId;

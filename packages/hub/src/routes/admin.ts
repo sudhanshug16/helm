@@ -1,4 +1,4 @@
-import { HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
+import { cleanDeviceName, HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -63,13 +63,13 @@ const PatchUserSchema = z.strictObject({
 
 /** Every key is one device's, and says which. */
 const DeviceSchema = z.strictObject({
-  label: z.string().trim().min(1).max(80),
+  label: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
   kind: z.enum(["phone", "computer"]).optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
 });
 
 const CurrentDevicePatchSchema = z.strictObject({
-  label: z.string().trim().min(1).max(80).optional(),
+  label: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)).optional(),
   kind: z.enum(["phone", "computer"]).optional(),
   clientId: z.string().trim().min(1).max(120).optional(),
   auto: z.boolean().optional(),
