@@ -354,7 +354,8 @@ export function isValidCloudRoot(
 
   // 1. Inside the person's home folder at depth >= 1, and not in a private home folder.
   for (const h of homeRoots) {
-    const rel = relSegmentsInside(effective, h, ci) ?? relSegmentsInside(normalized, h, ci);
+    // Only the real path counts: a link inside home that leads out of it is not inside home.
+    const rel = relSegmentsInside(effective, h, ci);
     if (rel && !isPrivateHomeChild(rel[0]!)) return normalized;
   }
 

@@ -305,7 +305,9 @@ export class HubSyncCloudStore {
            browsers_json = COALESCE(excluded.browsers_json, hub_mesh_peers.browsers_json),
            harnesses_json = COALESCE(excluded.harnesses_json, hub_mesh_peers.harnesses_json),
            always_on = COALESCE(excluded.always_on, hub_mesh_peers.always_on),
-           proof_hash = COALESCE(excluded.proof_hash, hub_mesh_peers.proof_hash),
+           -- The first proof stays while the same key holds the row: another computer with that shared key cannot replace it.
+           proof_hash = CASE WHEN hub_mesh_peers.key_id = excluded.key_id AND hub_mesh_peers.proof_hash IS NOT NULL
+             THEN hub_mesh_peers.proof_hash ELSE COALESCE(excluded.proof_hash, hub_mesh_peers.proof_hash) END,
            last_seen_at = excluded.last_seen_at`,
       )
       .run({
