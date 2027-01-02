@@ -1,0 +1,106 @@
+namespace helmd_blood
+
+// ============================================================================
+// Thin Supervisor for `helmd-blood --alone` (`--alone-supervised`)
+//
+// Keeps the supervisor tiny (~60 lines): owns ONLY child spawning + signal
+// handling (zero SQLite, zero HTTP parsing, zero user scripts).
+// If `helmd-blood --alone` ever hits a runtime trap or crash (exit != 0 / signal),
+// the supervisor respawns it in milliseconds while preserving the same port and
+// data folder, and kills the child automatically on SIGINT/SIGTERM or supervisor
+// death (via kqueue EVFILT_PROC on macOS / PR_SET_PDEATHSIG on Linux).
+// ============================================================================
+
+pub fn run_alone_supervised(opts: CliOpts) needs { std.sys.Host, helmd_sqlite.Sqlite } {
+    if opts.port == 0u16 || opts.data_dir.len() == 0u64 {
+        std.sys.Stdio.eprintln("helmd-blood --alone-supervised requires --port <p> --data-dir <dir>")
+        return
+    }
+    let .Ok(self_exe) = (try std.sys.Process.self_path()) else {
+        std.sys.Stdio.eprintln("helmd-blood --alone-supervised: failed to resolve self_path")
+        return
+    }
+    let sup_pid = helmd_sqlite.getpid()
+    let sigs = match (try std.sys.Signals.open([.Int, .Term])) {
+        .Ok(s) => move s,
+        .Err(_) => return,
+    }
+    defer sigs.close() ?? ()
+
+    let restarts: u64 = 0u64
+    let rapid_window_start = std.sys.Clock.wall().ns
+    let rapid_count: u64 = 0u64
+
+    while true {
+        // Check if supervisor received SIGINT / SIGTERM before spawning
+        if (try std.sys.Signals.try_recv(sigs)) is .Ok(.Some(_)) {
+            break
+        }
+
+        let cmd = std.sys.command(self_exe.clone())
+        std.sys.arg(mut cmd, "--alone")
+        std.sys.arg(mut cmd, "--host")
+        std.sys.arg(mut cmd, opts.host.clone())
+        std.sys.arg(mut cmd, "--port")
+        std.sys.arg(mut cmd, std.text.show(opts.port))
+        std.sys.arg(mut cmd, "--data-dir")
+        std.sys.arg(mut cmd, opts.data_dir.clone())
+        if opts.db_path.len() > 0u64 {
+            std.sys.arg(mut cmd, "--db")
+            std.sys.arg(mut cmd, opts.db_path.clone())
+        }
+        std.sys.arg(mut cmd, "--parent-pid")
+        std.sys.arg(mut cmd, std.text.show(sup_pid))
+
+        let sopts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let .Ok(child) = (try std.sys.spawn_io(cmd, sopts)) else {
+            std.sys.Stdio.eprintln("helmd-blood --alone-supervised: spawn failed; retrying in 200ms")
+            std.sys.Clock.sleep(std.time.millis(200))
+            continue
+        }
+        defer std.sys.IoChild.abort(move child)
+
+        let stop_requested = false
+        let clean_exit = false
+        while true {
+            if (try std.sys.Signals.try_recv(sigs)) is .Ok(.Some(_)) {
+                stop_requested = true
+                break
+            }
+            match (try child.try_wait()) {
+                .Ok(.Some(status)) => {
+                    if status is .Code { code: 0u8 } {
+                        clean_exit = true
+                    }
+                    break
+                },
+                _ => {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                },
+            }
+        }
+        if stop_requested || clean_exit {
+            break
+        }
+
+        restarts += 1u64
+        let now_ns = std.sys.Clock.wall().ns
+        if now_ns - rapid_window_start > 5_000_000_000i64 {
+            rapid_window_start = now_ns
+            rapid_count = 1u64
+        } else {
+            rapid_count += 1u64
+        }
+        std.sys.Stdio.eprintln("helmd-blood --alone-supervised: child exited unexpectedly; respawning (#${restarts})")
+        if rapid_count > 5u64 {
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    }
+}

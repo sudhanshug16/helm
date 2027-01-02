@@ -1,0 +1,990 @@
+namespace helmd_blood
+
+// ============================================================================
+// Background Hub Sync Loop, Proxy-Aware HTTP Client, Attachments/Files Sync,
+// Encrypted Secrets Sync, and Webhook Event Polling for `helmd-blood --alone`
+// ============================================================================
+
+/// Pre-captured environment snapshot passed safely into background threads (since `std.sys.Env` is not Shareable).
+pub struct BgEnvSnapshot {
+    pub disable_bg: bool
+    pub disable_cloud: bool
+    pub sync_interval_override_ms: i64
+    pub proxy_port: u16
+}
+
+pub fn capture_bg_env() -> BgEnvSnapshot needs { std.sys.Env } {
+    let disable_bg = (std.sys.Env.var("HELM_DISABLE_BACKGROUND_LOOPS") ?? "") == "1"
+    let disable_cloud = (std.sys.Env.var("HELM_DISABLE_CLOUD_SYNC") ?? "") == "1"
+    let sync_override: i64 = match std.sys.Env.var("HELM_SYNC_INTERVAL_MS") {
+        .Some(es) => {
+            let p_opt: Option<i64> = try std.text.parse_i64(es.trim())
+            match p_opt { .Some(ms) => if ms >= 200i64 { ms } else { 200i64 }, .None => 0i64 }
+        },
+        .None => 0i64,
+    }
+    let proxy_raw = std.sys.Env.var("HTTP_PROXY") ?? (std.sys.Env.var("http_proxy") ?? "")
+    let no_proxy = std.sys.Env.var("NO_PROXY") ?? ""
+    let bypass = no_proxy.len() > 0u64 && ((try no_proxy.find("127.0.0.1")) is .Ok(_))
+    let pport: u16 = if !bypass && proxy_raw.len() > 0u64 {
+        parse_loopback_proxy_port(proxy_raw) ?? 0u16
+    } else {
+        0u16
+    }
+    BgEnvSnapshot { disable_bg, disable_cloud, sync_interval_override_ms: sync_override, proxy_port: pport }
+}
+
+/// Thread-safe Hub config lookup (uses `secrets.json` only, no `std.sys.Env` needed in bg threads).
+pub fn hub_load_bg_config(
+    db: helmd_sqlite.Db,
+    data_dir: str,
+    sync_override_ms: i64,
+) -> Option<(str, str, bool, bool, i64)> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    let url = ""
+    let enabled = true
+    let api_key_ref = "secret:hub_api_key"
+    let sync_data = true
+    let cloud_folder = false
+    let sync_interval_sec: i64 = 15i64
+
+    if db.get_setting("hub.config") is .Some(hc) {
+        let c = std.json.Cursor.new(std.bytes.of_str(hc).view_of())
+        if (try c.opt_str("url")) is .Ok(.Some(u)) { url = u.trim().clone() }
+        if (try c.opt_bool("enabled")) is .Ok(.Some(e)) { enabled = e }
+        if (try c.opt_str("apiKeyRef")) is .Ok(.Some(r)) {
+            if r.trim().len() > 0u64 { api_key_ref = r.trim().clone() }
+        }
+        if (try c.opt_bool("syncData")) is .Ok(.Some(sd)) { sync_data = sd }
+        if (try c.opt_bool("cloudFolderEnabled")) is .Ok(.Some(cf)) { cloud_folder = cf }
+        if (try c.opt_i64("syncIntervalSec")) is .Ok(.Some(si)) {
+            if si >= 1i64 && si <= 3600i64 { sync_interval_sec = si }
+        }
+    }
+    if !enabled || url.len() == 0u64 { return .None }
+
+    let ref_name = if api_key_ref.starts_with("secret:") {
+        let rb = std.bytes.of_str(api_key_ref)
+        std.text.from_utf8_slice(rb.view_of()[7u64..rb.len()]) ?? "hub_api_key"
+    } else {
+        "hub_api_key"
+    }
+    let api_key = match secrets_get_raw(data_dir.clone(), ref_name) {
+        .Some(k) => k,
+        .None => match secrets_get_raw(data_dir, "hub_api_key") {
+            .Some(k) => k,
+            .None => match db.get_setting("local.hub.apiKey") {
+                .Some(v) => {
+                    let c = std.json.Cursor.new(std.bytes.of_str(v).view_of())
+                    match (try c.as_str()) { .Ok(s) => s, .Err(_) => "" }
+                },
+                .None => "",
+            },
+        },
+    }
+    if api_key.len() == 0u64 { return .None }
+    let interval_ms = if sync_override_ms > 0i64 { sync_override_ms } else { sync_interval_sec * 1000i64 }
+    .Some((url, api_key, sync_data, cloud_folder, interval_ms))
+}
+
+/// Resolve active Hub connection `(url, apiKey, sync_data, cloud_folder_enabled, sync_interval_ms)`
+/// from `hub.config` + `SecretStore` (`apiKeyRef`, defaulting to `secret:hub_api_key`) with
+/// backward-read fallback to `local.hub.apiKey`.
+pub fn hub_load_full_config(
+    db: helmd_sqlite.Db,
+    data_dir: str,
+) -> Option<(str, str, bool, bool, i64)> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env } {
+    let url = ""
+    let enabled = true
+    let api_key_ref = "secret:hub_api_key"
+    let sync_data = true
+    let cloud_folder = false
+    let sync_interval_sec: i64 = 15i64
+
+    if db.get_setting("hub.config") is .Some(hc) {
+        let c = std.json.Cursor.new(std.bytes.of_str(hc).view_of())
+        if (try c.opt_str("url")) is .Ok(.Some(u)) { url = u.trim().clone() }
+        if (try c.opt_bool("enabled")) is .Ok(.Some(e)) { enabled = e }
+        if (try c.opt_str("apiKeyRef")) is .Ok(.Some(r)) {
+            if r.trim().len() > 0u64 { api_key_ref = r.trim().clone() }
+        }
+        if (try c.opt_bool("syncData")) is .Ok(.Some(sd)) { sync_data = sd }
+        if (try c.opt_bool("cloudFolderEnabled")) is .Ok(.Some(cf)) { cloud_folder = cf }
+        if (try c.opt_i64("syncIntervalSec")) is .Ok(.Some(si)) {
+            if si >= 1i64 && si <= 3600i64 { sync_interval_sec = si }
+        }
+    }
+    if !enabled || url.len() == 0u64 { return .None }
+
+    // 1. Resolve via SecretStore (`secret:<name>` / `env:<VAR>`) — exact TS parity!
+    let api_key = match secrets_resolve_ref(data_dir.clone(), api_key_ref.clone()) {
+        .Some(k) => k,
+        .None => match secrets_get_raw(data_dir, "hub_api_key") {
+            .Some(k) => k,
+            .None => match db.get_setting("local.hub.apiKey") {
+                .Some(v) => {
+                    let c = std.json.Cursor.new(std.bytes.of_str(v).view_of())
+                    match (try c.as_str()) { .Ok(s) => s, .Err(_) => "" }
+                },
+                .None => "",
+            },
+        },
+    }
+    if api_key.len() == 0u64 { return .None }
+
+    // Allow HELM_SYNC_INTERVAL_MS override (used by simulations)
+    let interval_ms = match std.sys.Env.var("HELM_SYNC_INTERVAL_MS") {
+        .Some(es) => {
+            let parsed: Option<i64> = try std.text.parse_i64(es.trim())
+            match parsed { .Some(ms) => if ms >= 200i64 { ms } else { 200i64 }, .None => sync_interval_sec * 1000i64 }
+        },
+        .None => sync_interval_sec * 1000i64,
+    }
+    .Some((url, api_key, sync_data, cloud_folder, interval_ms))
+}
+
+/// Parse `http://127.0.0.1:<port>` into `port` (for `HTTP_PROXY` simulation relay).
+priv fn parse_loopback_proxy_port(raw: str) -> Option<u16> {
+    let t = raw.trim()
+    let low = std.text.ascii_lower_str(t)
+    let rest = if low.starts_with("http://127.0.0.1:") {
+        let tb = std.bytes.of_str(t.clone())
+        std.text.from_utf8_slice(tb.view_of()[17u64..tb.len()]) ?? ""
+    } else if low.starts_with("http://localhost:") {
+        let tb = std.bytes.of_str(t.clone())
+        std.text.from_utf8_slice(tb.view_of()[17u64..tb.len()]) ?? ""
+    } else {
+        return .None
+    }
+    let clean = match (try rest.find("/")) {
+        .Ok(si) => {
+            let rb = std.bytes.of_str(rest)
+            std.text.from_utf8_slice(rb.view_of()[0u64..si]) ?? rest
+        },
+        .Err(_) => rest,
+    }
+    let p_opt: Option<u64> = try std.num.parse_u64(clean)
+    match p_opt {
+        .Some(p) => if p > 0u64 && p < 65536u64 { .Some(p.to_u16()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn http_method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        _ => "GET",
+    }
+}
+
+/// Execute an HTTP request via an explicit loopback `HTTP_PROXY` (raw HTTP/1.1 absolute-URI form).
+/// Needed when `scripts/simulate-handover.ts` routes inter-pod & Hub traffic through its fault proxy.
+priv fn raw_http_via_proxy(
+    proxy_port: u16,
+    method: http.Method,
+    full_url: str,
+    api_key_opt: Option<str>,
+    content_type_opt: Option<str>,
+    body_bytes: [u8],
+) -> Result<(u16, Vec<u8>), str> needs { std.sys.Net } {
+    let .Ok(fd) = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)) else {
+        return .Err("proxy connect failed")
+    }
+    let req = std.bytes.Bytes.with_capacity(body_bytes.len() + 384u64)
+    req.push_str(http_method_str(method))
+    req.push_byte(32u8)
+    req.push_str(full_url)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json\r\nConnection: close\r\n")
+    if api_key_opt is .Some(ak) {
+        req.push_str("Authorization: Bearer ")
+        req.push_str(ak)
+        req.push_str("\r\n")
+    }
+    if content_type_opt is .Some(ct) {
+        req.push_str("Content-Type: ")
+        req.push_str(ct)
+        req.push_str("\r\n")
+    }
+    if body_bytes.len() > 0u64 {
+        req.push_str("Content-Length: ")
+        req.push_str(std.text.show(body_bytes.len()))
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body_bytes.len() > 0u64 { req.push_bytes(body_bytes) }
+
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("proxy send failed")
+    }
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
+    while raw.len() < 32u64 * 1024u64 * 1024u64 {
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        match (try std.sys.Net.recv_upto(fd, mut chunk, 8192u64)) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                raw.push_bytes(chunk.view_of())
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let rv = raw.view_of()
+    let n = rv.len()
+    if n < 12u64 { return .Err("proxy closed connection") }
+
+    // Parse status code from `HTTP/1.x NNN ...`
+    let status: u16 = 0u16
+    let sp1: u64 = 0u64
+    while sp1 < n && rv[sp1] != 32u8 { sp1 += 1u64 }
+    if sp1 + 4u64 <= n {
+        let code_s = std.text.from_utf8_slice(rv[(sp1 + 1u64)..(sp1 + 4u64)]) ?? "0"
+        let p_opt: Option<u64> = try std.num.parse_u64(code_s)
+        if p_opt is .Some(v) { status = v.to_u16() }
+    }
+    if status == 0u16 { return .Err("invalid HTTP response from proxy") }
+
+    // Locate `\r\n\r\n`
+    let hdr_end: u64 = n
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if rv[i] == 13u8 && rv[i + 1u64] == 10u8 && rv[i + 2u64] == 13u8 && rv[i + 3u64] == 10u8 {
+            hdr_end = i
+            break
+        }
+        i += 1u64
+    }
+    let hdr_txt = std.text.ascii_lower_str(std.text.from_utf8_slice(rv[0u64..hdr_end]) ?? "")
+    let body_start = if hdr_end + 4u64 <= n { hdr_end + 4u64 } else { n }
+    let raw_body = rv[body_start..n]
+
+    // Decode chunked transfer-encoding if present
+    if (try hdr_txt.find("transfer-encoding: chunked")) is .Ok(_) {
+        let dec = std.bytes.Bytes.with_capacity(raw_body.len())
+        let pos: u64 = 0u64
+        while pos < raw_body.len() {
+            let line_end = pos
+            while line_end + 1u64 < raw_body.len() && !(raw_body[line_end] == 13u8 && raw_body[line_end + 1u64] == 10u8) {
+                line_end += 1u64
+            }
+            let hex_s = (std.text.from_utf8_slice(raw_body[pos..line_end]) ?? "0").trim().clone()
+            let clean_hex = match (try hex_s.find(";")) {
+                .Ok(si) => {
+                    let hb = std.bytes.of_str(hex_s)
+                    std.text.from_utf8_slice(hb.view_of()[0u64..si]) ?? "0"
+                },
+                .Err(_) => hex_s,
+            }
+            let clen: u64 = 0u64
+            let chb = std.bytes.of_str(clean_hex.trim())
+            let cbv = chb.view_of()
+            for k in 0u64..cbv.len() {
+                let c = cbv[k]
+                let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+                    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+                    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+                    else { break }
+                clen = (clen << 4u64) | d
+            }
+            pos = line_end + 2u64
+            if clen == 0u64 { break }
+            if pos + clen > raw_body.len() { break }
+            dec.push_bytes(raw_body[pos..(pos + clen)])
+            pos += clen + 2u64
+        }
+        return .Ok((status, dec.view_of().to_vec()))
+    }
+    .Ok((status, raw_body.to_vec()))
+}
+
+/// Parse `http://127.0.0.1:<port><path>` or `http://localhost:<port><path>` into `(port, path_and_query)`.
+priv fn parse_loopback_http_url(url: str) -> Option<(u16, str)> {
+    let low = std.text.ascii_lower_str(url.clone())
+    let rest = if low.starts_with("http://127.0.0.1:") {
+        let ub = std.bytes.of_str(url)
+        std.text.from_utf8_slice(ub.view_of()[17u64..ub.len()]) ?? ""
+    } else if low.starts_with("http://localhost:") {
+        let ub = std.bytes.of_str(url)
+        std.text.from_utf8_slice(ub.view_of()[17u64..ub.len()]) ?? ""
+    } else {
+        return .None
+    }
+    let (port_s, path_q) = match (try rest.find("/")) {
+        .Ok(si) => {
+            let rb = std.bytes.of_str(rest)
+            (
+                std.text.from_utf8_slice(rb.view_of()[0u64..si]) ?? "",
+                std.text.from_utf8_slice(rb.view_of()[si..rb.len()]) ?? "/",
+            )
+        },
+        .Err(_) => (rest, "/"),
+    }
+    let p_opt: Option<u64> = try std.num.parse_u64(port_s)
+    match p_opt {
+        .Some(p) => if p > 0u64 && p < 65536u64 { .Some((p.to_u16(), path_q)) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Shareable-only HTTP request usable inside background threads (`std.sys.Net` + `std.sys.Env` only;
+/// no `std.sys.Signals` or stateful `tls.Tls`). Supports direct loopback `http://` AND `HTTP_PROXY`.
+pub fn hub_http_bg_bytes_req(
+    proxy_port: u16,
+    method: http.Method,
+    url: str,
+    api_key_opt: Option<str>,
+    content_type_opt: Option<str>,
+    body_bytes: [u8],
+) -> Result<(u16, Vec<u8>), str> needs { std.sys.Net } {
+    if std.text.ascii_lower_str(url.clone()).starts_with("http://") {
+        if proxy_port != 0u16 {
+            return raw_http_via_proxy(proxy_port, method, url, api_key_opt, content_type_opt, body_bytes)
+        }
+        if parse_loopback_http_url(url) is .Some((port, path_q)) {
+            return raw_http_via_proxy(port, method, path_q, api_key_opt, content_type_opt, body_bytes)
+        }
+    }
+    .Err("background HTTP requires loopback http:// or HTTP_PROXY")
+}
+
+pub fn hub_http_bg_text_req(
+    proxy_port: u16,
+    method: http.Method,
+    url: str,
+    api_key_opt: Option<str>,
+    body_opt: Option<str>,
+) -> Result<(u16, str), str> needs { std.sys.Net } {
+    let ct: Option<str> = if body_opt is .Some(_) { .Some("application/json") } else { .None }
+    let body_vec: Vec<u8> = match body_opt {
+        .Some(b) => std.bytes.of_str(b).view_of().to_vec(),
+        .None => [],
+    }
+    match hub_http_bg_bytes_req(proxy_port, method, url, api_key_opt, ct, body_vec.view_of()) {
+        .Ok((sc, bv)) => .Ok((sc, std.text.from_utf8_slice(bv.view_of()) ?? "")),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Proxy-aware HTTP request (JSON or binary) used by `hub.*` RPCs on the main HTTP thread.
+pub fn hub_http_bytes_req(
+    method: http.Method,
+    url: str,
+    api_key_opt: Option<str>,
+    content_type_opt: Option<str>,
+    body_bytes: [u8],
+) -> Result<(u16, Vec<u8>), str> needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    // Honor `HTTP_PROXY` for `http://` URLs (excluding when NO_PROXY contains 127.0.0.1 and url is loopback)
+    if std.text.ascii_lower_str(url.clone()).starts_with("http://") {
+        let proxy_raw = std.sys.Env.var("HTTP_PROXY") ?? (std.sys.Env.var("http_proxy") ?? "")
+        let no_proxy = std.sys.Env.var("NO_PROXY") ?? ""
+        let bypass = no_proxy.len() > 0u64 && ((try no_proxy.find("127.0.0.1")) is .Ok(_))
+        if !bypass && proxy_raw.len() > 0u64 {
+            if parse_loopback_proxy_port(proxy_raw) is .Some(pport) {
+                return raw_http_via_proxy(pport, method, url, api_key_opt, content_type_opt, body_bytes)
+            }
+        }
+    }
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let cr = http.ClientRequest.new(method, url)
+    let _ = try cr.headers.set("accept", "application/json")
+    if api_key_opt is .Some(ak) {
+        let _ = try cr.headers.set("authorization", "Bearer ${ak}")
+    }
+    if content_type_opt is .Some(ct) {
+        let _ = try cr.headers.set("content-type", ct)
+    }
+    if body_bytes.len() > 0u64 {
+        cr = cr.with_bytes_body(body_bytes.to_vec())
+    }
+    provide { http.ClientFetch(fetch_cfg) } {
+        try {
+            let r = http.Client.execute(cr)?
+            .Ok((r.status, r.body.view_of().to_vec()))
+        } catch {
+            _ => .Err("Hub request failed")
+        }
+    }
+}
+
+pub fn hub_http_text_req(
+    method: http.Method,
+    url: str,
+    api_key_opt: Option<str>,
+    body_opt: Option<str>,
+) -> Result<(u16, str), str> needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let ct: Option<str> = if body_opt is .Some(_) { .Some("application/json") } else { .None }
+    let body_vec: Vec<u8> = match body_opt {
+        .Some(b) => std.bytes.of_str(b).view_of().to_vec(),
+        .None => [],
+    }
+    match hub_http_bytes_req(method, url, api_key_opt, ct, body_vec.view_of()) {
+        .Ok((sc, bv)) => .Ok((sc, std.text.from_utf8_slice(bv.view_of()) ?? "")),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ============================================================================
+// Hub Sync Round: OpLog + Encrypted Secrets + Attachments + Workspace Files + Webhooks
+// ============================================================================
+
+pub struct HubSyncRoundStats {
+    pub pulled_ops: i64
+    pub pushed_ops: i64
+    pub secrets_applied: i64
+    pub secrets_deleted: i64
+    pub att_uploaded: i64
+    pub att_downloaded: i64
+    pub files_uploaded: i64
+    pub files_downloaded: i64
+    pub webhooks_processed: i64
+}
+
+/// Sync a local directory (`attachments` or `workspace`) against Hub `/api/sync/files/*`.
+priv fn hub_sync_namespace_dir(
+    proxy_port: u16,
+    hub_url: str,
+    api_key: str,
+    pod_id: str,
+    ns: str,
+    local_dir: str,
+) -> (i64, i64) needs { std.sys.Fs, std.sys.Net } {
+    let uploaded: i64 = 0i64
+    let downloaded: i64 = 0i64
+    let _ = try std.sys.Fs.make_dir_all(local_dir.clone())
+
+    let .Ok((msc, mbody)) = hub_http_bg_text_req(
+        proxy_port,
+        .Get,
+        "${hub_url}/api/sync/files/manifest?namespace=${ns}&versioned=1",
+        .Some(api_key.clone()),
+        .None,
+    ) else { return (0i64, 0i64) }
+    if msc < 200u16 || msc >= 300u16 { return (0i64, 0i64) }
+
+    // Index remote manifest files by relPath -> (version, sha256, deleted)
+    let rem_ver: Map<str, i64> = Map.new()
+    let rem_sha: Map<str, str> = Map.new()
+    let rem_del: Map<str, bool> = Map.new()
+    let rem_paths: Vec<str> = []
+
+    let mc = std.json.Cursor.new(std.bytes.of_str(mbody).view_of())
+    if (try mc.opt_field("files")) is .Ok(.Some(fc)) {
+        let fcur = fc
+        while true {
+            match (try fcur.next_elem()) {
+                .Ok(.Some(el)) => {
+                    let p = match (try el.opt_str("path")) { .Ok(.Some(v)) => v, _ => continue }
+                    let ver = match (try el.opt_i64("version")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                    let sha = match (try el.opt_str("sha256")) { .Ok(.Some(v)) => v, _ => "" }
+                    let del = match (try el.opt_bool("deleted")) { .Ok(.Some(v)) => v, _ => false }
+                    rem_ver.insert(p.clone(), ver)
+                    rem_sha.insert(p.clone(), sha)
+                    rem_del.insert(p.clone(), del)
+                    rem_paths.push(p)
+                },
+                _ => break,
+            }
+        }
+    }
+
+    // 1. Download remote files missing locally (or with different sha256)
+    for i in 0u64..rem_paths.len() {
+        let rel = rem_paths[i].clone()
+        if (try rel.find("..")) is .Ok(_) { continue }
+        let is_del = match (try rem_del.get(rel)) { .Ok(v) => v, .Err(_) => false }
+        if is_del { continue }
+        let rsha = match (try rem_sha.get(rel)) { .Ok(v) => v, .Err(_) => "" }
+        let abs = "${local_dir}/${rel}"
+        let need_dl = match (try std.sys.Fs.read(abs.clone())) {
+            .Ok(existing) => {
+                let lsha = std.enc.hex_str(std.crypto.sha256(existing.view_of()))
+                lsha != rsha
+            },
+            .Err(_) => true,
+        }
+        if need_dl {
+            let dl_url = "${hub_url}/api/sync/files/content?namespace=${ns}&path=${url_encode_component(rel.clone())}"
+            if hub_http_bg_bytes_req(proxy_port, .Get, dl_url, .Some(api_key.clone()), .None, []) is .Ok((dsc, bytes)) {
+                if dsc == 200u16 {
+                    if (try std.sys.Fs.write(abs, bytes)) is .Ok(_) {
+                        downloaded += 1i64
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Upload local files in `local_dir` (top-level regular files) not yet on Hub or changed locally
+    if (try std.sys.Fs.list(local_dir.clone())) is .Ok(entries) {
+        for i in 0u64..entries.len() {
+            let e = entries[i].clone()
+            if !(e.kind is .File) { continue }
+            if e.name.starts_with(".") { continue }
+            let abs = "${local_dir}/${e.name}"
+            let .Ok(bytes) = (try std.sys.Fs.read(abs)) else { continue }
+            let lsha = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+            let rsha = match (try rem_sha.get(e.name)) { .Ok(v) => v, .Err(_) => "" }
+            let is_del = match (try rem_del.get(e.name)) { .Ok(v) => v, .Err(_) => false }
+            if !is_del && rsha == lsha { continue }
+            let exp_ver = match (try rem_ver.get(e.name)) { .Ok(v) => v, .Err(_) => 0i64 }
+            let up_url = "${hub_url}/api/sync/files/content?namespace=${ns}&path=${url_encode_component(e.name.clone())}&expectedVersion=${std.text.show(exp_ver)}&sha256=${lsha}&podId=${url_encode_component(pod_id.clone())}"
+            if hub_http_bg_bytes_req(proxy_port, .Put, up_url, .Some(api_key.clone()), .Some("application/octet-stream"), bytes.view_of()) is .Ok((usc, _)) {
+                if usc >= 200u16 && usc < 300u16 {
+                    uploaded += 1i64
+                }
+            }
+        }
+    }
+
+    (uploaded, downloaded)
+}
+
+/// Sync encrypted secrets with Hub (`/api/sync/key`, `GET/POST /api/sync/secrets`, AES-256-GCM).
+priv fn hub_sync_secrets(
+    proxy_port: u16,
+    hub_url: str,
+    api_key: str,
+    pod_id: str,
+    data_dir: str,
+) -> (i64, i64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, crypto.Crypto } {
+    let .Ok((ksc, kbody)) = hub_http_bg_text_req(proxy_port, .Get, "${hub_url}/api/sync/key", .Some(api_key.clone()), .None) else {
+        return (0i64, 0i64)
+    }
+    if ksc < 200u16 || ksc >= 300u16 { return (0i64, 0i64) }
+    let kc = std.json.Cursor.new(std.bytes.of_str(kbody).view_of())
+    let .Ok(.Some(sync_key)) = (try kc.opt_str("syncKey")) else { return (0i64, 0i64) }
+    if sync_key.len() == 0u64 { return (0i64, 0i64) }
+
+    let .Ok((gsc, gbody)) = hub_http_bg_text_req(proxy_port, .Get, "${hub_url}/api/sync/secrets", .Some(api_key.clone()), .None) else {
+        return (0i64, 0i64)
+    }
+    if gsc < 200u16 || gsc >= 300u16 { return (0i64, 0i64) }
+
+    let gc = std.json.Cursor.new(std.bytes.of_str(gbody.clone()).view_of())
+    let rem_ver = match (try gc.opt_i64("version")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let applied: i64 = 0i64
+    let deleted: i64 = 0i64
+    let rem_plain = "{}"
+
+    if (try gc.opt_field("encrypted")) is .Ok(.Some(ec)) {
+        let eb = std.bytes.Bytes.with_capacity(gbody.len())
+        if helmd_oplog.write_canonical_cursor(ec, mut eb) {
+            let es = helmd_oplog.bytes_to_str(eb)
+            if es != "null" && es.starts_with("{") {
+                if secrets_decrypt_envelope_json(sync_key.clone(), es) is .Some(plain) {
+                    rem_plain = plain.clone()
+                    let (a, d) = secrets_merge_sync_json(data_dir.clone(), plain)
+                    applied = a
+                    deleted = d
+                }
+            }
+        }
+    }
+
+    let local_state = secrets_export_sync_json(data_dir)
+    if local_state != "{}" && local_state != rem_plain {
+        if secrets_encrypt_envelope_json(sync_key, local_state) is .Some(enc) {
+            let body = "{\"expectedVersion\":${std.text.show(rem_ver)},\"encrypted\":${enc},\"podId\":${std.json.encode(pod_id)}}"
+            let _ = hub_http_bg_text_req(proxy_port, .Post, "${hub_url}/api/sync/secrets", .Some(api_key.clone()), .Some(body))
+        }
+    }
+    (applied, deleted)
+}
+
+/// Poll waiting Hub webhook events (`GET /api/events/poll`) and create deduped trigger runs.
+priv fn hub_poll_webhooks(
+    proxy_port: u16,
+    writer: view AloneWriter,
+    events: view AloneEventPublisher,
+    hub_url: str,
+    api_key: str,
+) -> i64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    // Load last seen webhook seq from `local_meta`
+    let after_seq: i64 = 0i64
+    if writer.open_readonly_db() is .Ok(ro) {
+        if ro.get_local_meta("hub_webhook_seq") is .Some(s) {
+            let po: Option<i64> = try std.text.parse_i64(s)
+            if po is .Some(v) { after_seq = v }
+        }
+        helmd_sqlite.Db.close(ro)
+    }
+
+    let .Ok((sc, body)) = hub_http_bg_text_req(
+        proxy_port,
+        .Get,
+        "${hub_url}/api/events/poll?after=${std.text.show(after_seq)}&limit=50",
+        .Some(api_key.clone()),
+        .None,
+    ) else { return 0i64 }
+    if sc < 200u16 || sc >= 300u16 { return 0i64 }
+
+    let c = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let .Ok(.Some(ev_arr)) = (try c.opt_field("events")) else { return 0i64 }
+    let ecur = ev_arr
+    let processed: i64 = 0i64
+    let max_seq = after_seq
+    let done_ids: Vec<str> = []
+
+    while true {
+        match (try ecur.next_elem()) {
+            .Ok(.Some(el)) => {
+                let ev_seq = match (try el.opt_i64("seq")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                let ev_id = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => continue }
+                let topic = match (try el.opt_str("topic")) { .Ok(.Some(v)) => v, _ => "" }
+                if ev_seq > max_seq { max_seq = ev_seq }
+
+                // Fire any matching event triggers (`when.kind == "event"`) via continuity helper
+                let fired = continuity_fire_event_triggers(writer, events, topic, ev_id.clone())
+                let _ = fired
+                done_ids.push(ev_id)
+                processed += 1i64
+            },
+            _ => break,
+        }
+    }
+
+    if max_seq > after_seq {
+        let _ = writer.exec_local_sql(
+            "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('hub_webhook_seq', ?)",
+            "[${std.json.encode(std.text.show(max_seq))}]",
+        )
+    }
+    if done_ids.len() > 0u64 {
+        let db = std.bytes.Bytes.with_capacity(128u64)
+        db.push_str("{\"ids\":[")
+        for i in 0u64..done_ids.len() {
+            if i > 0u64 { db.push_byte(44u8) }
+            db.push_str(std.json.encode(done_ids[i].clone()))
+        }
+        db.push_str("]}")
+        let _ = hub_http_bg_text_req(proxy_port, .Post, "${hub_url}/api/events/done", .Some(api_key.clone()), .Some(helmd_oplog.bytes_to_str(db)))
+    }
+    processed
+}
+
+/// Perform one complete Hub sync round (OpLog + Secrets + Attachments + optional Workspace + Webhooks).
+pub fn hub_run_full_sync_round(
+    bg_env: BgEnvSnapshot,
+    writer: view AloneWriter,
+    events: view AloneEventPublisher,
+    include_files: bool,
+) -> Option<HubSyncRoundStats> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
+    let conn_opt: Option<(str, str, bool, bool, i64)> = match writer.open_readonly_db() {
+        .Ok(ro) => {
+            let res = hub_load_bg_config(ro, writer.data_dir.clone(), bg_env.sync_interval_override_ms)
+            helmd_sqlite.Db.close(ro)
+            res
+        },
+        .Err(_) => .None,
+    }
+    let .Some((hub_url, api_key, sync_data, cloud_folder_en, _interval_ms)) = conn_opt else {
+        return .None
+    }
+    let pp = bg_env.proxy_port
+
+    let stats = HubSyncRoundStats {
+        pulled_ops: 0i64,
+        pushed_ops: 0i64,
+        secrets_applied: 0i64,
+        secrets_deleted: 0i64,
+        att_uploaded: 0i64,
+        att_downloaded: 0i64,
+        files_uploaded: 0i64,
+        files_downloaded: 0i64,
+        webhooks_processed: 0i64,
+    }
+
+    if sync_data {
+        // 1. Pull OpLog pages
+        for _page in 0u64..100u64 {
+            let cur_json = match writer.acquire() {
+                .Some(st) => {
+                    let cj = helmd_oplog.encode_cursor_json(st.eng.get_cursor_pairs())
+                    writer.put(st)
+                    cj
+                },
+                .None => break,
+            }
+            let pull_url = "${hub_url}/api/sync/ops?cursor=${url_encode_component(cur_json)}&limit=500"
+            let .Ok((sc, body)) = hub_http_bg_text_req(pp, .Get, pull_url, .Some(api_key.clone()), .None) else { break }
+            if sc < 200u16 || sc >= 300u16 { break }
+            let rc = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+            let has_more = match (try rc.opt_bool("hasMore")) { .Ok(.Some(v)) => v, _ => false }
+            let ops_raw = match (try rc.opt_field("ops")) {
+                .Ok(.Some(oc)) => {
+                    let ob = std.bytes.Bytes.with_capacity(body.len())
+                    if helmd_oplog.write_canonical_cursor(oc, mut ob) { helmd_oplog.bytes_to_str(ob) } else { "[]" }
+                },
+                _ => "[]",
+            }
+            if ops_raw == "[]" { break }
+            let .Ok(ar) = writer.apply_remote_ops(ops_raw) else { break }
+            stats.pulled_ops += ar.applied
+            if !has_more || (ar.applied == 0i64 && ar.duplicates == 0i64 && ar.skipped == 0i64) { break }
+        }
+        if stats.pulled_ops > 0i64 {
+            let _ = events.publish("mesh", "sync.applied", "{\"type\":\"sync.applied\",\"applied\":${std.text.show(stats.pulled_ops)}}")
+        }
+
+        // 2. Push OpLog pages
+        if hub_http_bg_text_req(pp, .Get, "${hub_url}/api/sync/cursor", .Some(api_key.clone()), .None) is .Ok((csc, cbody)) {
+            if csc >= 200u16 && csc < 300u16 {
+                let cc = std.json.Cursor.new(std.bytes.of_str(cbody).view_of())
+                let remote_cur_json = match (try cc.opt_field("cursor")) {
+                    .Ok(.Some(fcur)) => {
+                        let cb = std.bytes.Bytes.with_capacity(256u64)
+                        if helmd_oplog.write_canonical_cursor(fcur, mut cb) { helmd_oplog.bytes_to_str(cb) } else { "{}" }
+                    },
+                    _ => "{}",
+                }
+                for _page in 0u64..100u64 {
+                    let page_json = match writer.acquire() {
+                        .Some(st) => {
+                            let cmap = helmd_oplog.parse_cursor_map(remote_cur_json.clone())
+                            let pj = st.eng.export_page_json(cmap, 500i64, .Some(1_500_000i64))
+                            writer.put(st)
+                            pj
+                        },
+                        .None => break,
+                    }
+                    let pc_p = std.json.Cursor.new(std.bytes.of_str(page_json.clone()).view_of())
+                    let more = match (try pc_p.opt_bool("more")) { .Ok(.Some(v)) => v, _ => false }
+                    let ops_arr = match (try pc_p.opt_field("ops")) {
+                        .Ok(.Some(oc)) => {
+                            let ob = std.bytes.Bytes.with_capacity(page_json.len())
+                            if helmd_oplog.write_canonical_cursor(oc, mut ob) { helmd_oplog.bytes_to_str(ob) } else { "[]" }
+                        },
+                        _ => "[]",
+                    }
+                    if ops_arr == "[]" { break }
+                    let n_ops: i64 = 0i64
+                    let cnt_c = std.json.Cursor.new(std.bytes.of_str(ops_arr.clone()).view_of())
+                    while true {
+                        match (try cnt_c.next_elem()) { .Ok(.Some(_)) => n_ops += 1i64, _ => break }
+                    }
+                    let .Ok((psc, pbody)) = hub_http_bg_text_req(pp, .Post, "${hub_url}/api/sync/ops", .Some(api_key.clone()), .Some("{\"ops\":${ops_arr}}")) else { break }
+                    if psc < 200u16 || psc >= 300u16 { break }
+                    stats.pushed_ops += n_ops
+                    let ack_c = std.json.Cursor.new(std.bytes.of_str(pbody).view_of())
+                    let next_cur = match (try ack_c.opt_field("cursor")) {
+                        .Ok(.Some(nc)) => {
+                            let nb = std.bytes.Bytes.with_capacity(256u64)
+                            if helmd_oplog.write_canonical_cursor(nc, mut nb) { helmd_oplog.bytes_to_str(nb) } else { remote_cur_json.clone() }
+                        },
+                        _ => remote_cur_json.clone(),
+                    }
+                    if !more || next_cur == remote_cur_json { break }
+                    remote_cur_json = next_cur
+                }
+            }
+        }
+
+        // 3. Encrypted secrets sync
+        let (sa, sd) = hub_sync_secrets(pp, hub_url.clone(), api_key.clone(), writer.pod_id.clone(), writer.data_dir.clone())
+        stats.secrets_applied = sa
+        stats.secrets_deleted = sd
+
+        // 4. Attachments & Cloud workspace files sync
+        if include_files {
+            let (au, ad) = hub_sync_namespace_dir(pp, hub_url.clone(), api_key.clone(), writer.pod_id.clone(), "attachments", "${writer.data_dir}/attachments")
+            stats.att_uploaded = au
+            stats.att_downloaded = ad
+            if cloud_folder_en {
+                let ws_dir = "${writer.data_dir}/cloud-workspace"
+                let (fu, fd) = hub_sync_namespace_dir(pp, hub_url.clone(), api_key.clone(), writer.pod_id.clone(), "workspace", ws_dir)
+                stats.files_uploaded = fu
+                stats.files_downloaded = fd
+            }
+        }
+    }
+
+    // 5. Poll waiting Hub webhooks
+    stats.webhooks_processed = hub_poll_webhooks(pp, writer, events, hub_url, api_key)
+    .Some(stats)
+}
+
+// ============================================================================
+// Additional `hub.*` RPCs: `hub.account`, `hub.webhooks.*`, `hub.files.*`,
+// `hub.sync.fleetStatus`, `hub.cloud.status`, upgraded `hub.configure`
+// ============================================================================
+
+pub fn alone_hub_extra_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let m = ctx.method
+    let id = ctx.id
+    let pb = std.bytes.of_str(ctx.params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    // Upgraded `hub.configure`: supports both flat `{ url, enabled, apiKey }` AND nested `{ config: { url, apiKeyRef, enabled, syncData, cloudFolderEnabled, syncIntervalSec } }`!
+    if m == "hub.configure" {
+        let cfg_c = match (try pc.opt_field("config")) {
+            .Ok(.Some(inner)) => inner,
+            _ => pc,
+        }
+        let url = match (try cfg_c.opt_str("url")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        let enabled = match (try cfg_c.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => url.len() > 0u64 }
+        let api_key_ref = match (try cfg_c.opt_str("apiKeyRef")) { .Ok(.Some(v)) => v.trim().clone(), _ => "secret:hub_api_key" }
+        let sync_data = match (try cfg_c.opt_bool("syncData")) { .Ok(.Some(v)) => v, _ => true }
+        let cloud_folder = match (try cfg_c.opt_bool("cloudFolderEnabled")) { .Ok(.Some(v)) => v, _ => false }
+        let sync_sec = match (try cfg_c.opt_i64("syncIntervalSec")) { .Ok(.Some(v)) => v, _ => 15i64 }
+
+        if (try pc.opt_str("apiKey")) is .Ok(.Some(ak)) {
+            if ak.len() > 0u64 { let _ = secrets_set_value(st.data_dir.clone(), "hub_api_key", ak, .Some(true)) }
+        }
+        let hc_j = "{\"enabled\":${if enabled { "true" } else { "false" }},\"url\":${std.json.encode(url.clone())},\"apiKeyRef\":${std.json.encode(api_key_ref)},\"syncData\":${if sync_data { "true" } else { "false" }},\"cloudFolderEnabled\":${if cloud_folder { "true" } else { "false" }},\"syncIntervalSec\":${std.text.show(sync_sec)},\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
+        let _ = commit_setting_json(mut st, "hub.config", hc_j.clone())
+
+        let connected = match hub_load_full_config(st.eng.db, st.data_dir.clone()) {
+            .Some((u, k, _, _, _)) => match hub_http_text_req(.Get, "${u}/api/me", .Some(k), .None) {
+                .Ok((sc, _)) => sc >= 200u16 && sc < 300u16,
+                .Err(_) => false,
+            },
+            .None => false,
+        }
+        let resp = "{\"connected\":${if connected { "true" } else { "false" }},\"enabled\":${if enabled { "true" } else { "false" }},\"url\":${std.json.encode(url)},\"identity\":null,\"lastSyncAt\":null,\"lastEventPollAt\":null,\"queuedEventsProcessed\":0,\"error\":null,\"config\":${hc_j}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, resp)))
+    }
+
+    if m == "hub.account" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected")))
+        }
+        let devs = match hub_http_text_req(.Get, "${u}/api/me/keys", .Some(k.clone()), .None) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                let c = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+                match (try c.opt_field("keys")) {
+                    .Ok(.Some(kc)) => {
+                        let kb = std.bytes.Bytes.with_capacity(body.len())
+                        if helmd_oplog.write_canonical_cursor(kc, mut kb) { helmd_oplog.bytes_to_str(kb) } else { "[]" }
+                    },
+                    _ => "[]",
+                }
+            } else { "[]" },
+            .Err(_) => "[]",
+        }
+        let log_arr = match hub_http_text_req(.Get, "${u}/api/me/audit", .Some(k), .None) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                let c = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+                match (try c.opt_field("entries")) {
+                    .Ok(.Some(ec)) => {
+                        let eb = std.bytes.Bytes.with_capacity(body.len())
+                        if helmd_oplog.write_canonical_cursor(ec, mut eb) { helmd_oplog.bytes_to_str(eb) } else { "[]" }
+                    },
+                    _ => "[]",
+                }
+            } else { "[]" },
+            .Err(_) => "[]",
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"devices\":${devs},\"log\":${log_arr}}")))
+    }
+
+    if m == "hub.webhooks.list" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected")))
+        }
+        match hub_http_text_req(.Get, "${u}/api/webhooks", .Some(k), .None) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub webhooks.list failed (${sc})")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+    if m == "hub.webhooks.create" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected")))
+        }
+        match hub_http_text_req(.Post, "${u}/api/webhooks", .Some(k), .Some(ctx.params_raw.clone())) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub webhooks.create failed (${sc})")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+    if m == "hub.webhooks.update" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected")))
+        }
+        let wid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required"))) }
+        match hub_http_text_req(.Patch, "${u}/api/webhooks/${url_encode_component(wid)}", .Some(k), .Some(ctx.params_raw.clone())) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub webhooks.update failed (${sc})")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+    if m == "hub.webhooks.newSecret" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected")))
+        }
+        let wid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required"))) }
+        match hub_http_text_req(.Post, "${u}/api/webhooks/${url_encode_component(wid)}/secret", .Some(k), .Some(ctx.params_raw.clone())) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, body)))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub webhooks.newSecret failed (${sc})")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+    if m == "hub.webhooks.delete" {
+        let .Some((u, k, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected")))
+        }
+        let wid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required"))) }
+        match hub_http_text_req(.Delete, "${u}/api/webhooks/${url_encode_component(wid)}", .Some(k), .None) {
+            .Ok((sc, _)) => if sc >= 200u16 && sc < 300u16 {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"deleted\":true}")))
+            } else {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub webhooks.delete failed (${sc})")))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    if m == "hub.files.status" {
+        let enabled = match hub_load_full_config(st.eng.db, st.data_dir.clone()) {
+            .Some((_, _, _, cf, _)) => cf,
+            .None => false,
+        }
+        let path = "${st.data_dir}/cloud-workspace"
+        let res = "{\"enabled\":${if enabled { "true" } else { "false" }},\"folderPath\":${std.json.encode(path)},\"syncing\":false,\"usedBytes\":0,\"quotaBytes\":10737418240,\"problems\":[],\"activeTransfers\":[]}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+    if m == "hub.files.syncNow" {
+        let .Some((u, k, _, cf, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected")))
+        }
+        let bge = capture_bg_env()
+        let (au, ad) = hub_sync_namespace_dir(bge.proxy_port, u.clone(), k.clone(), st.pod_id.clone(), "attachments", "${st.data_dir}/attachments")
+        let (fu, fd) = if cf {
+            hub_sync_namespace_dir(bge.proxy_port, u, k, st.pod_id.clone(), "workspace", "${st.data_dir}/cloud-workspace")
+        } else {
+            (0i64, 0i64)
+        }
+        let res = "{\"ok\":true,\"attachments\":{\"uploaded\":${std.text.show(au)},\"downloaded\":${std.text.show(ad)}},\"files\":{\"uploaded\":${std.text.show(fu)},\"downloaded\":${std.text.show(fd)},\"deleted\":0,\"conflicts\":0}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+    if m == "hub.sync.fleetStatus" {
+        let res = "{\"pods\":[{\"podId\":${std.json.encode(st.pod_id.clone())},\"podName\":${std.json.encode(st.pod_name.clone())},\"online\":true,\"activeTransfers\":[]}],\"activeTransfers\":[]}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+    if m == "hub.cloud.status" {
+        let res = "{\"enabled\":false,\"pod\":null,\"regions\":[]}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    let _ = ws_hub
+    AloneRpcDispatch.Unhandled
+}

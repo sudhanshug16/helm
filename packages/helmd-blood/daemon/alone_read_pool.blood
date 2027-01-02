@@ -1,0 +1,267 @@
+namespace helmd_blood
+
+// ============================================================================
+// Dedicated Read-Only SQLite Fast Path for `helmd-blood --alone`
+//
+// Pure read RPCs and media GET routes run on a dedicated `SQLITE_OPEN_READONLY`
+// handle under WAL mode without acquiring the writer `AloneState` mutex, so
+// heavy reads (e.g. hybrid vector search over thousands of matters) never stall
+// concurrent writes or background Hub sync.
+// ============================================================================
+
+priv fn is_pure_read_rpc_method(m: str) -> bool {
+    m == "system.health"
+        || m == "quietTime.get"
+        || m == "runPlacement.get"
+        || m == "projects.list"
+        || m == "tasks.list"
+        || m == "tasks.get"
+        || m == "threads.list"
+        || m == "threads.get"
+        || m == "threads.messages"
+        || m == "threads.message"
+        || m == "threads.changes"
+        || m == "threads.search"
+        || m == "threads.find"
+        || m == "memory.matters.list"
+        || m == "memory.matters.get"
+        || m == "memory.matters.search"
+        || m == "triggers.list"
+        || m == "agents.list"
+}
+
+/// Attempt to serve pure-read HTTP/RPC requests directly via a read-only SQLite handle
+/// without ever acquiring the writer lock. Returns `.Some(resp)` if handled, `.None` to
+/// fall through to the writer lock for mutations or stateful routes.
+pub fn alone_try_readonly_http(
+    writer: view AloneWriter,
+    req: http.Request,
+    path: str,
+    ws_hub: view AloneWsHub,
+    started_ns: i64,
+) -> Option<http.Response> needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let auth_h = req.header("authorization")
+    let host_h = req.header("host")
+    let orig_h = req.header("origin")
+    let sfs_h = req.header("sec-fetch-site")
+
+    // Fast path 1: Public `/health` & `/api/health`
+    if req.method() is .Get && (path == "/health" || path == "/api/health") {
+        let .Ok(ro_db) = writer.open_readonly_db() else { return .None }
+        defer helmd_sqlite.Db.close(ro_db)
+        let .Some((cfg, _)) = writer.peek_auth_and_db() else { return .None }
+        if authenticate(cfg, ro_db, auth_h, host_h, orig_h, sfs_h) is .Some(c) {
+            if c is .Owner {
+                let now_ns = std.sys.Clock.wall().ns
+                let up_s = if now_ns > started_ns { (now_ns - started_ns) / 1_000_000_000i64 } else { 0i64 }
+                let url = "http://127.0.0.1:${writer.public_port}"
+                let out = std.bytes.Bytes.with_capacity(512u64)
+                out.push_str("{\"ok\":true,\"service\":\"helmd\",\"version\":\"0.1.0\",\"coreVersion\":\"0.1.0\",\"protocolVersion\":1,\"podId\":")
+                out.push_str(std.json.encode(writer.pod_id.clone()))
+                out.push_str(",\"name\":")
+                out.push_str(std.json.encode(writer.pod_name.clone()))
+                out.push_str(",\"mode\":\"standalone\",\"uptimeSec\":")
+                out.push_str(std.text.show(up_s))
+                out.push_str(",\"url\":")
+                out.push_str(std.json.encode(url.clone()))
+                out.push_str(",\"advertiseUrl\":")
+                out.push_str(std.json.encode(url.clone()))
+                out.push_str(",\"listen\":[")
+                out.push_str(std.json.encode(url))
+                out.push_str("],\"activeRuns\":0,\"activeJobs\":0,\"runs\":[],\"peers\":[],\"pods\":[{\"id\":")
+                out.push_str(std.json.encode(writer.pod_id.clone()))
+                out.push_str(",\"name\":")
+                out.push_str(std.json.encode(writer.pod_name.clone()))
+                out.push_str(",\"status\":\"online\",\"browsers\":[]}],\"stream\":{\"lastSeq\":")
+                out.push_str(std.text.show(ws_hub.last_seq()))
+                out.push_str("},\"connectors\":{\"github\":{\"configured\":false},\"slack\":{\"canPost\":false,\"socket\":\"disconnected\",\"socketMode\":false}},\"browser\":{\"ardia\":{\"connected\":false,\"delegatedTabs\":0,\"sessions\":[]},\"capabilities\":[],\"managedPlaywright\":{\"available\":false,\"running\":false}}}")
+                return .Some(json_resp(200u16, helmd_oplog.bytes_to_str(out)))
+            }
+        }
+        return .Some(json_resp(200u16, handle_unauth_health(writer.pod_id.clone(), started_ns)))
+    }
+
+    // Fast path 2: Pure read RPCs on `POST /api/rpc`
+    if req.method() is .Post && path == "/api/rpc" {
+        let body = req.body_bytes()
+        let parsed = helmd_protocol.parse_rpc_envelope_strict(body)
+        let (id, method, params_is_obj, params_raw) = match parsed {
+            .Ok { id, method, params_is_obj, params_raw } => (id, method, params_is_obj, params_raw),
+            _ => return .None,
+        }
+        if !is_pure_read_rpc_method(method.clone()) { return .None }
+
+        let .Ok(ro_db) = writer.open_readonly_db() else { return .None }
+        defer helmd_sqlite.Db.close(ro_db)
+        let .Some((cfg, _)) = writer.peek_auth_and_db() else { return .None }
+        let .Some(caller) = authenticate(cfg, ro_db, auth_h.clone(), host_h, orig_h, sfs_h) else {
+            return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        let scope = alone_rpc_scope(method.clone())
+        if !alone_caller_allowed(scope, caller) {
+            return .Some(json_resp(200u16, helmd_protocol.rpc_error_json(id, "forbidden", "Caller is not allowed to invoke ${method}")))
+        }
+        if !params_is_obj {
+            let pt = params_raw.trim()
+            if pt.len() > 0u64 && pt != "null" {
+                return .Some(json_resp(200u16, helmd_protocol.rpc_error_json(id, "bad_request", "params must be an object")))
+            }
+        }
+
+        if method == "system.health" {
+            let now_ns = std.sys.Clock.wall().ns
+            let up_s = if now_ns > started_ns { ((now_ns - started_ns) / 1_000_000_000i64).to_u64() } else { 0u64 }
+            let res = helmd_protocol.SystemHealthResult {
+                ok: true,
+                pod_id: writer.pod_id.clone(),
+                version: helmd_protocol.HELMD_VERSION,
+                protocol_version: helmd_protocol.PROTOCOL_VERSION,
+                uptime_sec: up_s,
+            }
+            return .Some(json_resp(200u16, helmd_protocol.rpc_ok_raw(id, std.json.encode(res))))
+        }
+        if method == "quietTime.get" {
+            let res = if ro_db.get_setting("quiet_time") is .Some(vj) {
+                "{\"config\":${vj}}"
+            } else {
+                let def_qt = helmd_protocol.QuietTimeConfig { timezone: "UTC" }
+                std.json.encode(helmd_protocol.QuietTimeWrap { config: def_qt })
+            }
+            return .Some(json_resp(200u16, helmd_protocol.rpc_ok_raw(id, res)))
+        }
+        if method == "runPlacement.get" {
+            let res = if ro_db.get_setting("run_placement") is .Some(vj) {
+                "{\"placement\":${vj}}"
+            } else {
+                std.json.encode(helmd_protocol.RunPlacementWrap { placement: helmd_protocol.RunPlacement.default() })
+            }
+            return .Some(json_resp(200u16, helmd_protocol.rpc_ok_raw(id, res)))
+        }
+        if method == "projects.list" { let (sc, rj) = rpc_projects_list(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "tasks.list" { let (sc, rj) = rpc_tasks_list(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "tasks.get" { let (sc, rj) = rpc_tasks_get(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "threads.list" { let (sc, rj) = rpc_threads_list(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "threads.get" { let (sc, rj) = rpc_threads_get(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "threads.messages" { let (sc, rj) = rpc_threads_messages(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "threads.message" { let (sc, rj) = rpc_threads_message(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "threads.changes" { let (sc, rj) = rpc_threads_changes(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "threads.search" { let (sc, rj) = rpc_threads_search(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "threads.find" { let (sc, rj) = rpc_threads_find(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "memory.matters.list" { let (sc, rj) = rpc_matters_list(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "memory.matters.get" { let (sc, rj) = rpc_matters_get(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "memory.matters.search" { let (sc, rj) = rpc_matters_search(ro_db, id, params_raw); return .Some(json_resp(sc, move rj)) }
+        if method == "triggers.list" { let (sc, rj) = rpc_triggers_list(ro_db, writer.pod_id.clone(), 0u16, auth_h, id); return .Some(json_resp(sc, move rj)) }
+        if method == "agents.list" {
+            let (sc, rj) = alone_agents_list_ro(ro_db, id)
+            return .Some(json_resp(sc, move rj))
+        }
+        return .None
+    }
+
+    // Fast path 3: Media GET reads (`/api/files/list`, `/api/files/content`, `/api/attachments/:id`, `/clips/:id/video|thumb`)
+    if req.method() is .Get && (path == "/api/files/list" || path == "/api/files/content" || path.starts_with("/api/attachments/") || (path.starts_with("/clips/") && (path.ends_with("/video") || path.ends_with("/thumb")))) {
+        let .Ok(ro_db) = writer.open_readonly_db() else { return .None }
+        defer helmd_sqlite.Db.close(ro_db)
+        let .Some((cfg, _)) = writer.peek_auth_and_db() else { return .None }
+        if path == "/api/files/list" {
+            let .Some(_) = authenticate(cfg, ro_db, auth_h, host_h, orig_h, sfs_h) else {
+                return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            return .Some(handle_files_list(ro_db, req.query()))
+        }
+        if path == "/api/files/content" {
+            let .Some(_) = authenticate_allow_query_token(cfg, ro_db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+                return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            return .Some(handle_files_content(ro_db, req.query()))
+        }
+        if path.starts_with("/api/attachments/") {
+            let .Some(_) = authenticate_allow_query_token(cfg, ro_db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+                return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            let pb = std.bytes.of_str(path.clone())
+            let att_id = std.text.from_utf8_slice(pb.view_of()[17u64..pb.view_of().len()]) ?? ""
+            return .Some(handle_attachment_get(writer.data_dir.clone(), att_id))
+        }
+        if path.starts_with("/clips/") && path.ends_with("/video") {
+            let .Some(caller) = authenticate_allow_query_token(cfg, ro_db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+                return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            if caller is .Phone {
+                return .Some(json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY"))
+            }
+            let pb = std.bytes.of_str(path.clone())
+            let bv = pb.view_of()
+            let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
+            return .Some(handle_clip_video(writer.data_dir.clone(), cid, req.header("range")))
+        }
+        if path.starts_with("/clips/") && path.ends_with("/thumb") {
+            let .Some(caller) = authenticate_allow_query_token(cfg, ro_db, req.query(), auth_h, host_h, orig_h, sfs_h) else {
+                return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-frame-options", "DENY"))
+            }
+            if caller is .Phone {
+                return .Some(json_resp(403u16, r#"{"error":"forbidden"}"#).with_header("x-frame-options", "DENY"))
+            }
+            let pb = std.bytes.of_str(path.clone())
+            let bv = pb.view_of()
+            let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
+            return .Some(handle_clip_thumb(writer.data_dir.clone(), cid))
+        }
+    }
+
+    .None
+}
+
+/// Read-only version of `alone_agents_list` running directly against an RO `helmd_sqlite.Db`.
+priv fn alone_agents_list_ro(db: helmd_sqlite.Db, id: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"roles\":[")
+    if db.query_rows_bin(
+        "SELECT id, slug, name, description, kind, default_domain, system_instructions, model_config_json, allowed_tools_json, allowed_mcp_servers_json, policy_profile_json, auto_archive_side_chats, is_default_pack, created_at, updated_at FROM agent_roles ORDER BY created_at ASC, id ASC",
+        "[]",
+    ) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for r in 0u64..nrows {
+                let (rid, p1) = helmd_oplog.bin_str(rv, pos)
+                let (slug, p2) = helmd_oplog.bin_str(rv, p1)
+                let (nm, p3) = helmd_oplog.bin_str(rv, p2)
+                let (desc, p4) = helmd_oplog.bin_str(rv, p3)
+                let (kind, p5) = helmd_oplog.bin_str(rv, p4)
+                let (dom, p6) = helmd_oplog.bin_str(rv, p5)
+                let (sys_i, p7) = helmd_oplog.bin_str(rv, p6)
+                let (mcj, p8) = helmd_oplog.bin_str(rv, p7)
+                let (atj, p9) = helmd_oplog.bin_str(rv, p8)
+                let (amj, p10) = helmd_oplog.bin_str(rv, p9)
+                let (ppj, p11) = helmd_oplog.bin_str(rv, p10)
+                let (aa, p12) = helmd_oplog.bin_i64(rv, p11)
+                let (dp, p13) = helmd_oplog.bin_i64(rv, p12)
+                let (cre, p14) = helmd_oplog.bin_str(rv, p13)
+                let (upd, p15) = helmd_oplog.bin_str(rv, p14)
+                pos = p15
+                if r > 0u64 { out.push_byte(44u8) }
+                out.push_byte(123u8)
+                json_push_kv_str(mut out, "id", rid, true)
+                json_push_kv_str(mut out, "slug", slug, false)
+                json_push_kv_str(mut out, "name", nm, false)
+                json_push_kv_str(mut out, "description", desc, false)
+                json_push_kv_str(mut out, "kind", kind, false)
+                json_push_kv_str(mut out, "defaultDomain", dom, false)
+                json_push_kv_str(mut out, "systemInstructions", sys_i, false)
+                json_push_kv_raw(mut out, "modelConfig", if mcj.len() > 0u64 { mcj } else { "{}" }, false)
+                json_push_kv_raw(mut out, "allowedTools", if atj.len() > 0u64 { atj } else { "[]" }, false)
+                json_push_kv_raw(mut out, "allowedMcpServers", if amj.len() > 0u64 { amj } else { "[]" }, false)
+                json_push_kv_raw(mut out, "policyProfile", if ppj.len() > 0u64 { ppj } else { "{}" }, false)
+                json_push_kv_bool(mut out, "autoArchiveSideChats", aa != 0i64, false)
+                json_push_kv_bool(mut out, "isDefaultPack", dp != 0i64, false)
+                json_push_kv_str(mut out, "createdAt", cre, false)
+                json_push_kv_str(mut out, "updatedAt", upd, false)
+                out.push_byte(125u8)
+            }
+        }
+    }
+    out.push_str("]}")
+    (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)))
+}

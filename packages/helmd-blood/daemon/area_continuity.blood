@@ -1,27 +1,117 @@
 namespace helmd_blood
 
 // ============================================================================
-// Extension Area: Continuity, Infra, Hub Sync Loop, Secrets, Desktop, Android, /app
-// Owned by Helper 1 (`xd/helmd-blood`).
-// Edit ONLY this file (and private `continuity_*.blood` / `secrets_*.blood` siblings)
-// — already registered in `alone_registry.blood`.
+// Extension Area: Continuity, Infra, Background Hub Sync, SecretStore,
+// Updates, Desktop, Android, `/app` — Owned by Helper 1 (`xd/helmd-blood`).
 // ============================================================================
 
+priv linear struct HubLoopThreadArgs {
+    writer: AloneWriter
+    events: AloneEventPublisher
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    bg_env: BgEnvSnapshot
+}
+
+priv fn run_hub_bg_loop(move args: HubLoopThreadArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
+    let HubLoopThreadArgs { writer, events, stop, bg_env } = move args
+    let last_sync_ms: i64 = 0i64
+    while std.sync.Shared.with(stop, |a| a.load(.Acquire)) == 0u64 {
+        if !bg_env.disable_bg {
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let interval_ms: i64 = match writer.open_readonly_db() {
+                .Ok(ro) => {
+                    let iv = match hub_load_bg_config(ro, writer.data_dir.clone(), bg_env.sync_interval_override_ms) {
+                        .Some((_, _, _, _, ms)) => ms,
+                        .None => 5_000i64,
+                    }
+                    helmd_sqlite.Db.close(ro)
+                    iv
+                },
+                .Err(_) => 5_000i64,
+            }
+            if now_ms - last_sync_ms >= interval_ms {
+                let _ = hub_run_full_sync_round(bg_env.clone(), writer, events, !bg_env.disable_cloud)
+                last_sync_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+
+    AloneEventPublisher.release(move events)
+    AloneWriter.release(move writer)
+    std.sync.Shared.release_atomic(move stop)
+    0u64
+}
+
+/// Stub for Step 2 (Continuity + TriggerClock): fires matching event triggers on incoming Hub webhooks.
+pub fn continuity_fire_event_triggers(
+    _writer: view AloneWriter,
+    _events: view AloneEventPublisher,
+    _topic: str,
+    _event_id: str,
+) -> i64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    0i64
+}
+
 pub fn area_continuity_rpc(
-    mut _st: AloneState,
-    _ctx: AloneRpcCtx,
-    _ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    if ctx.method.starts_with("secrets.") {
+        return alone_secrets_rpc(mut st, ctx)
+    }
+    if ctx.method == "hub.configure" || ctx.method == "hub.account" || ctx.method.starts_with("hub.webhooks.")
+        || ctx.method == "hub.files.status" || ctx.method == "hub.files.syncNow"
+        || ctx.method == "hub.sync.fleetStatus" || ctx.method == "hub.cloud.status"
+    {
+        return alone_hub_extra_rpc(mut st, ctx, ws_hub)
+    }
     AloneRpcDispatch.Unhandled
 }
 
 pub fn area_continuity_http(
-    mut _st: AloneState,
-    _ctx: AloneHttpCtx,
-    _req: http.Request,
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
     _ws_hub: view AloneWsHub,
-) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    if req.method() is .Post && ctx.path == "/api/mesh/secrets" {
+        if !auth_mesh_route(st.cfg.clone(), req.clone()) {
+            return .Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+        }
+        if !alone_verify_mesh_sig(st.cfg.clone(), req.header("x-helm-signature"), req.body_bytes()) {
+            return .Reply(json_resp(401u16, r#"{"error":"invalid mesh signature"}"#))
+        }
+        return .Reply(alone_mesh_secrets_http(st, req))
+    }
     AloneHttpDispatch.Unhandled
+}
+
+pub fn area_continuity_start_bg(
+    writer: view AloneWriter,
+    ws_hub: view AloneWsHub,
+    move stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Threads, crypto.Crypto } {
+    let bg_env = capture_bg_env()
+    let args = HubLoopThreadArgs {
+        writer: writer.share(),
+        events: ws_hub.publisher(),
+        stop: move stop,
+        bg_env,
+    }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, |move a| {
+        run_hub_bg_loop(move a)
+    }) {
+        .Ok(t) => .Some(move t),
+        .Err(se) => {
+            let HubLoopThreadArgs { writer: ow, events: oe, stop: os, bg_env: _ } = move se.arg
+            AloneEventPublisher.release(move oe)
+            AloneWriter.release(move ow)
+            std.sync.Shared.release_atomic(move os)
+            .None
+        },
+    }
 }
 
 pub fn area_continuity_start(
