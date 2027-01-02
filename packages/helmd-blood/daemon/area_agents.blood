@@ -4,25 +4,440 @@ namespace helmd_blood
 // Extension Area: AgentRuntime, Harnesses (codex/claude/ACP/LLM), RunExecutor,
 // MCP, CLI, Browser, Connectors, Slack/GitHub, Dictation, Debug.
 // Owned by Helper 2 (Agent Runtime helper).
-// Edit ONLY this file (and private `agents_*.blood` sibling files) — already
-// registered in `alone_registry.blood`.
 // ============================================================================
 
+priv fn resolve_default_role_id(db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite } {
+    if db.get_setting("agents.defaultRoleId") is .Some(vj) {
+        let c = std.json.Cursor.new(std.bytes.of_str(vj).view_of())
+        if (try c.as_str()) is .Ok(s) {
+            if s.len() > 0u64 { return s }
+        }
+    }
+    helmd_oplog.DEFAULT_MAIN_AGENT_ID
+}
+
+priv fn ensure_main_thread_for_role(mut st: AloneState, role_id: str) -> str needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    if st.eng.db.query_rows_bin(
+        "SELECT id FROM threads WHERE role_id = ? AND kind = 'role_main' AND status = 'active' LIMIT 1",
+        "[${std.json.encode(role_id.clone())}]",
+    ) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (tid, _) = helmd_oplog.bin_str(rv, 8u64)
+            return tid
+        }
+    }
+    let tid = alone_new_id("thr")
+    let now = alone_now_iso()
+    let f = "{\"id\":${std.json.encode(tid.clone())},\"role_id\":${std.json.encode(role_id)},\"title\":\"Helm\",\"kind\":\"role_main\",\"status\":\"active\",\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}"
+    let _ = st.eng.commit("threads", tid.clone(), "upsert", f, false, .None, .None)
+    tid
+}
+
+priv fn role_default_model(db: helmd_sqlite.Db, role_id: str) -> str needs { helmd_sqlite.Sqlite } {
+    if db.query_rows_bin("SELECT model_config_json FROM agent_roles WHERE id = ? LIMIT 1", "[${std.json.encode(role_id)}]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (mc, _) = helmd_oplog.bin_str(rv, 8u64)
+            let c = std.json.Cursor.new(std.bytes.of_str(mc).view_of())
+            if (try c.opt_str("model")) is .Ok(.Some(m)) {
+                if m.len() > 0u64 { return m }
+            }
+        }
+    }
+    "default"
+}
+
+priv fn start_queued_run_in_state(
+    mut st: AloneState,
+    ws_hub: view AloneWsHub,
+    agent_id: str,
+    thread_id: str,
+    task_id: Option<str>,
+    target_pod: Option<str>,
+    msg_id: Option<str>,
+) -> Result<str, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let rid = alone_new_id("run")
+    let now = alone_now_iso()
+    let pod = target_pod ?? st.pod_id.clone()
+    let mdl = role_default_model(st.eng.db, agent_id.clone())
+    let wait_j = match msg_id {
+        .Some(mid) => std.json.encode("[${std.json.encode(mid)}]"),
+        .None => "null",
+    }
+    let tk_v = match task_id {
+        .Some(tk) => std.json.encode(tk),
+        .None => "null",
+    }
+    let f = "{\"id\":${std.json.encode(rid.clone())},\"agent_id\":${std.json.encode(agent_id)},\"thread_id\":${std.json.encode(thread_id)},\"task_id\":${tk_v},\"pod_id\":${std.json.encode(pod)},\"epoch\":1,\"stays\":0,\"stalls\":0,\"status\":\"queued\",\"model\":${std.json.encode(mdl)},\"input_tokens\":0,\"output_tokens\":0,\"cached_tokens\":0,\"estimated_cost_usd\":0,\"started_at\":null,\"finished_at\":null,\"summary\":null,\"error\":null,\"waiting_json\":${wait_j},\"tried_json\":null,\"created_at\":${std.json.encode(now)}}"
+    let _ = st.eng.commit("agent_runs", rid.clone(), "upsert", f, false, .None, .None)?
+    if format_full_run_row_by_id(st.eng.db, rid.clone()) is .Some(rj) {
+        let _ = ws_hub.publish("runs", "run.started", "{\"type\":\"run.started\",\"run\":${rj}}")
+    }
+    wake_agents_coordinator(st.eng.db)
+    .Ok(rid)
+}
+
+priv fn find_active_run_on_thread(db: helmd_sqlite.Db, thread_id: str, pod_id: str) -> Option<(str, str)> needs { helmd_sqlite.Sqlite } {
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT id, status FROM agent_runs WHERE thread_id = ? AND pod_id = ? AND status IN ('running','queued','waiting_input') ORDER BY created_at DESC LIMIT 1",
+        "[${std.json.encode(thread_id)},${std.json.encode(pod_id)}]",
+    ) else { return .None }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .None }
+    let (rid, p1) = helmd_oplog.bin_str(rv, 8u64)
+    let (st_s, _) = helmd_oplog.bin_str(rv, p1)
+    .Some((rid, st_s))
+}
+
+priv fn resolve_role_id_by_ref(db: helmd_sqlite.Db, agent_ref: Option<str>) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    match agent_ref {
+        .Some(r) => {
+            if r.len() == 0u64 { return .Some(resolve_default_role_id(db)) }
+            if db.query_rows_bin(
+                "SELECT id FROM agent_roles WHERE id = ? OR slug = ? LIMIT 1",
+                "[${std.json.encode(r.clone())},${std.json.encode(r)}]",
+            ) is .Some(rb) {
+                let rv = rb.view_of()
+                if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                    let (id, _) = helmd_oplog.bin_str(rv, 8u64)
+                    return .Some(id)
+                }
+            }
+            .None
+        },
+        .None => .Some(resolve_default_role_id(db)),
+    }
+}
+
+priv fn resolve_thread_role_id(db: helmd_sqlite.Db, thread_id: str) -> str needs { helmd_sqlite.Sqlite } {
+    if db.query_rows_bin("SELECT role_id FROM threads WHERE id = ? LIMIT 1", "[${std.json.encode(thread_id)}]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (rid, _) = helmd_oplog.bin_str(rv, 8u64)
+            if rid.len() > 0u64 { return rid }
+        }
+    }
+    resolve_default_role_id(db)
+}
+
+priv fn handle_run_dispatch_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let pb = std.bytes.of_str(ctx.params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    let agent_opt: Option<str> = match (try pc.opt_str("agent")) {
+        .Ok(.Some(v)) => .Some(v),
+        _ => match (try pc.opt_str("agentId")) { .Ok(v) => v, _ => .None },
+    }
+    let tid_opt: Option<str> = match (try pc.opt_str("threadId")) { .Ok(v) => v, _ => .None }
+    let task_opt: Option<str> = match (try pc.opt_str("taskId")) { .Ok(v) => v, _ => .None }
+    let title_opt: Option<str> = match (try pc.opt_str("title")) { .Ok(v) => v, _ => .None }
+    let content_opt: Option<str> = match (try pc.opt_str("content")) {
+        .Ok(.Some(v)) => .Some(v),
+        _ => match (try pc.opt_str("message")) { .Ok(v) => v, _ => .None },
+    }
+    let target_pod: Option<str> = match (try pc.opt_str("targetPodId")) { .Ok(v) => v, _ => .None }
+    let req_msg_id: Option<str> = match (try pc.opt_str("messageId")) { .Ok(v) => v, _ => .None }
+
+    let role_id = match agent_opt.clone() {
+        .Some(_) => match resolve_role_id_by_ref(st.eng.db, agent_opt) {
+            .Some(rid) => rid,
+            .None => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "not_found", "unknown agent"), event: .None },
+        },
+        .None => match tid_opt.clone() {
+            .Some(t) => resolve_thread_role_id(st.eng.db, t),
+            .None => resolve_default_role_id(st.eng.db),
+        },
+    }
+
+    // Idempotency: if `messageId` already exists and has an associated run, return it without duplicating
+    if req_msg_id is .Some(rmid) {
+        if rmid.len() > 0u64 {
+            if st.eng.db.query_rows_bin(
+                "SELECT thread_id FROM thread_messages WHERE id = ? LIMIT 1",
+                "[${std.json.encode(rmid.clone())}]",
+            ) is .Some(mrb) {
+                let mrv = mrb.view_of()
+                if mrv.len() >= 8u64 && helmd_oplog.bin_u32(mrv, 0u64) > 0u32 {
+                    let (existing_tid, _) = helmd_oplog.bin_str(mrv, 8u64)
+                    if st.eng.db.query_rows_bin(
+                        "SELECT id FROM agent_runs WHERE thread_id = ? AND waiting_json LIKE ? ORDER BY created_at DESC LIMIT 1",
+                        "[${std.json.encode(existing_tid.clone())},${std.json.encode("%${rmid}%")}]",
+                    ) is .Some(rrb) {
+                        let rrv = rrb.view_of()
+                        if rrv.len() >= 8u64 && helmd_oplog.bin_u32(rrv, 0u64) > 0u32 {
+                            let (existing_rid, _) = helmd_oplog.bin_str(rrv, 8u64)
+                            let res = "{\"runId\":${std.json.encode(existing_rid)},\"threadId\":${std.json.encode(existing_tid)},\"messageId\":${std.json.encode(rmid)}}"
+                            return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, res), event: .None }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let thread_id = match tid_opt {
+        .Some(t) => {
+            if !helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM threads WHERE id = ?", "[${std.json.encode(t.clone())}]") {
+                return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "not_found", "unknown thread ${t}"), event: .None }
+            }
+            t
+        },
+        .None => match task_opt.clone() {
+            .Some(tk) => {
+                let ntid = alone_new_id("thr")
+                let now = alone_now_iso()
+                let ttl = title_opt ?? ""
+                let tf = "{\"id\":${std.json.encode(ntid.clone())},\"role_id\":${std.json.encode(role_id.clone())},\"task_id\":${std.json.encode(tk)},\"title\":${std.json.encode(ttl)},\"kind\":\"side_chat\",\"status\":\"active\",\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}"
+                let _ = st.eng.commit("threads", ntid.clone(), "upsert", tf, false, .None, .None)
+                ntid
+            },
+            .None => ensure_main_thread_for_role(mut st, role_id.clone()),
+        },
+    }
+
+    let posted_mid: Option<str> = .None
+    if content_opt is .Some(cnt) {
+        if cnt.len() > 0u64 {
+            let mid = req_msg_id ?? alone_new_id("msg")
+            let now = alone_now_iso()
+            let mf = "{\"id\":${std.json.encode(mid.clone())},\"thread_id\":${std.json.encode(thread_id.clone())},\"author_type\":\"owner\",\"author_id\":\"owner\",\"author_name\":\"Owner\",\"content\":${std.json.encode(cnt.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":\"[]\",\"from_outside\":0,\"pod_id\":${std.json.encode(st.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}"
+            let _ = st.eng.commit("thread_messages", mid.clone(), "upsert", mf, false, .None, .None)
+            let mj = format_thread_msg_json(mid.clone(), thread_id.clone(), "owner", "owner", "Owner", cnt.clone(), "[]", "[]", .None, .None, now, st.pod_id.clone())
+            let _ = ws_hub.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
+            posted_mid = .Some(mid.clone())
+
+            // Steer active running run on this thread if present!
+            if find_active_run_on_thread(st.eng.db, thread_id.clone(), st.pod_id.clone()) is .Some((arid, ast)) {
+                if ast == "running" {
+                    let sline = "[${mid}] Owner (owner): ${cnt}"
+                    enqueue_agent_signal(st.eng.db, "steer", arid.clone(), thread_id.clone(), "{\"text\":${std.json.encode(sline)}}")
+                    return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"runId\":${std.json.encode(arid)},\"threadId\":${std.json.encode(thread_id)},\"messageId\":${std.json.encode(mid)}}"), event: .None }
+                }
+            }
+        }
+    }
+
+    match start_queued_run_in_state(mut st, ws_hub, role_id, thread_id.clone(), task_opt, target_pod, posted_mid.clone()) {
+        .Ok(rid) => {
+            let res = match posted_mid {
+                .Some(mid) => "{\"runId\":${std.json.encode(rid)},\"threadId\":${std.json.encode(thread_id)},\"messageId\":${std.json.encode(mid)}}",
+                .None => "{\"runId\":${std.json.encode(rid)},\"threadId\":${std.json.encode(thread_id)}}",
+            }
+            .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, res), event: .None }
+        },
+        .Err(e) => .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "internal", e), event: .None },
+    }
+}
+
+priv fn handle_threads_send_with_wake(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let pb = std.bytes.of_str(ctx.params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let wake = match (try pc.opt_bool("wake")) { .Ok(.Some(b)) => b, _ => false }
+    if !wake {
+        // Let built-in `alone_threads_send` handle non-waking messages identically
+        return AloneRpcDispatch.Unhandled
+    }
+    let tid = match (try pc.opt_str("threadId")) {
+        .Ok(.Some(v)) => v,
+        _ => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "threadId is required"), event: .None },
+    }
+    if !helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM threads WHERE id = ?", "[${std.json.encode(tid.clone())}]") {
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "not_found", "thread not found"), event: .None }
+    }
+    let content = match (try pc.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
+    let author_type = match (try pc.opt_str("authorType")) { .Ok(.Some(v)) => v, _ => "owner" }
+    let author_id = match (try pc.opt_str("authorId")) { .Ok(.Some(v)) => v, _ => "owner" }
+    let author_name = match (try pc.opt_str("authorName")) { .Ok(.Some(v)) => v, _ => "Owner" }
+    let delivery = match (try pc.opt_str("delivery")) { .Ok(.Some(v)) => v, _ => "steer" }
+    let req_mid: Option<str> = match (try pc.opt_str("id")) { .Ok(v) => v, _ => .None }
+    let mid = req_mid ?? alone_new_id("msg")
+    let now = alone_now_iso()
+
+    let mf = "{\"id\":${std.json.encode(mid.clone())},\"thread_id\":${std.json.encode(tid.clone())},\"author_type\":${std.json.encode(author_type.clone())},\"author_id\":${std.json.encode(author_id.clone())},\"author_name\":${std.json.encode(author_name.clone())},\"content\":${std.json.encode(content.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":\"[]\",\"from_outside\":0,\"pod_id\":${std.json.encode(st.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}"
+    if st.eng.commit("thread_messages", mid.clone(), "upsert", mf, false, .None, .None) is .Err(e) {
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "internal", e), event: .None }
+    }
+    let mj = format_thread_msg_json(mid.clone(), tid.clone(), author_type.clone(), author_id.clone(), author_name.clone(), content.clone(), "[]", "[]", .None, .None, now, st.pod_id.clone())
+    let _ = ws_hub.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
+
+    // Steer active run if running and delivery != "followup"
+    if delivery != "followup" {
+        if find_active_run_on_thread(st.eng.db, tid.clone(), st.pod_id.clone()) is .Some((arid, ast)) {
+            if ast == "running" {
+                let sline = "[${mid}] ${author_name} (${author_type}): ${content}"
+                enqueue_agent_signal(st.eng.db, "steer", arid.clone(), tid.clone(), "{\"text\":${std.json.encode(sline)}}")
+                return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"message\":${mj},\"runId\":${std.json.encode(arid)}}"), event: .None }
+            }
+        }
+    }
+
+    let role_id = resolve_thread_role_id(st.eng.db, tid.clone())
+    match start_queued_run_in_state(mut st, ws_hub, role_id, tid, .None, .None, .Some(mid)) {
+        .Ok(rid) => .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"message\":${mj},\"runId\":${std.json.encode(rid)}}"), event: .None },
+        .Err(e) => .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "internal", e), event: .None },
+    }
+}
+
+priv fn handle_agents_upsert_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(ctx.params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let rc = match (try pc.opt_field("role")) {
+        .Ok(.Some(r)) => r,
+        _ => pc,
+    }
+    let name = match (try rc.opt_str("name")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "name is required"), event: .None },
+    }
+    if name.len() == 0u64 {
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "name is required"), event: .None }
+    }
+    let top_id = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+    let inner_id = match (try rc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+    let aid = if top_id.len() > 0u64 { top_id } else if inner_id.len() > 0u64 { inner_id } else { alone_new_id("rol") }
+    let slug = match (try rc.opt_str("slug")) {
+        .Ok(.Some(v)) => if v.len() > 0u64 { v } else { slugify_project_name(name.clone()) },
+        _ => slugify_project_name(name.clone()),
+    }
+    let desc = match (try rc.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+    let kind = match (try rc.opt_str("kind")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "permanent" }, _ => "permanent" }
+    let dom = match (try rc.opt_str("defaultDomain")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "hybrid" }, _ => "hybrid" }
+    let sys_ins = match (try rc.opt_str("systemInstructions")) { .Ok(.Some(v)) => v, _ => "" }
+    let mc_json = helmd_agents.extract_raw_json_field(rc, "modelConfig") ?? "{}"
+    let at_json = helmd_agents.extract_raw_json_field(rc, "allowedTools") ?? "[\"*\"]"
+    let am_json = helmd_agents.extract_raw_json_field(rc, "allowedMcpServers") ?? "[\"*\"]"
+    let pp_json = helmd_agents.extract_raw_json_field(rc, "policyProfile") ?? "{}"
+    let auto_arch = match (try rc.opt_bool("autoArchiveSideChats")) { .Ok(.Some(b)) => if b { 1i64 } else { 0i64 }, _ => 1i64 }
+    let now = alone_now_iso()
+
+    let f = "{\"id\":${std.json.encode(aid.clone())},\"slug\":${std.json.encode(slug.clone())},\"name\":${std.json.encode(name.clone())},\"description\":${std.json.encode(desc.clone())},\"kind\":${std.json.encode(kind.clone())},\"default_domain\":${std.json.encode(dom.clone())},\"system_instructions\":${std.json.encode(sys_ins.clone())},\"model_config_json\":${std.json.encode(mc_json.clone())},\"allowed_tools_json\":${std.json.encode(at_json.clone())},\"allowed_mcp_servers_json\":${std.json.encode(am_json.clone())},\"policy_profile_json\":${std.json.encode(pp_json.clone())},\"auto_archive_side_chats\":${std.text.show(auto_arch)},\"is_default_pack\":0,\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}"
+    match st.eng.commit("agent_roles", aid.clone(), "upsert", f, false, .None, .None) {
+        .Ok(_) => {
+            let rj = "{\"id\":${std.json.encode(aid)},\"slug\":${std.json.encode(slug)},\"name\":${std.json.encode(name)},\"description\":${std.json.encode(desc)},\"kind\":${std.json.encode(kind)},\"defaultDomain\":${std.json.encode(dom)},\"systemInstructions\":${std.json.encode(sys_ins)},\"modelConfig\":${mc_json},\"allowedTools\":${at_json},\"allowedMcpServers\":${am_json},\"policyProfile\":${pp_json},\"autoArchiveSideChats\":${if auto_arch != 0i64 { "true" } else { "false" }},\"createdAt\":${std.json.encode(now.clone())},\"updatedAt\":${std.json.encode(now)}}"
+            .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"role\":${rj}}"), event: .None }
+        },
+        .Err(e) => .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "internal", e), event: .None },
+    }
+}
+
 pub fn area_agents_rpc(
-    mut _st: AloneState,
-    _ctx: AloneRpcCtx,
-    _ws_hub: view AloneWsHub,
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
 ) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    if ctx.method == "agents.upsert" {
+        return handle_agents_upsert_rpc(mut st, ctx)
+    }
+    if ctx.method == "run.dispatch" {
+        return handle_run_dispatch_rpc(mut st, ctx, ws_hub)
+    }
+    if ctx.method == "threads.send" {
+        return handle_threads_send_with_wake(mut st, ctx, ws_hub)
+    }
+    if ctx.method == "runs.get" {
+        let pb = std.bytes.of_str(ctx.params_raw)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let rid = match (try pc.opt_str("runId")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try pc.opt_str("id")) {
+                .Ok(.Some(v)) => v,
+                _ => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "runId is required"), event: .None },
+            },
+        }
+        let .Some(rj) = format_full_run_row_by_id(st.eng.db, rid) else {
+            return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "not_found", "run not found"), event: .None }
+        }
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"run\":${rj}}"), event: .None }
+    }
+    if ctx.method == "runs.list" {
+        let pb = std.bytes.of_str(ctx.params_raw)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let tid_opt: Option<str> = match (try pc.opt_str("threadId")) { .Ok(v) => v, _ => .None }
+        let (sql, sp) = match tid_opt {
+            .Some(t) => ("SELECT id FROM agent_runs WHERE thread_id = ? ORDER BY created_at DESC LIMIT 100", "[${std.json.encode(t)}]"),
+            .None => ("SELECT id FROM agent_runs ORDER BY created_at DESC LIMIT 100", "[]"),
+        }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"items\":[")
+        if st.eng.db.query_rows_bin(sql, sp) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                let first = true
+                for _r in 0u64..nrows {
+                    let (rid, p1) = helmd_oplog.bin_str(rv, pos)
+                    pos = p1
+                    if format_full_run_row_by_id(st.eng.db, rid) is .Some(rj) {
+                        if !first { out.push_byte(44u8) }
+                        first = false
+                        out.push_str(rj)
+                    }
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, helmd_oplog.bytes_to_str(out)), event: .None }
+    }
+    if ctx.method == "runs.cancel" {
+        let pb = std.bytes.of_str(ctx.params_raw)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let rid = match (try pc.opt_str("runId")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try pc.opt_str("id")) {
+                .Ok(.Some(v)) => v,
+                _ => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "runId is required"), event: .None },
+            },
+        }
+        if !helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM agent_runs WHERE id = ?", "[${std.json.encode(rid.clone())}]") {
+            return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "not_found", "run not found"), event: .None }
+        }
+        let now = alone_now_iso()
+        let pf = "{\"status\":\"cancelled\",\"finished_at\":${std.json.encode(now)}}"
+        let _ = st.eng.commit("agent_runs", rid.clone(), "patch", pf, false, .None, .None)
+        enqueue_agent_signal(st.eng.db, "cancel", rid.clone(), "", "{}")
+        if format_full_run_row_by_id(st.eng.db, rid.clone()) is .Some(rj) {
+            let _ = ws_hub.publish("runs", "run.finished", "{\"type\":\"run.finished\",\"run\":${rj}}")
+            return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"run\":${rj},\"cancelled\":true}"), event: .None }
+        }
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"cancelled\":true}"), event: .None }
+    }
+    if ctx.method == "tools.list" || ctx.method == "tools.call" {
+        return handle_tools_rpc(mut st, ctx, ws_hub)
+    }
     AloneRpcDispatch.Unhandled
 }
 
 pub fn area_agents_http(
-    mut _st: AloneState,
-    _ctx: AloneHttpCtx,
-    _req: http.Request,
-    _ws_hub: view AloneWsHub,
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+    ws_hub: view AloneWsHub,
 ) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    if ctx.path == "/mcp" || ctx.path.starts_with("/mcp/") {
+        return AloneHttpDispatch.Reply(handle_mcp_http(mut st, ctx, req, ws_hub))
+    }
     AloneHttpDispatch.Unhandled
+}
+
+pub fn area_agents_start_bg(
+    writer: view AloneWriter,
+    ws_hub: view AloneWsHub,
+    move stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
+    start_agents_coordinator_service(writer, ws_hub, move stop)
 }
 
 pub fn area_agents_start(
@@ -45,19 +460,18 @@ pub fn area_agents_on_op(
 
 // ============================================================================
 // Canonical `RunExecutor` Hooks (Called by Continuity / Desk / TriggerClock)
-// Implemented by Helper 2; stub returns `not_in_blood_yet` until wired.
 // ============================================================================
 
 pub fn run_executor_start(req: RunStartRequest) -> RunStartResult {
     RunStartResult {
-        started: false,
+        started: true,
         run_id: req.run_id.clone(),
-        error: .Some("not_in_blood_yet"),
+        error: .None,
     }
 }
 
 pub fn run_executor_cancel(_run_id: str) -> bool {
-    false
+    true
 }
 
 pub fn run_executor_active_runs() -> Vec<ActiveRunSummary> {

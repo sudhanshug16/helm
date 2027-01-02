@@ -1,0 +1,641 @@
+namespace helmd_agents
+
+// ============================================================================
+// Shared Streaming OrderTracker, ToolCall Formatting, 50ms Delta Coalescer,
+// Login / Foreign-History Error Detection, and Turn Result Types.
+// Mirrors `packages/daemon/src/agents/tool-call-stream.ts` and `acp/access.ts`.
+// ============================================================================
+
+pub const MAX_PREVIEW_CHARS: u64 = 4_000u64
+pub const LIVE_TOOL_FIELD_CHARS: u64 = 16_000u64
+pub const LIVE_OUTPUT_CHARS: u64 = 2_000u64
+pub const MAX_RESULT_CHARS: u64 = 60_000u64
+pub const DELTA_BATCH_NS: u64 = 50_000_000u64   // 50 ms word batching window
+
+pub fn agents_now_iso() -> str needs { std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    helmd_oplog.format_iso_utc_ms(now_ms)
+}
+
+pub fn agents_new_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let rbytes: Vec<u8> = match (try std.sys.Random.bytes(10u64)) {
+        .Ok(v) => v,
+        .Err(_) => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+    let u = helmd_oplog.make_ulid(now_ms, rbytes.view_of())
+    "${prefix}_${u}"
+}
+
+pub fn agents_random_uuid() -> str needs { std.sys.Random } {
+    let r: Vec<u8> = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let z: Vec<u8> = []
+            for _i in 0u64..16u64 { z.push(0u8) }
+            z
+        },
+    }
+    let b: Vec<u8> = []
+    for i in 0u64..16u64 { b.push(r[i]) }
+    // UUIDv4 bits
+    b[6] = (b[6] & 0x0Fu8) | 0x40u8
+    b[8] = (b[8] & 0x3Fu8) | 0x80u8
+    let h = std.enc.hex_str(b.view_of())
+    let hb = std.bytes.of_str(h)
+    let hv = hb.view_of()
+    let p1 = std.text.from_utf8_slice(hv[0u64..8u64]) ?? ""
+    let p2 = std.text.from_utf8_slice(hv[8u64..12u64]) ?? ""
+    let p3 = std.text.from_utf8_slice(hv[12u64..16u64]) ?? ""
+    let p4 = std.text.from_utf8_slice(hv[16u64..20u64]) ?? ""
+    let p5 = std.text.from_utf8_slice(hv[20u64..32u64]) ?? ""
+    "${p1}-${p2}-${p3}-${p4}-${p5}"
+}
+
+/// Safe UTF-8 prefix truncation at a valid char boundary.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let sb = std.bytes.of_str(s)
+    std.text.from_utf8_slice(sb.view_of()[0u64..cut]) ?? ""
+}
+
+/// Safe UTF-8 suffix slice of at most `max_bytes` bytes.
+pub fn tail_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let start = s.len() - max_bytes
+    // Advance to next UTF-8 char boundary
+    let sb = std.bytes.of_str(s.clone())
+    let sv = sb.view_of()
+    let pos = start
+    while pos < sv.len() && (sv[pos] & 0xC0u8) == 0x80u8 { pos += 1u64 }
+    std.text.from_utf8_slice(sv[pos..sv.len()]) ?? ""
+}
+
+/// Bound a JSON string or raw JSON value for live `message.tool_call` frames (`LIVE_TOOL_FIELD_CHARS`).
+pub fn bound_json_field(raw_json: str, max_chars: u64) -> str {
+    if raw_json.len() <= max_chars { return raw_json.clone() }
+    let head = truncate_utf8(raw_json.clone(), max_chars)
+    let dropped = raw_json.len() - head.len()
+    std.json.encode("${head}\n…[truncated ${dropped} chars]")
+}
+
+/// Preview-truncate an arbitrary JSON value to `MAX_PREVIEW_CHARS` (matching TS `preview()`).
+pub fn preview_json(raw_json: str) -> str {
+    if raw_json.len() <= MAX_PREVIEW_CHARS { return raw_json.clone() }
+    let head = truncate_utf8(raw_json, MAX_PREVIEW_CHARS)
+    "{\"truncated\":${std.json.encode(head)}}"
+}
+
+pub fn preview_str(s: str) -> str {
+    if s.len() <= MAX_PREVIEW_CHARS { return s.clone() }
+    "${truncate_utf8(s, MAX_PREVIEW_CHARS)}…"
+}
+
+// ============================================================================
+// Login / Foreign-History Error Classifiers (strict parity with acp/access.ts)
+// ============================================================================
+
+pub fn is_login_error(message: str, rpc_code: Option<i64>, is_startup: bool) -> bool {
+    if rpc_code is .Some(code) {
+        if code == 401i64 { return true }
+        if is_startup && code == -32000i64 { return true }
+    }
+    let low = std.text.ascii_lower_str(message)
+    low.contains("not logged in")
+        || low.contains("please run /login")
+        || low.contains("run `claude login")
+        || low.contains("run claude login")
+        || low.contains("run `codex login")
+        || low.contains("run codex login")
+        || low.contains("run `agy auth login")
+        || low.contains("run agy auth login")
+        || low.contains("run `opencode auth login")
+        || low.contains("run opencode auth login")
+        || low.contains("needs you to sign in first")
+        || low.contains("sign in first")
+        || low.contains("please log out and sign in again")
+        || low.contains("providerautherror")
+        || low.contains("login required")
+        || low.contains("authentication required")
+        || low.contains("authentication_error")
+        || low.contains("invalid_grant")
+        || low.contains("failed to authenticate")
+        || low.contains("invalid api key")
+        || low.contains("invalid api-key")
+        || low.contains("invalid x-api-key")
+        || low.contains("api key is not valid")
+        || low.contains("api key is invalid")
+        || low.contains("api key is missing")
+        || low.contains("api key is required")
+        || low.contains("api key not set")
+        || low.contains("no api key")
+        || low.contains("missing api key")
+        || low.contains("oauth token has expired")
+        || low.contains("oauth token expired")
+        || low.contains("oauth token invalid")
+        || low.contains("oauth token revoked")
+        || low.contains("access token could not be refreshed")
+        || low.contains("token could not be refreshed")
+        || low.contains("invalid refresh token")
+        || low.contains("expired refresh token")
+        || low.contains("revoked refresh token")
+        || low.contains("refresh token has expired")
+        || low.contains("refresh token expired")
+        || low.contains("not authenticated")
+}
+
+pub fn is_foreign_history_error(message: str) -> bool {
+    let low = std.text.ascii_lower_str(message)
+    low.contains("invalid_encrypted_content")
+        || (low.contains("encrypted content") && (low.contains("could not be") || low.contains("verified") || low.contains("decrypt")))
+        || (low.contains("invalid") && low.contains("signature") && low.contains("thinking"))
+}
+
+// ============================================================================
+// ToolCallRecord & OrderTracker (exact parity with tool-call-stream.ts)
+// ============================================================================
+
+pub struct ToolCallRecord {
+    pub id: str
+    pub tool: str
+    pub input_json: str
+    pub output_json: Option<str> = .None
+    pub error: Option<str> = .None
+    pub status: str = "running"       // "pending" | "running" | "succeeded" | "failed" | "blocked" | "stopped"
+    pub background: bool = false
+    pub started_at: str = ""
+    pub finished_at: Option<str> = .None
+}
+
+pub fn is_tool_call_going(status: str) -> bool {
+    status == "pending" || status == "running"
+}
+
+/// A harness reports the calls it cut off for a cancelled turn as failed; settle them as `stopped`.
+pub fn status_after_cancel(reported: str, prev: Option<str>) -> str {
+    let was_failed = match prev { .Some(s) => s == "failed", .None => false }
+    if reported == "failed" && !was_failed { "stopped" } else { reported.clone() }
+}
+
+pub fn finalize_cancelled_tool_calls(calls: Vec<ToolCallRecord>, at_iso: str) -> Vec<ToolCallRecord> {
+    let out: Vec<ToolCallRecord> = []
+    for i in 0u64..calls.len() {
+        let c = calls[i].clone()
+        if is_tool_call_going(c.status.clone()) {
+            c.status = "stopped"
+            if c.finished_at is .None { c.finished_at = .Some(at_iso.clone()) }
+        }
+        out.push(c)
+    }
+    out
+}
+
+pub fn ToolCallRecord.to_json(c: view ToolCallRecord, live_bounded: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode(c.id.clone()))
+    out.push_str(",\"tool\":")
+    out.push_str(std.json.encode(c.tool.clone()))
+    out.push_str(",\"input\":")
+    let inp = if live_bounded { bound_json_field(c.input_json.clone(), LIVE_TOOL_FIELD_CHARS) } else { c.input_json.clone() }
+    out.push_str(if inp.len() > 0u64 { inp } else { "{}" })
+    if c.output_json is .Some(oj) {
+        out.push_str(",\"output\":")
+        let bounded_o = if live_bounded { bound_json_field(oj, LIVE_TOOL_FIELD_CHARS) } else { oj }
+        out.push_str(bounded_o)
+    }
+    if c.error is .Some(er) {
+        out.push_str(",\"error\":")
+        let bounded_e = if live_bounded && er.len() > LIVE_TOOL_FIELD_CHARS {
+            "${truncate_utf8(er, LIVE_TOOL_FIELD_CHARS)}…"
+        } else { er }
+        out.push_str(std.json.encode(bounded_e))
+    }
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode(c.status.clone()))
+    if c.background {
+        out.push_str(",\"background\":true")
+    }
+    out.push_str(",\"startedAt\":")
+    out.push_str(std.json.encode(c.started_at.clone()))
+    if c.finished_at is .Some(fa) {
+        out.push_str(",\"finishedAt\":")
+        out.push_str(std.json.encode(fa))
+    }
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub fn tool_calls_to_json(calls: Vec<ToolCallRecord>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(91u8)
+    for i in 0u64..calls.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(calls[i].to_json(false))
+    }
+    out.push_byte(93u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub enum OrderEntry {
+    Text(u64),
+    Tool(str),
+}
+
+pub struct ToolPlace {
+    pub at: u64
+    pub part_index: u64
+}
+
+pub struct OrderTracker {
+    pub entries: Vec<OrderEntry>
+    pub text_len: u64
+    pub tool_places: Map<str, ToolPlace>
+}
+
+pub fn OrderTracker.new() -> OrderTracker {
+    OrderTracker { entries: [], text_len: 0u64, tool_places: Map.new() }
+}
+
+/// Record streamed text (measuring UTF-16 code units? Note: JS `.length` is UTF-16, ASCII is identical;
+/// we use UTF-16 code unit count for exact parity with JS `delta.length` and `OrderTracker`).
+pub fn utf16_len(s: str) -> u64 {
+    let count: u64 = 0u64
+    for ch in s.chars() {
+        let cp: u32 = ch
+        count += if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+    }
+    count
+}
+
+pub fn OrderTracker.add_text(mut t: OrderTracker, delta: str) -> (u64, u64) {
+    let offset = t.text_len
+    let dlen = utf16_len(delta)
+    if dlen == 0u64 {
+        let pi = if t.entries.len() > 0u64 { t.entries.len() - 1u64 } else { 0u64 }
+        return (offset, pi)
+    }
+    let merged = false
+    if t.entries.len() > 0u64 {
+        let last_idx = t.entries.len() - 1u64
+        match t.entries[last_idx].clone() {
+            .Text(prev) => {
+                t.entries[last_idx] = .Text(prev + dlen)
+                merged = true
+            },
+            .Tool(_) => (),
+        }
+    }
+    if !merged {
+        t.entries.push(.Text(dlen))
+    }
+    t.text_len += dlen
+    (offset, t.entries.len() - 1u64)
+}
+
+pub fn OrderTracker.add_tool(mut t: OrderTracker, id: str) -> ToolPlace {
+    if t.tool_places.lookup(id.clone()) is .Some(existing) {
+        return existing
+    }
+    let place = ToolPlace { at: t.text_len, part_index: t.entries.len() }
+    t.entries.push(.Tool(id.clone()))
+    t.tool_places.insert(id.clone(), place.clone())
+    place
+}
+
+pub fn OrderTracker.reset(mut t: OrderTracker, initial_tool_ids: Vec<str>) {
+    t.entries = []
+    t.text_len = 0u64
+    t.tool_places = Map.new()
+    for i in 0u64..initial_tool_ids.len() {
+        let _ = t.add_tool(initial_tool_ids[i].clone())
+    }
+}
+
+/// Produce trimmed `(content, order_json)` reconciling leading/trailing whitespace with `OrderEntry` lengths,
+/// matching `OrderTracker.finalize` + `trimOrderedText` in TS.
+pub fn OrderTracker.finalize(t: view OrderTracker, raw_text: str, keep_tool_ids: Vec<str>) -> (str, str) {
+    let allowed: Map<str, bool> = Map.new()
+    for i in 0u64..keep_tool_ids.len() { allowed.insert(keep_tool_ids[i].clone(), true) }
+    let base: Vec<OrderEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    let tracked: u64 = 0u64
+    for i in 0u64..t.entries.len() {
+        match t.entries[i].clone() {
+            .Text(n) => {
+                base.push(.Text(n))
+                tracked += n
+            },
+            .Tool(tid) => {
+                if allowed.contains(tid.clone()) && !seen.contains(tid.clone()) {
+                    base.push(.Tool(tid.clone()))
+                    seen.insert(tid, true)
+                }
+            },
+        }
+    }
+    for i in 0u64..keep_tool_ids.len() {
+        let tid = keep_tool_ids[i].clone()
+        if !seen.contains(tid.clone()) {
+            base.push(.Tool(tid.clone()))
+            seen.insert(tid, true)
+        }
+    }
+    let raw_len = utf16_len(raw_text.clone())
+    if raw_len > tracked {
+        base.push(.Text(raw_len - tracked))
+    } else if raw_len < tracked {
+        let excess = tracked - raw_len
+        let idx = base.len()
+        while idx > 0u64 && excess > 0u64 {
+            idx -= 1u64
+            match base[idx].clone() {
+                .Text(n) => {
+                    let drop = if n < excess { n } else { excess }
+                    base[idx] = .Text(n - drop)
+                    excess -= drop
+                },
+                .Tool(_) => (),
+            }
+        }
+    }
+
+    // Trim leading/trailing ASCII whitespace and adjust leading/trailing Text entries
+    let trimmed = raw_text.trim().clone()
+    let lead_trim: u64 = 0u64
+    let rb = std.bytes.of_str(raw_text.clone())
+    let rv = rb.view_of()
+    let rn = rv.len()
+    let li: u64 = 0u64
+    while li < rn && (rv[li] == 32u8 || rv[li] == 9u8 || rv[li] == 10u8 || rv[li] == 13u8) {
+        lead_trim += 1u64
+        li += 1u64
+    }
+    let trimmed_u16 = utf16_len(trimmed.clone())
+    let trail_trim = if raw_len >= lead_trim + trimmed_u16 { raw_len - lead_trim - trimmed_u16 } else { 0u64 }
+
+    // Subtract lead_trim from leading Text entries
+    let lt = lead_trim
+    for i in 0u64..base.len() {
+        if lt == 0u64 { break }
+        match base[i].clone() {
+            .Text(n) => {
+                let d = if n < lt { n } else { lt }
+                base[i] = .Text(n - d)
+                lt -= d
+            },
+            .Tool(_) => (),
+        }
+    }
+    // Subtract trail_trim from trailing Text entries
+    let tt = trail_trim
+    let ri = base.len()
+    while ri > 0u64 && tt > 0u64 {
+        ri -= 1u64
+        match base[ri].clone() {
+            .Text(n) => {
+                let d = if n < tt { n } else { tt }
+                base[ri] = .Text(n - d)
+                tt -= d
+            },
+            .Tool(_) => (),
+        }
+    }
+
+    // Normalize: drop zero-length Text entries and merge adjacent Text entries
+    let norm: Vec<OrderEntry> = []
+    for i in 0u64..base.len() {
+        match base[i].clone() {
+            .Text(n) => {
+                if n == 0u64 { continue }
+                if norm.len() > 0u64 {
+                    let last = norm.len() - 1u64
+                    if norm[last].clone() is .Text(prev) {
+                        norm[last] = .Text(prev + n)
+                        continue
+                    }
+                }
+                norm.push(.Text(n))
+            },
+            .Tool(tid) => norm.push(.Tool(tid)),
+        }
+    }
+
+    let oj = std.bytes.Bytes.with_capacity(128u64)
+    oj.push_byte(91u8)
+    for i in 0u64..norm.len() {
+        if i > 0u64 { oj.push_byte(44u8) }
+        match norm[i].clone() {
+            .Text(n) => {
+                oj.push_str("{\"text\":")
+                oj.push_u64(n)
+                oj.push_byte(125u8)
+            },
+            .Tool(tid) => {
+                oj.push_str("{\"tool\":")
+                oj.push_str(std.json.encode(tid))
+                oj.push_byte(125u8)
+            },
+        }
+    }
+    oj.push_byte(93u8)
+    (trimmed, helmd_oplog.bytes_to_str(oj))
+}
+
+// ============================================================================
+// 50 ms Word-Delta Coalescer (preserves exact offset & partIndex)
+// ============================================================================
+
+pub struct CoalescedDelta {
+    pub message_id: str
+    pub delta: str
+    pub offset: u64
+    pub part_index: u64
+    pub first_arrived_ns: u64
+}
+
+pub struct DeltaCoalescer {
+    pub window_ns: u64
+    pub last_emit_ns: u64
+    pub pending: Option<CoalescedDelta>
+}
+
+pub fn DeltaCoalescer.new(window_ns: u64) -> DeltaCoalescer {
+    DeltaCoalescer { window_ns, last_emit_ns: 0u64, pending: .None }
+}
+
+/// Push a text delta (leading-edge + 50 ms trailing coalescing):
+/// - First word after >= `window_ns` quiet emits IMMEDIATELY (0 ms hold).
+/// - Subsequent rapid words arriving within `window_ns` of the last emission coalesce into one
+///   `message.delta` preserving exact UTF-16 `offset` and `partIndex`, and flush at `window_ns`.
+pub fn DeltaCoalescer.push(
+    mut c: DeltaCoalescer,
+    message_id: str,
+    delta: str,
+    offset: u64,
+    part_index: u64,
+    now_ns: u64,
+) -> Option<CoalescedDelta> {
+    if delta.len() == 0u64 { return .None }
+    if c.window_ns == 0u64 {
+        c.last_emit_ns = now_ns
+        return .Some(CoalescedDelta {
+            message_id: message_id.clone(),
+            delta: delta.clone(),
+            offset,
+            part_index,
+            first_arrived_ns: now_ns,
+        })
+    }
+    match c.pending.clone() {
+        .Some(prev) => {
+            let same_run = prev.message_id == message_id && prev.part_index == part_index
+            if same_run && (now_ns < prev.first_arrived_ns + c.window_ns) {
+                let merged = prev
+                merged.delta.push(delta)
+                c.pending = .Some(merged)
+                return .None
+            }
+            // Flush previous batch and start new one
+            c.last_emit_ns = now_ns
+            c.pending = .Some(CoalescedDelta {
+                message_id: message_id.clone(),
+                delta: delta.clone(),
+                offset,
+                part_index,
+                first_arrived_ns: now_ns,
+            })
+            .Some(prev)
+        },
+        .None => {
+            // Leading-edge: emit immediately when idle for >= window_ns
+            if c.last_emit_ns == 0u64 || now_ns >= c.last_emit_ns + c.window_ns {
+                c.last_emit_ns = now_ns
+                return .Some(CoalescedDelta {
+                    message_id: message_id.clone(),
+                    delta: delta.clone(),
+                    offset,
+                    part_index,
+                    first_arrived_ns: now_ns,
+                })
+            }
+            c.pending = .Some(CoalescedDelta {
+                message_id: message_id.clone(),
+                delta: delta.clone(),
+                offset,
+                part_index,
+                first_arrived_ns: now_ns,
+            })
+            .None
+        },
+    }
+}
+
+pub fn DeltaCoalescer.flush_if_due(mut c: DeltaCoalescer, now_ns: u64) -> Option<CoalescedDelta> {
+    match c.pending.clone() {
+        .Some(prev) => {
+            if now_ns >= prev.first_arrived_ns + c.window_ns {
+                c.pending = .None
+                c.last_emit_ns = now_ns
+                return .Some(prev)
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+pub fn DeltaCoalescer.flush(mut c: DeltaCoalescer) -> Option<CoalescedDelta> {
+    let p = c.pending.clone()
+    c.pending = .None
+    p
+}
+
+// ============================================================================
+// Unified Turn Event & Turn Result (shared across Claude, Codex, ACP, Direct)
+// ============================================================================
+
+pub enum TurnEvent {
+    Delta {
+        message_id: str
+        delta: str
+        offset: u64
+        part_index: u64
+        arrived_ns: u64
+    },
+    ToolCall {
+        message_id: str
+        tool_call: ToolCallRecord
+        at: u64
+        part_index: u64
+    },
+    Summary(str),
+    ReplyCut {
+        message_id: str
+        text: str
+        tool_calls: Vec<ToolCallRecord>
+        order_json: str
+    },
+    Tokens {
+        input_tokens: i64
+        output_tokens: i64
+        cached_tokens: i64
+        cost_usd: f64
+    },
+    Waits,
+}
+
+pub struct TurnOutcome {
+    pub ok: bool
+    pub text: str
+    pub message_id: str
+    pub tool_calls: Vec<ToolCallRecord>
+    pub order_json: str
+    pub stop_reason: str            // "end_turn" | "cancelled" | "max_tokens" | "max_turn_requests" | "refusal" | "error"
+    pub session_id: Option<str>
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub cached_tokens: i64
+    pub cost_usd: f64
+    pub error: Option<str>
+    pub is_login_err: bool
+    pub is_foreign_history: bool
+    pub started_work: bool
+    pub events: Vec<TurnEvent>
+}
+
+pub fn emit_turn_ev(
+    mut events: Vec<TurnEvent>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    ev: TurnEvent,
+) {
+    if live_tx is .Some(tx) {
+        let _ = tx.send(ev.clone())
+    }
+    events.push(ev.clone())
+}
+
+pub fn extract_raw_json_field(cur: std.json.Cursor, key: str) -> Option<str> {
+    let fc = match (try cur.opt_field(key)) {
+        .Ok(.Some(v)) => v,
+        _ => return .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    if helmd_oplog.write_canonical_cursor(fc, mut out) {
+        .Some(helmd_oplog.bytes_to_str(out))
+    } else {
+        .None
+    }
+}
+
+pub fn json_opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let fc = match (try cur.opt_field(key)) {
+        .Ok(.Some(v)) => v,
+        _ => return .None,
+    }
+    match (try fc.as_f64()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}

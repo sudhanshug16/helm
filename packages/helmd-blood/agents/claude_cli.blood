@@ -1,0 +1,967 @@
+namespace helmd_agents
+
+// ============================================================================
+// Native Claude Code CLI (`claude -p --output-format stream-json`) Runner.
+// Mirrors `packages/daemon/src/acp/claude-cli.ts`.
+// ============================================================================
+
+pub struct ClaudeCliConfig {
+    pub command: str
+    pub extra_args: Vec<str> = []
+    pub cwd: str = ""
+    pub env: Option<Vec<str>> = .None
+    pub model: str = ""
+    pub effort: str = ""
+    pub mcp_url: str = ""
+    pub owner_token: str = ""
+    pub thread_id: str = ""
+    pub system_prompt: str = ""
+    pub resume_session_id: Option<str> = .None
+    pub cancel_grace_ms: u64 = 5_000u64
+    pub turn_timeout_ms: u64 = 120_000u64
+    pub max_line_bytes: u64 = DEFAULT_MAX_LINE_BYTES
+    pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+}
+
+pub struct ClaudeSteerInput {
+    pub id: str
+    pub text: str
+}
+
+/// Optional interactive controller for a running turn (cancel + mid-turn steering from another thread).
+pub struct TurnControl {
+    pub cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    pub steer_rx: Option<std.sync.Receiver<ClaudeSteerInput>>
+}
+
+pub fn claude_tool_kind(name: str) -> str {
+    if name.starts_with("mcp__") { return "mcp" }
+    if name == "Read" || name == "NotebookRead" { return "read" }
+    if name == "Glob" || name == "Grep" || name == "LS" || name == "ToolSearch" { return "search" }
+    if name == "Edit" || name == "MultiEdit" || name == "Write" || name == "NotebookEdit" { return "edit" }
+    if name == "Bash" || name == "BashOutput" || name == "KillShell" || name == "PowerShell" { return "execute" }
+    if name == "WebFetch" || name == "WebSearch" { return "fetch" }
+    if name == "TodoWrite" || name == "Task" || name == "Agent" { return "think" }
+    if name == "ExitPlanMode" || name == "EnterPlanMode" { return "switch_mode" }
+    "other"
+}
+
+pub fn claude_map_stop_reason(subtype: str, stop_reason: str) -> str {
+    if subtype == "error_max_turns" { return "max_turn_requests" }
+    if stop_reason == "max_tokens" { return "max_tokens" }
+    if stop_reason == "refusal" { return "refusal" }
+    "end_turn"
+}
+
+pub fn is_claude_effort(e: str) -> bool {
+    e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max"
+}
+
+pub fn build_claude_cli_args(
+    mcp_config_path: str,
+    model: str,
+    effort: str,
+    new_session_id: Option<str>,
+    append_system_prompt: str,
+    resume_session_id: Option<str>,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--input-format", "stream-json",
+        "--replay-user-messages",
+        "--mcp-config", mcp_config_path.clone(),
+        "--allowedTools", "mcp__helm",
+        "--disallowedTools", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
+        "--permission-mode", "bypassPermissions",
+    ]
+    if model.len() > 0u64 && model != "default" {
+        args.push("--model")
+        args.push(model.clone())
+    }
+    if is_claude_effort(effort.clone()) {
+        args.push("--effort")
+        args.push(effort.clone())
+    }
+    match resume_session_id {
+        .Some(rs) => {
+            args.push("--resume")
+            args.push(rs.clone())
+        },
+        .None => {
+            if new_session_id is .Some(ns) {
+                args.push("--session-id")
+                args.push(ns.clone())
+            }
+            if append_system_prompt.len() > 0u64 {
+                args.push("--append-system-prompt")
+                args.push(append_system_prompt.clone())
+            }
+        },
+    }
+    args
+}
+
+pub fn build_claude_mcp_config_json(mcp_url: str, owner_token: str, thread_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"mcpServers\":{\"helm\":{\"type\":\"http\",\"url\":")
+    out.push_str(std.json.encode(mcp_url))
+    out.push_str(",\"headers\":{\"Authorization\":")
+    out.push_str(std.json.encode("Bearer ${owner_token}"))
+    out.push_str(",\"X-Helm-Thread\":")
+    out.push_str(std.json.encode(thread_id))
+    out.push_str("}}}}")
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub fn claude_user_ndjson_line(text: str, uuid: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    out.push_str("{\"type\":\"user\",\"uuid\":")
+    out.push_str(std.json.encode(uuid))
+    out.push_str(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(text))
+    out.push_str("}]},\"parent_tool_use_id\":null}")
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub enum ClaudeStreamEv {
+    Init { session_id: str, model: str, version: str },
+    TextStart,
+    TextDelta(str),
+    Thinking,
+    AssistantText(str),
+    ToolUse { id: str, name: str, input_json: Option<str> },
+    ToolResult { tool_use_id: str, is_error: bool, output_json: str },
+    Taken(str),
+    TaskStarted(str),
+    TaskEnded { tool_use_id: str, ok: bool, summary: Option<str> },
+    Background(u64),
+    Result {
+        subtype: str
+        is_error: bool
+        text: str
+        session_id: Option<str>
+        cost_usd: f64
+        input_tokens: i64
+        output_tokens: i64
+        cache_write_tokens: i64
+        cache_read_tokens: i64
+        stop_reason: str
+        errors: Vec<str>
+        startup_failure_reason: str
+    },
+}
+
+priv fn parse_claude_tool_result_content(cur: std.json.Cursor) -> str {
+    if (try cur.as_str()) is .Ok(s) {
+        return std.json.encode(preview_str(s))
+    }
+    // Array of blocks
+    let parts: Vec<str> = []
+    let ac = cur
+    let is_arr = false
+    while true {
+        match (try ac.next_elem()) {
+            .Ok(.Some(el)) => {
+                is_arr = true
+                let t = match (try el.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+                if t == "text" {
+                    if (try el.opt_str("text")) is .Ok(.Some(tx)) { parts.push(tx) }
+                } else if t.len() > 0u64 {
+                    parts.push("[${t}]")
+                }
+            },
+            _ => break,
+        }
+    }
+    if is_arr {
+        return std.json.encode(preview_str(std.text.join(parts, "\n")))
+    }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    if helmd_oplog.write_canonical_cursor(cur, mut b) {
+        preview_json(helmd_oplog.bytes_to_str(b))
+    } else {
+        "null"
+    }
+}
+
+/// Parse one NDJSON line from `claude -p --output-format stream-json --verbose --include-partial-messages`.
+/// Skips blank/malformed lines and subagent lines (`parent_tool_use_id` non-null).
+pub fn parse_claude_stream_line(line: str) -> Vec<ClaudeStreamEv> {
+    let trimmed = line.trim().clone()
+    if !trimmed.starts_with("{") { return [] }
+    let tb = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(tb.view_of())
+    // Skip subagent lines (`parent_tool_use_id` non-null string)
+    if (try cur.opt_str("parent_tool_use_id")) is .Ok(.Some(pt)) {
+        if pt.len() > 0u64 { return [] }
+    }
+    let typ = match (try cur.opt_str("type")) { .Ok(.Some(v)) => v, _ => return [] }
+
+    if typ == "system" {
+        let sub = match (try cur.opt_str("subtype")) { .Ok(.Some(v)) => v, _ => return [] }
+        if sub == "task_started" {
+            if (try cur.opt_str("tool_use_id")) is .Ok(.Some(tid)) {
+                return [.TaskStarted(tid)]
+            }
+            return []
+        }
+        if sub == "task_notification" {
+            if (try cur.opt_str("tool_use_id")) is .Ok(.Some(tid)) {
+                let st = match (try cur.opt_str("status")) { .Ok(.Some(v)) => v, _ => "" }
+                let sm: Option<str> = match (try cur.opt_str("summary")) { .Ok(v) => v, _ => .None }
+                return [.TaskEnded { tool_use_id: tid, ok: st == "completed", summary: sm }]
+            }
+            return []
+        }
+        if sub == "background_tasks_changed" {
+            let cnt: u64 = 0u64
+            if (try cur.opt_field("tasks")) is .Ok(.Some(tc)) {
+                let it = tc
+                while true {
+                    match (try it.next_elem()) {
+                        .Ok(.Some(_)) => cnt += 1u64,
+                        _ => break,
+                    }
+                }
+            }
+            return [.Background(cnt)]
+        }
+        if sub == "init" {
+            let sid = match (try cur.opt_str("session_id")) { .Ok(.Some(v)) => v, _ => return [] }
+            let mdl = match (try cur.opt_str("model")) { .Ok(.Some(v)) => v, _ => "" }
+            let ver = match (try cur.opt_str("claude_code_version")) { .Ok(.Some(v)) => v, _ => "" }
+            return [.Init { session_id: sid, model: mdl, version: ver }]
+        }
+        return []
+    }
+
+    if typ == "stream_event" {
+        let .Ok(.Some(ev)) = (try cur.opt_field("event")) else { return [] }
+        let et = match (try ev.opt_str("type")) { .Ok(.Some(v)) => v, _ => return [] }
+        if et == "content_block_delta" {
+            let .Ok(.Some(d)) = (try ev.opt_field("delta")) else { return [] }
+            let dt = match (try d.opt_str("type")) { .Ok(.Some(v)) => v, _ => return [] }
+            if dt == "text_delta" {
+                if (try d.opt_str("text")) is .Ok(.Some(tx)) {
+                    if tx.len() > 0u64 { return [.TextDelta(tx)] }
+                }
+                return []
+            }
+            if dt == "thinking_delta" { return [.Thinking] }
+            return []
+        }
+        if et == "content_block_start" {
+            let .Ok(.Some(b)) = (try ev.opt_field("content_block")) else { return [] }
+            let bt = match (try b.opt_str("type")) { .Ok(.Some(v)) => v, _ => return [] }
+            if bt == "text" { return [.TextStart] }
+            if bt == "thinking" || bt == "redacted_thinking" { return [.Thinking] }
+            if bt == "tool_use" || bt == "server_tool_use" {
+                let id = match (try b.opt_str("id")) { .Ok(.Some(v)) => v, _ => return [] }
+                let name = match (try b.opt_str("name")) { .Ok(.Some(v)) => v, _ => "tool" }
+                let inp_raw = extract_raw_json_field(b, "input")
+                let inp: Option<str> = match inp_raw {
+                    .Some(s) => if s == "{}" || s == "null" { .None } else { .Some(s) },
+                    .None => .None,
+                }
+                return [.ToolUse { id, name, input_json: inp }]
+            }
+        }
+        return []
+    }
+
+    if typ == "assistant" {
+        let .Ok(.Some(msg)) = (try cur.opt_field("message")) else { return [] }
+        if (try msg.opt_str("model")) is .Ok(.Some(mdl)) {
+            if mdl == "<synthetic>" { return [] }
+        }
+        let .Ok(.Some(cnt)) = (try msg.opt_field("content")) else { return [] }
+        let out: Vec<ClaudeStreamEv> = []
+        let text_acc = std.bytes.Bytes.with_capacity(256u64)
+        let it = cnt
+        while true {
+            match (try it.next_elem()) {
+                .Ok(.Some(b)) => {
+                    let bt = match (try b.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+                    if bt == "text" {
+                        if (try b.opt_str("text")) is .Ok(.Some(tx)) { text_acc.push_str(tx) }
+                    } else if bt == "tool_use" || bt == "server_tool_use" {
+                        if (try b.opt_str("id")) is .Ok(.Some(id)) {
+                            let name = match (try b.opt_str("name")) { .Ok(.Some(v)) => v, _ => "tool" }
+                            let inp = extract_raw_json_field(b, "input")
+                            out.push(.ToolUse { id, name, input_json: inp })
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+        if text_acc.len() > 0u64 {
+            let final_out: Vec<ClaudeStreamEv> = [.AssistantText(helmd_oplog.bytes_to_str(text_acc))]
+            for i in 0u64..out.len() { final_out.push(out[i].clone()) }
+            return final_out
+        }
+        return out
+    }
+
+    if typ == "user" {
+        if (try cur.opt_bool("isReplay")) is .Ok(.Some(true)) {
+            if (try cur.opt_str("uuid")) is .Ok(.Some(u)) { return [.Taken(u)] }
+            return []
+        }
+        let .Ok(.Some(msg)) = (try cur.opt_field("message")) else { return [] }
+        let .Ok(.Some(cnt)) = (try msg.opt_field("content")) else { return [] }
+        let out: Vec<ClaudeStreamEv> = []
+        let it = cnt
+        while true {
+            match (try it.next_elem()) {
+                .Ok(.Some(b)) => {
+                    let bt = match (try b.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+                    if bt == "tool_result" {
+                        if (try b.opt_str("tool_use_id")) is .Ok(.Some(tid)) {
+                            let is_err = match (try b.opt_bool("is_error")) { .Ok(.Some(v)) => v, _ => false }
+                            let out_j = match (try b.opt_field("content")) {
+                                .Ok(.Some(cc)) => parse_claude_tool_result_content(cc),
+                                _ => "null",
+                            }
+                            out.push(.ToolResult { tool_use_id: tid, is_error: is_err, output_json: out_j })
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+        return out
+    }
+
+    if typ == "result" {
+        let subtype = match (try cur.opt_str("subtype")) { .Ok(.Some(v)) => v, _ => "success" }
+        let is_error = match (try cur.opt_bool("is_error")) { .Ok(.Some(v)) => v, _ => false }
+        let text = match (try cur.opt_str("result")) { .Ok(.Some(v)) => v, _ => "" }
+        let session_id: Option<str> = match (try cur.opt_str("session_id")) { .Ok(v) => v, _ => .None }
+        let cost_usd = json_opt_f64(cur, "total_cost_usd") ?? 0.0f64
+        let stop_reason = match (try cur.opt_str("stop_reason")) { .Ok(.Some(v)) => v, _ => "" }
+        let startup_failure_reason = match (try cur.opt_str("startup_failure_reason")) { .Ok(.Some(v)) => v, _ => "" }
+        let inp_tok: i64 = 0i64
+        let out_tok: i64 = 0i64
+        let cw_tok: i64 = 0i64
+        let cr_tok: i64 = 0i64
+        if (try cur.opt_field("usage")) is .Ok(.Some(u)) {
+            inp_tok = match (try u.opt_i64("input_tokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+            out_tok = match (try u.opt_i64("output_tokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+            cw_tok = match (try u.opt_i64("cache_creation_input_tokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+            cr_tok = match (try u.opt_i64("cache_read_input_tokens")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        }
+        let errors: Vec<str> = []
+        if (try cur.opt_field("errors")) is .Ok(.Some(ec)) {
+            let it = ec
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        if (try el.as_str()) is .Ok(es) { errors.push(es) }
+                    },
+                    _ => break,
+                }
+            }
+        }
+        return [.Result {
+            subtype,
+            is_error,
+            text,
+            session_id,
+            cost_usd,
+            input_tokens: inp_tok,
+            output_tokens: out_tok,
+            cache_write_tokens: cw_tok,
+            cache_read_tokens: cr_tok,
+            stop_reason,
+            errors,
+            startup_failure_reason,
+        }]
+    }
+    []
+}
+
+/// Compare semver strings `a > b` (e.g. `"2.1.300" > "2.1.276"` for Claude Code cumulative cost detection).
+pub fn is_newer_semver(ver: str, baseline: str) -> bool {
+    if ver.len() == 0u64 { return false }
+    let a = ver.split(".")
+    let b = baseline.split(".")
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ao: Option<u64> = try std.num.parse_u64(a[i].trim().clone())
+        let bo: Option<u64> = try std.num.parse_u64(b[i].trim().clone())
+        let av = ao ?? 0u64
+        let bv = bo ?? 0u64
+        if av > bv { return true }
+        if av < bv { return false }
+    }
+    false
+}
+
+/// Run one Claude Code CLI turn (`claude -p --output-format stream-json`), supporting:
+/// - fresh (`--session-id`) and resumed (`--resume`) sessions + automatic `resumeMissing` retry
+/// - MCP config temp file (cleaned up on exit)
+/// - mid-turn stdin steering (`--input-format stream-json --replay-user-messages`) with reply cuts
+/// - cancellation (`SIGINT` -> grace -> `kill_trees`) with partial text & tool call salvage
+/// - 50 MB output streaming and 5 MB lines
+/// Run one Claude Code CLI turn with optional live `TurnEvent` sink and live mid-turn steering channel.
+pub fn run_claude_turn_live_with_env(
+    cfg: ClaudeCliConfig,
+    prompt: str,
+    prev_session_cost: f64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    pre_queued_steers: Vec<ClaudeSteerInput>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+    base_env: Vec<EnvEntry>,
+    tmp_dir: str,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let first = run_claude_attempt(cfg.clone(), prompt.clone(), prev_session_cost, cancel_flag_opt, pre_queued_steers.clone(), false, live_tx, steer_rx, base_env.clone(), tmp_dir.clone())
+    if first.resume_missing && cfg.resume_session_id is .Some(_) {
+        let fresh_cfg = cfg.clone()
+        fresh_cfg.resume_session_id = .None
+        let retry = run_claude_attempt(fresh_cfg, prompt, 0.0f64, cancel_flag_opt, pre_queued_steers, true, live_tx, steer_rx, base_env, tmp_dir)
+        return retry.outcome
+    }
+    first.outcome
+}
+
+pub fn run_claude_turn_live(
+    cfg: ClaudeCliConfig,
+    prompt: str,
+    prev_session_cost: f64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    pre_queued_steers: Vec<ClaudeSteerInput>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let base_env = snapshot_env()
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    run_claude_turn_live_with_env(cfg, prompt, prev_session_cost, cancel_flag_opt, pre_queued_steers, live_tx, steer_rx, base_env, tmp)
+}
+
+pub fn run_claude_turn(
+    cfg: ClaudeCliConfig,
+    prompt: str,
+    prev_session_cost: f64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    pre_queued_steers: Vec<ClaudeSteerInput>,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
+    run_claude_turn_live(cfg, prompt, prev_session_cost, cancel_flag_opt, pre_queued_steers, .None, .None)
+}
+
+priv struct ClaudeAttemptResult {
+    outcome: TurnOutcome
+    resume_missing: bool
+}
+
+/// Create a private `0700` temp directory and write `mcp.json` atomically with `0600` mode from its first byte
+/// (`std.sys.Fs.write` uses `save_atomic` with `O_CREAT | O_EXCL` mode `0600`, never exposing the bearer token).
+pub fn make_claude_temp_mcp_file_in(cfg: ClaudeCliConfig, tmp: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let base = if tmp.ends_with("/") { tmp } else { "${tmp}/" }
+    let dir = "${base}helm-claude-${agents_new_id("mcp")}"
+    let _ = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
+    let file = "${dir}/mcp.json"
+    let json = build_claude_mcp_config_json(cfg.mcp_url.clone(), cfg.owner_token.clone(), cfg.thread_id.clone())
+    match (try std.sys.Fs.write(file.clone(), std.bytes.of_str(json))) {
+        .Ok(_) => .Some((dir, file)),
+        .Err(_) => .None,
+    }
+}
+
+pub fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    make_claude_temp_mcp_file_in(cfg, tmp)
+}
+
+pub fn cleanup_temp_dir(dir: str, file: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(file)
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+priv fn run_claude_attempt(
+    cfg: ClaudeCliConfig,
+    prompt: str,
+    prev_session_cost: f64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    steers: Vec<ClaudeSteerInput>,
+    is_retry: bool,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    steer_rx: Option<view std.sync.Receiver<str>>,
+    base_env: Vec<EnvEntry>,
+    tmp_dir: str,
+) -> ClaudeAttemptResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let _ = is_retry
+    let msg_id = agents_new_id("msg")
+    let .Some((tmp_dir_created, mcp_path)) = make_claude_temp_mcp_file_in(cfg.clone(), tmp_dir) else {
+        return ClaudeAttemptResult {
+            resume_missing: false,
+            outcome: TurnOutcome {
+                ok: false, text: "", message_id: msg_id, tool_calls: [], order_json: "[]",
+                stop_reason: "error", session_id: .None, input_tokens: 0i64, output_tokens: 0i64,
+                cached_tokens: 0i64, cost_usd: 0.0f64, error: .Some("failed to create temp mcp config"),
+                is_login_err: false, is_foreign_history: false, started_work: false, events: [],
+            },
+        }
+    }
+    defer cleanup_temp_dir(tmp_dir_created, mcp_path)
+
+    let fresh = cfg.resume_session_id is .None
+    let new_sid: Option<str> = if fresh { .Some(agents_random_uuid()) } else { .None }
+    let sys_prompt = if fresh && cfg.system_prompt.len() > 0u64 {
+        "<helm-context>\n${cfg.system_prompt}\n\n## Helm tools\nHelm's tools are available through the `helm` MCP server attached to this session (tools named `mcp__helm__*`).\n</helm-context>"
+    } else { "" }
+
+    let cli_args: Vec<str> = []
+    for i in 0u64..cfg.extra_args.len() { cli_args.push(cfg.extra_args[i].clone()) }
+    let built = build_claude_cli_args(mcp_path.clone(), cfg.model.clone(), cfg.effort.clone(), new_sid.clone(), sys_prompt, cfg.resume_session_id.clone())
+    for i in 0u64..built.len() { cli_args.push(built[i].clone()) }
+
+    let env_kv = match cfg.env.clone() {
+        .Some(e) => e,
+        .None => build_safe_child_env_from(base_env, [EnvEntry { key: "ENABLE_PROMPT_CACHING_1H", value: "1" }], [], [], .None, cfg.command.clone()),
+    }
+
+    let pcfg = ProcessConfig {
+        command: cfg.command.clone(),
+        args: cli_args,
+        cwd: cfg.cwd.clone(),
+        env: .Some(env_kv),
+        own_group: true,
+        max_line_bytes: cfg.max_line_bytes,
+        max_output_bytes: cfg.max_output_bytes,
+    }
+    let proc = match ManagedProcess.spawn(pcfg) {
+        .Ok(p) => move p,
+        .Err(err) => {
+            return ClaudeAttemptResult {
+                resume_missing: false,
+                outcome: TurnOutcome {
+                    ok: false, text: "", message_id: msg_id, tool_calls: [], order_json: "[]",
+                    stop_reason: "error", session_id: .None, input_tokens: 0i64, output_tokens: 0i64,
+                    cached_tokens: 0i64, cost_usd: 0.0f64, error: .Some(err),
+                    is_login_err: false, is_foreign_history: false, started_work: false, events: [],
+                },
+            }
+        },
+    }
+
+    let p = move proc
+    let prompt_uuid = agents_random_uuid()
+    let _ = p.write_line(claude_user_ndjson_line(prompt, prompt_uuid))
+
+    // Queue any steering messages immediately on open stdin (or after first delta)
+    let pending_steers: Map<str, ClaudeSteerInput> = Map.new()
+    let steer_sent_initial = false
+    if steers.len() == 0u64 {
+        steer_sent_initial = true
+    }
+
+    let order = OrderTracker.new()
+    let text_acc = std.bytes.Bytes.with_capacity(512u64)
+    let assistant_acc = std.bytes.Bytes.with_capacity(512u64)
+    let streamed = false
+    let tool_order: Vec<str> = []
+    let tool_map: Map<str, ToolCallRecord> = Map.new()
+    let events: Vec<TurnEvent> = []
+    let saw_init = false
+    let session_id_out: Option<str> = cfg.resume_session_id.clone()
+    let cli_version = ""
+    let got_result = false
+    let res_subtype = "success"
+    let res_is_error = false
+    let res_text = ""
+    let res_stop = ""
+    let res_errors: Vec<str> = []
+    let res_startup_fail = ""
+    let total_in: i64 = 0i64
+    let total_out: i64 = 0i64
+    let total_cached: i64 = 0i64
+    let res_cost_raw: f64 = 0.0f64
+    let cancelled = false
+    let stdin_ended = false
+    let limit_err: Option<str> = .None
+    let started_work = false
+    let deadline = std.sys.Clock.now() + (cfg.turn_timeout_ms * 1_000_000u64)
+
+    while true {
+        // Check external cancel flag
+        if cancel_flag_opt is .Some(cf) {
+            if std.sync.Shared.with(cf, |a| a.load(.Acquire)) != 0u64 {
+                cancelled = true
+                break
+            }
+        }
+        // Drain live mid-turn steering channel
+        if !stdin_ended {
+            if steer_rx is .Some(srx) {
+                while true {
+                    match srx.try_recv() {
+                        .Ok(st_text) => {
+                            let su = agents_random_uuid()
+                            pending_steers.insert(su.clone(), ClaudeSteerInput { id: su.clone(), text: st_text.clone() })
+                            let _ = p.write_line(claude_user_ndjson_line(st_text, su))
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            limit_err = .Some("Claude Code turn timed out")
+            break
+        }
+        let step_ns: u64 = 50_000_000u64
+        match p.read_line_within(step_ns) {
+            .TimedOut => continue,
+            .Eof => break,
+            .LimitExceeded(msg) => {
+                limit_err = .Some(msg)
+                break
+            },
+            .IoErr(msg) => {
+                limit_err = .Some(msg)
+                break
+            },
+            .Line(line) => {
+                let evs = parse_claude_stream_line(line)
+                for ei in 0u64..evs.len() {
+                    match evs[ei].clone() {
+                        .Init { session_id, model: _, version } => {
+                            saw_init = true
+                            session_id_out = .Some(session_id)
+                            cli_version = version
+                            // Send pre-queued steers after init so they arrive mid-turn
+                            if !steer_sent_initial {
+                                steer_sent_initial = true
+                                for si in 0u64..steers.len() {
+                                    let su = agents_random_uuid()
+                                    pending_steers.insert(su.clone(), steers[si].clone())
+                                    let _ = p.write_line(claude_user_ndjson_line(steers[si].text.clone(), su))
+                                }
+                            }
+                        },
+                        .TextStart => {
+                            if text_acc.len() > 0u64 {
+                                let last_b = text_acc.view_of()[text_acc.len() - 1u64]
+                                if last_b != 10u8 {
+                                    let (off, pi) = order.add_text("\n\n")
+                                    text_acc.push_str("\n\n")
+                                    emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: "\n\n", offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                                }
+                            }
+                        },
+                        .TextDelta(tx) => {
+                            streamed = true
+                            started_work = true
+                            let (off, pi) = order.add_text(tx.clone())
+                            text_acc.push_str(tx.clone())
+                            emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: tx, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                        },
+                        .AssistantText(tx) => {
+                            started_work = true
+                            if assistant_acc.len() > 0u64 {
+                                let last_b = assistant_acc.view_of()[assistant_acc.len() - 1u64]
+                                if last_b != 10u8 { assistant_acc.push_str("\n\n") }
+                            }
+                            assistant_acc.push_str(tx.clone())
+                            if !streamed {
+                                let (off, pi) = order.add_text(tx.clone())
+                                text_acc.push_str(tx.clone())
+                                emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: tx, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            }
+                        },
+                        .Thinking => {
+                            emit_turn_ev(mut events, live_tx, .Summary("Thinking…"))
+                        },
+                        .ToolUse { id, name, input_json } => {
+                            started_work = true
+                            let existed = tool_map.contains(id.clone())
+                            let rec = match tool_map.lookup(id.clone()) {
+                                .Some(prev) => {
+                                    let next = prev
+                                    if input_json is .Some(ij) {
+                                        next.input_json = "{\"title\":${std.json.encode(name.clone())},\"input\":${preview_json(ij)}}"
+                                    }
+                                    next
+                                },
+                                .None => {
+                                    tool_order.push(id.clone())
+                                    let ij_str = match input_json {
+                                        .Some(ij) => "{\"title\":${std.json.encode(name.clone())},\"input\":${preview_json(ij)}}",
+                                        .None => "{\"title\":${std.json.encode(name.clone())}}",
+                                    }
+                                    ToolCallRecord {
+                                        id: id.clone(),
+                                        tool: "acp.${claude_tool_kind(name.clone())}",
+                                        input_json: ij_str,
+                                        status: "running",
+                                        started_at: agents_now_iso(),
+                                    }
+                                },
+                            }
+                            tool_map.insert(id.clone(), rec.clone())
+                            let place = order.add_tool(id.clone())
+                            emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                            if !existed {
+                                emit_turn_ev(mut events, live_tx, .Summary("Running ${name}"))
+                            }
+                        },
+                        .ToolResult { tool_use_id, is_error, output_json } => {
+                            started_work = true
+                            let now_iso = agents_now_iso()
+                            let rec = match tool_map.lookup(tool_use_id.clone()) {
+                                .Some(prev) => {
+                                    let next = prev
+                                    next.status = if is_error { "failed" } else { "succeeded" }
+                                    next.finished_at = .Some(now_iso)
+                                    if is_error {
+                                        next.error = .Some(truncate_utf8(output_json.clone(), 1000u64))
+                                    } else {
+                                        next.output_json = .Some(output_json)
+                                    }
+                                    next
+                                },
+                                .None => {
+                                    tool_order.push(tool_use_id.clone())
+                                    ToolCallRecord {
+                                        id: tool_use_id.clone(),
+                                        tool: "acp.other",
+                                        input_json: "{\"title\":\"tool\"}",
+                                        output_json: if is_error { .None } else { .Some(output_json.clone()) },
+                                        error: if is_error { .Some(truncate_utf8(output_json, 1000u64)) } else { .None },
+                                        status: if is_error { "failed" } else { "succeeded" },
+                                        started_at: now_iso.clone(),
+                                        finished_at: .Some(now_iso),
+                                    }
+                                },
+                            }
+                            tool_map.insert(tool_use_id.clone(), rec.clone())
+                            let place = order.add_tool(tool_use_id)
+                            emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                        },
+                        .Taken(uuid) => {
+                            if pending_steers.remove(uuid) is .Some(_) {
+                                // Cut reply before the steering message
+                                let finished_calls: Vec<ToolCallRecord> = []
+                                let finished_ids: Vec<str> = []
+                                let going_ids: Vec<str> = []
+                                for ti in 0u64..tool_order.len() {
+                                    let tid = tool_order[ti].clone()
+                                    if tool_map.lookup(tid.clone()) is .Some(tc) {
+                                        if is_tool_call_going(tc.status.clone()) {
+                                            going_ids.push(tid)
+                                        } else {
+                                            finished_calls.push(tc)
+                                            finished_ids.push(tid)
+                                        }
+                                    }
+                                }
+                                let raw_so_far = if text_acc.len() > 0u64 {
+                                    helmd_oplog.bytes_to_str(text_acc.clone())
+                                } else {
+                                    helmd_oplog.bytes_to_str(assistant_acc.clone())
+                                }
+                                if raw_so_far.trim().len() > 0u64 || finished_calls.len() > 0u64 {
+                                    let (cut_text, cut_order) = order.finalize(raw_so_far, finished_ids.clone())
+                                    emit_turn_ev(mut events, live_tx, .ReplyCut {
+                                        message_id: msg_id.clone(),
+                                        text: cut_text,
+                                        tool_calls: finished_calls,
+                                        order_json: cut_order,
+                                    })
+                                    msg_id = agents_new_id("msg")
+                                    text_acc.clear()
+                                    assistant_acc.clear()
+                                    streamed = false
+                                    for fi in 0u64..finished_ids.len() { let _ = tool_map.remove(finished_ids[fi].clone()) }
+                                    tool_order = going_ids.clone()
+                                    order.reset(going_ids)
+                                }
+                            }
+                        },
+                        .TaskStarted(_) => (),
+                        .TaskEnded { tool_use_id, ok, summary } => {
+                            if tool_map.lookup(tool_use_id.clone()) is .Some(prev) {
+                                let next = prev
+                                next.background = false
+                                next.status = if ok { "succeeded" } else { "failed" }
+                                next.finished_at = .Some(agents_now_iso())
+                                if !ok { next.error = .Some(summary ?? "The background command failed.") }
+                                tool_map.insert(tool_use_id.clone(), next.clone())
+                                let place = order.add_tool(tool_use_id)
+                                emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: next, at: place.at, part_index: place.part_index })
+                            }
+                        },
+                        .Background(_) => (),
+                        .Result {
+                            subtype, is_error, text, session_id, cost_usd,
+                            input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
+                            stop_reason, errors, startup_failure_reason,
+                        } => {
+                            got_result = true
+                            res_subtype = subtype
+                            res_is_error = is_error
+                            res_text = text
+                            if session_id is .Some(s) {
+                                if saw_init { session_id_out = .Some(s) }
+                            }
+                            res_cost_raw = cost_usd
+                            total_in += input_tokens + cache_write_tokens
+                            total_out += output_tokens
+                            total_cached += cache_read_tokens
+                            res_stop = stop_reason
+                            res_errors = errors
+                            res_startup_fail = startup_failure_reason
+                            if pending_steers.len() == 0u64 && !stdin_ended {
+                                stdin_ended = true
+                                p.close_stdin()
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    let stderr_tail = p.stderr_tail()
+    let exit_opt = if cancelled || limit_err is .Some(_) {
+        p.stop_and_kill_tree(sig_int(), cfg.cancel_grace_ms)
+    } else {
+        p.wait_and_close(2000u64)
+    }
+
+    // Collect tool calls in order
+    let calls: Vec<ToolCallRecord> = []
+    let call_ids: Vec<str> = []
+    for ti in 0u64..tool_order.len() {
+        let tid = tool_order[ti].clone()
+        if tool_map.lookup(tid.clone()) is .Some(tc) {
+            calls.push(tc)
+            call_ids.push(tid)
+        }
+    }
+    let finalized_calls = finalize_cancelled_tool_calls(calls, agents_now_iso())
+
+    let raw_written = if text_acc.len() > 0u64 {
+        helmd_oplog.bytes_to_str(text_acc)
+    } else {
+        helmd_oplog.bytes_to_str(assistant_acc)
+    }
+
+    if cancelled {
+        let (final_text, final_order) = order.finalize(raw_written, call_ids)
+        return ClaudeAttemptResult {
+            resume_missing: false,
+            outcome: TurnOutcome {
+                ok: true, text: final_text, message_id: msg_id, tool_calls: finalized_calls,
+                order_json: final_order, stop_reason: "cancelled", session_id: session_id_out,
+                input_tokens: total_in, output_tokens: total_out, cached_tokens: total_cached,
+                cost_usd: 0.0f64, error: .None, is_login_err: false, is_foreign_history: false,
+                started_work, events,
+            },
+        }
+    }
+
+    if limit_err is .Some(le) {
+        return ClaudeAttemptResult {
+            resume_missing: false,
+            outcome: TurnOutcome {
+                ok: false, text: raw_written, message_id: msg_id, tool_calls: finalized_calls,
+                order_json: "[]", stop_reason: "error", session_id: session_id_out,
+                input_tokens: total_in, output_tokens: total_out, cached_tokens: total_cached,
+                cost_usd: 0.0f64, error: .Some(le), is_login_err: false, is_foreign_history: false,
+                started_work, events,
+            },
+        }
+    }
+
+    // Check resume_target_not_found
+    let err_joined = std.text.join(res_errors.clone(), "; ")
+    let resume_missing = !fresh && !saw_init && (
+        res_startup_fail == "resume_target_not_found"
+        || std.text.ascii_lower_str(stderr_tail.clone()).contains("no conversation found")
+        || std.text.ascii_lower_str(err_joined.clone()).contains("no conversation found")
+    )
+
+    let turn_cost = if res_cost_raw <= 0.0f64 {
+        0.0f64
+    } else if !is_newer_semver(cli_version, "2.1.276") || res_cost_raw < prev_session_cost {
+        res_cost_raw
+    } else {
+        res_cost_raw - prev_session_cost
+    }
+
+    if !got_result {
+        let exit_desc = match exit_opt {
+            .Some(.Code { code }) => "code ${code}",
+            .Some(.Signal { number }) => "signal ${number}",
+            _ => "unknown",
+        }
+        let msg = if stderr_tail.len() > 0u64 {
+            "Claude Code exited (${exit_desc}) without a result: ${tail_utf8(stderr_tail, 1000u64)}"
+        } else {
+            "Claude Code exited (${exit_desc}) without a result"
+        }
+        return ClaudeAttemptResult {
+            resume_missing,
+            outcome: TurnOutcome {
+                ok: false, text: raw_written, message_id: msg_id, tool_calls: finalized_calls,
+                order_json: "[]", stop_reason: "error", session_id: session_id_out,
+                input_tokens: total_in, output_tokens: total_out, cached_tokens: total_cached,
+                cost_usd: turn_cost, error: .Some(msg.clone()),
+                is_login_err: is_login_error(msg.clone(), .None, !started_work),
+                is_foreign_history: is_foreign_history_error(msg),
+                started_work, events,
+            },
+        }
+    }
+
+    if res_is_error || (res_subtype != "success" && res_subtype != "error_max_turns") {
+        let detail = if err_joined.len() > 0u64 { err_joined } else if res_text.len() > 0u64 { res_text.clone() } else { res_subtype.clone() }
+        let msg = truncate_utf8("Claude Code failed: ${detail}", 1000u64)
+        return ClaudeAttemptResult {
+            resume_missing,
+            outcome: TurnOutcome {
+                ok: false, text: raw_written, message_id: msg_id, tool_calls: finalized_calls,
+                order_json: "[]", stop_reason: "error", session_id: session_id_out,
+                input_tokens: total_in, output_tokens: total_out, cached_tokens: total_cached,
+                cost_usd: turn_cost, error: .Some(msg.clone()),
+                is_login_err: is_login_error(msg.clone(), .None, !started_work),
+                is_foreign_history: is_foreign_history_error(msg),
+                started_work, events,
+            },
+        }
+    }
+
+    let final_raw = if raw_written.trim().len() > 0u64 { raw_written } else { res_text }
+    let (final_text, final_order) = order.finalize(final_raw, call_ids)
+    if total_in > 0i64 || total_out > 0i64 || turn_cost > 0.0f64 {
+        events.push(.Tokens { input_tokens: total_in, output_tokens: total_out, cached_tokens: total_cached, cost_usd: turn_cost })
+    }
+    ClaudeAttemptResult {
+        resume_missing: false,
+        outcome: TurnOutcome {
+            ok: true,
+            text: final_text,
+            message_id: msg_id,
+            tool_calls: finalized_calls,
+            order_json: final_order,
+            stop_reason: claude_map_stop_reason(res_subtype, res_stop),
+            session_id: session_id_out,
+            input_tokens: total_in,
+            output_tokens: total_out,
+            cached_tokens: total_cached,
+            cost_usd: turn_cost,
+            error: .None,
+            is_login_err: false,
+            is_foreign_history: false,
+            started_work,
+            events,
+        },
+    }
+}

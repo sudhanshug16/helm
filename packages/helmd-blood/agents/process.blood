@@ -1,0 +1,1073 @@
+namespace helmd_agents
+
+// ============================================================================
+// Process spawning, full-duplex line streaming, process-group / tree killing,
+// output/line limits, and secret-scrubbed environments (macOS, Linux, Windows).
+// Mirrors `packages/daemon/src/continuity/processes.ts`, `util/child-path.ts`,
+// `acp/bare-session.ts`, and `acp/access.ts` (`scrubHubKeyFromEnv`).
+// ============================================================================
+
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 16u64 * 1024u64 * 1024u64      // 16 MiB (handles 5 MB lines easily)
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 128u64 * 1024u64 * 1024u64   // 128 MiB (handles 50 MB streams easily)
+pub const DEFAULT_STDERR_MAX_LINES: u64 = 40u64
+pub const DEFAULT_STDERR_MAX_BYTES: u64 = 8192u64
+
+pub fn sig_int() -> i32 { 2i32 }
+pub fn sig_kill() -> i32 { 9i32 }
+pub fn sig_term() -> i32 { 15i32 }
+
+pub fn sig_stop() -> i32 {
+    match std.os.target() {
+        .MacOs => 17i32,
+        .Linux => 19i32,
+        _ => 9i32,
+    }
+}
+
+pub fn sig_cont() -> i32 {
+    match std.os.target() {
+        .MacOs => 19i32,
+        .Linux => 18i32,
+        _ => 0i32,
+    }
+}
+
+// ============================================================================
+// Environment Construction & Secret Scrubbing
+// ============================================================================
+
+pub struct EnvEntry {
+    pub key: str
+    pub value: str
+}
+
+/// True when `key` matches `/^HELM_.*(TOKEN|SECRET|KEY)/` (case-sensitive, matching TS `stripHelmSecretsEnv`).
+pub fn is_helm_secret_env_key(key: str) -> bool {
+    if !key.starts_with("HELM_") { return false }
+    key.contains("TOKEN") || key.contains("SECRET") || key.contains("KEY")
+}
+
+/// Strip Helm's own secret env vars (`HELM_*TOKEN*`, `HELM_*SECRET*`, `HELM_*KEY*`).
+pub fn strip_helm_secrets_env(entries: Vec<EnvEntry>) -> Vec<EnvEntry> {
+    let out: Vec<EnvEntry> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        if !is_helm_secret_env_key(e.key.clone()) {
+            out.push(e)
+        }
+    }
+    out
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+/// Percent-decode `%XX` sequences without failing on stray `%`.
+pub fn safe_url_decode(value: str) -> str {
+    let vb = std.bytes.of_str(value.clone())
+    let bv = vb.view_of()
+    let n = bv.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let changed = false
+    while i < n {
+        if bv[i] == 37u8 && i + 2u64 < n {
+            let h1 = hex_val(bv[i + 1u64])
+            let h2 = hex_val(bv[i + 2u64])
+            match (h1, h2) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte((a << 4u8) | b)
+                    i += 3u64
+                    changed = true
+                    continue
+                },
+                _ => (),
+            }
+        }
+        out.push_byte(bv[i])
+        i += 1u64
+    }
+    if !changed { return value.clone() }
+    match (try std.text.from_utf8_slice(out.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => value.clone(),
+    }
+}
+
+/// Percent-encode matching JS `encodeURIComponent` (lowercase hex for case-insensitive compare).
+priv fn url_encode_lower(value: str) -> str {
+    let vb = std.bytes.of_str(value)
+    let bv = vb.view_of()
+    let out = std.bytes.Bytes.with_capacity(bv.len() * 3u64)
+    for i in 0u64..bv.len() {
+        let c = bv[i]
+        let unreserved = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 33u8 || c == 126u8
+            || c == 42u8 || c == 39u8 || c == 40u8 || c == 41u8
+        if unreserved {
+            out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_lower(((c >> 4u8) & 0x0Fu8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((c & 0x0Fu8).to_u64()))
+        }
+    }
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn is_b64_char(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 43u8 || c == 47u8 || c == 95u8 || c == 45u8 || c == 61u8
+}
+
+priv fn decode_b64_candidate(tok: str) -> Option<str> {
+    let tb = std.bytes.of_str(tok)
+    let tv = tb.view_of()
+    if tv.len() < 8u64 { return .None }
+    // Normalize base64url -> standard base64 with padding
+    let norm = std.bytes.Bytes.with_capacity(tv.len() + 4u64)
+    for i in 0u64..tv.len() {
+        let c = tv[i]
+        if c == 45u8 { norm.push_byte(43u8) }
+        else if c == 95u8 { norm.push_byte(47u8) }
+        else { norm.push_byte(c) }
+    }
+    let rem = norm.len() % 4u64
+    if rem == 1u64 { return .None }
+    if rem > 0u64 {
+        for _p in 0u64..(4u64 - rem) { norm.push_byte(61u8) }
+    }
+    let decoded = match (try std.enc.base64_decode_vec(norm.view_of(), .Standard)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match (try std.text.from_utf8(decoded)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn contains_b64_secret(src: str, needle: str) -> bool {
+    let sb = std.bytes.of_str(src)
+    let sv = sb.view_of()
+    let n = sv.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !is_b64_char(sv[i]) { i += 1u64 }
+        let start = i
+        while i < n && is_b64_char(sv[i]) { i += 1u64 }
+        if i - start >= 8u64 {
+            let tok = std.text.from_utf8_slice(sv[start..i]) ?? ""
+            if decode_b64_candidate(tok.clone()) is .Some(dec) {
+                if dec.contains(needle.clone()) { return true }
+            }
+            // Check '/'-separated segments (e.g. URL paths carrying base64)
+            if tok.contains("/") {
+                let segs = tok.split("/")
+                for si in 0u64..segs.len() {
+                    if decode_b64_candidate(segs[si].clone()) is .Some(dec2) {
+                        if dec2.contains(needle.clone()) { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when `value` contains `needle` raw, percent-encoded, double-URL-decoded, or base64/base64url-encoded
+/// (including HTTP Basic auth `Basic base64("user:" + key)`).
+pub fn contains_encoded_secret(value: str, needle: str) -> bool {
+    let n = needle.trim().clone()
+    if n.len() == 0u64 { return false }
+    if value.contains(n.clone()) { return true }
+    let pct_low = url_encode_lower(n.clone())
+    if pct_low.len() > 0u64 && std.text.ascii_lower_str(value.clone()).contains(pct_low) {
+        return true
+    }
+    let nb = std.bytes.of_str(n.clone())
+    let b64 = std.enc.base64_str(nb.view_of(), .Standard).replace("=", "")
+    if b64.len() >= 8u64 && value.contains(b64) { return true }
+    let b64url = std.enc.base64_str(nb.view_of(), .UrlNoPad)
+    if b64url.len() >= 8u64 && value.contains(b64url) { return true }
+
+    let dec1 = safe_url_decode(value.clone())
+    let dec2 = if dec1 == value { dec1.clone() } else { safe_url_decode(dec1.clone()) }
+    if dec1 != value && dec1.contains(n.clone()) { return true }
+    if dec2 != value && dec2.contains(n.clone()) { return true }
+    let plus_sp = dec1.replace("+", " ")
+    if plus_sp != value && plus_sp.contains(n.clone()) { return true }
+
+    if contains_b64_secret(value.clone(), n.clone()) { return true }
+    if dec1 != value && contains_b64_secret(dec1, n.clone()) { return true }
+    if dec2 != value && contains_b64_secret(dec2, n) { return true }
+    false
+}
+
+/// Drop every environment variable (except `keep_name`) whose value carries `secret` in raw, URL-encoded,
+/// or base64/base64url form (matching `scrubHubKeyFromEnv` in `packages/daemon/src/acp/access.ts`).
+pub fn scrub_secret_from_env(entries: Vec<EnvEntry>, secret: str, keep_name: Option<str>) -> Vec<EnvEntry> {
+    let needle = secret.trim().clone()
+    if needle.len() == 0u64 { return entries.clone() }
+    let out: Vec<EnvEntry> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        let keep = match keep_name.clone() {
+            .Some(kn) => e.key == kn,
+            .None => false,
+        }
+        if keep || !contains_encoded_secret(e.value.clone(), needle.clone()) {
+            out.push(e)
+        }
+    }
+    out
+}
+
+/// Known install directories appended to `PATH` when a GUI/launchd daemon starts with a minimal PATH.
+pub fn known_bin_locations(home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if home.len() > 0u64 {
+        out.push("${home}/.local/bin")
+        out.push("${home}/.bun/bin")
+        out.push("${home}/.npm-global/bin")
+        out.push("${home}/.opencode/bin")
+        out.push("${home}/.antigravity/bin")
+        out.push("${home}/.cargo/bin")
+        out.push("${home}/.volta/bin")
+    }
+    if !(std.os.target() is .Windows) {
+        out.push("/usr/local/bin")
+        out.push("/opt/homebrew/bin")
+    }
+    out
+}
+
+pub fn path_sep() -> str {
+    match std.os.target() {
+        .Windows => ";",
+        _ => ":",
+    }
+}
+
+priv fn env_get(entries: view Vec<EnvEntry>, key: str) -> Option<str> {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key { return .Some(entries[i].value.clone()) }
+    }
+    .None
+}
+
+pub fn env_set(mut entries: Vec<EnvEntry>, key: str, value: str) {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            entries[i].value = value.clone()
+            return
+        }
+    }
+    entries.push(EnvEntry { key: key.clone(), value: value.clone() })
+}
+
+pub fn env_remove(entries: Vec<EnvEntry>, key: str) -> Vec<EnvEntry> {
+    let out: Vec<EnvEntry> = []
+    for i in 0u64..entries.len() {
+        if entries[i].key != key { out.push(entries[i].clone()) }
+    }
+    out
+}
+
+/// Capture the current process environment as UTF-8 `EnvEntry` pairs.
+pub fn snapshot_env() -> Vec<EnvEntry> needs { std.sys.Env } {
+    let raw = std.sys.Env.vars_bytes()
+    let out: Vec<EnvEntry> = []
+    for i in 0u64..raw.len() {
+        let k = match (try std.text.from_utf8_slice(raw[i].key.view_of())) { .Ok(s) => s, .Err(_) => continue }
+        let v = match (try std.text.from_utf8_slice(raw[i].value.view_of())) { .Ok(s) => s, .Err(_) => continue }
+        if k.len() > 0u64 {
+            out.push(EnvEntry { key: k, value: v })
+        }
+    }
+    out
+}
+
+/// Enrich `PATH` with `command`'s parent directory and known user/Homebrew bin directories (matching `childEnv`).
+pub fn enrich_child_path(mut entries: Vec<EnvEntry>, command: str) {
+    let sep = path_sep()
+    let existing = env_get(entries, "PATH") ?? ""
+    let parts: Vec<str> = if existing.len() > 0u64 { existing.split(sep.clone()) } else { [] }
+    let seen: Map<str, bool> = Map.new()
+    let merged: Vec<str> = []
+    // Prepend command's own directory if it is a path
+    if command.contains("/") || command.contains("\\") {
+        if (try std.path.parent(command)) is .Ok(dir) {
+            if dir.len() > 0u64 && !seen.contains(dir.clone()) {
+                seen.insert(dir.clone(), true)
+                merged.push(dir)
+            }
+        }
+    }
+    for i in 0u64..parts.len() {
+        let p = parts[i].clone()
+        if p.len() > 0u64 && !seen.contains(p.clone()) {
+            seen.insert(p.clone(), true)
+            merged.push(p)
+        }
+    }
+    let home = env_get(entries, "HOME") ?? (env_get(entries, "USERPROFILE") ?? "")
+    let known = known_bin_locations(home)
+    for i in 0u64..known.len() {
+        let k = known[i].clone()
+        if k.len() > 0u64 && !seen.contains(k.clone()) {
+            seen.insert(k.clone(), true)
+            merged.push(k)
+        }
+    }
+    env_set(mut entries, "PATH", std.text.join(merged, sep))
+}
+
+/// Convert `EnvEntry` list into `KEY=VALUE` strings accepted by `std.sys.Command.env`.
+pub fn env_to_kv_list(entries: Vec<EnvEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        if e.key.len() > 0u64 && !e.key.contains("=") {
+            out.push("${e.key}=${e.value}")
+        }
+    }
+    out
+}
+
+/// Build a sanitized child environment from an explicit `base` list (pure, no `std.sys.Env`).
+pub fn build_safe_child_env_from(
+    base: Vec<EnvEntry>,
+    extra: Vec<EnvEntry>,
+    remove_keys: Vec<str>,
+    scrub_secrets: Vec<str>,
+    keep_secret_var: Option<str>,
+    command: str,
+) -> Vec<str> {
+    let env = strip_helm_secrets_env(base)
+    for i in 0u64..remove_keys.len() {
+        env = env_remove(env, remove_keys[i].clone())
+    }
+    for i in 0u64..scrub_secrets.len() {
+        env = scrub_secret_from_env(env, scrub_secrets[i].clone(), keep_secret_var.clone())
+    }
+    for i in 0u64..extra.len() {
+        env_set(mut env, extra[i].key.clone(), extra[i].value.clone())
+    }
+    enrich_child_path(mut env, command)
+    env_to_kv_list(env)
+}
+
+/// Build a sanitized child environment: snapshot host env (or use `base`), strip Helm secrets,
+/// apply `extra` overrides, scrub any `scrub_secrets`, and enrich `PATH` for `command`.
+pub fn build_safe_child_env(
+    base_opt: Option<Vec<EnvEntry>>,
+    extra: Vec<EnvEntry>,
+    remove_keys: Vec<str>,
+    scrub_secrets: Vec<str>,
+    keep_secret_var: Option<str>,
+    command: str,
+) -> Vec<str> needs { std.sys.Env } {
+    let base = match base_opt {
+        .Some(b) => b,
+        .None => snapshot_env(),
+    }
+    build_safe_child_env_from(base, extra, remove_keys, scrub_secrets, keep_secret_var, command)
+}
+
+// ============================================================================
+// Process Table, Family Tree Walking, Freeze / Thaw / Kill Trees
+// ============================================================================
+
+@derive(std.Eq)
+pub struct ProcessMark {
+    pub pid: u64
+    pub started: str
+}
+
+pub struct ProcEntry {
+    pub pid: u64
+    pub ppid: u64
+    pub pgid: u64
+    pub started: str
+}
+
+priv fn parse_u64_trim(s: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(s.trim().clone())
+    parsed
+}
+
+/// Parse `/bin/ps -axo pid=,ppid=,pgid=,stat=,lstart=` output (macOS/BSD/POSIX).
+/// Skips zombie (`Z*`) entries and keeps exact `lstart` timestamp for PID-reuse detection.
+pub fn parse_ps_table(text: str) -> Vec<ProcEntry> {
+    let out: Vec<ProcEntry> = []
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li].trim().clone()
+        if line.len() == 0u64 { continue }
+        let lb = std.bytes.of_str(line)
+        let bv = lb.view_of()
+        let n = bv.len()
+        let pos: u64 = 0u64
+        // Read 4 whitespace-separated tokens: pid, ppid, pgid, stat
+        let toks: Vec<str> = []
+        for _t in 0u64..4u64 {
+            while pos < n && (bv[pos] == 32u8 || bv[pos] == 9u8) { pos += 1u64 }
+            let start = pos
+            while pos < n && bv[pos] != 32u8 && bv[pos] != 9u8 { pos += 1u64 }
+            if pos > start {
+                toks.push(std.text.from_utf8_slice(bv[start..pos]) ?? "")
+            }
+        }
+        if toks.len() < 4u64 { continue }
+        let stat_s = toks[3].clone()
+        if stat_s.starts_with("Z") { continue }
+        while pos < n && (bv[pos] == 32u8 || bv[pos] == 9u8) { pos += 1u64 }
+        if pos >= n { continue }
+        let started = (std.text.from_utf8_slice(bv[pos..n]) ?? "").trim().clone()
+        if started.len() == 0u64 { continue }
+        let .Some(pid) = parse_u64_trim(toks[0].clone()) else { continue }
+        let .Some(ppid) = parse_u64_trim(toks[1].clone()) else { continue }
+        let .Some(pgid) = parse_u64_trim(toks[2].clone()) else { continue }
+        out.push(ProcEntry { pid, ppid, pgid, started })
+    }
+    out
+}
+
+/// Parse one Linux `/proc/<pid>/stat` file content (`pid (comm) state ppid pgrp ... starttime`).
+pub fn parse_linux_proc_stat(pid_num: u64, stat_text: str) -> Option<ProcEntry> {
+    let sb = std.bytes.of_str(stat_text)
+    let sv = sb.view_of()
+    let n = sv.len()
+    // Find last ')' because comm may contain spaces and parentheses
+    let rp: Option<u64> = .None
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if sv[i] == 41u8 {
+            rp = .Some(i)
+            break
+        }
+    }
+    let .Some(rpos) = rp else { return .None }
+    if rpos + 2u64 >= n { return .None }
+    let tail = std.text.from_utf8_slice(sv[(rpos + 2u64)..n]) ?? ""
+    let fields = tail.split(" ")
+    if fields.len() < 20u64 { return .None }
+    if fields[0] == "Z" { return .None }
+    let .Some(ppid) = parse_u64_trim(fields[1].clone()) else { return .None }
+    let .Some(pgid) = parse_u64_trim(fields[2].clone()) else { return .None }
+    let started = fields[19].trim().clone()
+    .Some(ProcEntry { pid: pid_num, ppid, pgid, started })
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    if sv.len() == 0u64 { return false }
+    for i in 0u64..sv.len() {
+        if sv[i] < 48u8 || sv[i] > 57u8 { return false }
+    }
+    true
+}
+
+/// Read the OS process table (Linux `/proc`, macOS `/bin/ps` in UTC, Windows empty).
+pub fn read_process_table() -> Vec<ProcEntry> needs { std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .Linux => {
+            let out: Vec<ProcEntry> = []
+            let entries = match (try std.sys.Fs.list("/proc")) {
+                .Ok(v) => v,
+                .Err(_) => return out,
+            }
+            for i in 0u64..entries.len() {
+                let name = entries[i].name.clone()
+                if !is_all_digits(name.clone()) { continue }
+                let .Some(pid) = parse_u64_trim(name.clone()) else { continue }
+                let stat_opt: Option<str> = try std.sys.Fs.read_text("/proc/${name}/stat")
+                let .Some(stat_s) = stat_opt else { continue }
+                if parse_linux_proc_stat(pid, stat_s) is .Some(pe) {
+                    out.push(pe)
+                }
+            }
+            out
+        },
+        .MacOs => {
+            let cmd = std.sys.command("/bin/ps")
+            std.sys.arg(mut cmd, "-axo")
+            std.sys.arg(mut cmd, "pid=,ppid=,pgid=,stat=,lstart=")
+            cmd.env = .Some(["LC_ALL=C", "TZ=UTC"])
+            let opts = std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Capture,
+                stderr: .Null,
+                own_group: false,
+                reset_sigpipe: true,
+                detached: false,
+            }
+            let .Ok(child) = (try std.sys.spawn_io(cmd, opts)) else { return [] }
+            let buf = std.bytes.Bytes.with_capacity(32_768u64)
+            let c = move child
+            while true {
+                let r = try c.read_stdout_within(mut buf, 5_000_000_000u64)
+                match r {
+                    .Ok(n) => if n == 0u64 { break },
+                    .Err(_) => break,
+                }
+            }
+            std.sys.IoChild.abort(move c)
+            let text = std.text.from_utf8_slice(buf.view_of()) ?? ""
+            parse_ps_table(text)
+        },
+        _ => [],
+    }
+}
+
+/// Compute the full descendant + process-group family of `roots` (excluding `self_pid` and PID <= 1).
+pub fn family_pids(roots: Vec<u64>, table: Vec<ProcEntry>, self_pid: u64) -> Vec<u64> {
+    let found: Map<u64, bool> = Map.new()
+    let root_set: Map<u64, bool> = Map.new()
+    for i in 0u64..roots.len() {
+        let r = roots[i]
+        if r > 1u64 && r != self_pid {
+            found.insert(r, true)
+            root_set.insert(r, true)
+        }
+    }
+    while true {
+        let before = found.len()
+        for i in 0u64..table.len() {
+            let p = table[i].clone()
+            if p.pid <= 1u64 || p.pid == self_pid || found.contains(p.pid) { continue }
+            if found.contains(p.ppid) || (p.pgid > 1u64 && root_set.contains(p.pgid)) {
+                found.insert(p.pid, true)
+            }
+        }
+        if found.len() == before { break }
+    }
+    let out: Vec<u64> = []
+    let ks = found.keys_view()
+    for i in 0u64..ks.len() { out.push(ks[i]) }
+    out
+}
+
+pub fn send_signal_quiet(pid: u64, sig: i32) needs { std.sys.Process } {
+    if pid <= 1u64 { return }
+    let _ = try std.sys.Process.kill(pid, sig)
+}
+
+pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid <= 1u64 { return false }
+    match (try std.sys.Process.kill(pid, 0i32)) {
+        .Ok(_) => true,
+        .Err(e) => e.code != std.os.ESRCH,
+    }
+}
+
+/// Freeze `roots` and every descendant/group member with `SIGSTOP` (up to 10 rounds so nothing forks
+/// between rounds), guarding against PID reuse via `known` `ProcessMark`s.
+pub fn freeze_trees(roots: Vec<u64>, known: Vec<ProcessMark>) -> Vec<ProcessMark> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows { return [] }
+    let self_pid = std.sys.Process.pid().to_u64()
+    let stop_sig = sig_stop()
+    let cont_sig = sig_cont()
+    let stopped: Map<u64, bool> = Map.new()
+
+    // Stop initial roots and known marks first
+    for i in 0u64..roots.len() {
+        let p = roots[i]
+        if p > 1u64 && p != self_pid && !stopped.contains(p) {
+            send_signal_quiet(p, stop_sig)
+            stopped.insert(p, true)
+        }
+    }
+    for i in 0u64..known.len() {
+        let p = known[i].pid
+        if p > 1u64 && p != self_pid && !stopped.contains(p) {
+            send_signal_quiet(p, stop_sig)
+            stopped.insert(p, true)
+        }
+    }
+
+    let table: Vec<ProcEntry> = []
+    for _round in 0u64..10u64 {
+        table = read_process_table()
+        let fam = family_pids(roots.clone(), table.clone(), self_pid)
+        let added = 0u64
+        for i in 0u64..fam.len() {
+            let p = fam[i]
+            if !stopped.contains(p) {
+                send_signal_quiet(p, stop_sig)
+                stopped.insert(p, true)
+                added += 1u64
+            }
+        }
+        if added == 0u64 { break }
+    }
+
+    let marks_by_pid: Map<u64, str> = Map.new()
+    for i in 0u64..table.len() {
+        marks_by_pid.insert(table[i].pid, table[i].started.clone())
+    }
+    // Release any known PID that was reused by an unrelated process
+    let root_set: Map<u64, bool> = Map.new()
+    for i in 0u64..roots.len() { root_set.insert(roots[i], true) }
+    for i in 0u64..known.len() {
+        let km = known[i].clone()
+        if root_set.contains(km.pid) { continue }
+        let cur_started = marks_by_pid.lookup(km.pid)
+        let matches = match cur_started {
+            .Some(s) => s == km.started,
+            .None => false,
+        }
+        if !matches {
+            send_signal_quiet(km.pid, cont_sig)
+            let _ = stopped.remove(km.pid)
+        }
+    }
+
+    let out: Vec<ProcessMark> = []
+    let ks = stopped.keys_view()
+    for i in 0u64..ks.len() {
+        let p = ks[i]
+        if marks_by_pid.lookup(p) is .Some(st) {
+            out.push(ProcessMark { pid: p, started: st })
+        }
+    }
+    out
+}
+
+/// Kill `roots` and their entire descendant + process-group trees immediately (also when stopped).
+pub fn kill_trees(roots: Vec<u64>) needs { std.sys.Fs, std.sys.Process } {
+    if roots.len() == 0u64 { return }
+    let kill_sig = sig_kill()
+    if std.os.target() is .Windows {
+        for i in 0u64..roots.len() { send_signal_quiet(roots[i], kill_sig) }
+        return
+    }
+    let frozen = freeze_trees(roots.clone(), [])
+    for i in 0u64..frozen.len() {
+        send_signal_quiet(frozen[i].pid, kill_sig)
+    }
+    // Also ensure roots themselves receive SIGKILL even if already transitioning
+    for i in 0u64..roots.len() {
+        send_signal_quiet(roots[i], kill_sig)
+    }
+}
+
+/// Kill persisted marks from a previous crashed daemon, verifying each PID still has the same `started` timestamp.
+pub fn kill_marked(marks: Vec<ProcessMark>) needs { std.sys.Fs, std.sys.Process } {
+    if marks.len() == 0u64 || (std.os.target() is .Windows) { return }
+    let table = read_process_table()
+    let still_pids: Vec<u64> = []
+    for i in 0u64..marks.len() {
+        let m = marks[i].clone()
+        for j in 0u64..table.len() {
+            if table[j].pid == m.pid && table[j].started == m.started {
+                still_pids.push(m.pid)
+                break
+            }
+        }
+    }
+    kill_trees(still_pids)
+}
+
+/// Continue frozen trees (`SIGCONT`, children before root). If a root died, kill its orphaned descendants.
+pub fn thaw_trees(roots: Vec<u64>, stopped_marks: Vec<ProcessMark>) needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows || stopped_marks.len() == 0u64 { return }
+    let self_pid = std.sys.Process.pid().to_u64()
+    let table = read_process_table()
+    let cont_sig = sig_cont()
+    let still_pids: Vec<u64> = []
+    let still_set: Map<u64, bool> = Map.new()
+    for i in 0u64..stopped_marks.len() {
+        let m = stopped_marks[i].clone()
+        for j in 0u64..table.len() {
+            if table[j].pid == m.pid && table[j].started == m.started {
+                if !still_set.contains(m.pid) {
+                    still_set.insert(m.pid, true)
+                    still_pids.push(m.pid)
+                }
+                break
+            }
+        }
+    }
+    let root_alive = false
+    for i in 0u64..roots.len() {
+        if still_set.contains(roots[i]) { root_alive = true; break }
+    }
+    if !root_alive {
+        kill_trees(still_pids)
+        return
+    }
+    let fam = family_pids(roots, table, self_pid)
+    let all = still_pids
+    for i in 0u64..fam.len() {
+        if !still_set.contains(fam[i]) {
+            still_set.insert(fam[i], true)
+            all.push(fam[i])
+        }
+    }
+    // Reverse order: children before roots
+    let k = all.len()
+    while k > 0u64 {
+        k -= 1u64
+        send_signal_quiet(all[k], cont_sig)
+    }
+}
+
+// ============================================================================
+// Streaming Managed Child Process (pipes, line limits, total output limits,
+// stderr tail ring, graceful stop + kill tree)
+// ============================================================================
+
+pub struct ProcessConfig {
+    pub command: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    /// If `.Some(kv)`, replaces child environment with exact `KEY=VALUE` entries.
+    pub env: Option<Vec<str>> = .None
+    pub own_group: bool = true
+    pub max_line_bytes: u64 = DEFAULT_MAX_LINE_BYTES
+    pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+    pub max_stderr_lines: u64 = DEFAULT_STDERR_MAX_LINES
+}
+
+pub enum ReadLineResult {
+    Line(str),
+    Eof,
+    TimedOut,
+    LimitExceeded(str),
+    IoErr(str),
+}
+
+pub linear struct ManagedProcess {
+    priv child: std.sys.IoChild
+    pub pid: u64
+    pub command: str
+    pub max_line_bytes: u64
+    pub max_output_bytes: u64
+    pub max_stderr_lines: u64
+    pub total_stdout_bytes: u64
+    pub total_stderr_bytes: u64
+    priv stdout_buf: Vec<u8>
+    priv stdout_off: u64
+    priv stdout_eof: bool
+    priv stderr_buf: Vec<u8>
+    priv stderr_lines: Vec<str>
+    priv stdin_closed: bool
+    priv exited_flag: bool
+    priv exit_status: Option<std.sys.Exit>
+}
+
+pub fn ManagedProcess.spawn(cfg: ProcessConfig) -> Result<ManagedProcess, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(cfg.command.clone())
+    for i in 0u64..cfg.args.len() {
+        std.sys.arg(mut cmd, cfg.args[i].clone())
+    }
+    if cfg.cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cfg.cwd.clone())
+    }
+    cmd.env = cfg.env.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: cfg.own_group,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("failed to start `${cfg.command}`: ${std.text.show(e.kind)}"),
+    }
+    let pid = child.pid().to_u64()
+    .Ok(ManagedProcess {
+        child: move child,
+        pid,
+        command: cfg.command.clone(),
+        max_line_bytes: cfg.max_line_bytes,
+        max_output_bytes: cfg.max_output_bytes,
+        max_stderr_lines: cfg.max_stderr_lines,
+        total_stdout_bytes: 0u64,
+        total_stderr_bytes: 0u64,
+        stdout_buf: [],
+        stdout_off: 0u64,
+        stdout_eof: false,
+        stderr_buf: [],
+        stderr_lines: [],
+        stdin_closed: false,
+        exited_flag: false,
+        exit_status: .None,
+    })
+}
+
+pub fn ManagedProcess.write_bytes(mut p: ManagedProcess, data: [u8]) -> Result<(), str> {
+    if p.stdin_closed { return .Err("stdin is closed") }
+    match (try p.child.write_all(data)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("stdin write failed: ${std.text.show(e.kind)}"),
+    }
+}
+
+pub fn ManagedProcess.write_line(mut p: ManagedProcess, line: str) -> Result<(), str> {
+    let lb = std.bytes.of_str(line)
+    let lv = lb.view_of()
+    let out = std.bytes.Bytes.with_capacity(lv.len() + 1u64)
+    out.push_bytes(lv)
+    out.push_byte(10u8)
+    p.write_bytes(out.view_of())
+}
+
+pub fn ManagedProcess.close_stdin(mut p: ManagedProcess) needs { std.sys.Process } {
+    if !p.stdin_closed {
+        p.stdin_closed = true
+        p.child.close_stdin()
+    }
+}
+
+/// Non-blocking drain of stderr into bounded `stderr_lines` ring. Never blocks stdout reading.
+pub fn ManagedProcess.drain_stderr(mut p: ManagedProcess) {
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    for _iter in 0u64..8u64 {
+        tmp.clear()
+        match (try p.child.read_stderr_within(mut tmp, 0u64)) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                p.total_stderr_bytes += n
+                let sv = tmp.view_of()
+                for i in 0u64..n { p.stderr_buf.push(sv[i]) }
+                // Split completed lines into bounded tail
+                let off: u64 = 0u64
+                let len = p.stderr_buf.len()
+                let idx: u64 = 0u64
+                while idx < len {
+                    if p.stderr_buf[idx] == 10u8 {
+                        let end = if idx > off && p.stderr_buf[idx - 1u64] == 13u8 { idx - 1u64 } else { idx }
+                        if end > off {
+                            let line = (std.text.from_utf8_slice(p.stderr_buf.view_of()[off..end]) ?? "").trim().clone()
+                            if line.len() > 0u64 {
+                                p.stderr_lines.push(line)
+                                if p.stderr_lines.len() > p.max_stderr_lines {
+                                    let drop = p.stderr_lines.len() - p.max_stderr_lines
+                                    let kept: Vec<str> = []
+                                    for k in drop..p.stderr_lines.len() { kept.push(p.stderr_lines[k].clone()) }
+                                    p.stderr_lines = kept
+                                }
+                            }
+                        }
+                        off = idx + 1u64
+                    }
+                    idx += 1u64
+                }
+                if off > 0u64 {
+                    let rem: Vec<u8> = []
+                    for k in off..len { rem.push(p.stderr_buf[k]) }
+                    p.stderr_buf = rem
+                } else if p.stderr_buf.len() > DEFAULT_STDERR_MAX_BYTES {
+                    // Cap partial stderr line
+                    let keep_from = p.stderr_buf.len() - DEFAULT_STDERR_MAX_BYTES
+                    let rem: Vec<u8> = []
+                    for k in keep_from..p.stderr_buf.len() { rem.push(p.stderr_buf[k]) }
+                    p.stderr_buf = rem
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+pub fn ManagedProcess.stderr_tail(p: view ManagedProcess) -> str {
+    let out = std.text.join(p.stderr_lines.clone(), "\n")
+    if p.stderr_buf.len() > 0u64 {
+        let partial = (std.text.from_utf8_slice(p.stderr_buf.view_of()) ?? "").trim().clone()
+        if partial.len() > 0u64 {
+            return if out.len() > 0u64 { "${out}\n${partial}" } else { partial }
+        }
+    }
+    out
+}
+
+/// Peek at any buffered non-newline bytes currently in `stdout_buf` (used to detect interactive sign-in prompts
+/// that print without a trailing newline, like Gemini CLI's `Do you want to continue? [Y/n]: `).
+pub fn ManagedProcess.peek_buffered_stdout(p: view ManagedProcess) -> str {
+    if p.stdout_off >= p.stdout_buf.len() { return "" }
+    std.text.from_utf8_slice(p.stdout_buf.view_of()[p.stdout_off..p.stdout_buf.len()]) ?? ""
+}
+
+priv fn take_buffered_line(mut p: ManagedProcess) -> Option<str> {
+    let len = p.stdout_buf.len()
+    let i = p.stdout_off
+    while i < len {
+        if p.stdout_buf[i] == 10u8 {
+            let end = if i > p.stdout_off && p.stdout_buf[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let s = std.text.from_utf8_slice(p.stdout_buf.view_of()[p.stdout_off..end]) ?? ""
+            p.stdout_off = i + 1u64
+            // Compact buffer once offset grows past 64 KiB or consumes everything
+            if p.stdout_off >= len {
+                p.stdout_buf = []
+                p.stdout_off = 0u64
+            } else if p.stdout_off >= 65_536u64 {
+                let rem: Vec<u8> = []
+                for k in p.stdout_off..len { rem.push(p.stdout_buf[k]) }
+                p.stdout_buf = rem
+                p.stdout_off = 0u64
+            }
+            return .Some(s)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Read the next newline-delimited line from stdout within `timeout_ns`.
+/// Streams chunks incrementally so 50 MB of output uses O(line_len) RAM, while enforcing
+/// `max_line_bytes` and `max_output_bytes`. Drains stderr opportunistically.
+pub fn ManagedProcess.read_line_within(mut p: ManagedProcess, timeout_ns: u64) -> ReadLineResult needs { std.sys.Clock } {
+    if take_buffered_line(mut p) is .Some(line) {
+        return .Line(line)
+    }
+    if p.stdout_eof {
+        if p.stdout_off < p.stdout_buf.len() {
+            let s = std.text.from_utf8_slice(p.stdout_buf.view_of()[p.stdout_off..p.stdout_buf.len()]) ?? ""
+            p.stdout_buf = []
+            p.stdout_off = 0u64
+            return .Line(s)
+        }
+        return .Eof
+    }
+
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+
+    while true {
+        p.drain_stderr()
+        let now = std.sys.Clock.now()
+        let rem_ns = if now < deadline { deadline - now } else { 0u64 }
+        // Poll in slices up to 50 ms so stderr stays drained on long waits
+        let wait_ns = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
+        chunk.clear()
+        match (try p.child.read_stdout_within(mut chunk, wait_ns)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    p.stdout_eof = true
+                    p.drain_stderr()
+                    if p.stdout_off < p.stdout_buf.len() {
+                        let s = std.text.from_utf8_slice(p.stdout_buf.view_of()[p.stdout_off..p.stdout_buf.len()]) ?? ""
+                        p.stdout_buf = []
+                        p.stdout_off = 0u64
+                        return .Line(s)
+                    }
+                    return .Eof
+                }
+                p.total_stdout_bytes += n
+                if p.max_output_bytes > 0u64 && p.total_stdout_bytes > p.max_output_bytes {
+                    return .LimitExceeded("stdout exceeded max_output_bytes (${p.max_output_bytes})")
+                }
+                // Append chunk bytes
+                let cv = chunk.view_of()
+                let before_len = p.stdout_buf.len()
+                // Compact prefix before growing if we're holding consumed bytes
+                if p.stdout_off > 0u64 && p.stdout_off >= before_len {
+                    p.stdout_buf = []
+                    p.stdout_off = 0u64
+                }
+                for i in 0u64..n { p.stdout_buf.push(cv[i]) }
+                if take_buffered_line(mut p) is .Some(line) {
+                    if p.max_line_bytes > 0u64 && line.len() > p.max_line_bytes {
+                        return .LimitExceeded("stdout line exceeded max_line_bytes (${p.max_line_bytes})")
+                    }
+                    return .Line(line)
+                }
+                let buffered = p.stdout_buf.len() - p.stdout_off
+                if p.max_line_bytes > 0u64 && buffered > p.max_line_bytes {
+                    return .LimitExceeded("stdout line exceeded max_line_bytes (${p.max_line_bytes})")
+                }
+            },
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    if std.sys.Clock.now() >= deadline {
+                        return .TimedOut
+                    }
+                    continue
+                }
+                return .IoErr(std.text.show(e.kind))
+            },
+        }
+    }
+    .TimedOut
+}
+
+pub fn ManagedProcess.try_wait(mut p: ManagedProcess) -> Option<std.sys.Exit> {
+    if p.exited_flag { return p.exit_status }
+    match (try p.child.try_wait()) {
+        .Ok(.Some(ex)) => {
+            p.exited_flag = true
+            p.exit_status = .Some(ex)
+            .Some(ex)
+        },
+        _ => .None,
+    }
+}
+
+pub fn ManagedProcess.is_alive(mut p: ManagedProcess) -> bool {
+    !(p.try_wait() is .Some(_))
+}
+
+/// Send `sig` (e.g. `SIGINT` / `SIGTERM`), wait up to `grace_ms`, then kill the entire process tree and abort the handle.
+pub fn ManagedProcess.stop_and_kill_tree(move p: ManagedProcess, sig: i32, grace_ms: u64) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = p.pid
+    let already = p.try_wait()
+    if already is .Some(ex) {
+        let ManagedProcess { child, .. } = move p
+        std.sys.IoChild.abort(move child)
+        return .Some(ex)
+    }
+    if !(std.os.target() is .Windows) {
+        send_signal_quiet(pid, sig)
+    }
+    let deadline = std.sys.Clock.now() + (grace_ms * 1_000_000u64)
+    let final_exit: Option<std.sys.Exit> = .None
+    while std.sys.Clock.now() < deadline {
+        if p.try_wait() is .Some(ex) {
+            final_exit = .Some(ex)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    // Kill entire descendant + process-group tree regardless of whether leader exited (orphaned children!)
+    kill_trees([pid])
+    let ManagedProcess { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+    final_exit
+}
+
+/// Kill the entire process tree immediately and release all OS handles cleanly.
+pub fn ManagedProcess.kill_and_close(move p: ManagedProcess) needs { std.sys.Fs, std.sys.Process } {
+    let pid = p.pid
+    kill_trees([pid])
+    let ManagedProcess { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+}
+
+/// Wait for normal exit after EOF and release all OS handles cleanly.
+pub fn ManagedProcess.wait_and_close(move p: ManagedProcess, timeout_ms: u64) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+    let res: Option<std.sys.Exit> = p.try_wait()
+    while (res is .None) && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        res = p.try_wait()
+    }
+    if res is .None {
+        kill_trees([p.pid])
+    }
+    let ManagedProcess { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+    res
+}

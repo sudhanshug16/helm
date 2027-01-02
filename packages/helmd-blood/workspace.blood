@@ -5,6 +5,7 @@ Workspace {
         "protocol"
         "oplog"
         "oplog-driver"
+        "agents"
         "daemon"
     ]
     grants: [

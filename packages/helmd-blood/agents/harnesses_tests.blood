@@ -1,0 +1,602 @@
+namespace helmd_agents
+
+// ============================================================================
+// Step 3 Tests: Claude Code (stream-json), Codex (app-server JSON-RPC),
+// ACP (Antigravity `agy acp`, Gemini, OpenCode) against the real fixtures
+// in `packages/daemon/src/__tests__/fixtures/`, plus resume, steering,
+// permission prompts, MCP config, sign-in errors, mid-turn crash,
+// 50 MB streaming output, and 5 MB single lines.
+// ============================================================================
+
+priv fn fs_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(p)) { .Ok(b) => b, .Err(_) => false }
+}
+
+priv fn resolve_bun_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let p = "${h}/.bun/bin/bun"
+        if fs_path_exists(p.clone()) { return p }
+    }
+    if fs_path_exists("/opt/homebrew/bin/bun") { return "/opt/homebrew/bin/bun" }
+    if fs_path_exists("/usr/local/bin/bun") { return "/usr/local/bin/bun" }
+    "bun"
+}
+
+priv fn resolve_fixtures_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cwd = match std.sys.Env.var("PWD") {
+        .Some(p) => p,
+        .None => {
+            let cmd = std.sys.command("/bin/pwd")
+            match (try std.sys.Process.run_status(cmd)) {
+                .Ok(out) => out.stdout.trim().clone(),
+                .Err(_) => ".",
+            }
+        },
+    }
+    if fs_path_exists("${cwd}/../daemon/src/__tests__/fixtures/mock-acp-agent.ts") {
+        return "${cwd}/../daemon/src/__tests__/fixtures"
+    }
+    if fs_path_exists("${cwd}/packages/daemon/src/__tests__/fixtures/mock-acp-agent.ts") {
+        return "${cwd}/packages/daemon/src/__tests__/fixtures"
+    }
+    "${cwd}/../daemon/src/__tests__/fixtures"
+}
+
+priv fn make_throwaway_home(prefix: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let dir = "/private/tmp/helm-blood-test-${prefix}-${agents_new_id("h")}"
+    let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    dir
+}
+
+priv fn remove_dir_rf(dir: str) needs { std.sys.Process } {
+    if !dir.starts_with("/private/tmp/helm-blood-test-") { return }
+    let cmd = std.sys.command("/bin/rm")
+    std.sys.arg(mut cmd, "-rf")
+    std.sys.arg(mut cmd, dir)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn make_fixture_env(home_dir: str, extra: Vec<EnvEntry>, cmd: str) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<EnvEntry> = [
+        EnvEntry { key: "HOME", value: home_dir.clone() },
+        EnvEntry { key: "HELM_TAILSCALE", value: "0" },
+        EnvEntry { key: "TMPDIR", value: "/private/tmp" },
+    ]
+    for i in 0u64..extra.len() { all.push(extra[i].clone()) }
+    build_safe_child_env(.None, all, [], [], .None, cmd)
+}
+
+// ----------------------------------------------------------------------------
+// 1. OrderTracker & 50ms DeltaCoalescer unit verification
+// ----------------------------------------------------------------------------
+
+test "OrderTracker and 50ms DeltaCoalescer preserve exact offsets and partIndex" {
+    let ot = OrderTracker.new()
+    let (o1, p1) = ot.add_text("Checking ")
+    let (o2, p2) = ot.add_text("files.")
+    assert(o1 == 0u64 && p1 == 0u64 && o2 == 9u64 && p2 == 0u64)
+    let tp = ot.add_tool("tc_1")
+    assert(tp.at == 15u64 && tp.part_index == 1u64)
+    let (o3, p3) = ot.add_text("\n\nAll clear.")
+    assert(o3 == 15u64 && p3 == 2u64)
+    let (txt, ord) = ot.finalize("Checking files.\n\nAll clear.", ["tc_1"])
+    assert(txt == "Checking files.\n\nAll clear.")
+    assert(ord == "[{\"text\":15},{\"tool\":\"tc_1\"},{\"text\":12}]")
+
+    // Leading-edge + 50 ms trailing coalescer: first word emits immediately, rapid follow-ups batch within 50 ms
+    let coal = DeltaCoalescer.new(DELTA_BATCH_NS)
+    let lead = coal.push("m1", "Hi", 0u64, 0u64, 1_000_000u64)
+    assert(lead is .Some(_))
+    if lead is .Some(d) { assert(d.delta == "Hi" && d.offset == 0u64 && d.part_index == 0u64) }
+    assert(coal.push("m1", " Hello", 2u64, 0u64, 10_000_000u64) is .None)
+    assert(coal.push("m1", " world", 8u64, 0u64, 25_000_000u64) is .None)
+    assert(coal.flush_if_due(40_000_000u64) is .None)
+    let flushed = coal.flush_if_due(65_000_000u64)
+    assert(flushed is .Some(_))
+    if flushed is .Some(d) {
+        assert(d.delta == " Hello world" && d.offset == 2u64 && d.part_index == 0u64)
+    }
+}
+
+test "Claude MCP config file is created with mode 0600 inside a 0700 directory from first byte" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let cfg = ClaudeCliConfig {
+            command: "claude",
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "secret_token_0600_check",
+            thread_id: "thr_mode_check",
+        }
+        let .Some((dir, file)) = make_claude_temp_mcp_file(cfg) else { assert(false); return }
+        defer cleanup_temp_dir(dir.clone(), file.clone())
+        let dst = std.sys.Fs.stat(dir.clone())?
+        let fst = std.sys.Fs.stat(file.clone())?
+        // 0o700 = 448, 0o600 = 384, mask 0o777 = 511
+        assert((dst.mode & 511u16) == 448u16)
+        assert((fst.mode & 511u16) == 384u16)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Claude Code CLI tests against fake-hub-clis.ts + stress scripts
+// ----------------------------------------------------------------------------
+
+test "Claude CLI: normal turn, sign-in error, and foreign thinking signature against fake-hub-clis.ts" {
+    provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let fix = "${resolve_fixtures_dir()}/fake-hub-clis.ts"
+        let home = make_throwaway_home("claude-hub")
+        defer remove_dir_rf(home.clone())
+
+        // 1. Valid own login -> succeeds
+        let _ = try std.sys.Fs.write("${home}/claude-login", std.bytes.of_str("ok"))
+        let env1 = make_fixture_env(home.clone(), [], bun.clone())
+        let cfg1 = ClaudeCliConfig {
+            command: bun.clone(),
+            extra_args: [fix.clone(), "claude"],
+            cwd: home.clone(),
+            env: .Some(env1.clone()),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok_test_1",
+            thread_id: "thr_claude_1",
+        }
+        let r1 = run_claude_turn(cfg1, "Hello Claude", 0.0f64, .None, [])
+        assert(r1.ok)
+        assert(r1.text == "claude with its own login")
+        assert(r1.session_id is .Some(_))
+        assert(r1.input_tokens == 1i64 && r1.output_tokens == 1i64)
+
+        // 2. Expired login -> classified as login error, started_work == false
+        let _ = try std.sys.Fs.write("${home}/claude-login", std.bytes.of_str("expired"))
+        let cfg2 = ClaudeCliConfig {
+            command: bun.clone(),
+            extra_args: [fix.clone(), "claude"],
+            cwd: home.clone(),
+            env: .Some(env1.clone()),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok_test_1",
+            thread_id: "thr_claude_2",
+        }
+        let r2 = run_claude_turn(cfg2, "Hello", 0.0f64, .None, [])
+        assert(!r2.ok)
+        assert(r2.is_login_err)
+        assert(!r2.started_work)
+
+        // 3. Resumed session from moved account -> classified as foreign history error
+        let _ = try std.sys.Fs.write("${home}/claude-login", std.bytes.of_str("moved"))
+        let cfg3 = ClaudeCliConfig {
+            command: bun.clone(),
+            extra_args: [fix, "claude"],
+            cwd: home.clone(),
+            env: .Some(env1),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok_test_1",
+            thread_id: "thr_claude_3",
+            resume_session_id: r1.session_id,
+        }
+        let r3 = run_claude_turn(cfg3, "Continue", 0.0f64, .None, [])
+        assert(!r3.ok)
+        assert(r3.is_foreign_history)
+    }
+}
+
+test "Claude CLI: resume_target_not_found fallback, mid-turn steering, MCP config, and mid-turn crash" {
+    provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let home = make_throwaway_home("claude-adv")
+        defer remove_dir_rf(home.clone())
+        let fake_claude = "${home}/fake-claude.ts"
+        let script = """
+import { readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const opt = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
+const print = (o: unknown) => process.stdout.write(JSON.stringify(o) + "\\n");
+const resume = opt("--resume");
+const mcpPath = opt("--mcp-config");
+const mcp = mcpPath ? JSON.parse(readFileSync(mcpPath, "utf8")) : {};
+if (resume === "missing-sess-id") {
+  print({ type: "result", subtype: "error_during_execution", is_error: true, result: "", errors: ["No conversation found with session ID"], startup_failure_reason: "resume_target_not_found" });
+  process.exit(1);
+}
+const sid = resume || opt("--session-id") || "sess-new-1";
+print({ type: "system", subtype: "init", session_id: sid, model: "claude-sonnet-5-5", claude_code_version: "2.1.300" });
+let buf = "";
+let count = 0;
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c: string) => {
+  buf += c;
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const text: string = msg.message.content[0].text;
+    count++;
+    if (text.includes("CRASH_MID")) {
+      print({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "partial before crash" } } });
+      process.stderr.write("fatal: segfault simulated\\n");
+      process.exit(139);
+    }
+    if (count === 1) {
+      const hdrs = mcp?.mcpServers?.helm?.headers ?? {};
+      print({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "mcp=" + (hdrs["X-Helm-Thread"] ?? "none") } } });
+      if (!text.includes("WAIT_STEER")) {
+        print({ type: "result", subtype: "success", is_error: false, result: "mcp=" + (hdrs["X-Helm-Thread"] ?? "none"), session_id: sid, total_cost_usd: 0.05, usage: { input_tokens: 10, output_tokens: 5 } });
+      }
+    } else {
+      // Replay user message then finish
+      print({ type: "user", isReplay: true, uuid: msg.uuid, message: msg.message });
+      print({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "steered:" + text } } });
+      print({ type: "result", subtype: "success", is_error: false, result: "steered:" + text, session_id: sid, total_cost_usd: 0.08, usage: { input_tokens: 4, output_tokens: 6 } });
+    }
+  }
+});
+"""
+        let _ = try std.sys.Fs.write(fake_claude.clone(), std.bytes.of_str(script))
+        let env = make_fixture_env(home.clone(), [], bun.clone())
+
+        // 1. resume_target_not_found falls back to fresh session + verifies MCP config header
+        let cfg_resume = ClaudeCliConfig {
+            command: bun.clone(),
+            extra_args: [fake_claude.clone()],
+            cwd: home.clone(),
+            env: .Some(env.clone()),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok_abc",
+            thread_id: "thr_mcp_99",
+            resume_session_id: .Some("missing-sess-id"),
+        }
+        let r_res = run_claude_turn(cfg_resume, "hello", 0.02f64, .None, [])
+        assert(r_res.ok)
+        assert(r_res.text == "mcp=thr_mcp_99")
+
+        // 2. Mid-turn steering with ReplyCut + version > 2.1.276 cumulative cost delta (0.08 - 0.05 = 0.03)
+        let cfg_steer = ClaudeCliConfig {
+            command: bun.clone(),
+            extra_args: [fake_claude.clone()],
+            cwd: home.clone(),
+            env: .Some(env.clone()),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok_abc",
+            thread_id: "thr_steer_1",
+        }
+        let r_st = run_claude_turn(cfg_steer, "WAIT_STEER", 0.05f64, .None, [ClaudeSteerInput { id: "m_s1", text: "pivot now" }])
+        assert(r_st.ok)
+        assert(r_st.text == "steered:pivot now")
+        let saw_cut = false
+        for i in 0u64..r_st.events.len() {
+            if r_st.events[i].clone() is .ReplyCut { text, .. } {
+                if text == "mcp=thr_steer_1" { saw_cut = true }
+            }
+        }
+        assert(saw_cut)
+        assert(r_st.cost_usd > 0.029f64 && r_st.cost_usd < 0.031f64)
+
+        // 3. Crash in the middle: started_work == true, error mentions stderr
+        let cfg_crash = ClaudeCliConfig {
+            command: bun.clone(),
+            extra_args: [fake_claude],
+            cwd: home.clone(),
+            env: .Some(env),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok_abc",
+            thread_id: "thr_crash_1",
+        }
+        let r_cr = run_claude_turn(cfg_crash, "CRASH_MID", 0.0f64, .None, [])
+        assert(!r_cr.ok)
+        assert(r_cr.started_work)
+        assert(r_cr.text == "partial before crash")
+        let em = r_cr.error ?? ""
+        assert(em.contains("segfault simulated"))
+    }
+}
+
+test "Claude CLI: 50 MB streaming output and 5 MB single NDJSON line" {
+    provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let home = make_throwaway_home("claude-big")
+        defer remove_dir_rf(home.clone())
+        let fake_big = "${home}/fake-claude-big.ts"
+        let script = """
+const print = (o: unknown) => process.stdout.write(JSON.stringify(o) + "\\n");
+print({ type: "system", subtype: "init", session_id: "sess-big", model: "claude-sonnet-5-5" });
+process.stdin.once("data", (d: Buffer) => {
+  const s = d.toString("utf8");
+  if (s.includes("BIG50MB")) {
+    const chunk = "A".repeat(50 * 1024);
+    const line = JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: chunk } } }) + "\\n";
+    for (let i = 0; i < 1024; i++) process.stdout.write(line);
+    print({ type: "result", subtype: "success", is_error: false, result: "", session_id: "sess-big", usage: { input_tokens: 1, output_tokens: 1 } });
+  } else {
+    const big = "B".repeat(5 * 1024 * 1024);
+    print({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: big } } });
+    print({ type: "result", subtype: "success", is_error: false, result: "", session_id: "sess-big", usage: { input_tokens: 1, output_tokens: 1 } });
+  }
+});
+"""
+        let _ = try std.sys.Fs.write(fake_big.clone(), std.bytes.of_str(script))
+        let env = make_fixture_env(home.clone(), [], bun.clone())
+
+        // 1. 5 MB single JSON line
+        let cfg5 = ClaudeCliConfig {
+            command: bun.clone(),
+            extra_args: [fake_big.clone()],
+            cwd: home.clone(),
+            env: .Some(env.clone()),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok",
+            thread_id: "thr_5mb",
+        }
+        let r5 = run_claude_turn(cfg5, "BIG5MB", 0.0f64, .None, [])
+        assert(r5.ok)
+        assert(r5.text.len() == 5u64 * 1024u64 * 1024u64)
+
+        // 2. 50 MB total streaming output (1024 * 50 KiB = 51.2 MiB)
+        let cfg50 = ClaudeCliConfig {
+            command: bun,
+            extra_args: [fake_big],
+            cwd: home.clone(),
+            env: .Some(env),
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok",
+            thread_id: "thr_50mb",
+            max_output_bytes: 128u64 * 1024u64 * 1024u64,
+        }
+        let r50 = run_claude_turn(cfg50, "BIG50MB", 0.0f64, .None, [])
+        assert(r50.ok)
+        assert(r50.text.len() == 1024u64 * 50u64 * 1024u64)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Codex app-server tests against mock-codex-app-server.ts + fake-hub-clis.ts
+// ----------------------------------------------------------------------------
+
+test "Codex app-server: model/list, thread/start+resume, approvals, steering, usage, and MCP config" {
+    provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let mock_codex = "${resolve_fixtures_dir()}/mock-codex-app-server.ts"
+        let home = make_throwaway_home("codex")
+        defer remove_dir_rf(home.clone())
+        let log_path = "${home}/codex.log"
+        let env = make_fixture_env(home.clone(), [EnvEntry { key: "MOCK_CODEX_LOG", value: log_path.clone() }], bun.clone())
+
+        let cfg = CodexConfig {
+            command: bun.clone(),
+            args: [mock_codex],
+            cwd: home.clone(),
+            env: .Some(env),
+            owner_token: "owner_tok_codex",
+            mcp_url: "http://127.0.0.1:49999/mcp",
+        }
+        let .Ok(sess) = CodexSession.connect(cfg) else {
+            assert(false)
+            return
+        }
+        let s = move sess
+        assert(s.user_agent.contains("mock-codex"))
+
+        // 1. Paginated model/list drops hidden models
+        let .Ok(models) = s.list_models() else { s.close(); assert(false); return }
+        assert(models.len() == 3u64)
+
+        // 2. thread/start attaches MCP config with X-Helm-Thread
+        let .Ok(ctid) = s.open_thread("thr_cdx_1", home.clone(), "mock-large", "http://127.0.0.1:49999/mcp", "Be helpful", .None) else {
+            s.close(); assert(false); return
+        }
+        assert(ctid.starts_with("cthr_"))
+
+        // 3. Default turn: commandExecution + streamed text + silent final message + token delta
+        let r1 = s.run_turn("hello codex", "mock-large", "high", .None, .None)
+        assert(r1.ok)
+        assert(r1.text.contains("Hello from mock-large/high"))
+        assert(r1.text.contains("Done."))
+        assert(r1.tool_calls.len() == 1u64)
+        assert(r1.input_tokens == 300i64 && r1.cached_tokens == 200i64 && r1.output_tokens == 5i64)
+
+        // 4. Approval prompts (command + file change)
+        let r_cmd = s.run_turn("APPROVE_CMD", "mock-large", "high", .None, .None)
+        assert(r_cmd.ok && r_cmd.text.contains("accept"))
+        let r_file = s.run_turn("APPROVE_FILE", "mock-large", "high", .None, .None)
+        assert(r_file.ok && r_file.text.contains("accept"))
+
+        // 5. Mid-turn steering (`turn/steer`)
+        let r_st = s.run_turn("SLOW", "mock-large", "high", .None, .Some("change direction"))
+        assert(r_st.ok && r_st.text.contains("steered: change direction"))
+
+        // 6. Steer rejected (`SLOW NOSTEER`) falls back to interrupt
+        let r_rej = s.run_turn("SLOW NOSTEER", "mock-large", "high", .None, .Some("try steer"))
+        assert(r_rej.stop_reason == "steer_rejected")
+
+        // 7. thread/resume on same thread id
+        let .Ok(resumed_id) = s.open_thread("thr_cdx_1", home.clone(), "mock-small", "http://127.0.0.1:49999/mcp", "Be helpful", .Some(ctid.clone())) else {
+            s.close(); assert(false); return
+        }
+        assert(resumed_id == ctid)
+
+        // 8. Error turn (`FAIL`)
+        let r_fail = s.run_turn("FAIL", "mock-small", "low", .None, .None)
+        assert(!r_fail.ok)
+        assert((r_fail.error ?? "").contains("stream disconnected"))
+
+        s.close()
+
+        // Verify MCP config & HELM_CODEX_MCP_TOKEN in mock log
+        let log_opt: Option<str> = try std.sys.Fs.read_text(log_path)
+        let log_txt = log_opt ?? ""
+        assert(log_txt.contains("owner_tok_codex"))
+        assert(log_txt.contains("X-Helm-Thread"))
+        assert(log_txt.contains("thr_cdx_1"))
+    }
+}
+
+test "Codex app-server: sign-in probe and expired login error against fake-hub-clis.ts" {
+    provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let fix = "${resolve_fixtures_dir()}/fake-hub-clis.ts"
+        let home = make_throwaway_home("codex-login")
+        defer remove_dir_rf(home.clone())
+        let _ = try std.sys.Fs.write("${home}/codex-login", std.bytes.of_str("none"))
+        let env = make_fixture_env(home.clone(), [], bun.clone())
+        let cfg = CodexConfig {
+            command: bun,
+            args: [fix, "codex"],
+            cwd: home.clone(),
+            env: .Some(env),
+        }
+        let .Ok(sess) = CodexSession.connect(cfg) else { assert(false); return }
+        let s = move sess
+        assert(s.account_signed_in() is .Some(false))
+        let .Ok(_) = s.open_thread("thr_cdx_auth", home.clone(), "gpt-6.3-astra", "http://127.0.0.1:49999/mcp", "", .None) else {
+            s.close(); assert(false); return
+        }
+        let r = s.run_turn("hi", "gpt-6.3-astra", "low", .None, .None)
+        s.close()
+        assert(!r.ok && r.is_login_err && !r.started_work)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Generic ACP tests (mock-acp-agent.ts + agy / gemini / opencode fixtures)
+// ----------------------------------------------------------------------------
+
+test "ACP: normal turn, PARAGRAPHS order, permissions, FSWRITE, OpenCode steer, and Antigravity takeover" {
+    provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let mock_acp = "${resolve_fixtures_dir()}/mock-acp-agent.ts"
+        let home = make_throwaway_home("acp")
+        defer remove_dir_rf(home.clone())
+        let env = make_fixture_env(home.clone(), [], bun.clone())
+
+        // 1. Standard ACP session (permissions, FSWRITE, PARAGRAPHS, usage/cost)
+        let cfg = AcpConfig {
+            command: bun.clone(),
+            args: [mock_acp.clone()],
+            cwd: home.clone(),
+            env: .Some(env.clone()),
+            preset: "custom",
+            mcp_url: "http://127.0.0.1:49999/mcp",
+            owner_token: "tok_acp",
+            helm_thread_id: "thr_acp_1",
+        }
+        let .Ok(sess) = AcpSession.connect(cfg) else { assert(false); return }
+        let s = move sess
+        assert(s.supports_http_mcp)
+        assert(s.set_config_option("model", "mock-large") is .Ok(_))
+
+        let r1 = s.run_turn("hello", .None, .None)
+        assert(r1.ok)
+        assert(r1.text.contains("Hello from mock ACP"))
+        assert(r1.tool_calls.len() == 1u64)
+        assert(r1.input_tokens == 10i64 && r1.output_tokens == 5i64 && r1.cached_tokens == 2i64)
+        assert(r1.cost_usd > 0.009f64)
+
+        let r_para = s.run_turn("PARAGRAPHS", .None, .None)
+        assert(r_para.ok)
+        assert(r_para.text == "Checking the page.\n\nFound the order. Opening it.\nDone.")
+        assert(r_para.tool_calls.len() == 2u64)
+
+        let r_perm = s.run_turn("PERMISSION:execute", .None, .None)
+        assert(r_perm.ok && r_perm.text == "permission:allow_once")
+
+        let fs_target = "${home}/written-by-acp.txt"
+        let r_fs = s.run_turn("FSWRITE:${fs_target}", .None, .None)
+        assert(r_fs.ok && r_fs.text == "fs ok")
+        let written: Option<str> = try std.sys.Fs.read_text(fs_target)
+        assert((written ?? "") == "written by mock acp\n")
+        s.close()
+
+        // 2. OpenCode `_session/steering` mid-turn
+        let work_file = "${home}/work.done"
+        let cfg_oc = AcpConfig {
+            command: bun.clone(),
+            args: [mock_acp.clone(), "--steer=ext"],
+            cwd: home.clone(),
+            env: .Some(env.clone()),
+            preset: "opencode",
+        }
+        let .Ok(sess_oc) = AcpSession.connect(cfg_oc) else { assert(false); return }
+        let s_oc = move sess_oc
+        assert(s_oc.supports_steering_ext)
+        // Touch work_file slightly later via background helper? Even simpler: cancel after steer or create file
+        let _ = try std.sys.Fs.write(work_file.clone(), std.bytes.of_str("done"))
+        // Actually run a turn where WORK waits for a file that we create after 150ms via /bin/sh
+        let delayed_file = "${home}/work-delayed.done"
+        let toucher = std.sys.command("/bin/sh")
+        std.sys.arg(mut toucher, "-c")
+        std.sys.arg(mut toucher, "sleep 0.25 && touch \"${delayed_file}\"")
+        let tc1 = try std.sys.spawn_io(toucher, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })
+        let r_oc = s_oc.run_turn("WORK:${delayed_file}", .None, .Some("status check"))
+        match move tc1 { .Ok(c) => std.sys.IoChild.abort(move c), .Err(_) => () }
+        s_oc.close()
+        assert(r_oc.ok && r_oc.text.contains("answer to: status check"))
+
+        // 3. Antigravity second `session/prompt` takeover
+        let agy_file = "${home}/agy-delayed.done"
+        let toucher2 = std.sys.command("/bin/sh")
+        std.sys.arg(mut toucher2, "-c")
+        std.sys.arg(mut toucher2, "sleep 0.25 && touch \"${agy_file}\"")
+        let tc2 = try std.sys.spawn_io(toucher2, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })
+        let cfg_agy = AcpConfig {
+            command: bun,
+            args: [mock_acp, "--steer=prompt"],
+            cwd: home.clone(),
+            env: .Some(env),
+            preset: "antigravity-acp",
+        }
+        let .Ok(sess_agy) = AcpSession.connect(cfg_agy) else {
+            match move tc2 { .Ok(c) => std.sys.IoChild.abort(move c), .Err(_) => () }
+            assert(false); return
+        }
+        let s_agy = move sess_agy
+        let r_agy = s_agy.run_turn("WORK:${agy_file}", .None, .Some("steer agy"))
+        match move tc2 { .Ok(c) => std.sys.IoChild.abort(move c), .Err(_) => () }
+        s_agy.close()
+        assert(r_agy.ok && r_agy.text.contains("answer to: steer agy") && r_agy.text.contains("the command is done"))
+    }
+}
+
+test "ACP: agy, gemini (interactive stdout prompt), and opencode sign-in errors against fake-hub-clis.ts" {
+    provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let fix = "${resolve_fixtures_dir()}/fake-hub-clis.ts"
+        let home = make_throwaway_home("acp-auth")
+        defer remove_dir_rf(home.clone())
+        let env = make_fixture_env(home.clone(), [], bun.clone())
+
+        // 1. agy not logged in
+        let _ = try std.sys.Fs.write("${home}/agy-login", std.bytes.of_str("none"))
+        let r_agy = AcpSession.connect(AcpConfig { command: bun.clone(), args: [fix.clone(), "agy"], cwd: home.clone(), env: .Some(env.clone()), preset: "antigravity-acp" })
+        match move r_agy {
+            .Ok(s) => { s.close(); assert(false) },
+            .Err((_, is_login)) => assert(is_login),
+        }
+
+        // 2. opencode not logged in
+        let _ = try std.sys.Fs.write("${home}/opencode-login", std.bytes.of_str("none"))
+        let r_oc = AcpSession.connect(AcpConfig { command: bun.clone(), args: [fix.clone(), "opencode"], cwd: home.clone(), env: .Some(env.clone()), preset: "opencode" })
+        match move r_oc {
+            .Ok(s) => { s.close(); assert(false) },
+            .Err((_, is_login)) => assert(is_login),
+        }
+
+        // 3. gemini interactive stdout sign-in prompt (no newline!) detected without hanging
+        let _ = try std.sys.Fs.write("${home}/gemini-login", std.bytes.of_str("asks"))
+        let r_gem = AcpSession.connect(AcpConfig { command: bun.clone(), args: [fix.clone(), "gemini"], cwd: home.clone(), env: .Some(env.clone()), preset: "gemini-acp", init_timeout_ms: 5_000u64 })
+        match move r_gem {
+            .Ok(s) => { s.close(); assert(false) },
+            .Err((_, is_login)) => assert(is_login),
+        }
+
+        // 4. agy fails halfway after streaming -> started_work == true (must NOT retry!)
+        let _ = try std.sys.Fs.write("${home}/agy-login", std.bytes.of_str("started-expired"))
+        let .Ok(s_mid) = AcpSession.connect(AcpConfig { command: bun, args: [fix, "agy"], cwd: home.clone(), env: .Some(env), preset: "antigravity-acp" }) else {
+            assert(false); return
+        }
+        let sm = move s_mid
+        let r_mid = sm.run_turn("hello", .None, .None)
+        sm.close()
+        assert(!r_mid.ok && r_mid.started_work && r_mid.text == "Halfway through...")
+    }
+}
