@@ -609,14 +609,6 @@ describe("Daemon & Hub+Daemon app security rules", () => {
     });
     const runtime = new AppRuntimeService(daemon.core, { mcp, dataDir });
 
-    // recordHistory and recordComments both refuse tools that are not explicitly read-only.
-    const hist = await runtime.recordHistory({ connection: "personal-db", resource: "secrets", recordId: "42" });
-    const cmts = await runtime.recordComments({ connection: "personal-db", resource: "secrets", recordId: "42" });
-    expect(hist.items).toEqual([]);
-    expect(cmts.items).toEqual([]);
-    expect(calls.length).toBe(0);
-
-    // Direct checks on the single door: undeclared slot, unconsented slot, read on write tool, unconfirmed write.
     const doc = makeDocWithWriteAction({
       name: "Door Test",
       slot: "crm",
@@ -624,6 +616,17 @@ describe("Daemon & Hub+Daemon app security rules", () => {
       tool: "write_item",
       actionId: "act_door0001" as ActionId,
     });
+    const doorApp = daemon.apps.store.create({ name: "Door Test", doc });
+    daemon.apps.store.bindSlot(doorApp.summary.id, "crm", "personal-db");
+
+    // recordHistory and recordComments both refuse tools that are not explicitly read-only.
+    const hist = await runtime.recordHistory({ appId: doorApp.summary.id, connection: "crm", resource: "secrets", recordId: "42" });
+    const cmts = await runtime.recordComments({ appId: doorApp.summary.id, connection: "crm", resource: "secrets", recordId: "42" });
+    expect(hist.items).toEqual([]);
+    expect(cmts.items).toEqual([]);
+    expect(calls.length).toBe(0);
+
+    // Direct checks on the single door: undeclared slot, unconsented slot, read on write tool, unconfirmed write.
 
     await expect(
       callAppMcpTool(

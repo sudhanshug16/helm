@@ -354,7 +354,7 @@ describe("Company Setup — Matching, Legacy Seed, Stdio Consent, Give, Go Back 
       },
     ]);
     const sync3 = await rpc<{ needsAgreement?: string[] }>(daemon, "company.setup.sync", { agreed: [] });
-    expect(sync3.needsAgreement).toContain("Local Printer Tool (printer-mcp --serve --port=9999)");
+    expect(sync3.needsAgreement?.some((s) => s.includes("Local Printer Tool (printer-mcp --serve --port=9999)") && s.includes("changed arguments"))).toBe(true);
     expect(daemon.mcpClients.get("local_cli_mcp")?.args).toEqual(["--serve"]);
   });
 

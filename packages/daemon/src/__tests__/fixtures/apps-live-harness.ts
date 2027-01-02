@@ -67,8 +67,8 @@ export interface LiveAppsApi {
   promoteAutoPage(input: { appId: AppId; connection: string; resource: string; kind: "list" | "detail" | "form"; name?: string }): ReturnType<AppsService["runtime"]["promoteAutoPage"]>;
   check(input: AppsCheckInput, signal?: AbortSignal): ReturnType<AppsService["runtime"]["check"]>;
   connections(input?: { appId?: AppId; doc?: AppDoc }): ReturnType<AppsService["runtime"]["connections"]>;
-  recordHistory(input: { connection: string; resource: string; recordId: string; limit?: number }): ReturnType<AppsService["runtime"]["recordHistory"]>;
-  recordComments(input: { connection: string; resource: string; recordId: string; addText?: string }): ReturnType<AppsService["runtime"]["recordComments"]>;
+  recordHistory(input: { appId: AppId; connection: string; resource: string; recordId: string; limit?: number }): ReturnType<AppsService["runtime"]["recordHistory"]>;
+  recordComments(input: { appId: AppId; connection: string; resource: string; recordId: string; addText?: string }): ReturnType<AppsService["runtime"]["recordComments"]>;
   flagIssue(input: { appId: AppId; title: string; detail?: string; sourceId?: string; componentId?: ComponentId }): ReturnType<AppsService["runtime"]["flagIssue"]>;
   catalogue(): Promise<{ items: never[]; role: null }>;
   install(input: { hubAppId: string }): Promise<never>;
@@ -239,9 +239,9 @@ export function createLiveAppComputer(opts: LiveAppComputerOptions = {}): LiveAp
       case "apps.connections":
         return appsApi.connections(params as { appId?: AppId; doc?: AppDoc });
       case "apps.recordHistory":
-        return appsApi.recordHistory(params as unknown as { connection: string; resource: string; recordId: string; limit?: number });
+        return appsApi.recordHistory(params as unknown as { appId: AppId; connection: string; resource: string; recordId: string; limit?: number });
       case "apps.recordComments":
-        return appsApi.recordComments(params as unknown as { connection: string; resource: string; recordId: string; addText?: string });
+        return appsApi.recordComments(params as unknown as { appId: AppId; connection: string; resource: string; recordId: string; addText?: string });
       case "apps.flagIssue":
         return appsApi.flagIssue(params as unknown as { appId: AppId; title: string; detail?: string; sourceId?: string; componentId?: ComponentId });
       case "apps.catalogue":

@@ -3,16 +3,21 @@ import {
   apply,
   canonicalJson,
   describeLockedStayNotice,
+  describeSetupExecutionChange,
   DictationPolishProvider,
   DictationProvider,
   enforceLocks,
   formatSetupCommand,
+  formatSetupScript,
+  hashSetupScript,
   merge,
+  normalizeSetupEnv,
   setupCommandsFromItems,
   sha256Hex,
   staticCheckApp,
   ulid,
   When,
+  type SetupExecutionSpec,
   type CompanyFirstStep,
   type CompanySetupItemStatus,
   type CompanySetupStatus,
@@ -103,6 +108,7 @@ interface CompanySetupPodState {
   localIds: Record<string, string>;
   /** Commands (`stdio` binaries) the person explicitly agreed to run on this computer. */
   agreedCommands: string[];
+  agreedSpecs?: Record<string, SetupExecutionSpec>;
   /** Per-item snapshots for offline go-back & recall archiving. */
   history: Record<string, ItemHistorySnapshot[]>;
   /** Deduplication map for failed updates: `${key}:${release}:${errHash}` -> iso timestamp. */
@@ -194,6 +200,7 @@ function defaultPodState(): CompanySetupPodState {
     lastSyncedRelease: null,
     localIds: {},
     agreedCommands: [],
+    agreedSpecs: {},
     history: {},
     reportedErrors: {},
     pausedByLeave: { schedules: [] },
@@ -342,6 +349,7 @@ export class CompanySetupEngine {
       lastSyncedRelease: typeof raw.lastSyncedRelease === "number" ? raw.lastSyncedRelease : null,
       localIds: isObj(raw.localIds) ? (raw.localIds as Record<string, string>) : {},
       agreedCommands: Array.isArray(raw.agreedCommands) ? raw.agreedCommands.filter((x): x is string => typeof x === "string") : [],
+      agreedSpecs: isObj(raw.agreedSpecs) ? (raw.agreedSpecs as Record<string, SetupExecutionSpec>) : {},
       history: isObj(raw.history) ? (raw.history as Record<string, ItemHistorySnapshot[]>) : {},
       reportedErrors: isObj(raw.reportedErrors) ? (raw.reportedErrors as Record<string, string>) : {},
       pausedByLeave:
@@ -803,35 +811,75 @@ export class CompanySetupEngine {
       // Check local command & script consent BEFORE registering/updating a stdio connection or script automation.
       if (spec.kind === "connection" && isObj(spec.data) && spec.data.transport === "stdio") {
         const rawCmd = typeof spec.data.command === "string" ? spec.data.command.trim() : "";
-        const rawArgs = Array.isArray(spec.data.args) ? spec.data.args : [];
+        const rawArgs = Array.isArray(spec.data.args) ? spec.data.args.map((a) => String(a)) : [];
+        const rawCwd = typeof spec.data.cwd === "string" ? spec.data.cwd.trim() : "";
+        const rawEnv = normalizeSetupEnv(spec.data.env);
         if (rawCmd) {
-          const formatted = formatSetupCommand(label, rawCmd, rawArgs);
-          if (!agreedSet.has(formatted.command)) {
-            const existingLocal = this.readLocalItem("connection", spec.itemId, pod);
-            const existingFormatted =
-              isObj(existingLocal) && typeof existingLocal.command === "string" && existingLocal.command.trim()
-                ? formatSetupCommand(
-                    label,
-                    existingLocal.command,
-                    Array.isArray(existingLocal.args) ? existingLocal.args : [],
-                  ).command
-                : null;
-            if (existingFormatted !== formatted.command) {
-              needsAgreement.push(`${formatted.name} (${formatted.command})`);
-              continue;
-            }
+          const nextSpec: SetupExecutionSpec = { kind: "stdio", command: rawCmd, args: rawArgs, cwd: rawCwd, env: rawEnv };
+          const formatted = formatSetupCommand(label, rawCmd, rawArgs, { cwd: rawCwd, env: rawEnv });
+          const existingLocal = this.readLocalItem("connection", spec.itemId, pod);
+          const localSpec: SetupExecutionSpec | undefined =
+            isObj(existingLocal) && typeof existingLocal.command === "string" && existingLocal.command.trim()
+              ? {
+                  kind: "stdio",
+                  command: existingLocal.command.trim(),
+                  args: Array.isArray(existingLocal.args) ? existingLocal.args.map((a) => String(a)) : [],
+                  cwd: typeof existingLocal.cwd === "string" ? existingLocal.cwd.trim() : "",
+                  env: normalizeSetupEnv(existingLocal.env),
+                }
+              : undefined;
+          const prevSpec = pod.agreedSpecs?.[key] ?? localSpec;
+          const changeWords = prevSpec ? describeSetupExecutionChange(prevSpec, nextSpec) : "";
+          const baseDisplay = `${formatted.name} (${formatted.command})`;
+          const displayLine = changeWords ? `${baseDisplay} — ${changeWords}` : baseDisplay;
+          const alreadyExactLocal = localSpec !== undefined && describeSetupExecutionChange(localSpec, nextSpec) === "";
+          const explicitlyAgreed =
+            agreedSet.has(formatted.command) ||
+            agreedSet.has(baseDisplay) ||
+            agreedSet.has(displayLine);
+          if (!alreadyExactLocal && !explicitlyAgreed) {
+            needsAgreement.push(displayLine);
+            continue;
+          }
+          if (explicitlyAgreed) {
+            if (!pod.agreedCommands.includes(formatted.command)) pod.agreedCommands.push(formatted.command);
+            pod.agreedSpecs = { ...(pod.agreedSpecs ?? {}), [key]: nextSpec };
+            this.writePodState(pod);
           }
         }
       }
       if (spec.kind === "automation" && isObj(spec.data)) {
         const scriptCmds = setupCommandsFromItems([{ kind: "automation", id: spec.itemId, label, data: spec.data }]);
         const scriptCmd = scriptCmds[0];
-        if (scriptCmd && !agreedSet.has(scriptCmd.command)) {
+        if (scriptCmd) {
+          const scriptId =
+            (typeof spec.data.id === "string" && spec.data.id.trim()) ||
+            spec.itemId;
+          const { codeHash, connections } = hashSetupScript(spec.data);
+          const nextSpec: SetupExecutionSpec = { kind: "script", scriptId, codeHash, connections };
+          const formatted = formatSetupScript(label, scriptId, spec.data);
           const existingLocal = this.readLocalItem("automation", spec.itemId, pod);
-          const alreadySame = existingLocal !== undefined && eq(existingLocal, this.normalizeSpecData("automation", spec.itemId, spec.data));
-          if (!alreadySame) {
-            needsAgreement.push(`${scriptCmd.name} (${scriptCmd.command})`);
+          const localSpec: SetupExecutionSpec | undefined =
+            isObj(existingLocal)
+              ? { kind: "script", scriptId, ...hashSetupScript(existingLocal) }
+              : undefined;
+          const prevSpec = pod.agreedSpecs?.[key] ?? localSpec;
+          const changeWords = prevSpec ? describeSetupExecutionChange(prevSpec, nextSpec) : "";
+          const baseDisplay = `${formatted.name} (${formatted.command})`;
+          const displayLine = changeWords ? `${baseDisplay} — ${changeWords}` : baseDisplay;
+          const alreadyExactLocal = localSpec !== undefined && describeSetupExecutionChange(localSpec, nextSpec) === "";
+          const explicitlyAgreed =
+            agreedSet.has(formatted.command) ||
+            agreedSet.has(baseDisplay) ||
+            agreedSet.has(displayLine);
+          if (!alreadyExactLocal && !explicitlyAgreed) {
+            needsAgreement.push(displayLine);
             continue;
+          }
+          if (explicitlyAgreed) {
+            if (!pod.agreedCommands.includes(formatted.command)) pod.agreedCommands.push(formatted.command);
+            pod.agreedSpecs = { ...(pod.agreedSpecs ?? {}), [key]: nextSpec };
+            this.writePodState(pod);
           }
         }
       }

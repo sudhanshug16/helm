@@ -8,6 +8,7 @@ import {
 import { z } from "zod";
 import { SecretStore } from "../secrets";
 import type { SecretRequestManager } from "../secrets/secret-requests";
+import { runOrProposeLastingChange } from "./external-event-guard";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 import type { HelmDaemon } from "../server";
 
@@ -93,7 +94,7 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
   register("connector_list", "List connectors and their current status.", Empty, true,
     () => ({ connectors: core.listConnectors().connectors.map(connectorView) }));
   register("connector_upsert", "Create or update a connector. Use secret:name references for credentials.",
-    ConnectorInput, false, (p) => {
+    ConnectorInput, false, async (p, ctx) => {
       const connectors = core.listConnectors().connectors;
       const kind = p.kind;
       const preferred = kind && Object.hasOwn(SINGLE_CONNECTOR_NAMES, kind)
@@ -103,27 +104,53 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
           (kind && preferred ? core.events.getConnectorByKind(kind, preferred) : undefined);
       const config = { ...existing?.config, ...p.config };
       if (hasInlineToken(config)) throw new Error(useSecretCard);
-      const { connector } = core.upsertConnector({
-        connector: ConnectorConfig.parse({
-          ...existing, ...p, config,
-          id: p.id ?? existing?.id ?? newId("connector"),
-        }),
+      const parsed = ConnectorConfig.parse({
+        ...existing, ...p, config,
+        id: p.id ?? existing?.id ?? newId("connector"),
       });
-      return { connector: connectorView(connector) };
+      return runOrProposeLastingChange(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: `Change connector "${p.name ?? p.kind ?? p.id ?? "connector"}"?`,
+          summary: `Would create or update connector settings.`,
+        },
+        () => {
+          const { connector } = core.upsertConnector({ connector: parsed });
+          return { connector: connectorView(connector) };
+        },
+      );
     });
   register("connector_delete", "Delete a connector and reload its integration.", z.object({ id: ConnectorId }), false,
-    (p) => {
-      core.deleteConnector(p.id);
-      return { ok: true };
-    });
+    async (p, ctx) =>
+      runOrProposeLastingChange(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: `Delete connector "${p.id}"?`,
+          summary: `Would remove connector "${p.id}".`,
+        },
+        () => {
+          core.deleteConnector(p.id);
+          return { ok: true };
+        },
+      ));
 
   register("agent_update", "Update Helm's own configuration (model, harness, instructions, pod overrides).", z.object({ id: Id.optional(), patch: AgentPatch }), false,
-    ({ patch }) => {
+    async ({ patch }, ctx) => {
       const role = core.getRole(DEFAULT_MAIN_AGENT_ID);
       if (!role) throw new HelmError("not_found", "Helm agent not found.");
       const changingProvider = patch.modelConfig?.provider && patch.modelConfig.provider !== role.modelConfig.provider;
       const modelConfig = changingProvider ? patch.modelConfig : { ...role.modelConfig, ...patch.modelConfig };
-      return core.upsertRole({ id: role.id, role: { ...role, ...patch, modelConfig } });
+      return runOrProposeLastingChange(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: "Change Helm's own settings?",
+          summary: `Would update agent settings (${Object.keys(patch).join(", ") || "config"}).`,
+        },
+        () => core.upsertRole({ id: role.id, role: { ...role, ...patch, modelConfig } }),
+      );
     });
   register("acp_discover", "Discover available local agent harnesses.", z.object({ refresh: z.boolean().optional() }), true,
     async (p) => ({ agents: await s.discoverAcp(p.refresh) }));
@@ -131,8 +158,26 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
   register("mcp_server_list", "List registered MCP servers.", Empty, true,
     () => ({ servers: s.mcpClients.list().map(mcpView) }));
   register("mcp_server_upsert", "Register or replace an MCP server. Use secret:name for credentials.", McpInput, false,
-    (p, ctx) => ({ server: mcpView(s.mcpClients.register({ ...p, registeredBy: ctx.roleId ?? "owner" })) }));
+    async (p, ctx) =>
+      runOrProposeLastingChange(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: `Add or change connection "${p.name || p.id}"?`,
+          summary: `Would save MCP connection "${p.id}" (${p.transport}).`,
+        },
+        () => ({ server: mcpView(s.mcpClients.register({ ...p, registeredBy: ctx.roleId ?? "owner" })) }),
+      ));
   register("mcp_server_remove", "Remove an MCP server.", z.object({ id: Id }), false,
-    (p) => ({ ok: s.mcpClients.remove(p.id) }));
+    async (p, ctx) =>
+      runOrProposeLastingChange(
+        { core, secretRequests: s.secretRequests },
+        ctx,
+        {
+          title: `Remove connection "${p.id}"?`,
+          summary: `Would remove MCP connection "${p.id}".`,
+        },
+        () => ({ ok: s.mcpClients.remove(p.id) }),
+      ));
   register("diagnostics", "Check connectors, credentials, and recent run failures.", Empty, true, s.diagnostics);
 }

@@ -1,9 +1,16 @@
 import type { RpcContext } from "@helm/core";
 import type { z } from "zod";
+import type { CallerKind } from "../auth";
 import type { HelmDaemon } from "../server";
 
 /** `local`: the call comes from this computer itself. */
-export type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal; local?: boolean };
+export type DaemonRpcContext = RpcContext & {
+  updateClientId?: string;
+  signal?: AbortSignal;
+  local?: boolean;
+  callerKind?: CallerKind;
+  deviceId?: string;
+};
 
 export interface DaemonMethod<I extends z.ZodType = z.ZodType> {
   input: I;

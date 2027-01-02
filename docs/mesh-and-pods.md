@@ -53,5 +53,6 @@ Only a pod started by the Helm app has pages. A headless `helm d` answers 404 th
 
 ## Companion apps
 
+- **Phone access boundaries:** A paired phone gets its own revocable device key (`hp_...`). It can do everything its pages do (chats, tasks, apps, schedules, synced files, approvals, dictation, setting secrets, and removing itself). In chat, a phone asks an AI on your computer, and that AI can run programs on your behalf — that is the purpose of chatting from your phone. However, the phone's own key can never mint pairing tickets, obtain the shared `meshToken`, read secrets back, inspect or remove other devices, change auto-update settings, run local programs or MCP servers directly, or reach `/mcp` or desktop-only routes. Removing the phone revokes its key across all paired computers and immediately closes every open connection it started.
 - **Android sideload app:** Download the APK from [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) and pair it with your pod's Tailscale URL and owner token. Supports tasks and chats plus the Android Control Bridge (SMS & Accessibility). Details: [apps/mobile/README.md](../apps/mobile/README.md).
 - **Headless Linux pods:** See [docs/installation.md](installation.md#cli--daemon-only--headless-linux) for `--cli-only` installation and a `systemd` unit file.

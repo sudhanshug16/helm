@@ -126,10 +126,10 @@ describe("Unified apps.* and company.* RPCs", () => {
     expect(liveCheckRes.ok).toBe(true);
     const connsRes = await rpc(d, "apps.connections", { appId: doc.id });
     expect(connsRes.ok).toBe(true);
-    const histRes = await rpc(d, "apps.recordHistory", { connection: "erp", resource: "order", recordId: "42" });
-    expect(histRes.ok).toBe(true);
-    const cmtsRes = await rpc(d, "apps.recordComments", { connection: "erp", resource: "order", recordId: "42" });
-    expect(cmtsRes.ok).toBe(true);
+    const histRes = await rpc(d, "apps.recordHistory", { appId: doc.id, connection: "erp", resource: "order", recordId: "42" });
+    expect(histRes.ok).toBe(false);
+    const cmtsRes = await rpc(d, "apps.recordComments", { appId: doc.id, connection: "erp", resource: "order", recordId: "42" });
+    expect(cmtsRes.ok).toBe(false);
     const flagRes = await rpc(d, "apps.flagIssue", { appId: doc.id, title: "Slow table" });
     expect(flagRes.ok).toBe(true);
 

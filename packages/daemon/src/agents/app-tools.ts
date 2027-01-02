@@ -38,6 +38,7 @@ import {
 import { z } from "zod";
 import type { AttachmentStore } from "../attachments/store";
 import type { AppsService } from "../apps/index";
+import { isOutsideEventTurn, runOrProposeLastingChange } from "./external-event-guard";
 import {
   AppLookService,
   discoverConnectionMetadata,
@@ -1343,8 +1344,16 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       }
       return { ok: true, data: parsed.data };
     },
-    run: async (i, ctx) => {
-      markBuildTurn(ctx);
+    run: async (i, ctx) =>
+      runOrProposeLastingChange(
+        { core: deps.core, secretRequests: deps.secretRequests },
+        ctx,
+        {
+          title: `Create app "${i.name ?? "New app"}"?`,
+          summary: "Would save a new app on your computer.",
+        },
+        async () => {
+          markBuildTurn(ctx);
 
       // Path A: "Keep as app" from a ChatUi (`ui_...`)
       if (i.fromChatUiId) {
@@ -1496,7 +1505,8 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         ...(blockers.length ? { blockers: blockers.map((iss) => ({ code: iss.code, path: iss.path, message: iss.message, howToFix: fixHintForIssue(iss) })) } : {}),
         nextStep: "Run `helm_app_check` and `helm_app_look` to verify with live data before finishing.",
       };
-    },
+        },
+      ),
   });
 
   // 5. helm_app_change (typed edits, all or nothing!)
@@ -1528,8 +1538,16 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       }
       return { ok: true, data: { ...base.data, ops: opsParsed.data } };
     },
-    run: async (i, ctx) => {
-      markBuildTurn(ctx);
+    run: async (i, ctx) =>
+      runOrProposeLastingChange(
+        { core: deps.core, secretRequests: deps.secretRequests },
+        ctx,
+        {
+          title: `Change app "${i.appId}"?`,
+          summary: `Would modify saved app "${i.appId}" (${i.ops.length} change${i.ops.length === 1 ? "" : "s"}).`,
+        },
+        async () => {
+          markBuildTurn(ctx);
       let currentDoc: AppDoc;
       try {
         currentDoc = deps.apps.store.get(i.appId).doc;
@@ -1751,7 +1769,8 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         ...(warnings.length ? { warnings: warnings.slice(0, 6).map((iss) => iss.message) } : {}),
         nextStep: "Run `helm_app_check` and `helm_app_look` to verify before replying.",
       };
-    },
+        },
+      ),
   });
 
   // 6. helm_app_check
@@ -1946,6 +1965,35 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       }
 
       // Guard 3: The model can NEVER self-attest user agreement.
+      // On an outside-event turn, propose a non-blocking deferred confirmation card so the turn never hangs.
+      if (isOutsideEventTurn(deps.core, ctx)) {
+        const audienceWords = i.audience === "everybody"
+          ? "everybody in your company"
+          : "whoever wants it in your company";
+        const readsWords = reads.length > 0 ? reads.join(", ") : "no external data";
+        const writesWords = writes.length > 0 ? writes.join(", ") : "nothing (read-only)";
+        return runOrProposeLastingChange(
+          { core: deps.core, secretRequests: deps.secretRequests },
+          ctx,
+          {
+            title: `Share "${targetName}" with ${audienceWords}?`,
+            summary: `Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}.`,
+            confirmWord: "share",
+          },
+          async () => {
+            const res = await deps.apps.sync.share({
+              appId: i.appId,
+              audience: i.audience,
+              frozenParts: "omit",
+              ...(i.name ? { name: i.name } : {}),
+              ...(i.about ? { about: i.about } : {}),
+              ...(i.words ? { words: i.words } : {}),
+            });
+            return { ok: true, ...res };
+          },
+        );
+      }
+
       // Ask the person directly through Helm's existing question card (`SecretRequestManager`),
       // which renders on both computer and phone and can only be submitted by the owner.
       const activeRun = ctx.runId ? deps.core.runs.get(ctx.runId) : undefined;

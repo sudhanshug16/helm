@@ -1419,6 +1419,25 @@ export class HelmCore {
     return this.causedByRun(runId, (run) => !!run.triggerId);
   }
 
+  /**
+   * Text from outside Helm can steer this turn: a trigger of kind `"event"` (Slack, GitHub,
+   * webhook, mail, etc. — not `helm.*`), a linked-chat inbound outside event (`run.topic`),
+   * a `team_member` message, or a follow-up/handoff/watcher turn continuing one of those.
+   * Time schedules (`once` / `repeat`) and direct owner chats return `false`.
+   */
+  startedByOutsideEvent(runId: string): boolean {
+    return this.causedByRun(runId, (run) => {
+      if (run.topic && !run.topic.startsWith("helm.")) return true;
+      if (run.triggerId) {
+        const trigger = this.triggers.get(run.triggerId);
+        if (trigger?.when.kind === "event" && !trigger.when.topic.startsWith("helm.")) return true;
+      }
+      const messages = (run.waiting ?? []).flatMap((id) => this.threads.getMessage(id) ?? []);
+      if (messages.some((m) => !m.runId && m.authorType === "team_member")) return true;
+      return false;
+    });
+  }
+
   /** The time zone the owner means: that of the app he wrote in last, else this computer's. */
   ownerTimezone(): string {
     return this.settings.get<string | null>(OWNER_TIMEZONE_SETTING, null) ?? Intl.DateTimeFormat().resolvedOptions().timeZone;

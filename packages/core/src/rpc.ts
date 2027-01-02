@@ -81,14 +81,10 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "tasks.comment": async (p, ctx) => core.commentOnTask(p.id, p.text, actor(ctx)),
 
     "threads.list": async (p) => core.listThreads(p),
-    "threads.get": async (p) => {
-      const thread = core.getThread(p.threadId);
-      // Hidden like in `threads.list` and `threads.search`.
-      if (!thread || thread.kind === "system_internal") throw notFound("thread", p.threadId);
-      return { thread };
-    },
+    "threads.get": async (p) => ({ thread: core.threads.requireVisible(p.threadId) }),
     "threads.create": async (p) => ({ thread: core.createThread(p) }),
     "threads.messages": async (p) => {
+      core.threads.requireVisible(p.threadId);
       const page = core.listThreadMessages(p.threadId, { limit: p.limit, cursor: p.cursor });
       return { ...page, items: trimToolCalls(page.items, p) };
     },
@@ -97,13 +93,16 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return { ...page, messages: trimToolCalls(page.messages.reverse(), p) };
     },
     "threads.message": async (p) => {
+      if (p.threadId) core.threads.requireVisible(p.threadId);
       const found = core.threads.getMessage(p.messageId, p);
       if (!found) throw notFound("message", p.messageId);
+      core.threads.requireVisible(found.threadId);
       const message = p.toolCallId === undefined ? found : { ...found, toolCalls: found.toolCalls.filter((call) => call.id === p.toolCallId) };
       const chars = p.toolPreviewChars;
       return { message: chars === undefined ? message : mapToolCalls(message, (call) => previewToolCall(call, chars)) };
     },
     "threads.send": async (p, ctx) => {
+      core.threads.requireVisible(p.threadId);
       if (p.timezone) core.noteTimezone(p.timezone);
       return core.sendToThread(p.threadId, {
         ...(p.messageId && { id: p.messageId }),
@@ -122,27 +121,53 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "threads.find": async (p) => core.findInThread(p),
     "threads.editMessage": async (p) => core.editThreadMessage(p.threadId, p.messageId, p.content, { wake: p.wake }),
     "threads.markRead": async (p) => {
+      core.threads.requireVisible(p.threadId);
       core.markThreadRead(p.threadId);
       return { ok: true as const };
     },
     "threads.archive": async (p) => {
+      core.threads.requireVisible(p.threadId);
       core.archiveThread(p.threadId);
       return { ok: true as const };
     },
-    "threads.unarchive": async (p) => ({ thread: core.unarchiveThread(p.threadId) }),
-    "threads.setPod": async (p) => ({ thread: core.setThreadPod(p.threadId, p.podId, p.only) }),
+    "threads.unarchive": async (p) => {
+      core.threads.requireVisible(p.threadId);
+      return { thread: core.unarchiveThread(p.threadId) };
+    },
+    "threads.setPod": async (p) => {
+      core.threads.requireVisible(p.threadId);
+      return { thread: core.setThreadPod(p.threadId, p.podId, p.only) };
+    },
     "threads.linkTask": async (p) => {
+      core.threads.requireVisible(p.threadId);
       const { thread, task } = core.linkThreadToTask(p.threadId, p.taskId);
       return task ? { thread, task } : { thread };
     },
     "threads.bulk": async (p) => {
+      for (const threadId of p.threadIds) core.threads.requireVisible(threadId);
       const changed = core.bulkUpdateThreads(p.threadIds, p.action);
       return { updated: changed.length, threadIds: changed.map((thread) => thread.id) };
     },
-    "threads.links.list": async (p) => ({ items: core.listThreadLinks(p) }),
-    "threads.links.attach": async (p, ctx) => core.attachThreadLink({ ...p, createdBy: p.createdBy ?? actor(ctx) }),
-    "threads.links.update": async (p) => ({ link: core.updateThreadLink(p.id, p) }),
-    "threads.links.remove": async (p) => ({ ok: true as const, link: core.removeThreadLink(p.id) }),
+    "threads.links.list": async (p) => {
+      if (p.threadId) core.threads.requireVisible(p.threadId);
+      return {
+        items: core.listThreadLinks(p).filter((link) => core.threads.get(link.threadId)?.kind !== "system_internal"),
+      };
+    },
+    "threads.links.attach": async (p, ctx) => {
+      core.threads.requireVisible(p.threadId);
+      return core.attachThreadLink({ ...p, createdBy: p.createdBy ?? actor(ctx) });
+    },
+    "threads.links.update": async (p) => {
+      const existing = core.threadLinks.get(p.id);
+      if (existing) core.threads.requireVisible(existing.threadId);
+      return { link: core.updateThreadLink(p.id, p) };
+    },
+    "threads.links.remove": async (p) => {
+      const existing = core.threadLinks.get(p.id);
+      if (existing) core.threads.requireVisible(existing.threadId);
+      return { ok: true as const, link: core.removeThreadLink(p.id) };
+    },
 
     "agents.list": async () => {
       const defaultRoleId = core.getDefaultRoleId();

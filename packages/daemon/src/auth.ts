@@ -96,6 +96,8 @@ export function isOwnerToken(token: string, config: Pick<DaemonConfig, "ownerTok
   return owner || mesh;
 }
 
+export type CallerKind = "owner" | "computer" | "phone";
+
 export interface DeviceTokenMatch {
   id: string;
   name: string;
@@ -112,18 +114,20 @@ export interface OwnerAuthOptions {
 
 export interface OwnerAuthResult {
   ok: boolean;
+  callerKind?: CallerKind;
   device?: DeviceTokenMatch;
 }
 
 /**
- * Owner authentication with optional matched per-device metadata:
- * - `Authorization: Bearer <ownerToken | meshToken | pairedDeviceToken>` (CLI, Blood app, Ardia plugin,
- *   agents' `/mcp`, mobile, remote desktop);
- * - `?token=` on WebSocket upgrades and browser media/file URLs;
- * - tokenless access ONLY for helmd's own served web page on loopback: exact scheme (`http:`),
- *   own loopback host and bound port (`Origin: http://<host>` matching `Host` and `ownPorts`),
- *   or same-origin browser subresource/navigation without `Origin` carrying `Sec-Fetch-Site: same-origin`.
- *   Requests with neither a valid token nor own-page headers are rejected (401).
+ * Owner authentication with caller kind and optional matched per-device metadata:
+ * - `owner`: this computer's person (`ownerToken` or tokenless own-page loopback access);
+ * - `computer`: another computer of the person (`meshToken` or paired computer token);
+ * - `phone`: a paired phone (`hp_...` token with `kind === "phone"`).
+ *
+ * Tokenless access is granted ONLY for helmd's own served web page on loopback: exact scheme (`http:`),
+ * own loopback host and bound port (`Origin: http://<host>` matching `Host` and `ownPorts`),
+ * or same-origin browser subresource/navigation without `Origin` carrying `Sec-Fetch-Site: same-origin`.
+ * Requests with neither a valid token nor own-page headers are rejected (401).
  */
 export function authenticateOwnerInfo(
   req: Request,
@@ -132,9 +136,10 @@ export function authenticateOwnerInfo(
   opts: OwnerAuthOptions = {},
 ): OwnerAuthResult {
   const checkToken = (token: string): OwnerAuthResult => {
-    if (isOwnerToken(token, config)) return { ok: true };
+    if (safeEqual(token, config.ownerToken)) return { ok: true, callerKind: "owner" };
+    if (config.meshToken && safeEqual(token, config.meshToken)) return { ok: true, callerKind: "computer" };
     const device = opts.verifyDeviceToken?.(token) ?? null;
-    if (device) return { ok: true, device };
+    if (device) return { ok: true, callerKind: device.kind, device };
     return { ok: false };
   };
   const bearer = bearerOf(req);
@@ -155,11 +160,11 @@ export function authenticateOwnerInfo(
     const exactMatch =
       isOwnHelmdOrigin(origin, ownPorts) &&
       origin.toLowerCase() === `http://${host!.toLowerCase()}`;
-    return { ok: exactMatch };
+    return exactMatch ? { ok: true, callerKind: "owner" } : { ok: false };
   }
   // No Origin header: allow without a token ONLY for browser same-origin subresources/navigations.
   const fetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  return { ok: fetchSite === "same-origin" };
+  return fetchSite === "same-origin" ? { ok: true, callerKind: "owner" } : { ok: false };
 }
 
 export function authenticateOwner(

@@ -85,7 +85,7 @@ import { registerCoreTools } from "./agents/tools";
 import { OldMemoryKeeper } from "./memory/old-memory";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
-import { authenticateMesh, authenticateOwner, authenticateOwnerInfo, isAllowedOrigin, isLoopbackAddress, isLoopbackHost } from "./auth";
+import { authenticateMesh, authenticateOwnerInfo, isAllowedOrigin, isLoopbackAddress, isLoopbackHost, type CallerKind, type OwnerAuthResult } from "./auth";
 import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
@@ -102,7 +102,7 @@ import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
 import { createMeshAwareMcpFetch, handleMeshMcpProxy, MESH_MCP_PROXY_PATH, MeshMcpProxyRejected } from "./mesh/mcp-proxy";
 import { MeshPeerStore } from "./mesh/peer-store";
-import { PairingRateLimiter, PairingStore, type PairingRateLimitOptions } from "./mesh/pairing";
+import { hashPairingKey, PairingRateLimiter, PairingStore, REPLICATED_REVOKED_PREFIX, type PairingRateLimitOptions } from "./mesh/pairing";
 import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
   HeartbeatBody,
@@ -115,6 +115,7 @@ import {
   type SyncTuning,
 } from "./mesh/sync-manager";
 import { detectTailscaleIpv4 } from "./mesh/tailscale";
+import { isCallerAllowedForRoute, type DeclaredRouteKey } from "./rpc/access";
 import { handleRpc } from "./rpc/daemon-rpc";
 import { Triggers, type Desk } from "./triggers";
 import { TriggerEvents } from "./triggers/events";
@@ -222,7 +223,7 @@ export interface DaemonListener {
 
 type WsData =
   /** `local`: from this computer. */
-  | { kind: "events"; local: boolean; deviceId?: string; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
+  | { kind: "events"; local: boolean; callerKind?: CallerKind; deviceId?: string; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "ardia" }
   /** Helm's former Chrome extension. */
   | { kind: "retired" }
@@ -321,6 +322,7 @@ export class HelmDaemon {
   readonly pairingStore: PairingStore;
   readonly pairingRateLimiter: PairingRateLimiter;
   private readonly deviceSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
+  private readonly deviceControllers = new Map<string, Set<AbortController>>();
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
   readonly sharedPods: SharedPodConfigStore;
   readonly ardiaHub: ArdiaHub;
@@ -667,6 +669,13 @@ export class HelmDaemon {
           if (this.server) this.updates.configChanged();
         });
       }
+      if (entry.payload.table === "settings") {
+        const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
+        if (key.startsWith(REPLICATED_REVOKED_PREFIX)) {
+          const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
+          if (revokedDeviceId) this.closeDeviceConnections(revokedDeviceId);
+        }
+      }
     }));
 
     // `desk` is made below. Nobody asks it before helmd starts.
@@ -811,6 +820,7 @@ export class HelmDaemon {
     registerDebugTools(this.tools, this);
     registerCoreTools(this.tools, {
       core: this.core,
+      secretRequests: this.secretRequests,
       browser: this.browser,
       cdpBrowser: this.cdpBrowser,
       publicBrowser: this.publicBrowser,
@@ -833,7 +843,7 @@ export class HelmDaemon {
       diagnostics: () => this.diagnostics(),
     });
     registerWaitTool(this.tools, () => this.continuity);
-    registerTriggerTools(this.tools, { core: this.core, triggers: this.triggers });
+    registerTriggerTools(this.tools, { core: this.core, triggers: this.triggers, secretRequests: this.secretRequests });
     registerAutomationAndHubTools(this.tools, {
       core: this.core,
       store: this.automationStore,
@@ -1385,9 +1395,8 @@ export class HelmDaemon {
     return this.pairingStore.listDevices();
   }
 
-  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it. */
-  removePairedDevice(id: string) {
-    const removed = this.pairingStore.removeDevice(id);
+  /** Close every open WebSocket and abort every active request belonging to a revoked device. */
+  private closeDeviceConnections(id: string): void {
     const sockets = this.deviceSockets.get(id);
     if (sockets) {
       this.deviceSockets.delete(id);
@@ -1395,6 +1404,45 @@ export class HelmDaemon {
         try { ws.close(4001, "Device removed"); } catch { /* closing */ }
       }
     }
+    const controllers = this.deviceControllers.get(id);
+    if (controllers) {
+      this.deviceControllers.delete(id);
+      for (const ac of controllers) {
+        try { ac.abort(new Error("Device removed")); } catch { /* already aborted */ }
+      }
+    }
+  }
+
+  /** Track an in-flight HTTP request belonging to a paired device so removing the device aborts it immediately. */
+  private trackDeviceSignal(deviceId: string | undefined, upstream?: AbortSignal): { signal: AbortSignal | undefined; release: () => void } {
+    if (!deviceId) return { signal: upstream, release: () => {} };
+    const ac = new AbortController();
+    const onUpstream = () => ac.abort(upstream?.reason);
+    if (upstream) {
+      if (upstream.aborted) ac.abort(upstream.reason);
+      else upstream.addEventListener("abort", onUpstream, { once: true });
+    }
+    let set = this.deviceControllers.get(deviceId);
+    if (!set) {
+      set = new Set();
+      this.deviceControllers.set(deviceId, set);
+    }
+    set.add(ac);
+    return {
+      signal: ac.signal,
+      release: () => {
+        upstream?.removeEventListener("abort", onUpstream);
+        const cur = this.deviceControllers.get(deviceId);
+        cur?.delete(ac);
+        if (cur && cur.size === 0) this.deviceControllers.delete(deviceId);
+      },
+    };
+  }
+
+  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it. */
+  removePairedDevice(id: string) {
+    const removed = this.pairingStore.removeDevice(id);
+    this.closeDeviceConnections(id);
     return { ok: true as const, removed, devices: this.pairingStore.listDevices() };
   }
 
@@ -1963,7 +2011,7 @@ export class HelmDaemon {
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
-      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
+      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), callerKind: auth.callerKind, deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -2111,7 +2159,15 @@ export class HelmDaemon {
         for (const t of frame.topics) data.topics?.delete(t);
       }
     } else if (frame.kind === "rpc") {
-      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner", local: data.local, updateClientId: data.client?.clientId }).then((response) =>
+      void handleRpc(this, frame.request, {
+        actorId: "owner",
+        actorType: "owner",
+        actorName: "Owner",
+        local: data.local,
+        callerKind: data.callerKind ?? "owner",
+        deviceId: data.deviceId,
+        updateClientId: data.client?.clientId,
+      }).then((response) =>
         this.sendFrame(ws, { kind: "rpc_result", response }),
       );
     }
@@ -2176,27 +2232,63 @@ export class HelmDaemon {
       : DEFAULT_MAX_BODY_BYTES));
 
     const verifyDeviceToken = (token: string) => this.pairingStore.verifyDeviceToken(token);
+    const ownerInfo = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}): OwnerAuthResult =>
+      authenticateOwnerInfo(c.req.raw, c.env?.ip, cfg, { ...opts, ownPorts: this.ownPorts(), verifyDeviceToken });
     const owner = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}) =>
-      authenticateOwner(c.req.raw, c.env?.ip, cfg, { ...opts, ownPorts: this.ownPorts(), verifyDeviceToken });
+      ownerInfo(c, opts).ok;
     const unauthorized = (c: Context<Env>) => c.json({ error: "unauthorized" }, 401);
+    const forbidden = (c: Context<Env>, msg = "A paired phone cannot do this.") => c.json({ error: msg }, 403);
+    const requireRoute = (
+      c: Context<Env>,
+      route: DeclaredRouteKey,
+      opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {},
+    ): { ok: true; auth: OwnerAuthResult } | { ok: false; res: Response } => {
+      const auth = ownerInfo(c, opts);
+      if (!auth.ok || !auth.callerKind) return { ok: false, res: unauthorized(c) };
+      if (!isCallerAllowedForRoute(route, auth.callerKind)) {
+        return {
+          ok: false,
+          res: forbidden(c, auth.callerKind === "phone" ? "A paired phone cannot do this." : "Only from this computer."),
+        };
+      }
+      return { ok: true, auth };
+    };
 
     /* ---------------------- One-time pairing exchange --------------------- */
+    const isHelmPairOrigin = (origin: string | null, host: string | null): boolean =>
+      !origin || isOwnPage(origin, host) || /^(?:tauri:\/\/localhost|https?:\/\/tauri\.localhost)$/i.test(origin);
+
     app.post("/api/pair/exchange", async (c) => {
       c.header("Cache-Control", "no-store");
-      const ip = c.env?.ip || "unknown";
-      const pre = this.pairingRateLimiter.checkBlocked(ip);
-      if (pre.blocked) {
-        c.header("Retry-After", String(pre.retryAfterSec));
-        return c.json({ error: "Too many wrong pairing attempts. Wait a moment and try again." }, 429);
+      // Reject cross-origin and non-JSON simple requests BEFORE touching rate limits.
+      const origin = c.req.header("origin") ?? null;
+      const host = c.req.header("host") ?? null;
+      if (!isHelmPairOrigin(origin, host)) {
+        return c.json({ error: "Only Helm can exchange pairing codes." }, 403);
+      }
+      const mediaType = (c.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+      if (mediaType !== "application/json") {
+        return c.json({ error: "Pairing requests must use application/json." }, 415);
       }
       const raw = await readJson(c.req.raw).catch(() => undefined);
       const parsed = PairExchangeInput.safeParse(raw);
       if (!parsed.success) {
         return c.json({ error: "Invalid pairing request." }, 400);
       }
+      const ip = c.env?.ip || "unknown";
+      const ticketKey = hashPairingKey(parsed.data.ticket.trim());
+      // A valid pending ticket always works within its 10-minute window so strangers can never lock out the person.
+      const validPending = this.pairingStore.hasPendingValidTicket(parsed.data.ticket, parsed.data.kind);
+      if (!validPending) {
+        const pre = this.pairingRateLimiter.checkBlocked(ip, ticketKey);
+        if (pre.blocked) {
+          c.header("Retry-After", String(pre.retryAfterSec));
+          return c.json({ error: "Too many wrong pairing attempts. Wait a moment and try again." }, 429);
+        }
+      }
       const outcome = this.pairingStore.exchangeTicket(parsed.data.ticket, parsed.data.deviceName, parsed.data.kind);
       if (!outcome.ok) {
-        const rl = this.pairingRateLimiter.recordFailure(ip);
+        const rl = this.pairingRateLimiter.recordFailure(ip, ticketKey);
         if (rl.delayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, rl.delayMs));
         }
@@ -2206,7 +2298,7 @@ export class HelmDaemon {
         }
         return c.json({ error: outcome.error }, outcome.status);
       }
-      this.pairingRateLimiter.recordSuccess(ip);
+      this.pairingRateLimiter.recordSuccess(ip, ticketKey);
       this.hub.publish({
         type: "mesh.ticket.used",
         ticketId: outcome.ticketId,
@@ -2273,7 +2365,8 @@ export class HelmDaemon {
 
     /* ------------------------------- Clips -------------------------------- */
     app.post(CLIP_UPLOAD_PATH, async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "POST /api/clips/upload");
+      if (!gate.ok) return gate.res;
       // Bun's idle timeout would end a slow upload that is still arriving; `receiveUpload` notices a dead one itself.
       c.env?.allowSecretWait?.();
       try {
@@ -2517,11 +2610,16 @@ export class HelmDaemon {
     app.get("/app/*", (c) => webFile(cfg.webDir, new URL(c.req.url).pathname.slice("/app/".length)));
 
     /* ------------------------------ the Helm app ----------------------------- */
-    app.get("/api/desktop/status", (c) => owner(c) ? c.json(this.appLink.status()) : unauthorized(c));
+    app.get("/api/desktop/status", (c) => {
+      const gate = requireRoute(c, "GET /api/desktop/status");
+      if (!gate.ok) return gate.res;
+      return c.json(this.appLink.status());
+    });
     // Stricter than the owner check, which lets in any page on this computer: only a page this helmd served itself, from
     // this computer, with the key the app gave the browser (checked by the app).
     app.post("/api/desktop/call", async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "POST /api/desktop/call");
+      if (!gate.ok) return gate.res;
       const host = c.req.header("host") ?? null;
       if (!isLoopbackAddress(c.env?.ip) || !isLoopbackHost(host) || !isOwnPage(c.req.header("origin") ?? null, host)) return c.json({ error: "Only a Helm page can do this." }, 403);
       const body = await c.req.json().catch(() => undefined) as { method?: unknown; params?: unknown } | undefined;
@@ -2532,14 +2630,17 @@ export class HelmDaemon {
       }
     });
     app.post("/api/desktop/shown", async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "POST /api/desktop/shown");
+      if (!gate.ok) return gate.res;
       const body = await c.req.json().catch(() => undefined) as { requestId?: unknown } | undefined;
       return c.json({ ok: this.appLink.shown(body?.requestId) });
     });
 
     /* --------------------------------- RPC -------------------------------- */
     app.post("/api/rpc", async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "POST /api/rpc");
+      if (!gate.ok) return gate.res;
+      const { auth } = gate;
       let body: unknown;
       try {
         body = await readJson(c.req.raw, c.env?.bodyArriving);
@@ -2564,10 +2665,22 @@ export class HelmDaemon {
         c.env?.allowSecretWait?.();
       }
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
-      const response = await handleRpc(this, body, {
-        actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined, signal: c.req.raw.signal,
-        local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
-      });
+      const tracked = this.trackDeviceSignal(auth.device?.id, c.req.raw.signal);
+      let response;
+      try {
+        response = await handleRpc(this, body, {
+          actorId: "owner",
+          actorType: "owner",
+          actorName: "Owner",
+          updateClientId: clientId.success ? clientId.data : undefined,
+          signal: tracked.signal,
+          local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
+          callerKind: auth.callerKind,
+          deviceId: auth.device?.id,
+        });
+      } finally {
+        tracked.release();
+      }
       const status = response.id ? 200 : 400;
       if (!isCompressible(call?.method) || isLocalCaller(c.req.raw.headers, c.env?.ip, this.tailscaleIp)) return c.json(response, status);
       return gzipJson(response, status, c.req.header("accept-encoding") ?? null);
@@ -2576,7 +2689,8 @@ export class HelmDaemon {
     /* ------------------------------ Chat debug ----------------------------- */
     // `curl -H "authorization: Bearer $TOKEN" "$HELMD/v1/debug/chat?ref=helm://chat/thread/<id>&format=md"`
     app.get("/v1/debug/chat", (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "GET /v1/debug/chat");
+      if (!gate.ok) return gate.res;
       const ref = c.req.query("ref")?.trim();
       const format = (c.req.query("format") ?? "json").toLowerCase();
       if (!ref) return c.json({ error: "ref is required (helm://chat/... link, thread id, run id, or Studio App id)" }, 400);
@@ -2594,7 +2708,8 @@ export class HelmDaemon {
 
     /* --------------------------------- MCP -------------------------------- */
     app.all("/mcp", async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "ALL /mcp");
+      if (!gate.ok) return gate.res;
       return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait);
     });
 

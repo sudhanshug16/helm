@@ -693,16 +693,6 @@ describe("Computer security rules", () => {
     });
 
     const runtime = new AppRuntimeService(daemon.core, { mcp, dataDir });
-    await expect(
-      runtime.recordComments({
-        connection: "personal",
-        resource: "orders",
-        recordId: "101",
-        addText: "Unconfirmed comment write on unbound personal server",
-      }),
-    ).rejects.toThrow();
-    expect(calls.some((c) => c.tool === "record_comment_add")).toBe(false);
-
     // Going through `runtime.action` enforces connection consent + confirmation before calling `record_comment_add`.
     const doc = createBlankApp({ name: "CRM" });
     const pg = doc.homePageId as PageId;
@@ -712,6 +702,17 @@ describe("Computer security rules", () => {
     doc.pages[pg]!.components.push(cmtCompId);
     const created = daemon.apps.store.create({ name: "CRM", doc: canonicalAppDoc(doc) });
     daemon.apps.store.bindSlot(created.summary.id, "crm", "personal");
+
+    await expect(
+      runtime.recordComments({
+        appId: created.summary.id,
+        connection: "crm",
+        resource: "orders",
+        recordId: "101",
+        addText: "Unconfirmed comment write on unbound personal server",
+      }),
+    ).rejects.toThrow();
+    expect(calls.some((c) => c.tool === "record_comment_add")).toBe(false);
 
     const needsConfirm = await runtime.action({
       appId: created.summary.id,
