@@ -336,13 +336,14 @@ function validateFormArgs(
 }
 
 /**
- * True if ANY `code` component in the saved app declares `actionId` in its `actions` list.
+ * True if ANY `code` component in the saved app declares `actionId` in its `actions` list, or the app has a live
+ * `blocks` part: its script makes up buttons as it runs, for any action of the app and with any label.
  * Confirmation rules are always decided from the saved app, never from whether the caller
  * passed or omitted `componentId`.
  */
 function isActionUsedByCodePart(doc: AppDoc, actionId: ActionId): boolean {
   for (const c of Object.values(doc.components)) {
-    if (c.type === "code" && c.actions?.includes(actionId)) return true;
+    if (c.type === "blocks" || (c.type === "code" && c.actions?.includes(actionId))) return true;
   }
   return false;
 }

@@ -236,7 +236,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
         const latest = store.get(i.id);
         if (!latest) return null;
         return {
-          contentHash: hashCardContent({ manifest: latest.manifest, code: latest.code, message: i.message ?? "" }),
+          contentHash: hashCardContent({ files: store.fileHashes(i.id), message: i.message ?? "" }),
           title: `Share "${latest.manifest.name}" with your company?`,
           summary: `Would publish your personal automation "${latest.manifest.id}" to your company's shared repo on Helm Hub.`,
         };

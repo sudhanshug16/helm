@@ -585,6 +585,10 @@ export class HelmCore {
     if (byRunId && this.startedByOutsideEvent(byRunId) && !task.fromOutside) {
       this.tasks.setFromOutside(task.id, true);
       task = this.tasks.require(task.id);
+    } else if (!byRunId && actor === "owner" && patch.description !== undefined && task.fromOutside) {
+      // The owner wrote anew what is to be done: it is his own again.
+      this.tasks.setFromOutside(task.id, false);
+      task = this.tasks.require(task.id);
     }
     this.emit({ type: "task.updated", task, changed: Object.keys(patch).filter((key) => key !== "status" || before.status !== task.status), ...(byRunId && { byRunId }) });
     if (task.title !== before.title) {
@@ -1215,7 +1219,8 @@ export class HelmCore {
         name: input.name ?? before?.name ?? nameFor(say, when), enabled, when, say, threadId,
         homePodId: input.homePodId ?? this.podForThread(threadId, true),
         since: otherwise || (enabled && !before.enabled) ? this.clock().toISOString() : before.since,
-        ...(input.fromOutside ? { fromOutside: true } : { fromOutside: false }),
+        // What to do keeps its origin until somebody writes it anew: moving, renaming or switching it does not change that.
+        fromOutside: input.fromOutside ?? (input.say === undefined && !!before?.fromOutside),
       });
       if (before && (otherwise || !enabled)) this.callOff(id);
       if (written) this.emit({ type: "trigger.updated", triggerId: id });
@@ -1399,8 +1404,11 @@ export class HelmCore {
       if (!run || seen.has(run.id)) continue;
       seen.add(run.id);
       const messages = (run.waiting ?? []).flatMap((id) => this.threads.getMessage(id) ?? []);
-      // A message the owner wrote themselves (not carrying outside taint) begins something new, even through Slack.
-      if (messages.some((m) => !m.runId && !m.fromOutside && m.authorType === "owner")) continue;
+      // A message the owner wrote themselves begins something new, even through Slack. What somebody else wrote after
+      // it and the same turn answers too is not covered by that.
+      const byOwner = messages.findLastIndex((m) => !m.runId && !m.fromOutside && m.authorType === "owner");
+      const later = messages.slice(byOwner + 1).some((m) => m.fromOutside || (!m.runId && m.authorType === "team_member"));
+      if (byOwner >= 0 && !later) continue;
       if (match(run)) return true;
       // A person in this chat (not an automated event trigger) begins something new too.
       if (!run.triggerId && messages.some((m) => !m.runId && !m.fromOutside && m.authorType === "team_member")) continue;

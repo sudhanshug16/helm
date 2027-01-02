@@ -1905,7 +1905,8 @@ function buildMigratedUiAppDoc(
   if (!isSafeLegacyRelPath(entryFile)) {
     return { ok: false, reason: `Refused unsafe script entry path "${entryFile}".` };
   }
-  const scriptSrc = files[entryFile];
+  const fileAt = (path: string) => files[path.split(/[\\/]+/).filter((s) => s && s !== ".").join("/")];
+  const scriptSrc = fileAt(entryFile);
   if (typeof scriptSrc !== "string" || !scriptSrc.trim()) {
     return { ok: false, reason: `Missing script entry file "${entryFile}".` };
   }
@@ -1957,7 +1958,7 @@ function buildMigratedUiAppDoc(
   if (manifest.uiEntryFile !== undefined && !isSafeLegacyRelPath(manifest.uiEntryFile)) {
     return { ok: false, reason: `Refused unsafe UI entry path "${manifest.uiEntryFile}".` };
   }
-  const uiHtml = manifest.uiMode === "sandbox" ? files[uiHtmlName] : undefined;
+  const uiHtml = manifest.uiMode === "sandbox" ? fileAt(uiHtmlName) : undefined;
   if (uiHtml !== undefined) {
     if (Buffer.byteLength(uiHtml, "utf8") > MAX_LEGACY_HUB_SCRIPT_BYTES) {
       return { ok: false, reason: `UI entry file "${uiHtmlName}" exceeds the ${MAX_LEGACY_HUB_SCRIPT_BYTES}-byte limit.` };
@@ -2172,7 +2173,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
           if (e.mode === "120000" || e.mode === "160000" || e.type !== "blob") continue;
           if (!e.path.startsWith(dirPrefix)) continue;
           const rel = e.path.slice(dirPrefix.length);
-          if (!rel || rel.includes("/")) continue;
+          if (!rel) continue;
           const content = blobs.get(e.oid);
           if (content !== undefined) dirFiles[rel] = content;
         }
@@ -2287,7 +2288,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
           // Headless automation -> setup item of kind `automation`
           const safeFiles: Record<string, string> = {};
           for (const [fname, ftext] of Object.entries(dirFiles)) {
-            if (scanRawTextForSecrets(ftext, fname).length === 0) safeFiles[fname] = ftext;
+            if (!fname.includes("/") && scanRawTextForSecrets(ftext, fname).length === 0) safeFiles[fname] = ftext;
           }
           sharedAutomations.push(manifest.id);
           addItem({

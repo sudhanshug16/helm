@@ -9,7 +9,8 @@ import {
   type AutomationScope,
   type AutomationSource,
 } from "@helm/protocol";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, dirname, join, normalize, relative, sep } from "node:path";
 import type { z } from "zod";
 import { childEnv } from "../util/child-path";
@@ -612,6 +613,20 @@ export class AutomationStore {
    * Move a personal automation into the shared org directory (scope `shared`) and commit it there.
    * With `hubSync`, the shared repo is pushed to the org remote right away.
    */
+  /** Every file of a personal automation with the hash of what is in it: all of them are published. */
+  fileHashes(id: string): Record<string, string> {
+    const dir = join(this.personalDir, id);
+    const hashes: Record<string, string> = {};
+    if (!AutomationIdSchema.safeParse(id).success || !existsSync(dir)) return hashes;
+    for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+      const path = join(entry.parentPath, entry.name);
+      if (entry.isDirectory()) continue;
+      const content = entry.isSymbolicLink() ? `-> ${readlinkSync(path)}` : entry.isFile() ? readFileSync(path) : "";
+      hashes[relative(dir, path)] = createHash("sha256").update(content).digest("hex");
+    }
+    return hashes;
+  }
+
   publishToShared(id: string, hubSync?: AutomationHubSync, message?: string): Promise<{ manifest: AutomationManifest; commitSha?: string; pushed: boolean; error?: string }> {
     return this.enqueueGit(() => this.publishToSharedNow(id, hubSync, message));
   }

@@ -267,7 +267,8 @@ function buildScriptedPageAppDoc(
   if (manifest.uiMode === "sandbox" || explicitUiFile) {
     const uiRead = readSafeLegacyFile(dir, uiHtmlFile, "UI entry file");
     if (!uiRead.ok) {
-      if (explicitUiFile || !uiRead.missing) {
+      // A page of blocks never shows that file, so it may be missing there.
+      if (!uiRead.missing || (explicitUiFile && manifest.uiMode === "sandbox")) {
         return { ok: false, reason: uiRead.reason };
       }
     } else if (manifest.uiMode === "sandbox") {
