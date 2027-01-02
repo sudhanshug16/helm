@@ -194,12 +194,11 @@ pub fn WorkerSupervisor.shutdown(move sup: WorkerSupervisor) needs { std.sys.Pro
     }
 }
 
+/// Read-only RPCs handled by the isolated Blood worker (One-Writer Rule: all writes route to TS upstream).
 priv fn is_blood_rpc_method(m: str, allow_fault_inject: bool) -> bool {
     m == "system.health"
         || m == "quietTime.get"
-        || m == "quietTime.set"
         || m == "runPlacement.get"
-        || m == "runPlacement.set"
         || (allow_fault_inject && m == "_test.trap")
 }
 

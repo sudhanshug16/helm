@@ -6,23 +6,6 @@ pub shareable extern service NativeDb {
     fn exec(handle: u64, sql: std.ffi.CStr) -> i32 = "hdb_exec"
     fn query_text1(handle: u64, sql: std.ffi.CStr, p1: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_query_text1"
     fn lookup_device(handle: u64, token_hash: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_lookup_device"
-    fn last_op(handle: u64, pod_id: std.ffi.CStr, mut out: [u8]) -> i64 = "hdb_last_op"
-    fn commit_setting_op(
-        handle: u64,
-        pod_id: std.ffi.CStr,
-        pod_seq: i64,
-        hlc: std.ffi.CStr,
-        op_id: std.ffi.CStr,
-        entity_id: std.ffi.CStr,
-        payload_json: std.ffi.CStr,
-        prev_hash: std.ffi.CStr,
-        hash: std.ffi.CStr,
-        created_at: std.ffi.CStr,
-        setting_key: std.ffi.CStr,
-        value_json: std.ffi.CStr,
-        doc_json: std.ffi.CStr,
-        clocks_json: std.ffi.CStr,
-    ) -> i32 = "hdb_commit_setting_op"
     fn sqlite_version(mut out: [u8]) -> i64 = "hdb_sqlite_version"
 }
 
@@ -34,23 +17,6 @@ pub shareable service Sqlite {
     fn exec_raw(handle: u64, sql: str) -> i32;
     fn query_text1_raw(handle: u64, sql: str, p1: str) -> Option<str>;
     fn lookup_device_raw(handle: u64, token_hash: str) -> Option<str>;
-    fn last_op_raw(handle: u64, pod_id: str) -> Option<str>;
-    fn commit_setting_op_raw(
-        handle: u64,
-        pod_id: str,
-        pod_seq: i64,
-        hlc: str,
-        op_id: str,
-        entity_id: str,
-        payload_json: str,
-        prev_hash: str,
-        hash: str,
-        created_at: str,
-        setting_key: str,
-        value_json: str,
-        doc_json: str,
-        clocks_json: str,
-    ) -> i32;
     fn version_raw() -> str;
 }
 
@@ -89,50 +55,6 @@ pub layer Sqlite.Live: Sqlite needs { NativeDb } {
             if n <= 0i64 { return .None }
             let opt: Option<str> = try std.text.from_utf8_slice(buf[0..n.to_u64()])
             opt
-        }
-    }
-    fn last_op_raw(handle: u64, pod_id: str) -> Option<str> {
-        provide { std.mem.Arena } {
-            let .Ok(cp) = try std.ffi.CStr.from_str(pod_id) else { return .None }
-            let buf: [u8; 512] = [0u8; 512]
-            let n = NativeDb.last_op(handle, cp, mut buf)
-            if n <= 0i64 { return .None }
-            let opt: Option<str> = try std.text.from_utf8_slice(buf[0..n.to_u64()])
-            opt
-        }
-    }
-    fn commit_setting_op_raw(
-        handle: u64,
-        pod_id: str,
-        pod_seq: i64,
-        hlc: str,
-        op_id: str,
-        entity_id: str,
-        payload_json: str,
-        prev_hash: str,
-        hash: str,
-        created_at: str,
-        setting_key: str,
-        value_json: str,
-        doc_json: str,
-        clocks_json: str,
-    ) -> i32 {
-        provide { std.mem.Arena } {
-            let .Ok(c_pod) = try std.ffi.CStr.from_str(pod_id) else { return -1i32 }
-            let .Ok(c_hlc) = try std.ffi.CStr.from_str(hlc) else { return -1i32 }
-            let .Ok(c_op) = try std.ffi.CStr.from_str(op_id) else { return -1i32 }
-            let .Ok(c_ent) = try std.ffi.CStr.from_str(entity_id) else { return -1i32 }
-            let .Ok(c_pay) = try std.ffi.CStr.from_str(payload_json) else { return -1i32 }
-            let .Ok(c_prev) = try std.ffi.CStr.from_str(prev_hash) else { return -1i32 }
-            let .Ok(c_hash) = try std.ffi.CStr.from_str(hash) else { return -1i32 }
-            let .Ok(c_at) = try std.ffi.CStr.from_str(created_at) else { return -1i32 }
-            let .Ok(c_key) = try std.ffi.CStr.from_str(setting_key) else { return -1i32 }
-            let .Ok(c_val) = try std.ffi.CStr.from_str(value_json) else { return -1i32 }
-            let .Ok(c_doc) = try std.ffi.CStr.from_str(doc_json) else { return -1i32 }
-            let .Ok(c_clk) = try std.ffi.CStr.from_str(clocks_json) else { return -1i32 }
-            NativeDb.commit_setting_op(
-                handle, c_pod, pod_seq, c_hlc, c_op, c_ent, c_pay, c_prev, c_hash, c_at, c_key, c_val, c_doc, c_clk
-            )
         }
     }
     fn version_raw() -> str {
@@ -185,45 +107,6 @@ pub fn Db.lookup_device(db: Db, token_hash: str) -> Option<PairedDeviceRow> need
         kind: parts[1].clone(),
         revoked_at: parts[2].clone(),
     })
-}
-
-pub struct LastOpRow {
-    pub pod_seq: i64
-    pub hash: str
-    pub hlc: str
-}
-
-pub fn Db.last_op(db: Db, pod_id: str) -> Option<LastOpRow> needs { Sqlite } {
-    let .Some(s) = Sqlite.last_op_raw(db.raw, pod_id) else { return .None }
-    let parts = s.split("\n")
-    if parts.len() < 3u64 { return .None }
-    let seq = std.num.parse_i64(parts[0]) ?? 0i64
-    .Some(LastOpRow {
-        pod_seq: seq,
-        hash: parts[1].clone(),
-        hlc: parts[2].clone(),
-    })
-}
-
-pub fn Db.commit_setting_op(
-    db: Db,
-    pod_id: str,
-    pod_seq: i64,
-    hlc: str,
-    op_id: str,
-    entity_id: str,
-    payload_json: str,
-    prev_hash: str,
-    hash: str,
-    created_at: str,
-    setting_key: str,
-    value_json: str,
-    doc_json: str,
-    clocks_json: str,
-) -> i32 needs { Sqlite } {
-    Sqlite.commit_setting_op_raw(
-        db.raw, pod_id, pod_seq, hlc, op_id, entity_id, payload_json, prev_hash, hash, created_at, setting_key, value_json, doc_json, clocks_json
-    )
 }
 
 pub fn version() -> str needs { Sqlite } {
