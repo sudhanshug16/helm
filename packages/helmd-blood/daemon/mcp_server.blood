@@ -21,7 +21,7 @@ pub struct CoreToolMeta {
 }
 
 pub fn core_helm_tools() -> Vec<CoreToolMeta> {
-    [
+    let base: Vec<CoreToolMeta> = [
         CoreToolMeta {
             name: "helm_task_list",
             title: "List tasks",
@@ -149,6 +149,11 @@ pub fn core_helm_tools() -> Vec<CoreToolMeta> {
             read_only: false, owner_only: false, open_world: false,
         },
     ]
+    let ext = extended_helm_tools()
+    for i in 0u64..ext.len() {
+        base.push(ext[i].clone())
+    }
+    base
 }
 
 pub fn find_core_tool(name: str) -> Option<CoreToolMeta> {
@@ -159,7 +164,7 @@ pub fn find_core_tool(name: str) -> Option<CoreToolMeta> {
     .None
 }
 
-priv fn resolve_task_id_ref(db: helmd_sqlite.Db, task_ref: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
+pub fn resolve_task_id_ref(db: helmd_sqlite.Db, task_ref: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
     let t = task_ref.trim().clone()
     if t.len() == 0u64 { return .None }
     if t.starts_with("T-") || t.starts_with("t-") {
@@ -194,13 +199,13 @@ pub enum ToolExecOutcome {
 
 /// Execute one canonical Helm core tool against `AloneState` + `AloneEventPublisher`.
 /// Every mutation commits through `st.eng.commit(...)` (op-log) and broadcasts on `/ws`!
-pub fn execute_core_tool(
+pub fn execute_core_tool_local(
     mut st: AloneState,
     events: view AloneEventPublisher,
     name: str,
     args_json: str,
     thread_ref: Option<str>,
-) -> ToolExecOutcome needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+) -> ToolExecOutcome needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
     let ab = std.bytes.of_str(if args_json.len() > 0u64 { args_json } else { "{}" })
     let ac = std.json.Cursor.new(ab.view_of())
 
@@ -530,25 +535,37 @@ pub fn execute_core_tool(
         }
     }
 
-    // ---- Skills ----
+    // ---- Skills (DB rows + built-in runbooks) ----
     if name == "skill_list" {
-        let out = std.bytes.Bytes.with_capacity(256u64)
+        let out = std.bytes.Bytes.with_capacity(512u64)
         out.push_str("{\"skills\":[")
+        let seen: Map<str, bool> = Map.new()
+        let first = true
         if st.eng.db.query_rows_bin("SELECT id, slug, title, description FROM skills WHERE archived_at IS NULL ORDER BY slug ASC LIMIT 100", "[]") is .Some(rb) {
             let rv = rb.view_of()
             if rv.len() >= 8u64 {
                 let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
                 let pos: u64 = 8u64
-                for r in 0u64..nrows {
+                for _r in 0u64..nrows {
                     let (id, p1) = helmd_oplog.bin_str(rv, pos)
                     let (slg, p2) = helmd_oplog.bin_str(rv, p1)
                     let (ttl, p3) = helmd_oplog.bin_str(rv, p2)
                     let (dsc, p4) = helmd_oplog.bin_str(rv, p3)
                     pos = p4
-                    if r > 0u64 { out.push_byte(44u8) }
-                    out.push_str("{\"id\":${std.json.encode(id)},\"slug\":${std.json.encode(slg)},\"title\":${std.json.encode(ttl)},\"description\":${std.json.encode(dsc)}}")
+                    seen.insert(slg.clone(), true)
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    out.push_str("{\"id\":${std.json.encode(id)},\"slug\":${std.json.encode(slg)},\"title\":${std.json.encode(ttl)},\"description\":${std.json.encode(dsc)},\"builtin\":false}")
                 }
             }
+        }
+        let builtins = builtin_skills()
+        for bi in 0u64..builtins.len() {
+            let bs = builtins[bi].clone()
+            if seen.contains(bs.slug.clone()) { continue }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"id\":${std.json.encode("builtin:${bs.slug}")},\"slug\":${std.json.encode(bs.slug)},\"title\":${std.json.encode(bs.title)},\"description\":${std.json.encode(bs.description)},\"builtin\":true}")
         }
         out.push_str("]}")
         return .Ok { output_json: helmd_oplog.bytes_to_str(out) }
@@ -557,18 +574,28 @@ pub fn execute_core_tool(
     if name == "skill_read" {
         let slg = match (try ac.opt_str("slug")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
         if slg.len() == 0u64 { return .Err { message: "slug is required" } }
-        let .Some(rb) = st.eng.db.query_rows_bin(
-            "SELECT id, slug, title, description, body FROM skills WHERE slug = ? AND archived_at IS NULL LIMIT 1",
-            "[${std.json.encode(slg.clone())}]",
-        ) else { return .Err { message: "Skill not found: ${slg}" } }
-        let rv = rb.view_of()
-        if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .Err { message: "Skill not found: ${slg}" } }
-        let (id, p1) = helmd_oplog.bin_str(rv, 8u64)
-        let (s, p2) = helmd_oplog.bin_str(rv, p1)
-        let (ttl, p3) = helmd_oplog.bin_str(rv, p2)
-        let (dsc, p4) = helmd_oplog.bin_str(rv, p3)
-        let (bdy, _) = helmd_oplog.bin_str(rv, p4)
-        return .Ok { output_json: "{\"id\":${std.json.encode(id)},\"slug\":${std.json.encode(s)},\"title\":${std.json.encode(ttl)},\"description\":${std.json.encode(dsc)},\"body\":${std.json.encode(bdy)}}" }
+        if st.eng.db.query_rows_bin(
+            "SELECT id, slug, title, description, body FROM skills WHERE (slug = ? OR id = ?) AND archived_at IS NULL LIMIT 1",
+            "[${std.json.encode(slg.clone())},${std.json.encode(slg.clone())}]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                let (id, p1) = helmd_oplog.bin_str(rv, 8u64)
+                let (s, p2) = helmd_oplog.bin_str(rv, p1)
+                let (ttl, p3) = helmd_oplog.bin_str(rv, p2)
+                let (dsc, p4) = helmd_oplog.bin_str(rv, p3)
+                let (bdy, _) = helmd_oplog.bin_str(rv, p4)
+                return .Ok { output_json: "{\"id\":${std.json.encode(id)},\"slug\":${std.json.encode(s)},\"title\":${std.json.encode(ttl)},\"description\":${std.json.encode(dsc)},\"body\":${std.json.encode(bdy)},\"builtin\":false}" }
+            }
+        }
+        let builtins = builtin_skills()
+        for bi in 0u64..builtins.len() {
+            let bs = builtins[bi].clone()
+            if bs.slug == slg || "builtin:${bs.slug}" == slg {
+                return .Ok { output_json: "{\"id\":${std.json.encode("builtin:${bs.slug}")},\"slug\":${std.json.encode(bs.slug)},\"title\":${std.json.encode(bs.title)},\"description\":${std.json.encode(bs.description)},\"body\":${std.json.encode(bs.instructions)},\"builtin\":true}" }
+            }
+        }
+        return .Err { message: "Skill not found: ${slg}" }
     }
 
     // ---- Secret Request ----
@@ -584,7 +611,32 @@ pub fn execute_core_tool(
         return .Ok { output_json: "{\"ok\":true,\"requestId\":${std.json.encode(req_id)},\"name\":${std.json.encode(sname)},\"status\":\"pending\"}" }
     }
 
+    if execute_extended_tool_local(mut st, events, name.clone(), args_json, thread_ref) is .Some(ext_res) {
+        return match ext_res {
+            .Ok(oj) => .Ok { output_json: oj },
+            .Err(em) => .Err { message: em },
+        }
+    }
+
     .Err { message: "Unknown tool: ${name}" }
+}
+
+pub fn execute_core_tool(
+    mut st: AloneState,
+    events: view AloneEventPublisher,
+    name: str,
+    args_json: str,
+    thread_ref: Option<str>,
+) -> ToolExecOutcome needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if name == "mcp_list_tools" || name == "mcp_call" {
+        if execute_extended_tool(mut st, events, name.clone(), args_json, thread_ref) is .Some(ext_res) {
+            return match ext_res {
+                .Ok(oj) => .Ok { output_json: oj },
+                .Err(em) => .Err { message: em },
+            }
+        }
+    }
+    execute_core_tool_local(mut st, events, name, args_json, thread_ref)
 }
 
 // ============================================================================
@@ -614,13 +666,16 @@ priv fn mcp_ok_result_json(output_json: str) -> str {
     helmd_oplog.bytes_to_str(out)
 }
 
-priv fn mcp_format_tools_list() -> str {
+priv fn mcp_format_tools_list(db: helmd_sqlite.Db, thread_ref: Option<str>) -> str needs { helmd_sqlite.Sqlite } {
     let tools = core_helm_tools()
-    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("{\"tools\":[")
+    let first = true
     for i in 0u64..tools.len() {
-        if i > 0u64 { out.push_byte(44u8) }
         let t = tools[i].clone()
+        if !is_tool_allowed_for_thread(db, thread_ref.clone(), t.name.clone()) { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
         out.push_str("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema_json},\"annotations\":{\"readOnlyHint\":${if t.read_only { "true" } else { "false" }},\"destructiveHint\":false,\"openWorldHint\":${if t.open_world { "true" } else { "false" }}}}")
     }
     out.push_str("]}")
@@ -633,7 +688,7 @@ priv fn mcp_dispatch_one(
     msg_cur: std.json.Cursor,
     thread_ref: Option<str>,
     mut out_session_id: Option<str>,
-) -> Option<str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+) -> Option<str> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let id_raw_opt = helmd_agents.extract_raw_json_field(msg_cur, "id")
     let is_notif = id_raw_opt is .None
     let id_raw = id_raw_opt ?? "null"
@@ -667,7 +722,7 @@ priv fn mcp_dispatch_one(
     }
 
     if method == "tools/list" {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${mcp_format_tools_list()}}")
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${mcp_format_tools_list(st.eng.db, thread_ref)}}")
     }
 
     if method == "tools/call" {
@@ -685,6 +740,9 @@ priv fn mcp_dispatch_one(
         if thread_ref.clone() is .Some(tr) {
             if !helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM threads WHERE id = ?", "[${std.json.encode(tr.clone())}]") {
                 return .Some(mcp_rpc_err(id_raw, -32602i64, "Unknown Helm thread: ${tr}"))
+            }
+            if !is_tool_allowed_for_thread(st.eng.db, .Some(tr), tname.clone()) {
+                return .Some(mcp_rpc_err(id_raw, -32602i64, "Tool '${tname}' is not allowed in this worker thread scope"))
             }
         }
         let pub_h = ws_hub.publisher()
@@ -706,7 +764,7 @@ pub fn handle_mcp_http(
     ctx: AloneHttpCtx,
     req: http.Request,
     ws_hub: view AloneWsHub,
-) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
     let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), ctx.auth_header, ctx.host_header, ctx.origin_header, ctx.sec_fetch_site) else {
         return json_resp(401u16, r#"{"error":"unauthorized"}"#)
     }
@@ -790,7 +848,7 @@ pub fn handle_tools_rpc(
     mut st: AloneState,
     ctx: AloneRpcCtx,
     ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
     if ctx.method == "tools.list" {
         let tools = core_helm_tools()
         let out = std.bytes.Bytes.with_capacity(2048u64)

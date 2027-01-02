@@ -1,0 +1,1295 @@
+namespace helmd_blood
+
+// ============================================================================
+// External MCP Client Manager (stdio + Streamable HTTP/HTTPS),
+// OAuth 2.1 + PKCE (`S256`) sign-in + loopback callback (`/api/mcp/oauth/callback`),
+// Per-App Permissions, and Dangerous-Tool Confirmation (MCP Door).
+// Mirrors:
+//   - `packages/daemon/src/tools/mcp-client.ts`
+//   - `packages/daemon/src/tools/mcp-oauth.ts`
+//   - `packages/daemon/src/tools/mcp-apps.ts`
+//   - `packages/daemon/src/agents/self-config-tools.ts` (redaction & secret refs)
+// ============================================================================
+
+pub struct ExtMcpServerCfg {
+    pub id: str
+    pub name: str
+    pub transport: str          // "stdio" | "http" | "sse"
+    pub enabled: bool
+    pub command: str
+    pub args_json: str          // JSON string array
+    pub cwd: str
+    pub env_json: str           // JSON object of string -> string (may hold `secret:name`)
+    pub url: str
+    pub headers_json: str       // JSON object of string -> string (may hold `secret:name`)
+    pub oauth_client_id: str
+    pub oauth_scopes_json: str  // JSON string array
+    pub require_confirmation: bool
+    pub registered_by: str
+}
+
+pub struct ExtMcpToolInfo {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+    pub read_only_hint: bool
+    pub destructive_hint: bool
+    pub visible_to_model: bool
+    pub callable_by_app: bool
+    pub ui_resource_uri: Option<str>
+}
+
+pub fn ensure_ext_mcp_tables(db: helmd_sqlite.Db) needs { helmd_sqlite.Sqlite } {
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS local_mcp_servers (id TEXT PRIMARY KEY, name TEXT NOT NULL, transport TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, command TEXT NOT NULL DEFAULT '', args_json TEXT NOT NULL DEFAULT '[]', cwd TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', url TEXT NOT NULL DEFAULT '', headers_json TEXT NOT NULL DEFAULT '{}', oauth_client_id TEXT NOT NULL DEFAULT '', oauth_scopes_json TEXT NOT NULL DEFAULT '[]', require_confirmation INTEGER NOT NULL DEFAULT 0, registered_by TEXT NOT NULL DEFAULT 'owner', updated_at TEXT NOT NULL)",
+        "[]",
+    )
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS local_mcp_oauth_pending (state TEXT PRIMARY KEY, server_id TEXT NOT NULL, server_url TEXT NOT NULL, code_verifier TEXT NOT NULL, redirect_uri TEXT NOT NULL, client_id TEXT NOT NULL, client_secret TEXT NOT NULL DEFAULT '', issuer TEXT NOT NULL, token_endpoint TEXT NOT NULL, revocation_endpoint TEXT NOT NULL DEFAULT '', resource TEXT NOT NULL, scopes_json TEXT NOT NULL DEFAULT '[]', expires_at_ms INTEGER NOT NULL)",
+        "[]",
+    )
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS local_mcp_app_permissions (app_id TEXT NOT NULL, server_id TEXT NOT NULL, allowed_tools_json TEXT NOT NULL DEFAULT '[\"*\"]', granted_at TEXT NOT NULL, PRIMARY KEY (app_id, server_id))",
+        "[]",
+    )
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS local_mcp_confirmations (id TEXT PRIMARY KEY, server_id TEXT NOT NULL, tool_name TEXT NOT NULL, args_json TEXT NOT NULL, app_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, resolved_at TEXT)",
+        "[]",
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Secret Ref & Redaction Helpers
+// ----------------------------------------------------------------------------
+
+pub fn ext_mcp_is_secret_key(k: str) -> bool {
+    let low = std.text.ascii_lower_str(k)
+    low.ends_with("token") || low.ends_with("secret") || low.ends_with("password")
+        || low.ends_with("api_key") || low.ends_with("apikey") || low.ends_with("api-key")
+        || low.ends_with("private_key") || low.ends_with("signing_key") || low == "authorization"
+}
+
+pub fn ext_mcp_contains_inline_token_str(s: str) -> bool {
+    if s.starts_with("secret:") { return false }
+    s.contains("xoxb-") || s.contains("xoxp-") || s.contains("xapp-")
+        || s.contains("ghp_") || s.contains("gho_") || s.contains("ghu_") || s.contains("ghs_") || s.contains("ghr_")
+        || s.contains("github_pat_") || s.contains("sk-ant-") || s.contains("sk-proj-") || s.contains("sk-")
+}
+
+pub fn ext_mcp_redact_tokens(text: str) -> str {
+    let prefixes: Vec<str> = ["xoxb-", "xoxp-", "xapp-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-ant-", "sk-proj-", "sk-"]
+    let cur = text.clone()
+    for pi in 0u64..prefixes.len() {
+        let pfx = prefixes[pi].clone()
+        while true {
+            let .Ok(idx) = (try cur.find(pfx.clone())) else { break }
+            let cb = std.bytes.of_str(cur.clone())
+            let cv = cb.view_of()
+            let end = idx + pfx.len()
+            while end < cv.len() {
+                let b = cv[end]
+                let is_tok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+                    || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+                if !is_tok { break }
+                end += 1u64
+            }
+            if end == idx + pfx.len() { break }
+            let before = std.text.from_utf8_slice(cv[0u64..idx]) ?? ""
+            let after = std.text.from_utf8_slice(cv[end..cv.len()]) ?? ""
+            cur = "${before}[redacted]${after}"
+        }
+    }
+    cur
+}
+
+priv fn resolve_secret_or_raw(data_dir: str, raw: str) -> str needs { std.sys.Fs } {
+    if raw.starts_with("secret:") {
+        let rb = std.bytes.of_str(raw.clone())
+        let sname = std.text.from_utf8_slice(rb.view_of()[7u64..rb.len()]) ?? ""
+        return secrets_get_raw(data_dir, sname) ?? ""
+    }
+    raw.clone()
+}
+
+priv fn parse_kv_map_json(json_str: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json_str.trim().len() < 2u64 { return out }
+    let b = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(b.view_of())
+    let it = cur
+    while true {
+        match (try it.next_field()) {
+            .Ok(.Some(fld)) => {
+                let k = match (try std.text.from_utf8_slice(fld.key_raw)) { .Ok(s) => s, .Err(_) => continue }
+                let vc = fld.value
+                if (try vc.as_str()) is .Ok(v) {
+                    out.push((k, v))
+                }
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn redact_kv_map_json(json_str: str) -> str {
+    let kvs = parse_kv_map_json(json_str)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(123u8)
+    for i in 0u64..kvs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let (k, v) = kvs[i].clone()
+        let rv = if v.starts_with("secret:") { v } else { "[redacted]" }
+        out.push_str(std.json.encode(k))
+        out.push_byte(58u8)
+        out.push_str(std.json.encode(rv))
+    }
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn kv_map_has_inline_secret(json_str: str) -> bool {
+    let kvs = parse_kv_map_json(json_str)
+    for i in 0u64..kvs.len() {
+        let (k, v) = kvs[i].clone()
+        if !v.starts_with("secret:") {
+            if ext_mcp_is_secret_key(k) || ext_mcp_contains_inline_token_str(v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_str_list_json(json_str: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_str.trim().len() < 2u64 { return out }
+    let b = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(b.view_of())
+    let it = cur
+    while true {
+        match (try it.next_elem()) {
+            .Ok(.Some(el)) => {
+                if (try el.as_str()) is .Ok(s) { out.push(s) }
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Persistent Server Registry (`local_mcp_servers` + `<dataDir>/mcp-servers.json`)
+// ----------------------------------------------------------------------------
+
+pub fn ext_mcp_list_servers(db: helmd_sqlite.Db) -> Vec<ExtMcpServerCfg> needs { helmd_sqlite.Sqlite } {
+    ensure_ext_mcp_tables(db)
+    let out: Vec<ExtMcpServerCfg> = []
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT id, name, transport, enabled, command, args_json, cwd, env_json, url, headers_json, oauth_client_id, oauth_scopes_json, require_confirmation, registered_by FROM local_mcp_servers ORDER BY id ASC",
+        "[]",
+    ) else { return out }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 { return out }
+    let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+    let pos: u64 = 8u64
+    for _r in 0u64..nrows {
+        let (id, p1) = helmd_oplog.bin_str(rv, pos)
+        let (name, p2) = helmd_oplog.bin_str(rv, p1)
+        let (tr, p3) = helmd_oplog.bin_str(rv, p2)
+        let (en, p4) = helmd_oplog.bin_i64(rv, p3)
+        let (cmd, p5) = helmd_oplog.bin_str(rv, p4)
+        let (args, p6) = helmd_oplog.bin_str(rv, p5)
+        let (cwd, p7) = helmd_oplog.bin_str(rv, p6)
+        let (envj, p8) = helmd_oplog.bin_str(rv, p7)
+        let (url, p9) = helmd_oplog.bin_str(rv, p8)
+        let (hdrj, p10) = helmd_oplog.bin_str(rv, p9)
+        let (ocid, p11) = helmd_oplog.bin_str(rv, p10)
+        let (oscp, p12) = helmd_oplog.bin_str(rv, p11)
+        let (reqc, p13) = helmd_oplog.bin_i64(rv, p12)
+        let (regb, p14) = helmd_oplog.bin_str(rv, p13)
+        pos = p14
+        out.push(ExtMcpServerCfg {
+            id, name, transport: tr, enabled: en != 0i64,
+            command: cmd, args_json: args, cwd, env_json: envj,
+            url, headers_json: hdrj, oauth_client_id: ocid, oauth_scopes_json: oscp,
+            require_confirmation: reqc != 0i64, registered_by: regb,
+        })
+    }
+    out
+}
+
+pub fn ext_mcp_get_server(db: helmd_sqlite.Db, id: str) -> Option<ExtMcpServerCfg> needs { helmd_sqlite.Sqlite } {
+    let all = ext_mcp_list_servers(db)
+    for i in 0u64..all.len() {
+        if all[i].id == id { return .Some(all[i].clone()) }
+    }
+    .None
+}
+
+pub fn ext_mcp_upsert_server(db: helmd_sqlite.Db, cfg: ExtMcpServerCfg) -> Result<(), str> needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    ensure_ext_mcp_tables(db)
+    if cfg.id.trim().len() == 0u64 { return .Err("server id is required") }
+    if cfg.transport != "stdio" && cfg.transport != "http" && cfg.transport != "sse" {
+        return .Err("transport must be stdio, http, or sse")
+    }
+    if cfg.transport == "stdio" && cfg.command.trim().len() == 0u64 {
+        return .Err("command is required for stdio MCP server")
+    }
+    if (cfg.transport == "http" || cfg.transport == "sse") && cfg.url.trim().len() == 0u64 {
+        return .Err("url is required for HTTP/SSE MCP server")
+    }
+    let now = alone_now_iso()
+    let en_i: i64 = if cfg.enabled { 1i64 } else { 0i64 }
+    let rc_i: i64 = if cfg.require_confirmation { 1i64 } else { 0i64 }
+    let params = "[${std.json.encode(cfg.id)},${std.json.encode(cfg.name)},${std.json.encode(cfg.transport)},${std.text.show(en_i)},${std.json.encode(cfg.command)},${std.json.encode(cfg.args_json)},${std.json.encode(cfg.cwd)},${std.json.encode(cfg.env_json)},${std.json.encode(cfg.url)},${std.json.encode(cfg.headers_json)},${std.json.encode(cfg.oauth_client_id)},${std.json.encode(cfg.oauth_scopes_json)},${std.text.show(rc_i)},${std.json.encode(cfg.registered_by)},${std.json.encode(now)}]"
+    if db.exec_params(
+        "INSERT OR REPLACE INTO local_mcp_servers (id, name, transport, enabled, command, args_json, cwd, env_json, url, headers_json, oauth_client_id, oauth_scopes_json, require_confirmation, registered_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params,
+    ) >= 0i32 {
+        .Ok(())
+    } else {
+        .Err("failed to persist MCP server config")
+    }
+}
+
+pub fn ext_mcp_remove_server(db: helmd_sqlite.Db, id: str) -> bool needs { helmd_sqlite.Sqlite } {
+    ensure_ext_mcp_tables(db)
+    let existed = ext_mcp_get_server(db, id.clone()) is .Some(_)
+    let _ = db.exec_params("DELETE FROM local_mcp_servers WHERE id = ?", "[${std.json.encode(id.clone())}]")
+    let _ = db.exec_params("DELETE FROM local_mcp_app_permissions WHERE server_id = ?", "[${std.json.encode(id.clone())}]")
+    let _ = db.exec_params("DELETE FROM local_mcp_oauth_pending WHERE server_id = ?", "[${std.json.encode(id)}]")
+    existed
+}
+
+pub fn ext_mcp_server_view_json(s: ExtMcpServerCfg, redact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", s.id, true)
+    json_push_kv_str(mut out, "name", s.name, false)
+    json_push_kv_str(mut out, "transport", s.transport, false)
+    json_push_kv_bool(mut out, "enabled", s.enabled, false)
+    if s.command.len() > 0u64 { json_push_kv_str(mut out, "command", s.command, false) }
+    json_push_kv_raw(mut out, "args", if s.args_json.len() >= 2u64 { s.args_json } else { "[]" }, false)
+    if s.cwd.len() > 0u64 { json_push_kv_str(mut out, "cwd", s.cwd, false) }
+    json_push_kv_raw(mut out, "env", if redact { redact_kv_map_json(s.env_json) } else { s.env_json }, false)
+    if s.url.len() > 0u64 { json_push_kv_str(mut out, "url", s.url, false) }
+    json_push_kv_raw(mut out, "headers", if redact { redact_kv_map_json(s.headers_json) } else { s.headers_json }, false)
+    if s.oauth_client_id.len() > 0u64 { json_push_kv_str(mut out, "oauthClientId", s.oauth_client_id, false) }
+    json_push_kv_raw(mut out, "oauthScopes", if s.oauth_scopes_json.len() >= 2u64 { s.oauth_scopes_json } else { "[]" }, false)
+    json_push_kv_bool(mut out, "requireConfirmation", s.require_confirmation, false)
+    json_push_kv_str(mut out, "registeredBy", s.registered_by, false)
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+// ----------------------------------------------------------------------------
+// OAuth 2.1 + PKCE (`S256`) Token Store (`0600` `<dataDir>/mcp-oauth-tokens.json`)
+// ----------------------------------------------------------------------------
+
+priv fn ext_mcp_b64url(data: [u8]) -> str {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let tb = std.bytes.of_str(tbl)
+    let tv = tb.view_of()
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let a = data[i].to_u64()
+        let b = data[i + 1u64].to_u64()
+        let c = data[i + 2u64].to_u64()
+        let triple = (a << 16u64) | (b << 8u64) | c
+        out.push_byte(tv[(triple >> 18u64) & 63u64])
+        out.push_byte(tv[(triple >> 12u64) & 63u64])
+        out.push_byte(tv[(triple >> 6u64) & 63u64])
+        out.push_byte(tv[triple & 63u64])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let a = data[i].to_u64()
+        out.push_byte(tv[(a >> 2u64) & 63u64])
+        out.push_byte(tv[(a << 4u64) & 63u64])
+    } else if rem == 2u64 {
+        let a = data[i].to_u64()
+        let b = data[i + 1u64].to_u64()
+        out.push_byte(tv[(a >> 2u64) & 63u64])
+        out.push_byte(tv[((a << 4u64) | (b >> 4u64)) & 63u64])
+        out.push_byte(tv[(b << 2u64) & 63u64])
+    }
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub fn ext_mcp_pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..32u64 { buf.push_byte(digest[i]) }
+    ext_mcp_b64url(buf.view_of())
+}
+
+priv fn ext_mcp_random_b64url(n_bytes: u64) -> str needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(n_bytes)) {
+        .Ok(raw) => ext_mcp_b64url(raw.view_of()),
+        .Err(_) => "fallback_state",
+    }
+}
+
+priv fn ext_mcp_url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let hb = std.bytes.of_str(hex)
+    let hv = hb.view_of()
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    let out = std.bytes.Bytes.with_capacity(sv.len() * 2u64)
+    for i in 0u64..sv.len() {
+        let c = sv[i]
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hv[(c >> 4u8).to_u64() & 15u64])
+            out.push_byte(hv[(c & 15u8).to_u64()])
+        }
+    }
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub struct StoredOAuthToken {
+    pub server_id: str
+    pub access_token: str
+    pub refresh_token: str
+    pub expires_at_ms: i64
+    pub issuer: str
+    pub token_endpoint: str
+    pub revocation_endpoint: str
+    pub client_id: str
+    pub client_secret: str
+    pub resource: str
+    pub server_url: str
+}
+
+priv fn oauth_tokens_file_path(data_dir: str) -> str {
+    "${data_dir}/mcp-oauth-tokens.json"
+}
+
+priv fn load_all_oauth_tokens(data_dir: str) -> Map<str, StoredOAuthToken> needs { std.sys.Fs } {
+    let out: Map<str, StoredOAuthToken> = Map.new()
+    let path = oauth_tokens_file_path(data_dir)
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = txt_opt else { return out }
+    let tb = std.bytes.of_str(txt)
+    let tc = std.json.Cursor.new(tb.view_of())
+    let .Ok(.Some(toks)) = (try tc.opt_field("tokens")) else { return out }
+    let it = toks
+    while true {
+        match (try it.next_field()) {
+            .Ok(.Some(fld)) => {
+                let sid = match (try std.text.from_utf8_slice(fld.key_raw)) { .Ok(s) => s, .Err(_) => continue }
+                let vc = fld.value
+                let at = match (try vc.opt_str("accessToken")) { .Ok(.Some(v)) => v, _ => "" }
+                if at.len() == 0u64 { continue }
+                let rt = match (try vc.opt_str("refreshToken")) { .Ok(.Some(v)) => v, _ => "" }
+                let exp = match (try vc.opt_i64("expiresAt")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                let iss = match (try vc.opt_str("issuer")) { .Ok(.Some(v)) => v, _ => "" }
+                let te = match (try vc.opt_str("tokenEndpoint")) { .Ok(.Some(v)) => v, _ => "" }
+                let re = match (try vc.opt_str("revocationEndpoint")) { .Ok(.Some(v)) => v, _ => "" }
+                let cid = match (try vc.opt_str("clientId")) { .Ok(.Some(v)) => v, _ => "" }
+                let csec = match (try vc.opt_str("clientSecret")) { .Ok(.Some(v)) => v, _ => "" }
+                let res = match (try vc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => "" }
+                let surl = match (try vc.opt_str("serverUrl")) { .Ok(.Some(v)) => v, _ => "" }
+                out.insert(sid.clone(), StoredOAuthToken {
+                    server_id: sid, access_token: at, refresh_token: rt, expires_at_ms: exp,
+                    issuer: iss, token_endpoint: te, revocation_endpoint: re,
+                    client_id: cid, client_secret: csec, resource: res, server_url: surl,
+                })
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn save_all_oauth_tokens(data_dir: str, map: Map<str, StoredOAuthToken>) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"version\":1,\"tokens\":{")
+    let ks = map.keys()
+    for i in 0u64..ks.len() {
+        let k = ks[i].clone()
+        if map.lookup(k.clone()) is .Some(t) {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str("${std.json.encode(k)}:{")
+            json_push_kv_str(mut out, "accessToken", t.access_token, true)
+            if t.refresh_token.len() > 0u64 { json_push_kv_str(mut out, "refreshToken", t.refresh_token, false) }
+            if t.expires_at_ms > 0i64 { json_push_kv_i64(mut out, "expiresAt", t.expires_at_ms, false) }
+            json_push_kv_str(mut out, "issuer", t.issuer, false)
+            json_push_kv_str(mut out, "tokenEndpoint", t.token_endpoint, false)
+            if t.revocation_endpoint.len() > 0u64 { json_push_kv_str(mut out, "revocationEndpoint", t.revocation_endpoint, false) }
+            json_push_kv_str(mut out, "clientId", t.client_id, false)
+            if t.client_secret.len() > 0u64 { json_push_kv_str(mut out, "clientSecret", t.client_secret, false) }
+            json_push_kv_str(mut out, "resource", t.resource, false)
+            json_push_kv_str(mut out, "serverUrl", t.server_url, false)
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("}}")
+    // `std.sys.Fs.write` atomically creates with mode 0600 (`O_CREAT | O_EXCL`) from its first byte.
+    let path = oauth_tokens_file_path(data_dir)
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(helmd_oplog.bytes_to_str(out)))
+}
+
+priv fn ext_mcp_http_request(
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body_opt: Option<str>,
+) -> Result<(u16, str, str, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let cr = http.ClientRequest.new(method, url)
+    for i in 0u64..headers.len() {
+        let _ = try cr.headers.set(headers[i].0.clone(), headers[i].1.clone())
+    }
+    if body_opt is .Some(b) {
+        cr = cr.with_bytes_body(std.bytes.of_str(b))
+    }
+    provide { http.ClientFetch(fetch_cfg) } {
+        try {
+            let r = http.Client.execute(cr)?
+            let txt = std.text.from_utf8_slice(r.body.view_of()) ?? ""
+            let ctype = r.headers.get("content-type") ?? ""
+            let sid = r.headers.get("mcp-session-id") ?? ""
+            .Ok((r.status, txt, ctype, sid))
+        } catch {
+            _ => .Err("MCP HTTP request failed")
+        }
+    }
+}
+
+priv fn url_origin(url: str) -> str {
+    let .Ok(si) = (try url.find("://")) else { return url.clone() }
+    let ub = std.bytes.of_str(url.clone())
+    let uv = ub.view_of()
+    let after_scheme = si + 3u64
+    let rest = std.text.from_utf8_slice(uv[after_scheme..uv.len()]) ?? ""
+    match (try rest.find("/")) {
+        .Ok(slash) => std.text.from_utf8_slice(uv[0u64..(after_scheme + slash)]) ?? url.clone(),
+        .Err(_) => url.clone(),
+    }
+}
+
+/// Start an OAuth 2.1 + PKCE `S256` authorization flow for a remote HTTP/SSE MCP server.
+pub fn ext_mcp_oauth_start(
+    mut st: AloneState,
+    server_id: str,
+) -> Result<(str, str), str> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    ensure_ext_mcp_tables(st.eng.db)
+    let .Some(srv) = ext_mcp_get_server(st.eng.db, server_id.clone()) else {
+        return .Err("MCP server '${server_id}' not found")
+    }
+    if srv.transport == "stdio" || srv.url.trim().len() == 0u64 {
+        return .Err("OAuth is only supported for HTTP/SSE MCP servers")
+    }
+
+    let origin = url_origin(srv.url.clone())
+    let auth_server_base = origin.clone()
+    let resource_url = srv.url.clone()
+
+    // 1. RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`)
+    if ext_mcp_http_request(.Get, "${origin}/.well-known/oauth-protected-resource", [("accept", "application/json")], .None) is .Ok((200u16, prm_body, _, _)) {
+        let pb = std.bytes.of_str(prm_body)
+        let pc = std.json.Cursor.new(pb.view_of())
+        if (try pc.opt_str("resource")) is .Ok(.Some(r)) {
+            if r.len() > 0u64 { resource_url = r }
+        }
+        if (try pc.opt_field("authorization_servers")) is .Ok(.Some(as_arr)) {
+            let it = as_arr
+            if (try it.next_elem()) is .Ok(.Some(el)) {
+                if (try el.as_str()) is .Ok(first_as) {
+                    if first_as.len() > 0u64 { auth_server_base = first_as }
+                }
+            }
+        }
+    }
+
+    // 2. RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
+    let as_trim = if auth_server_base.ends_with("/") {
+        let ab = std.bytes.of_str(auth_server_base.clone())
+        std.text.from_utf8_slice(ab.view_of()[0u64..(ab.len() - 1u64)]) ?? auth_server_base.clone()
+    } else { auth_server_base.clone() }
+    let .Ok((as_st, as_body, _, _)) = ext_mcp_http_request(.Get, "${as_trim}/.well-known/oauth-authorization-server", [("accept", "application/json")], .None) else {
+        return .Err("OAuth authorization server metadata discovery failed")
+    }
+    if as_st != 200u16 {
+        return .Err("OAuth authorization server metadata returned HTTP ${std.text.show(as_st)}")
+    }
+    let asb = std.bytes.of_str(as_body)
+    let asc = std.json.Cursor.new(asb.view_of())
+    let issuer = match (try asc.opt_str("issuer")) { .Ok(.Some(v)) => v, _ => as_trim.clone() }
+    let auth_ep = match (try asc.opt_str("authorization_endpoint")) { .Ok(.Some(v)) => v, _ => "" }
+    let token_ep = match (try asc.opt_str("token_endpoint")) { .Ok(.Some(v)) => v, _ => "" }
+    let reg_ep = match (try asc.opt_str("registration_endpoint")) { .Ok(.Some(v)) => v, _ => "" }
+    let rev_ep = match (try asc.opt_str("revocation_endpoint")) { .Ok(.Some(v)) => v, _ => "" }
+    if auth_ep.len() == 0u64 || token_ep.len() == 0u64 {
+        return .Err("OAuth metadata missing authorization_endpoint or token_endpoint")
+    }
+
+    let redirect_uri = "http://127.0.0.1:${st.cfg.public_port}/api/mcp/oauth/callback"
+
+    // 3. Client ID (configured or RFC 7591 Dynamic Client Registration)
+    let client_id = srv.oauth_client_id.clone()
+    let client_secret = ""
+    if client_id.len() == 0u64 {
+        if reg_ep.len() == 0u64 {
+            return .Err("OAuth server requires oauthClientId (no registration_endpoint advertised)")
+        }
+        let reg_body = "{\"client_name\":\"Helm\",\"redirect_uris\":[${std.json.encode(redirect_uri.clone())}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+        match ext_mcp_http_request(.Post, reg_ep, [("content-type", "application/json"), ("accept", "application/json")], .Some(reg_body)) {
+            .Ok((rc, rb, _, _)) => {
+                if rc < 200u16 || rc >= 300u16 {
+                    return .Err("OAuth dynamic client registration failed (HTTP ${std.text.show(rc)})")
+                }
+                let rbb = std.bytes.of_str(rb)
+                let rbc = std.json.Cursor.new(rbb.view_of())
+                client_id = match (try rbc.opt_str("client_id")) { .Ok(.Some(v)) => v, _ => "" }
+                client_secret = match (try rbc.opt_str("client_secret")) { .Ok(.Some(v)) => v, _ => "" }
+                if client_id.len() == 0u64 {
+                    return .Err("OAuth dynamic client registration returned no client_id")
+                }
+            },
+            .Err(e) => return .Err("OAuth dynamic client registration failed: ${e}"),
+        }
+    }
+
+    // 4. Generate PKCE S256 verifier/challenge + one-time random state (10m TTL)
+    let state = ext_mcp_random_b64url(24u64)
+    let verifier = ext_mcp_random_b64url(32u64)
+    let challenge = ext_mcp_pkce_challenge(verifier.clone())
+    let exp_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + 600_000i64
+
+    let ins_p = "[${std.json.encode(state.clone())},${std.json.encode(server_id.clone())},${std.json.encode(srv.url.clone())},${std.json.encode(verifier)},${std.json.encode(redirect_uri.clone())},${std.json.encode(client_id.clone())},${std.json.encode(client_secret)},${std.json.encode(issuer)},${std.json.encode(token_ep)},${std.json.encode(rev_ep)},${std.json.encode(resource_url.clone())},${std.json.encode(srv.oauth_scopes_json.clone())},${std.text.show(exp_ms)}]"
+    let _ = st.eng.db.exec_params(
+        "INSERT OR REPLACE INTO local_mcp_oauth_pending (state, server_id, server_url, code_verifier, redirect_uri, client_id, client_secret, issuer, token_endpoint, revocation_endpoint, resource, scopes_json, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ins_p,
+    )
+
+    let scopes = parse_str_list_json(srv.oauth_scopes_json)
+    let scope_q = if scopes.len() > 0u64 { "&scope=${ext_mcp_url_encode(std.text.join(scopes, " "))}" } else { "" }
+    let sep = if auth_ep.contains("?") { "&" } else { "?" }
+    let auth_url = "${auth_ep}${sep}response_type=code&client_id=${ext_mcp_url_encode(client_id)}&redirect_uri=${ext_mcp_url_encode(redirect_uri)}&state=${ext_mcp_url_encode(state.clone())}&code_challenge=${ext_mcp_url_encode(challenge)}&code_challenge_method=S256&resource=${ext_mcp_url_encode(resource_url)}${scope_q}"
+    .Ok((auth_url, state))
+}
+
+/// Handle loopback `GET /api/mcp/oauth/callback?code=...&state=...`.
+pub fn handle_mcp_oauth_callback_http(
+    mut st: AloneState,
+    req: http.Request,
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    ensure_ext_mcp_tables(st.eng.db)
+    let q = req.query()
+    let err_p = query_param(q, "error")
+    if err_p is .Some(ep) {
+        return json_resp(400u16, "{\"ok\":false,\"error\":${std.json.encode(ep)}}")
+    }
+    let .Some(state) = query_param(q, "state") else {
+        return json_resp(400u16, r#"{"ok":false,"error":"missing state"}"#)
+    }
+    let .Some(code) = query_param(q, "code") else {
+        return json_resp(400u16, r#"{"ok":false,"error":"missing code"}"#)
+    }
+
+    let .Some(rb) = st.eng.db.query_rows_bin(
+        "SELECT server_id, server_url, code_verifier, redirect_uri, client_id, client_secret, issuer, token_endpoint, revocation_endpoint, resource, expires_at_ms FROM local_mcp_oauth_pending WHERE state = ? LIMIT 1",
+        "[${std.json.encode(state.clone())}]",
+    ) else {
+        return json_resp(400u16, r#"{"ok":false,"error":"unknown or expired state"}"#)
+    }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 {
+        return json_resp(400u16, r#"{"ok":false,"error":"unknown or expired state"}"#)
+    }
+    let (sid, p1) = helmd_oplog.bin_str(rv, 8u64)
+    let (surl, p2) = helmd_oplog.bin_str(rv, p1)
+    let (ver, p3) = helmd_oplog.bin_str(rv, p2)
+    let (ruri, p4) = helmd_oplog.bin_str(rv, p3)
+    let (cid, p5) = helmd_oplog.bin_str(rv, p4)
+    let (csec, p6) = helmd_oplog.bin_str(rv, p5)
+    let (iss, p7) = helmd_oplog.bin_str(rv, p6)
+    let (tep, p8) = helmd_oplog.bin_str(rv, p7)
+    let (rep, p9) = helmd_oplog.bin_str(rv, p8)
+    let (res, p10) = helmd_oplog.bin_str(rv, p9)
+    let (exp_ms, _) = helmd_oplog.bin_i64(rv, p10)
+
+    // Consume one-time state immediately (prevents replay!)
+    let _ = st.eng.db.exec_params("DELETE FROM local_mcp_oauth_pending WHERE state = ?", "[${std.json.encode(state)}]")
+
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if now_ms > exp_ms {
+        return json_resp(400u16, r#"{"ok":false,"error":"OAuth authorization state expired"}"#)
+    }
+
+    let form = "grant_type=authorization_code&code=${ext_mcp_url_encode(code)}&redirect_uri=${ext_mcp_url_encode(ruri)}&client_id=${ext_mcp_url_encode(cid.clone())}&code_verifier=${ext_mcp_url_encode(ver)}&resource=${ext_mcp_url_encode(res.clone())}"
+    let full_form = if csec.len() > 0u64 { "${form}&client_secret=${ext_mcp_url_encode(csec.clone())}" } else { form }
+    match ext_mcp_http_request(.Post, tep.clone(), [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")], .Some(full_form)) {
+        .Ok((sc, body, _, _)) => {
+            if sc < 200u16 || sc >= 300u16 {
+                return json_resp(400u16, "{\"ok\":false,\"error\":${std.json.encode("token exchange failed (HTTP ${std.text.show(sc)})")}}")
+            }
+            let bb = std.bytes.of_str(body)
+            let bc = std.json.Cursor.new(bb.view_of())
+            let at = match (try bc.opt_str("access_token")) { .Ok(.Some(v)) => v, _ => "" }
+            if at.len() == 0u64 {
+                return json_resp(400u16, r#"{"ok":false,"error":"token endpoint returned no access_token"}"#)
+            }
+            let rt = match (try bc.opt_str("refresh_token")) { .Ok(.Some(v)) => v, _ => "" }
+            let exp_s = match (try bc.opt_i64("expires_in")) { .Ok(.Some(v)) => v, _ => 3600i64 }
+            let tok_exp = now_ms + (exp_s * 1000i64)
+            let all = load_all_oauth_tokens(st.data_dir.clone())
+            all.insert(sid.clone(), StoredOAuthToken {
+                server_id: sid.clone(), access_token: at, refresh_token: rt, expires_at_ms: tok_exp,
+                issuer: iss, token_endpoint: tep, revocation_endpoint: rep,
+                client_id: cid, client_secret: csec, resource: res, server_url: surl,
+            })
+            save_all_oauth_tokens(st.data_dir.clone(), all)
+            json_resp(200u16, "{\"ok\":true,\"serverId\":${std.json.encode(sid)}}")
+        },
+        .Err(e) => json_resp(502u16, "{\"ok\":false,\"error\":${std.json.encode(e)}}"),
+    }
+}
+
+pub fn ext_mcp_oauth_refresh(
+    data_dir: str,
+    server_id: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    let all = load_all_oauth_tokens(data_dir.clone())
+    let .Some(cur) = all.lookup(server_id.clone()) else {
+        return .Err("no OAuth tokens stored for '${server_id}'")
+    }
+    if cur.refresh_token.len() == 0u64 {
+        return .Err("no refresh_token available for '${server_id}'")
+    }
+    let form = "grant_type=refresh_token&refresh_token=${ext_mcp_url_encode(cur.refresh_token.clone())}&client_id=${ext_mcp_url_encode(cur.client_id.clone())}&resource=${ext_mcp_url_encode(cur.resource.clone())}"
+    let full_form = if cur.client_secret.len() > 0u64 { "${form}&client_secret=${ext_mcp_url_encode(cur.client_secret.clone())}" } else { form }
+    match ext_mcp_http_request(.Post, cur.token_endpoint.clone(), [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")], .Some(full_form)) {
+        .Ok((sc, body, _, _)) => {
+            if sc < 200u16 || sc >= 300u16 {
+                return .Err("OAuth refresh failed (HTTP ${std.text.show(sc)})")
+            }
+            let bb = std.bytes.of_str(body)
+            let bc = std.json.Cursor.new(bb.view_of())
+            let at = match (try bc.opt_str("access_token")) { .Ok(.Some(v)) => v, _ => "" }
+            if at.len() == 0u64 { return .Err("OAuth refresh returned no access_token") }
+            let rt = match (try bc.opt_str("refresh_token")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { cur.refresh_token.clone() }, _ => cur.refresh_token.clone() }
+            let exp_s = match (try bc.opt_i64("expires_in")) { .Ok(.Some(v)) => v, _ => 3600i64 }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let updated = cur.clone()
+            updated.access_token = at.clone()
+            updated.refresh_token = rt
+            updated.expires_at_ms = now_ms + (exp_s * 1000i64)
+            all.insert(server_id.clone(), updated)
+            save_all_oauth_tokens(data_dir, all)
+            .Ok(at)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn ext_mcp_get_bearer_token(data_dir: str, srv: ExtMcpServerCfg) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    let all = load_all_oauth_tokens(data_dir.clone())
+    let .Some(tok) = all.lookup(srv.id.clone()) else { return .None }
+    if tok.server_url != srv.url { return .None }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if tok.expires_at_ms > 0i64 && now_ms + 60_000i64 >= tok.expires_at_ms && tok.refresh_token.len() > 0u64 {
+        if ext_mcp_oauth_refresh(data_dir, srv.id) is .Ok(fresh) { return .Some(fresh) }
+    }
+    .Some(tok.access_token)
+}
+
+// ----------------------------------------------------------------------------
+// Per-App Permissions & Dangerous-Tool Confirmation (MCP Door)
+// ----------------------------------------------------------------------------
+
+pub fn ext_mcp_grant_app_permission(db: helmd_sqlite.Db, app_id: str, server_id: str, allowed_tools_json: str) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    ensure_ext_mcp_tables(db)
+    let now = alone_now_iso()
+    let eff = if allowed_tools_json.trim().len() >= 2u64 { allowed_tools_json } else { "[\"*\"]" }
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO local_mcp_app_permissions (app_id, server_id, allowed_tools_json, granted_at) VALUES (?, ?, ?, ?)",
+        "[${std.json.encode(app_id)},${std.json.encode(server_id)},${std.json.encode(eff)},${std.json.encode(now)}]",
+    )
+}
+
+pub fn ext_mcp_revoke_app_permission(db: helmd_sqlite.Db, app_id: str, server_id: str) needs { helmd_sqlite.Sqlite } {
+    ensure_ext_mcp_tables(db)
+    let _ = db.exec_params(
+        "DELETE FROM local_mcp_app_permissions WHERE app_id = ? AND server_id = ?",
+        "[${std.json.encode(app_id)},${std.json.encode(server_id)}]",
+    )
+}
+
+pub fn ext_mcp_check_app_permission(db: helmd_sqlite.Db, app_id: str, server_id: str, tool_name: str) -> bool needs { helmd_sqlite.Sqlite } {
+    ensure_ext_mcp_tables(db)
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT allowed_tools_json FROM local_mcp_app_permissions WHERE app_id = ? AND server_id = ? LIMIT 1",
+        "[${std.json.encode(app_id)},${std.json.encode(server_id)}]",
+    ) else { return false }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return false }
+    let (atj, _) = helmd_oplog.bin_str(rv, 8u64)
+    let pats = parse_str_list_json(atj)
+    for i in 0u64..pats.len() {
+        let p = pats[i].clone()
+        if p == "*" || p == tool_name { return true }
+        if p.ends_with("*") {
+            let pb = std.bytes.of_str(p.clone())
+            let pfx = std.text.from_utf8_slice(pb.view_of()[0u64..(pb.len() - 1u64)]) ?? ""
+            if tool_name.starts_with(pfx) { return true }
+        }
+    }
+    false
+}
+
+pub fn ext_mcp_check_or_create_confirmation(
+    db: helmd_sqlite.Db,
+    server_id: str,
+    tool_name: str,
+    args_json: str,
+    app_id: str,
+    confirmation_id_opt: Option<str>,
+    reason: str,
+) -> Result<(), str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    ensure_ext_mcp_tables(db)
+    if confirmation_id_opt is .Some(cid) {
+        if cid.len() > 0u64 {
+            if db.query_rows_bin(
+                "SELECT status, server_id, tool_name FROM local_mcp_confirmations WHERE id = ? LIMIT 1",
+                "[${std.json.encode(cid.clone())}]",
+            ) is .Some(rb) {
+                let rv = rb.view_of()
+                if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                    let (st, p1) = helmd_oplog.bin_str(rv, 8u64)
+                    let (sv, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (tn, _) = helmd_oplog.bin_str(rv, p2)
+                    if st == "approved" && sv == server_id && tn == tool_name {
+                        // Consume one-time approval so it cannot be replayed
+                        let _ = db.exec_params("UPDATE local_mcp_confirmations SET status = 'consumed' WHERE id = ?", "[${std.json.encode(cid)}]")
+                        return .Ok(())
+                    }
+                    if st == "denied" {
+                        return .Err("{\"error\":\"confirmation_denied\",\"confirmationId\":${std.json.encode(cid)}}")
+                    }
+                }
+            }
+        }
+    }
+    let cid = alone_new_id("mcpc")
+    let now = alone_now_iso()
+    let _ = db.exec_params(
+        "INSERT INTO local_mcp_confirmations (id, server_id, tool_name, args_json, app_id, status, reason, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+        "[${std.json.encode(cid.clone())},${std.json.encode(server_id)},${std.json.encode(tool_name)},${std.json.encode(args_json)},${std.json.encode(app_id)},${std.json.encode(reason)},${std.json.encode(now)}]",
+    )
+    .Err("{\"error\":\"confirmation_required\",\"confirmationId\":${std.json.encode(cid)},\"reason\":${std.json.encode(reason)}}")
+}
+
+// ----------------------------------------------------------------------------
+// Stdio & Streamable HTTP/HTTPS JSON-RPC 2.0 Execution
+// ----------------------------------------------------------------------------
+
+priv fn parse_mcp_tools_result(result_json: str) -> Vec<ExtMcpToolInfo> {
+    let out: Vec<ExtMcpToolInfo> = []
+    let rb = std.bytes.of_str(result_json)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let .Ok(.Some(tarr)) = (try rc.opt_field("tools")) else { return out }
+    let it = tarr
+    while true {
+        match (try it.next_elem()) {
+            .Ok(.Some(el)) => {
+                let name = match (try el.opt_str("name")) { .Ok(.Some(v)) => v, _ => "" }
+                if name.len() == 0u64 { continue }
+                let desc = match (try el.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+                let schema = helmd_agents.extract_raw_json_field(el, "inputSchema") ?? "{\"type\":\"object\"}"
+                let ro_hint = false
+                let dest_hint = false
+                if (try el.opt_field("annotations")) is .Ok(.Some(ann)) {
+                    if (try ann.opt_bool("readOnlyHint")) is .Ok(.Some(true)) { ro_hint = true }
+                    if (try ann.opt_bool("destructiveHint")) is .Ok(.Some(true)) { dest_hint = true }
+                }
+                let vis_model = true
+                let vis_app = true
+                let ui_uri: Option<str> = .None
+                if (try el.opt_field("_meta")) is .Ok(.Some(mc)) {
+                    if (try mc.opt_field("ui")) is .Ok(.Some(uc)) {
+                        if (try uc.opt_str("resourceUri")) is .Ok(.Some(ru)) {
+                            if ru.starts_with("ui://") { ui_uri = .Some(ru) }
+                        }
+                        if (try uc.opt_field("visibility")) is .Ok(.Some(vc)) {
+                            vis_model = false
+                            vis_app = false
+                            let vit = vc
+                            while true {
+                                match (try vit.next_elem()) {
+                                    .Ok(.Some(vel)) => {
+                                        if (try vel.as_str()) is .Ok(vs) {
+                                            if vs == "model" { vis_model = true }
+                                            if vs == "app" { vis_app = true }
+                                        }
+                                    },
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push(ExtMcpToolInfo {
+                    name, description: desc, input_schema_json: schema,
+                    read_only_hint: ro_hint, destructive_hint: dest_hint,
+                    visible_to_model: vis_model, callable_by_app: vis_app,
+                    ui_resource_uri: ui_uri,
+                })
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn extract_sse_json_payload(body: str) -> str {
+    // Parse SSE `data: {...}` lines and return the last JSON object payload
+    let rem = body.clone()
+    let last_json = ""
+    while rem.len() > 0u64 {
+        let (line, rest) = match (try rem.find("\n")) {
+            .Ok(nl) => {
+                let rb = std.bytes.of_str(rem.clone())
+                (
+                    std.text.from_utf8_slice(rb.view_of()[0u64..nl]) ?? "",
+                    std.text.from_utf8_slice(rb.view_of()[(nl + 1u64)..rb.len()]) ?? "",
+                )
+            },
+            .Err(_) => (rem.clone(), ""),
+        }
+        rem = rest
+        let tr = line.trim().clone()
+        if tr.starts_with("data:") {
+            let tb = std.bytes.of_str(tr)
+            let d = (std.text.from_utf8_slice(tb.view_of()[5u64..tb.len()]) ?? "").trim().clone()
+            if d.starts_with("{") { last_json = d }
+        }
+    }
+    if last_json.len() > 0u64 { last_json } else { body.clone() }
+}
+
+priv fn ext_mcp_http_rpc_session(
+    data_dir: str,
+    srv: ExtMcpServerCfg,
+    method: str,
+    params_json: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    let hdrs: Vec<(str, str)> = [
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+        ("mcp-protocol-version", "2025-06-18"),
+    ]
+    let has_auth = false
+    let cfg_hdrs = parse_kv_map_json(srv.headers_json.clone())
+    for i in 0u64..cfg_hdrs.len() {
+        let (k, raw_v) = cfg_hdrs[i].clone()
+        let v = resolve_secret_or_raw(data_dir.clone(), raw_v)
+        if std.text.ascii_lower_str(k.clone()) == "authorization" { has_auth = true }
+        if v.len() > 0u64 { hdrs.push((k, v)) }
+    }
+    if !has_auth {
+        if ext_mcp_get_bearer_token(data_dir.clone(), srv.clone()) is .Some(bt) {
+            hdrs.push(("authorization", "Bearer ${bt}"))
+        }
+    }
+
+    // 1. Initialize handshake
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"helmd\",\"version\":\"0.1.0\"}}}"
+    let .Ok((ist, ibody, _, sid_hdr)) = ext_mcp_http_request(.Post, srv.url.clone(), hdrs.clone(), .Some(init_req)) else {
+        return .Err("MCP HTTP initialize failed for '${srv.id}'")
+    }
+    if ist == 401u16 {
+        return .Err("MCP server '${srv.id}' requires sign-in (HTTP 401); run mcp.oauth.start")
+    }
+    if ist < 200u16 || ist >= 300u16 {
+        return .Err("MCP HTTP initialize returned HTTP ${std.text.show(ist)}: ${ibody}")
+    }
+    let call_hdrs = hdrs.clone()
+    if sid_hdr.len() > 0u64 {
+        call_hdrs.push(("mcp-session-id", sid_hdr))
+    }
+
+    // 2. Send `notifications/initialized` (best-effort)
+    let _ = ext_mcp_http_request(.Post, srv.url.clone(), call_hdrs.clone(), .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+
+    // 3. Send actual JSON-RPC method
+    let req_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":${std.json.encode(method)},\"params\":${params_json}}"
+    let .Ok((st, body, ctype, _)) = ext_mcp_http_request(.Post, srv.url.clone(), call_hdrs, .Some(req_body)) else {
+        return .Err("MCP HTTP ${method} failed for '${srv.id}'")
+    }
+    if st < 200u16 || st >= 300u16 {
+        return .Err("MCP HTTP ${method} returned HTTP ${std.text.show(st)}: ${body}")
+    }
+    let json_txt = if ctype.contains("text/event-stream") || body.trim().starts_with("event:") || body.trim().starts_with("data:") {
+        extract_sse_json_payload(body)
+    } else { body }
+    let jb = std.bytes.of_str(json_txt)
+    let jc = std.json.Cursor.new(jb.view_of())
+    if (try jc.opt_field("error")) is .Ok(.Some(ec)) {
+        let em = match (try ec.opt_str("message")) { .Ok(.Some(v)) => v, _ => "MCP error" }
+        return .Err("MCP ${method} failed: ${em}")
+    }
+    .Ok(helmd_agents.extract_raw_json_field(jc, "result") ?? "{}")
+}
+
+priv fn ext_mcp_stdio_rpc_session(
+    data_dir: str,
+    srv: ExtMcpServerCfg,
+    method: str,
+    params_json: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    let args = parse_str_list_json(srv.args_json.clone())
+    let extra_env: Vec<helmd_agents.EnvEntry> = [
+        helmd_agents.EnvEntry { key: "PATH", value: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" },
+    ]
+    let kvs = parse_kv_map_json(srv.env_json.clone())
+    for i in 0u64..kvs.len() {
+        let (k, raw_v) = kvs[i].clone()
+        let v = resolve_secret_or_raw(data_dir.clone(), raw_v)
+        extra_env.push(helmd_agents.EnvEntry { key: k, value: v })
+    }
+    let env_list = helmd_agents.build_safe_child_env_from([], extra_env, [], [], .None, srv.command.clone())
+    let pcfg = helmd_agents.ProcessConfig {
+        command: srv.command.clone(),
+        args,
+        cwd: srv.cwd.clone(),
+        env: .Some(env_list),
+        own_group: true,
+        max_line_bytes: 16u64 * 1024u64 * 1024u64,
+        max_output_bytes: 32u64 * 1024u64 * 1024u64,
+        max_stderr_lines: 40u64,
+    }
+    let proc = match helmd_agents.ManagedProcess.spawn(pcfg) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err("failed to start stdio MCP server '${srv.id}': ${e}"),
+    }
+
+    // 1. Initialize
+    let init_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"helmd\",\"version\":\"0.1.0\"}}}"
+    if proc.write_line(init_line) is .Err(e) {
+        proc.kill_and_close()
+        return .Err("stdio MCP write failed: ${e}")
+    }
+    let init_ok = false
+    let init_dl = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < init_dl {
+        match proc.read_line_within(50_000_000u64) {
+            .TimedOut => continue,
+            .Line(l) => {
+                let tr = l.trim().clone()
+                if !tr.starts_with("{") { continue }
+                let lb = std.bytes.of_str(tr)
+                let lc = std.json.Cursor.new(lb.view_of())
+                if (try lc.opt_i64("id")) is .Ok(.Some(1i64)) {
+                    init_ok = true
+                    break
+                }
+            },
+            _ => break,
+        }
+    }
+    if !init_ok {
+        let tail = proc.stderr_tail()
+        proc.kill_and_close()
+        return .Err("stdio MCP '${srv.id}' initialize failed: ${tail}")
+    }
+    let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+
+    // 2. Call target method
+    let req_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":${std.json.encode(method.clone())},\"params\":${params_json}}"
+    if proc.write_line(req_line) is .Err(e) {
+        proc.kill_and_close()
+        return .Err("stdio MCP write failed: ${e}")
+    }
+    let res: Result<str, str> = .Err("stdio MCP '${srv.id}' ${method} timed out")
+    let call_dl = std.sys.Clock.now() + 30_000_000_000u64
+    while std.sys.Clock.now() < call_dl {
+        match proc.read_line_within(50_000_000u64) {
+            .TimedOut => continue,
+            .Line(l) => {
+                let tr = l.trim().clone()
+                if !tr.starts_with("{") { continue }
+                let lb = std.bytes.of_str(tr)
+                let lc = std.json.Cursor.new(lb.view_of())
+                if (try lc.opt_i64("id")) is .Ok(.Some(2i64)) {
+                    if (try lc.opt_field("error")) is .Ok(.Some(ec)) {
+                        let em = match (try ec.opt_str("message")) { .Ok(.Some(v)) => v, _ => "MCP error" }
+                        res = .Err("MCP ${method} failed: ${em}")
+                    } else {
+                        res = .Ok(helmd_agents.extract_raw_json_field(lc, "result") ?? "{}")
+                    }
+                    break
+                }
+            },
+            .Eof => {
+                let tail = proc.stderr_tail()
+                res = .Err("stdio MCP '${srv.id}' exited: ${tail}")
+                break
+            },
+            .LimitExceeded(e) => { res = .Err(e); break },
+            .IoErr(e) => { res = .Err(e); break },
+        }
+    }
+    proc.kill_and_close()
+    res
+}
+
+pub fn ext_mcp_discover_tools(
+    data_dir: str,
+    srv: ExtMcpServerCfg,
+) -> Result<Vec<ExtMcpToolInfo>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    let raw_res = if srv.transport == "stdio" {
+        ext_mcp_stdio_rpc_session(data_dir, srv, "tools/list", "{}")
+    } else {
+        ext_mcp_http_rpc_session(data_dir, srv, "tools/list", "{}")
+    }
+    match raw_res {
+        .Ok(rj) => .Ok(parse_mcp_tools_result(rj)),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn ext_mcp_call_tool(
+    db: helmd_sqlite.Db,
+    data_dir: str,
+    server_id: str,
+    tool_name: str,
+    args_json: str,
+    app_id_opt: Option<str>,
+    confirmation_id_opt: Option<str>,
+) -> Result<str, str> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    let .Some(srv) = ext_mcp_get_server(db, server_id.clone()) else {
+        return .Err("MCP server '${server_id}' not registered")
+    }
+    if !srv.enabled {
+        return .Err("MCP server '${server_id}' is disabled")
+    }
+
+    // 1. Per-app permission check (MCP Door)
+    let app_id = app_id_opt ?? ""
+    if app_id.len() > 0u64 {
+        if !ext_mcp_check_app_permission(db, app_id.clone(), server_id.clone(), tool_name.clone()) {
+            return .Err("{\"error\":\"app_permission_denied\",\"appId\":${std.json.encode(app_id)},\"server\":${std.json.encode(server_id)},\"tool\":${std.json.encode(tool_name)}}")
+        }
+    }
+
+    // 2. Discover tool annotations for visibility & dangerous-tool confirmation gate
+    let is_destructive = false
+    let is_read_only = false
+    if ext_mcp_discover_tools(data_dir.clone(), srv.clone()) is .Ok(tlist) {
+        for i in 0u64..tlist.len() {
+            if tlist[i].name == tool_name {
+                is_destructive = tlist[i].destructive_hint
+                is_read_only = tlist[i].read_only_hint
+                if app_id.len() > 0u64 && !tlist[i].callable_by_app {
+                    return .Err("{\"error\":\"tool_not_callable_by_app\",\"tool\":${std.json.encode(tool_name)}}")
+                }
+                break
+            }
+        }
+    }
+
+    // 3. Dangerous / write tool confirmation gate
+    let needs_confirm = is_destructive || (srv.require_confirmation && !is_read_only)
+    if needs_confirm {
+        let why = if is_destructive {
+            "Tool '${tool_name}' on '${server_id}' is marked destructive and requires owner confirmation."
+        } else {
+            "Server '${server_id}' requires owner confirmation for non-read-only tool '${tool_name}'."
+        }
+        if ext_mcp_check_or_create_confirmation(db, server_id.clone(), tool_name.clone(), args_json.clone(), app_id, confirmation_id_opt, why) is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    let eff_args = if args_json.trim().len() >= 2u64 { args_json } else { "{}" }
+    let params = "{\"name\":${std.json.encode(tool_name)},\"arguments\":${eff_args}}"
+    if srv.transport == "stdio" {
+        ext_mcp_stdio_rpc_session(data_dir, srv, "tools/call", params)
+    } else {
+        ext_mcp_http_rpc_session(data_dir, srv, "tools/call", params)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// External MCP Management RPCs (`mcp.servers.*`, `mcp.oauth.*`, `mcp.permissions.*`, `mcp.confirmations.*`)
+// ----------------------------------------------------------------------------
+
+pub fn handle_ext_mcp_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
+    ensure_ext_mcp_tables(st.eng.db)
+    let m = ctx.method
+    let pb = std.bytes.of_str(ctx.params_raw.clone())
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    if m == "mcp.servers.list" {
+        let list = ext_mcp_list_servers(st.eng.db)
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"servers\":[")
+        for i in 0u64..list.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str(ext_mcp_server_view_json(list[i].clone(), true))
+        }
+        out.push_str("]}")
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, helmd_oplog.bytes_to_str(out)), event: .None }
+    }
+
+    if m == "mcp.servers.register" || m == "mcp.servers.upsert" {
+        let sid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        let sname = match (try pc.opt_str("name")) { .Ok(.Some(v)) => v, _ => sid.clone() }
+        let tr = match (try pc.opt_str("transport")) { .Ok(.Some(v)) => v, _ => "http" }
+        let en = match (try pc.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => true }
+        let cmd = match (try pc.opt_str("command")) { .Ok(.Some(v)) => v, _ => "" }
+        let args_j = helmd_agents.extract_raw_json_field(pc, "args") ?? "[]"
+        let cwd = match (try pc.opt_str("cwd")) { .Ok(.Some(v)) => v, _ => "" }
+        let env_j = helmd_agents.extract_raw_json_field(pc, "env") ?? "{}"
+        let url = match (try pc.opt_str("url")) { .Ok(.Some(v)) => v, _ => "" }
+        let hdr_j = helmd_agents.extract_raw_json_field(pc, "headers") ?? "{}"
+        let ocid = match (try pc.opt_str("oauthClientId")) { .Ok(.Some(v)) => v, _ => "" }
+        let oscp = helmd_agents.extract_raw_json_field(pc, "oauthScopes") ?? "[]"
+        let reqc = match (try pc.opt_bool("requireConfirmation")) { .Ok(.Some(v)) => v, _ => false }
+        let regb = match (try pc.opt_str("registeredBy")) { .Ok(.Some(v)) => v, _ => "owner" }
+
+        let cfg = ExtMcpServerCfg {
+            id: sid.clone(), name: sname, transport: tr, enabled: en,
+            command: cmd, args_json: args_j, cwd, env_json: env_j,
+            url, headers_json: hdr_j, oauth_client_id: ocid, oauth_scopes_json: oscp,
+            require_confirmation: reqc, registered_by: regb,
+        }
+        match ext_mcp_upsert_server(st.eng.db, cfg.clone()) {
+            .Ok(_) => return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"server\":${ext_mcp_server_view_json(cfg, true)}}"), event: .None },
+            .Err(e) => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", e), event: .None },
+        }
+    }
+
+    if m == "mcp.servers.remove" {
+        let sid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+        let removed = ext_mcp_remove_server(st.eng.db, sid)
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"ok\":${if removed { "true" } else { "false" }}}"), event: .None }
+    }
+
+    if m == "mcp.oauth.start" {
+        let sid = match (try pc.opt_str("serverId")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" },
+        }
+        match ext_mcp_oauth_start(mut st, sid) {
+            .Ok((auth_url, state)) => return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"authorizeUrl\":${std.json.encode(auth_url)},\"state\":${std.json.encode(state)}}"), event: .None },
+            .Err(e) => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", e), event: .None },
+        }
+    }
+
+    if m == "mcp.oauth.status" {
+        let sid = match (try pc.opt_str("serverId")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" },
+        }
+        let all = load_all_oauth_tokens(st.data_dir.clone())
+        match all.lookup(sid.clone()) {
+            .Some(tok) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let st_str = if tok.expires_at_ms > 0i64 && now_ms >= tok.expires_at_ms { "expired" } else { "connected" }
+                return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"serverId\":${std.json.encode(sid)},\"state\":${std.json.encode(st_str)},\"issuer\":${std.json.encode(tok.issuer)},\"expiresAt\":${std.text.show(tok.expires_at_ms)}}"), event: .None }
+            },
+            .None => return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"serverId\":${std.json.encode(sid)},\"state\":\"disconnected\"}"), event: .None },
+        }
+    }
+
+    if m == "mcp.oauth.refresh" {
+        let sid = match (try pc.opt_str("serverId")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" },
+        }
+        match ext_mcp_oauth_refresh(st.data_dir.clone(), sid.clone()) {
+            .Ok(_) => return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"ok\":true,\"serverId\":${std.json.encode(sid)}}"), event: .None },
+            .Err(e) => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", e), event: .None },
+        }
+    }
+
+    if m == "mcp.oauth.disconnect" {
+        let sid = match (try pc.opt_str("serverId")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" },
+        }
+        let all = load_all_oauth_tokens(st.data_dir.clone())
+        let _ = all.remove(sid.clone())
+        save_all_oauth_tokens(st.data_dir.clone(), all)
+        let _ = st.eng.db.exec_params("DELETE FROM local_mcp_oauth_pending WHERE server_id = ?", "[${std.json.encode(sid)}]")
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, r#"{"ok":true}"#), event: .None }
+    }
+
+    if m == "mcp.permissions.grant" {
+        let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => "" }
+        let sid = match (try pc.opt_str("serverId")) { .Ok(.Some(v)) => v, _ => "" }
+        let tools_j = helmd_agents.extract_raw_json_field(pc, "allowedTools") ?? "[\"*\"]"
+        if app_id.len() == 0u64 || sid.len() == 0u64 {
+            return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "appId and serverId are required"), event: .None }
+        }
+        ext_mcp_grant_app_permission(st.eng.db, app_id, sid, tools_j)
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, r#"{"ok":true}"#), event: .None }
+    }
+
+    if m == "mcp.permissions.revoke" {
+        let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => "" }
+        let sid = match (try pc.opt_str("serverId")) { .Ok(.Some(v)) => v, _ => "" }
+        ext_mcp_revoke_app_permission(st.eng.db, app_id, sid)
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, r#"{"ok":true}"#), event: .None }
+    }
+
+    if m == "mcp.confirmations.list" {
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        out.push_str("{\"confirmations\":[")
+        if st.eng.db.query_rows_bin("SELECT id, server_id, tool_name, args_json, app_id, status, reason, created_at FROM local_mcp_confirmations WHERE status = 'pending' ORDER BY created_at DESC LIMIT 50", "[]") is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (cid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (sv, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (tn, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (aj, p4) = helmd_oplog.bin_str(rv, p3)
+                    let (ap, p5) = helmd_oplog.bin_str(rv, p4)
+                    let (cs, p6) = helmd_oplog.bin_str(rv, p5)
+                    let (rs, p7) = helmd_oplog.bin_str(rv, p6)
+                    let (cr, p8) = helmd_oplog.bin_str(rv, p7)
+                    pos = p8
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_str("{\"id\":${std.json.encode(cid)},\"serverId\":${std.json.encode(sv)},\"tool\":${std.json.encode(tn)},\"arguments\":${aj},\"appId\":${std.json.encode(ap)},\"status\":${std.json.encode(cs)},\"reason\":${std.json.encode(rs)},\"createdAt\":${std.json.encode(cr)}}")
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, helmd_oplog.bytes_to_str(out)), event: .None }
+    }
+
+    if m == "mcp.confirmations.resolve" {
+        let cid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try pc.opt_str("confirmationId")) { .Ok(.Some(v)) => v, _ => "" },
+        }
+        let approve = match (try pc.opt_bool("approve")) { .Ok(.Some(v)) => v, _ => false }
+        let new_st = if approve { "approved" } else { "denied" }
+        let now = alone_now_iso()
+        let _ = st.eng.db.exec_params(
+            "UPDATE local_mcp_confirmations SET status = ?, resolved_at = ? WHERE id = ? AND status = 'pending'",
+            "[${std.json.encode(new_st.clone())},${std.json.encode(now)},${std.json.encode(cid.clone())}]",
+        )
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"ok\":true,\"id\":${std.json.encode(cid)},\"status\":${std.json.encode(new_st)}}"), event: .None }
+    }
+
+    AloneRpcDispatch.Unhandled
+}

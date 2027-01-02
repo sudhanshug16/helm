@@ -453,6 +453,12 @@ pub fn area_agents_rpc(
     if ctx.method == "tools.list" || ctx.method == "tools.call" {
         return handle_tools_rpc(mut st, ctx, ws_hub)
     }
+    if ctx.method.starts_with("mcp.") {
+        return handle_ext_mcp_rpc(mut st, ctx)
+    }
+    if ctx.method.starts_with("cli.") {
+        return handle_cli_rpc(mut st, ctx)
+    }
     AloneRpcDispatch.Unhandled
 }
 
@@ -464,6 +470,9 @@ pub fn area_agents_http(
 ) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
     if ctx.path == "/mcp" || ctx.path.starts_with("/mcp/") {
         return AloneHttpDispatch.Reply(handle_mcp_http(mut st, ctx, req, ws_hub))
+    }
+    if req.method() is .Get && ctx.path == "/api/mcp/oauth/callback" {
+        return AloneHttpDispatch.Reply(handle_mcp_oauth_callback_http(mut st, req))
     }
     AloneHttpDispatch.Unhandled
 }

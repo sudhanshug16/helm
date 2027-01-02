@@ -677,7 +677,7 @@ priv fn execute_direct_api_tool_loop(
     cancel_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
     ev_tx: view std.sync.Sink<helmd_agents.TurnEvent>,
     steer_rx: view std.sync.Receiver<str>,
-) -> helmd_agents.TurnOutcome needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, tls.awslc.Sys } {
+) -> helmd_agents.TurnOutcome needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, http.HostLookup, tls.awslc.Sys } {
     let msgs = initial_msgs.clone()
     let tool_defs = build_core_llm_tool_defs()
     let msg_id = helmd_agents.agents_new_id("msg")
@@ -908,14 +908,38 @@ priv fn execute_direct_api_tool_loop(
             }
 
             // Standard canonical core tool execution under `AloneWriter`
-            let exec_res = match writer.acquire() {
-                .Some(st0) => {
-                    let st = st0
-                    let r = execute_core_tool(mut st, events, tu.name.clone(), tu.input_json.clone(), .Some(thread_id.clone()))
-                    writer.put(st)
-                    r
-                },
-                .None => ToolExecOutcome.Err { message: "writer busy" },
+            let exec_res = if tu.name == "mcp_list_tools" || tu.name == "mcp_call" {
+                // Delegate external HTTP/stdio MCP calls via loopback `/rpc` (`tools.call`) so full TLS + OAuth + MCP Door run on the HTTP server!
+                let rpc_body = "{\"id\":\"tool\",\"method\":\"tools.call\",\"params\":{\"name\":${std.json.encode(tu.name.clone())},\"arguments\":${tu.input_json.clone()},\"threadId\":${std.json.encode(thread_id.clone())}}}"
+                let owner_tok_w = match writer.peek_auth_and_db() { .Some((cfg, _)) => cfg.owner_token, .None => "" }
+                let hdrs: Vec<(str, str)> = [
+                    ("content-type", "application/json"),
+                    ("authorization", "Bearer ${owner_tok_w}"),
+                ]
+                match helmd_agents.agents_http_fetch(.Post, "http://127.0.0.1:${writer.public_port}/rpc", hdrs, .Some(rpc_body), "") {
+                    .Ok((200u16, rbody, _, _)) => {
+                        let rb = std.bytes.of_str(rbody.clone())
+                        let rc = std.json.Cursor.new(rb.view_of())
+                        if (try rc.opt_field("error")) is .Ok(.Some(ec)) {
+                            let em = match (try ec.opt_str("message")) { .Ok(.Some(v)) => v, _ => "MCP tool failed" }
+                            ToolExecOutcome.Err { message: em }
+                        } else {
+                            ToolExecOutcome.Ok { output_json: helmd_agents.extract_raw_json_field(rc, "result") ?? rbody }
+                        }
+                    },
+                    .Ok((st_c, rbody, _, _)) => ToolExecOutcome.Err { message: "MCP tool HTTP ${std.text.show(st_c)}: ${rbody}" },
+                    .Err(e) => ToolExecOutcome.Err { message: e },
+                }
+            } else {
+                match writer.acquire() {
+                    .Some(st0) => {
+                        let st = st0
+                        let r = execute_core_tool_local(mut st, events, tu.name.clone(), tu.input_json.clone(), .Some(thread_id.clone()))
+                        writer.put(st)
+                        r
+                    },
+                    .None => ToolExecOutcome.Err { message: "writer busy" },
+                }
             }
             rec.finished_at = .Some(alone_now_iso())
             match exec_res {

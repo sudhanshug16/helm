@@ -1138,3 +1138,59 @@ pub fn llm_stream_complete(
         run_streaming_http_request(req, route, url, body_json, msg_id, part_index, cancel_flag_opt, live_tx)
     }
 }
+
+priv fn do_simple_http_fetch(
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body_opt: Option<str>,
+) -> Result<(u16, str, str, str), str> needs { http.Client } {
+    let cr = http.ClientRequest.new(method, url)
+    for i in 0u64..headers.len() {
+        let _ = try cr.headers.set(headers[i].0.clone(), headers[i].1.clone())
+    }
+    if body_opt is .Some(b) {
+        cr = cr.with_bytes_body(std.bytes.of_str(b))
+    }
+    try {
+        let r = http.Client.execute(cr)?
+        let txt = std.text.from_utf8_slice(r.body.view_of()) ?? ""
+        let ctype = r.headers.get("content-type") ?? ""
+        let sid = r.headers.get("mcp-session-id") ?? ""
+        .Ok((r.status, txt, ctype, sid))
+    } catch {
+        _ => .Err("HTTP request failed")
+    }
+}
+
+/// Thread-safe HTTP/HTTPS fetch helper supporting custom test CA PEMs (`HELM_TEST_CA_PEM`).
+/// Safe to call from both HTTP request handlers and spawned background worker threads.
+pub fn agents_http_fetch(
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body_opt: Option<str>,
+    ca_pem_path: str,
+) -> Result<(u16, str, str, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, tls.awslc.Sys } {
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    if ca_pem_path.trim().len() > 0u64 {
+        let pem_res: Option<Vec<u8>> = try std.sys.Fs.read(ca_pem_path.trim().clone())
+        if pem_res is .Some(pem_bytes) {
+            return provide {
+                tls.awslc.Live,
+                std.sys.TlsRoots.Test,
+                http.ClientFetch(fetch_cfg),
+            } {
+                std.sys.TlsRoots.Test.set_pem(pem_bytes.view_of())
+                do_simple_http_fetch(method, url, headers, body_opt)
+            }
+        }
+    }
+    provide {
+        tls.awslc.Live,
+        std.sys.TlsRoots.Live,
+        http.ClientFetch(fetch_cfg),
+    } {
+        do_simple_http_fetch(method, url, headers, body_opt)
+    }
+}
