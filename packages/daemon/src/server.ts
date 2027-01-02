@@ -134,6 +134,7 @@ import { enrichStreamEvent } from "./stream/notices";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
+import { abortableReadableStream, raceAbort } from "./util/abort-stream";
 import { DEFAULT_MAX_BODY_BYTES, limitBody, readJson } from "./util/body-limit";
 import { randomToken, safeEqual } from "./util/crypto";
 import { compressReply } from "./util/compress-reply";
@@ -2593,6 +2594,41 @@ export class HelmDaemon {
       : path === "/api/files/content" ? MAX_SYNC_FILE_BYTES
       : DEFAULT_MAX_BODY_BYTES));
 
+    const trackedByReq = new WeakMap<Request, { signal?: AbortSignal; controller?: AbortController; release: () => void }>();
+
+    // Single enforcement point for in-flight HTTP request & stream cancellation: whenever any route
+    // authenticates via `requireRoute`, rotating the main key or signing out that device immediately
+    // aborts its upload/async work AND cuts off any outgoing streaming response body.
+    app.use("*", async (c, next) => {
+      try {
+        await next();
+      } finally {
+        const tracked = trackedByReq.get(c.req.raw);
+        if (tracked) {
+          if (tracked.controller?.signal.aborted) {
+            tracked.release();
+            c.res = new Response(
+              new ReadableStream<Uint8Array>({
+                start(ctrl) {
+                  ctrl.error(tracked.controller!.signal.reason ?? new Error("Auth revoked"));
+                },
+              }),
+              { status: 401 },
+            );
+          } else if (tracked.signal && c.res?.body) {
+            const origRes = c.res;
+            c.res = new Response(abortableReadableStream(origRes.body, tracked.signal, tracked.release), {
+              status: origRes.status,
+              statusText: origRes.statusText,
+              headers: origRes.headers,
+            });
+          } else {
+            tracked.release();
+          }
+        }
+      }
+    });
+
     const verifyDeviceToken = (token: string) => this.pairingStore.verifyDeviceToken(token);
     const ownerInfo = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}): OwnerAuthResult =>
       authenticateOwnerInfo(c.req.raw, c.env?.ip, cfg, { ...opts, ownPorts: this.ownPorts(), verifyDeviceToken });
@@ -2601,10 +2637,18 @@ export class HelmDaemon {
       c: Context<Env>,
       route: DeclaredRouteKey,
       opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {},
-    ): { ok: true; auth: OwnerAuthResult } | { ok: false; res: Response } => {
+    ): { ok: true; auth: OwnerAuthResult; signal?: AbortSignal; controller?: AbortController } | { ok: false; res: Response } => {
       const check = checkCallerRouteAccess(route, ownerInfo(c, opts));
       if (!check.ok) return { ok: false, res: c.json({ error: check.error }, check.status) };
-      return { ok: true, auth: check.auth };
+      let tracked = trackedByReq.get(c.req.raw);
+      if (!tracked && (check.auth.device?.id || check.auth.authSource === "owner_token")) {
+        tracked = this.trackRequestSignal(
+          { deviceId: check.auth.device?.id, ownerToken: check.auth.authSource === "owner_token" },
+          c.req.raw.signal,
+        );
+        trackedByReq.set(c.req.raw, tracked);
+      }
+      return { ok: true, auth: check.auth, signal: tracked?.signal ?? c.req.raw.signal, controller: tracked?.controller };
     };
 
     /* -------------- Internal loopback Gemini proxy for `agy` -------------- */
@@ -2738,8 +2782,9 @@ export class HelmDaemon {
       // Bun's idle timeout would end a slow upload that is still arriving; `receiveUpload` notices a dead one itself.
       c.env?.allowSecretWait?.();
       try {
-        return c.json({ clip: await this.clips.receiveUpload(c.req.raw) }, 201);
+        return c.json({ clip: await this.clips.receiveUpload(c.req.raw, gate.signal) }, 201);
       } catch (e) {
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         this.logger.warn("clip upload failed", { area: "clips", error: errorMessage(e) });
         return c.json({ error: errorMessage(e) }, e instanceof ClipUploadError ? e.status : 400);
       }
@@ -2753,7 +2798,8 @@ export class HelmDaemon {
       if (Number(c.req.header("content-length") ?? 0) > MAX_ATTACHMENT_BYTES + 64 * 1024) return c.json({ error: new AttachmentTooLargeError().message }, 413);
       c.env?.allowSecretWait?.();
       try {
-        const form = await c.req.formData();
+        const form = await raceAbort(c.req.formData(), gate.signal);
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         const file = form.get("file");
         if (!(file instanceof Blob)) return c.json({ error: "missing file" }, 400);
         if (file.size > MAX_ATTACHMENT_BYTES) throw new AttachmentTooLargeError();
@@ -2761,13 +2807,16 @@ export class HelmDaemon {
           const value = form.get(field);
           return typeof value === "string" && value.trim() ? value : undefined;
         };
+        const bytes = new Uint8Array(await raceAbort(file.arrayBuffer(), gate.signal));
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         const attachment = this.attachments.save({
-          bytes: new Uint8Array(await file.arrayBuffer()),
+          bytes,
           name: text("name") ?? (file as File).name ?? "",
           mimeType: text("mimeType") ?? file.type,
         });
         return c.json({ attachment }, 201);
       } catch (e) {
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         if (isDiskFullError(e)) return c.json({ error: DISK_FULL_MESSAGE }, 507);
         return c.json({ error: errorMessage(e) }, e instanceof AttachmentTooLargeError ? 413 : 400);
       }
@@ -2846,12 +2895,16 @@ export class HelmDaemon {
       const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
       if (!abs) return c.json({ error: "invalid file path" }, 400);
       const bodyArriving = c.env?.bodyArriving;
-      const body = c.req.raw.body;
+      const rawBody = c.req.raw.body;
+      const body = rawBody && gate.signal ? abortableReadableStream(rawBody, gate.signal) : rawBody;
       const chunks = async function* () {
+        if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
         for await (const chunk of body ?? []) {
+          if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
           bodyArriving?.();
           yield chunk;
         }
+        if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
       };
       let claimed = false;
       let taken = false;
@@ -2859,6 +2912,7 @@ export class HelmDaemon {
         this.hubSync.requireCloudFolder();
         const sizeBytes = await saveFile(abs, chunks(), {
           beforeReplace: () => {
+            if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
             this.hubSync.requireCloudFolder();
             claimed ||= claimNewFile(abs); // once: this runs again when Windows has the file locked
             taken = !claimed;
@@ -2869,6 +2923,7 @@ export class HelmDaemon {
         return c.json({ ok: true, path: clean, sizeBytes }, 201);
       } catch (e) {
         if (claimed) rmSync(abs, { force: true });
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         if (isDiskFullError(e)) return c.json({ error: DISK_FULL_MESSAGE }, 507);
         return c.json({ error: errorMessage(e), exists: taken || undefined }, 409);
       }
@@ -3049,26 +3104,17 @@ export class HelmDaemon {
           clientId: clientId.success ? clientId.data : undefined,
         });
       }
-      const tracked = this.trackRequestSignal(
-        { deviceId: auth.device?.id, ownerToken: auth.authSource === "owner_token" },
-        c.req.raw.signal,
-      );
-      let response;
-      try {
-        response = await handleRpc(this, body, {
-          actorId: "owner",
-          actorType: "owner",
-          actorName: "Owner",
-          updateClientId: clientId.success ? clientId.data : undefined,
-          signal: tracked.signal,
-          requestController: tracked.controller,
-          local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
-          callerKind: auth.callerKind,
-          deviceId: auth.device?.id,
-        });
-      } finally {
-        tracked.release();
-      }
+      const response = await handleRpc(this, body, {
+        actorId: "owner",
+        actorType: "owner",
+        actorName: "Owner",
+        updateClientId: clientId.success ? clientId.data : undefined,
+        signal: gate.signal,
+        requestController: gate.controller,
+        local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
+        callerKind: auth.callerKind,
+        deviceId: auth.device?.id,
+      });
       const status = response.id ? 200 : 400;
       if (!isCompressible(call?.method) || isLocalCaller(c.req.raw.headers, c.env?.ip, this.tailscaleIp)) return c.json(response, status);
       return gzipJson(response, status, c.req.header("accept-encoding") ?? null);
