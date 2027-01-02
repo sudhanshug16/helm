@@ -493,7 +493,7 @@ export class HubClient implements HubAgents, HubLlm {
     if (unseen) throw new HelmError("conflict", `Joining also sets up commands on this computer that you have not been shown: ${unseen}. Open the link again if you agree.`);
     const link = this.joinLink(raw);
     const deviceName = (this.deps.deviceName?.() || "Helm").slice(0, 80);
-    const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName }, fetch: this.fetchImpl }).catch(joinFailed);
+    const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName, kind: "computer" }, fetch: this.fetchImpl }).catch(joinFailed);
     const before = this.apiKey();
     // Now, not at the first connection: a Hub that does not answer at once has this computer all the same.
     this.saveAccount({ hubId, url: link.hubUrl, email });
@@ -520,10 +520,32 @@ export class HubClient implements HubAgents, HubLlm {
     });
   }
 
+  async listDevices(): Promise<{ connected: boolean; hubHost?: string; devices: HubDevice[]; error?: string }> {
+    const conn = this.active();
+    if (!conn) return { connected: false, devices: [] };
+    const hubHost = hostOf(conn.url);
+    try {
+      const res = await this.request<{ keys: unknown }>(conn, "/api/me/keys");
+      return { connected: true, hubHost, devices: HubDeviceSchema.array().parse(res.keys) };
+    } catch (e) {
+      return { connected: false, hubHost, devices: [], error: redactSecrets(errorMessage(e)) };
+    }
+  }
+
   async signOutDevice(id: string): Promise<{ ok: true }> {
     return this.asHelmError(async () => {
       await this.requestJson(`/api/me/keys/${encodeURIComponent(id)}`, { method: "DELETE" });
       return { ok: true };
+    });
+  }
+
+  async renameDevice(id: string, label: string): Promise<{ device: HubDevice }> {
+    return this.asHelmError(async () => {
+      const res = await this.requestJson<{ key: unknown }>(`/api/me/keys/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: { label },
+      });
+      return { device: HubDeviceSchema.parse(res.key) };
     });
   }
 

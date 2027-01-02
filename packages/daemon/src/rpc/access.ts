@@ -155,6 +155,7 @@ export const RPC_METHOD_SCOPES: Record<AllRpcMethodName, CallerScope> = {
   "mesh.devices.list": COMPUTERS,
   // Phone is allowed ONLY for its own deviceId (enforced in handler).
   "mesh.devices.remove": ALL_DEVICES,
+  "mesh.devices.rename": ALL_DEVICES,
   "mesh.add_peer": COMPUTERS,
   "mesh.remove_peer": COMPUTERS,
 
@@ -204,7 +205,9 @@ export const RPC_METHOD_SCOPES: Record<AllRpcMethodName, CallerScope> = {
   "hub.status": ALL_DEVICES,
   "hub.configure": COMPUTERS,
   "hub.account": COMPUTERS,
+  "hub.devices.list": COMPUTERS,
   "hub.devices.signOut": COMPUTERS,
+  "hub.devices.rename": COMPUTERS,
   "hub.devices.invite": COMPUTERS,
   "hub.test": ALL_DEVICES,
   "hub.syncNow": ALL_DEVICES,
