@@ -262,6 +262,14 @@ export class HubSyncCloudStore {
     this.db.query("UPDATE hub_users SET mesh_token = ? WHERE id = ?").run(`hmt_${randomBytes(32).toString("base64url")}`, userId);
   }
 
+  /** Existing mesh peer row for `(userId, podId)`, including which key currently owns it. */
+  getMeshPeer(userId: string, podId: string): { keyId: string | null; podName: string } | null {
+    const row = this.db
+      .query("SELECT key_id, pod_name FROM hub_mesh_peers WHERE user_id = ? AND pod_id = ?")
+      .get(userId, podId) as { key_id: string | null; pod_name: string } | null;
+    return row ? { keyId: row.key_id, podName: row.pod_name } : null;
+  }
+
   upsertMeshPeer(
     userId: string,
     keyId: string,

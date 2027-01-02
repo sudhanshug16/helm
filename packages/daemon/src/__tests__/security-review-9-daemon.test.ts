@@ -224,6 +224,55 @@ describe("Round 9 Daemon & Core — Failing Proofs (Bypassing v0.2.28 Fixes)", (
     expect(standIn).toBeUndefined();
   });
 
+  test("R9-F4 [HIGH]: retired ownerToken in retiredMcpGraces must NOT read/write OTHER private threads via MCP tools or stay active for queued/waiting_input runs", async () => {
+    const { t } = await startUnpinnedDaemon("mcp-grace-cross-thread");
+    const oldToken = t.daemon.config.ownerToken;
+
+    // Create two threads: Thread A (has a queued/waiting run) and Thread B (private chat with sensitive text).
+    const threadA = t.daemon.core.createThread({ title: "Public Work", kind: "side_chat", roleId: DEFAULT_MAIN_AGENT_ID });
+    const threadB = t.daemon.core.createThread({ title: "Private HR Notes", kind: "side_chat", roleId: DEFAULT_MAIN_AGENT_ID });
+    t.daemon.core.replyToThread(threadB.id, {
+      authorType: "owner",
+      authorId: "owner",
+      authorName: "Owner",
+      content: "CONFIDENTIAL_SALARY_OFFER_998877",
+    });
+
+    // Thread A has a queued/waiting_input run at the moment of key rotation.
+    const runA = t.daemon.core.startRun({
+      agentId: DEFAULT_MAIN_AGENT_ID,
+      threadId: threadA.id,
+      targetPodId: t.daemon.core.podId,
+    });
+    t.daemon.core.updateRunStatus(runA.id, "waiting_input", { epoch: runA.epoch });
+
+    // Rotate main key to sign out an old full-access phone.
+    t.daemon.pairingStore.recordLegacyFullAccessPhone({ name: "Old Phone", clientId: "mob_legacy_1" });
+    const legacyId = t.daemon.listPairedDevices().find((d) => d.legacyFullAccess)!.id;
+    await t.rpc("mesh.devices.remove", { id: legacyId }, { authorization: `Bearer ${oldToken}` });
+    expect(t.daemon.config.ownerToken).not.toBe(oldToken);
+
+    // Attack: Attacker with RETIRED ownerToken sends `X-Helm-Thread: <threadA>` to `/mcp`
+    // and invokes `helm_thread_read` targeting OTHER private `threadB`!
+    const readOther = await fetch(`${t.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${oldToken}`,
+        "x-helm-thread": threadA.id,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "helm_thread_read", arguments: { threadId: threadB.id } },
+      }),
+    });
+    const text = await readOther.text();
+    // Retired ownerToken must NOT be able to read a DIFFERENT thread's confidential messages!
+    expect(text).not.toContain("CONFIDENTIAL_SALARY_OFFER_998877");
+  });
+
   test("R9-F5 [MEDIUM]: antigravityProxy oplog watcher must revoke active grants when integration.hub is deleted via op-log (fields: {})", async () => {
     const { t } = await startUnpinnedDaemon("proxy-delete-watch");
     const hubUrl = "https://hub.example.test";

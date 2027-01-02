@@ -64,6 +64,7 @@ export function acceptInvite(
       ...(meta?.kind ? { deviceKind: meta.kind } : {}),
       ...(meta?.clientId ? { clientId: meta.clientId } : {}),
       ...(meta?.clientProof ? { clientProof: meta.clientProof } : {}),
+      ...(opened.invite.keyId ? { createdByKeyId: opened.invite.keyId } : {}),
     });
   })();
   if (!made) return { error: "This invite link was already used." };

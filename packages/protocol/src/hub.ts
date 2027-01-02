@@ -130,6 +130,8 @@ export const HubDeviceSchema = z.object({
   clientId: z.string().nullable().optional(),
   /** Double-hashed phone proof digest (`hashPhoneProof`) proving two keys belong to the same phone install. */
   clientProofHash: z.string().nullable().optional(),
+  /** Name of the device that made this key (or its invite link), when made by another device. */
+  createdByLabel: z.string().nullable().optional(),
   /** The first characters of the key. */
   prefix: z.string(),
   createdAt: z.string(),

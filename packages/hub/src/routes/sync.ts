@@ -163,6 +163,21 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     if (callingKey.deviceKind === "phone") {
       return c.json({ error: "A phone key cannot announce as a computer." }, 403);
     }
+    // A computer's row on the Hub belongs to the key that announced it first. Another key may take it over
+    // only when the old key is no longer active (revoked/deleted), or for legacy rows with no recorded key_id.
+    const existingPeer = ctx.store.syncCloud.getMeshPeer(user.id, body.data.podId);
+    if (existingPeer?.keyId && existingPeer.keyId !== keyId) {
+      const ownerKey = ctx.store.getApiKey(existingPeer.keyId);
+      if (ownerKey && ownerKey.revokedAt === null) {
+        const detail = `${body.data.podId} (attempted by ${callingKey.label}, owned by ${ownerKey.label})`;
+        ctx.auth.audit(c, "Refused a computer announce for an already-claimed pod", { user, detail });
+        ctx.log(`refused /api/mesh/announce for user ${user.id}: ${detail}`);
+        return c.json(
+          { error: "Another active key already owns this computer on the Hub. Sign out the old key first." },
+          403,
+        );
+      }
+    }
     const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
     ctx.store.markKeyAsComputerIfUnset(keyId);
     // Only the user's cloud container key (`kind === "cloud"`) may report `alwaysOn: true`.

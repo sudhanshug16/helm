@@ -53,7 +53,13 @@ export function issueApiKey(
   userId: string,
   label: string,
   kind: HubApiKey["kind"] = "device",
-  meta?: { deviceKind?: "phone" | "computer" | null; clientId?: string | null; clientProof?: string | null; clientProofHash?: string | null },
+  meta?: {
+    deviceKind?: "phone" | "computer" | null;
+    clientId?: string | null;
+    clientProof?: string | null;
+    clientProofHash?: string | null;
+    createdByKeyId?: string | null;
+  },
 ): { record: HubApiKey; key: string } {
   const key = `${API_KEY_PREFIX}${randomToken()}`;
   const cleanLabel = sanitizeDeviceName(label, meta?.deviceKind === "phone" ? "Phone" : "Computer");
@@ -72,6 +78,7 @@ export function issueApiKey(
       ...(meta?.deviceKind !== undefined ? { deviceKind: meta.deviceKind } : {}),
       ...(meta?.clientId !== undefined ? { clientId: meta.clientId } : {}),
       ...(clientProofHash !== undefined ? { clientProofHash } : {}),
+      ...(meta?.createdByKeyId !== undefined ? { createdByKeyId: meta.createdByKeyId } : {}),
       prefix: key.slice(0, KEY_DISPLAY_PREFIX_LEN),
       hash: sha256Hex(key),
     }),
