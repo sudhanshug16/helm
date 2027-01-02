@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ActivityIndicator, KeyboardAvoidingView, Linking, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View,
+  KeyboardAvoidingView, Linking, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
@@ -23,12 +23,11 @@ import {
   type ActionTrigger, type FootActionItem, type MobileAppHost, type NavEntry, type PageNavState, type RowId,
 } from "../../src/components/apps/types";
 import {
-  Banner, Button, EmptyState, Feedback, ListRow, ModalSheet, useUi,
-} from "../../src/components/ui";
+  Button, DelayedSpinner, EmptyState, ErrorLine, Icon, IconButton, Menu, Text, type MenuItem,
+} from "../../src/components/kit";
 import { resolveAppDraftCompany, tagAppDraftsCompany } from "../../src/lib/drafts";
-import { ChevronDownIcon, ChevronLeftIcon, MoreIcon, PencilIcon, RefreshIcon } from "../../src/components/Icons";
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
-import { useThemeColors } from "../../src/lib/theme";
+import { layout, radius, space, useThemeColors } from "../../src/lib/theme";
 
 /** Find an app page that already shows a single record for `(connection, resource)` along with its id param name. */
 function findCustomRecordPage(
@@ -61,7 +60,6 @@ function findCustomRecordPage(
  */
 export default function AppInUseScreen() {
   const router = useRouter();
-  const s = useUi();
   const c = useThemeColors();
   const params = useLocalSearchParams<{ id: string; change?: string; prompt?: string }>();
   const appId = String(params.id ?? "") as AppId;
@@ -750,77 +748,130 @@ export default function AppInUseScreen() {
     [host, wholeAppSnapshotAt],
   );
 
+  const moreItems: MenuItem[] = [
+    {
+      key: "change",
+      label: "Change this app",
+      subtitle: "Ask Helm to add, edit, or rearrange parts",
+      icon: "edit",
+      disabled: isOffline,
+      onPress: () => {
+        setChangeFocus(undefined);
+        setChangePrompt(undefined);
+        setChangeOpen(true);
+      },
+    },
+    {
+      key: "history",
+      label: "History & go back",
+      subtitle: "See earlier versions and go back to any of them",
+      icon: "clock",
+      onPress: () => setHistoryOpen(true),
+    },
+    {
+      key: "share",
+      label: summary?.origin ? "Share the new version" : "Share with the company",
+      subtitle: "Let teammates find and use this app",
+      icon: "share",
+      disabled: isOffline,
+      onPress: () => setShareOpen(true),
+    },
+    ...(summary?.origin
+      ? [{
+          key: "updates",
+          label: "Check for updates",
+          subtitle: "See if the company shared a newer version",
+          icon: "refresh" as const,
+          disabled: isOffline,
+          onPress: () => void handleCheckUpdates(),
+        }]
+      : []),
+  ];
+
+  const pageMenuItems: MenuItem[] = navigablePages.map(([pageId, item]) => ({
+    key: pageId,
+    label: item.name,
+    selected: pageId === entry?.pageId,
+    onPress: () => {
+      if (pageId !== entry?.pageId) setStack([{ pageId, params: {}, state: {} }]);
+    },
+  }));
+
   return (
-    <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: c.canvas }} edges={["top", "left", "right"]}>
       {/* Compact header: NEVER hides or clips the app title even at 360–390px */}
       <View
         style={{
+          minHeight: layout.headerHeight,
           flexDirection: "row",
           alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 6,
-          paddingVertical: 6,
+          gap: space.xxs,
+          paddingLeft: space.xs,
+          paddingRight: space.xs,
+          paddingVertical: space.xxs,
           borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: c.line,
-          backgroundColor: c.bg,
+          backgroundColor: c.canvas,
         }}
       >
-        <Pressable
-          accessibilityRole="button"
+        <IconButton
+          icon="chevron-left"
           accessibilityLabel="Back"
-          hitSlop={6}
           onPress={() => {
             if (stack.length > 1) setStack((cur) => cur.slice(0, -1));
             else if (router.canGoBack()) router.back();
             else router.replace("/apps" as Href);
           }}
-          style={({ pressed }) => ({
-            minWidth: 44,
-            minHeight: 44,
-            alignItems: "center",
-            justifyContent: "center",
-            opacity: pressed ? 0.6 : 1,
-          })}
-        >
-          <ChevronLeftIcon size={18} color={c.text} />
-        </Pressable>
+        />
 
         {doc && navigablePages.length > 1 && !entry?.auto ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${appTitle} pages`}
             onPress={() => setPagesMenuOpen(true)}
-            style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, justifyContent: "center", gap: 1, opacity: pressed ? 0.7 : 1 })}
+            style={({ pressed }) => ({
+              flex: 1,
+              minWidth: 0,
+              minHeight: 44,
+              justifyContent: "center",
+              gap: 1,
+              paddingHorizontal: space.xxs,
+              borderRadius: radius.sm,
+              backgroundColor: pressed ? c.press : "transparent",
+            })}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Text
                 accessibilityRole="header"
+                variant="title"
+                weight="semibold"
                 numberOfLines={1}
                 adjustsFontSizeToFit
                 minimumFontScale={0.85}
-                style={{ color: c.text, fontSize: 15.5, fontWeight: "700", letterSpacing: -0.3, flexShrink: 1 }}
+                style={{ flexShrink: 1 }}
               >
                 {appTitle}
               </Text>
-              <ChevronDownIcon size={12} color={c.muted} />
+              <Icon name="chevron-down" size={14} color={c.subtle} />
             </View>
             {headerSubtitle ? (
-              <Text numberOfLines={1} style={[s.muted, { fontSize: 12 }]}>{headerSubtitle}</Text>
+              <Text variant="caption" tone="muted" numberOfLines={1}>{headerSubtitle}</Text>
             ) : null}
           </Pressable>
         ) : (
-          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 1, paddingHorizontal: space.xxs }}>
             <Text
               accessibilityRole="header"
+              variant="title"
+              weight="semibold"
               numberOfLines={1}
               adjustsFontSizeToFit
               minimumFontScale={0.85}
-              style={{ color: c.text, fontSize: 15.5, fontWeight: "700", letterSpacing: -0.3 }}
             >
               {appTitle}
             </Text>
             {headerSubtitle ? (
-              <Text numberOfLines={1} style={[s.muted, { fontSize: 12 }]}>{headerSubtitle}</Text>
+              <Text variant="caption" tone="muted" numberOfLines={1}>{headerSubtitle}</Text>
             ) : null}
           </View>
         )}
@@ -839,58 +890,31 @@ export default function AppInUseScreen() {
             />
           ) : null}
           {!wholeAppSnapshotAt ? (
-            <Pressable
-              accessibilityRole="button"
+            <IconButton
+              icon="refresh"
               accessibilityLabel="Refresh"
-              accessibilityState={{ disabled: isOffline, busy: loading || refreshing }}
               disabled={isOffline}
+              loading={loading || refreshing}
               onPress={() => void refreshAll()}
-              style={({ pressed }) => ({
-                minWidth: 44,
-                minHeight: 44,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: isOffline ? 0.4 : pressed ? 0.65 : 1,
-              })}
-            >
-              {loading || refreshing ? <ActivityIndicator size="small" color={c.text} /> : <RefreshIcon size={17} color={c.text} />}
-            </Pressable>
+            />
           ) : null}
           {doc ? (
-            <Pressable
-              accessibilityRole="button"
+            <IconButton
+              icon="edit"
               accessibilityLabel="Change"
               onPress={() => {
                 setChangeFocus(undefined);
                 setChangePrompt(undefined);
                 setChangeOpen(true);
               }}
-              style={({ pressed }) => ({
-                minWidth: 44,
-                minHeight: 44,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: pressed ? 0.65 : 1,
-              })}
-            >
-              <PencilIcon size={17} color={c.text} />
-            </Pressable>
+            />
           ) : null}
           {doc ? (
-            <Pressable
-              accessibilityRole="button"
+            <IconButton
+              icon="more"
               accessibilityLabel="More options"
               onPress={() => setMoreOpen(true)}
-              style={({ pressed }) => ({
-                minWidth: 44,
-                minHeight: 44,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: pressed ? 0.65 : 1,
-              })}
-            >
-              <MoreIcon size={18} color={c.text} />
-            </Pressable>
+            />
           ) : null}
         </View>
       </View>
@@ -900,19 +924,19 @@ export default function AppInUseScreen() {
         <View
           accessibilityRole="alert"
           style={{
-            backgroundColor: c.goldDark,
-            borderBottomWidth: 1,
-            borderBottomColor: c.gold + "55",
-            paddingHorizontal: 14,
-            paddingVertical: 8,
+            backgroundColor: c.warnSoft,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: c.line,
+            paddingHorizontal: space.gutter,
+            paddingVertical: space.sm,
             gap: 2,
           }}
         >
-          <Text style={{ color: c.gold, fontSize: 13, fontWeight: "800" }}>
-            You're offline{lastUpdatedIso ? ` · this is from ${shortClockTime(lastUpdatedIso)}` : ""}
+          <Text variant="meta" weight="medium" tone="warn">
+            You&apos;re offline{lastUpdatedIso ? ` · this is from ${shortClockTime(lastUpdatedIso)}` : ""}
           </Text>
-          <Text style={{ color: c.text, fontSize: 12 }}>
-            You can read what was loaded last. Actions, forms, and changes wait until you're back online — nothing is sent silently later.
+          <Text variant="caption" tone="muted">
+            You can read what was loaded last. Actions, forms, and changes wait until you&apos;re back online — nothing is sent silently later.
           </Text>
         </View>
       ) : null}
@@ -920,34 +944,38 @@ export default function AppInUseScreen() {
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView
           keyboardShouldPersistTaps="handled"
-          contentContainerStyle={[s.page, { paddingHorizontal: 14, paddingTop: 10, gap: 12, paddingBottom: footActions.length > 0 ? 24 : 36 }]}
+          contentContainerStyle={{
+            width: "100%",
+            maxWidth: layout.maxContentWidth,
+            alignSelf: "center",
+            paddingHorizontal: space.gutter,
+            paddingTop: space.md,
+            gap: space.md,
+            paddingBottom: footActions.length > 0 ? 24 : 36,
+          }}
           refreshControl={
             !isOffline ? (
-              <RefreshControl refreshing={refreshing} onRefresh={() => void refreshAll()} tintColor={c.muted} colors={[c.accent]} />
+              <RefreshControl refreshing={refreshing} onRefresh={() => void refreshAll()} tintColor={c.subtle} colors={[c.accent]} />
             ) : undefined
           }
         >
           {!connection.url ? (
-            <EmptyState title="Not connected yet" body="Connect to your computer on the Helm tab to open apps." />
+            <EmptyState icon="computer" title="Not connected yet" body="Connect your computer in Settings to open apps." />
           ) : null}
 
           {appError ? (
-            <Banner
-              tone="red"
-              title="Couldn't open this app"
-              body={appError}
-              action={!isOffline ? <Button size="sm" label="Try again" onPress={() => void refreshAll()} /> : undefined}
-            />
+            <ErrorLine error={appError} onRetry={!isOffline ? () => void refreshAll() : undefined} />
           ) : null}
 
-          <Feedback {...feedback} />
-
-          {!doc && !appError && online ? (
-            <View style={[s.row, { justifyContent: "center", paddingVertical: 28 }]}>
-              <ActivityIndicator color={c.accent} />
-              <Text style={s.muted}>Opening app…</Text>
-            </View>
+          {feedback?.text ? (
+            feedback.error ? (
+              <ErrorLine error={feedback.text} onDismiss={() => setFeedback(undefined)} />
+            ) : (
+              <Text variant="meta" tone="ok" accessibilityLiveRegion="polite">{feedback.text}</Text>
+            )
           ) : null}
+
+          {!doc && !appError && online ? <DelayedSpinner label="Opening app…" /> : null}
 
           {/* Compact one-line News, Held-back & Question above the page (never on a record's page) */}
           {!isRecordPage && summary?.news && !summary.news.dismissedAt && isRealUpdateWords(summary.news.words) ? (
@@ -978,32 +1006,26 @@ export default function AppInUseScreen() {
 
           {/* Automatic record page banner */}
           {entry?.auto ? (
-            <Banner
-              tone="accent"
-              title={`Automatic ${entry.auto.resource} page`}
-              body="Built on the spot from your connection."
-              action={
-                <View style={s.actions}>
-                  <Button
-                    size="sm"
-                    tone="primary"
-                    label="Change this page"
-                    loading={promotingAuto}
-                    disabled={isOffline}
-                    onPress={() => void promoteAutoPage()}
-                  />
-                </View>
-              }
-            />
+            <View style={{ backgroundColor: c.surface, borderRadius: radius.sm, padding: space.md, gap: space.sm }}>
+              <Text variant="meta" weight="medium">
+                Automatic {entry.auto.resource} page
+              </Text>
+              <Text variant="meta" tone="muted">
+                Built on the spot from your connection.
+              </Text>
+              <Button
+                size="sm"
+                tone="primary"
+                label="Change this page"
+                loading={promotingAuto}
+                disabled={isOffline}
+                onPress={() => void promoteAutoPage()}
+              />
+            </View>
           ) : null}
 
           {pageError ? (
-            <Banner
-              tone="red"
-              title="Page couldn't refresh"
-              body={pageError}
-              action={!isOffline ? <Button size="sm" label="Try again" onPress={() => setReloadTick((n) => n + 1)} /> : undefined}
-            />
+            <ErrorLine error={pageError} onRetry={!isOffline ? () => setReloadTick((n) => n + 1) : undefined} />
           ) : null}
 
           {/* Main page content */}
@@ -1015,18 +1037,18 @@ export default function AppInUseScreen() {
           <SafeAreaView
             edges={["bottom"]}
             style={{
-              backgroundColor: c.panel,
-              borderTopWidth: 1,
+              backgroundColor: c.surface,
+              borderTopWidth: StyleSheet.hairlineWidth,
               borderTopColor: c.line,
-              paddingHorizontal: 14,
+              paddingHorizontal: space.gutter,
               paddingVertical: 10,
             }}
           >
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
               {footActions.map((act) => (
                 <Button
                   key={act.key}
-                  tone={act.tone === "danger" ? "danger" : act.tone === "accent" ? "primary" : "normal"}
+                  tone={act.tone === "danger" ? "danger" : act.tone === "accent" ? "primary" : "secondary"}
                   label={act.label}
                   disabled={act.disabled || isOffline}
                   onPress={act.onPress}
@@ -1038,67 +1060,12 @@ export default function AppInUseScreen() {
         ) : null}
       </KeyboardAvoidingView>
 
-      {/* More options sheet */}
-      <ModalSheet visible={moreOpen} onClose={() => setMoreOpen(false)} title={appTitle}>
-        <ListRow
-          title="Change this app"
-          subtitle="Ask Helm to add, edit, or rearrange parts"
-          disabled={isOffline}
-          onPress={() => {
-            setMoreOpen(false);
-            setChangeFocus(undefined);
-            setChangePrompt(undefined);
-            setChangeOpen(true);
-          }}
-        />
-        <ListRow
-          title="History & go back"
-          subtitle="See earlier versions and go back to any of them"
-          onPress={() => {
-            setMoreOpen(false);
-            setHistoryOpen(true);
-          }}
-        />
-        <ListRow
-          title={summary?.origin ? "Share the new version" : "Share with the company"}
-          subtitle="Let teammates find and use this app"
-          disabled={isOffline}
-          onPress={() => {
-            setMoreOpen(false);
-            setShareOpen(true);
-          }}
-        />
-        {summary?.origin ? (
-          <ListRow
-            title="Check for updates"
-            subtitle="See if the company shared a newer version"
-            disabled={isOffline}
-            onPress={() => void handleCheckUpdates()}
-          />
-        ) : null}
-      </ModalSheet>
+      {/* More options menu */}
+      <Menu open={moreOpen} onClose={() => setMoreOpen(false)} title={appTitle} items={moreItems} />
 
-      {/* Confirm write action sheet */}
-      {/* Pages switcher sheet (opened by tapping the app title in the header) */}
+      {/* Pages switcher menu */}
       {doc && navigablePages.length > 1 ? (
-        <ModalSheet visible={pagesMenuOpen} onClose={() => setPagesMenuOpen(false)} title={`${appTitle} pages`}>
-          <View style={{ gap: 8 }}>
-            {navigablePages.map(([pageId, item]) => {
-              const isCurrent = pageId === entry?.pageId;
-              return (
-                <Button
-                  key={pageId}
-                  tone={isCurrent ? "primary" : "normal"}
-                  label={item.name}
-                  onPress={() => {
-                    setPagesMenuOpen(false);
-                    if (!isCurrent) setStack([{ pageId, params: {}, state: {} }]);
-                  }}
-                />
-              );
-            })}
-          </View>
-        </ModalSheet>
+        <Menu open={pagesMenuOpen} onClose={() => setPagesMenuOpen(false)} title={`${appTitle} pages`} items={pageMenuItems} />
       ) : null}
 
       <ConfirmActionSheet
