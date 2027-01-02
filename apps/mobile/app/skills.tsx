@@ -18,6 +18,13 @@ interface Draft {
   effort: SkillEffort | null;
 }
 
+const EFFORT_LABELS: Record<SkillEffort, string> = {
+  low: "Quick",
+  medium: "Normal",
+  high: "Thorough",
+  xhigh: "Deep",
+};
+
 const draftOf = (skill?: Skill): Draft => ({
   slug: skill?.slug ?? "",
   title: skill?.title ?? "",
@@ -98,7 +105,7 @@ export default function SkillsScreen() {
     if (!open) return;
     const slug = draft.slug.trim();
     if (!SkillSlug.safeParse(slug).success) {
-      setSheetError("Slug: lowercase letters, digits, and dashes only.");
+      setSheetError("Short name: lowercase letters, numbers, and dashes only.");
       return;
     }
     if (!draft.title.trim()) {
@@ -172,7 +179,7 @@ export default function SkillsScreen() {
                 selected={includeArchived}
                 onPress={() => setFilterMenu(true)}
               />
-              <Button size="sm" tone="primary" label="New" icon="plus" onPress={startNew} />
+              <IconButton icon="plus" accessibilityLabel="New skill" onPress={startNew} />
             </>
           ) : undefined
         }
@@ -219,23 +226,31 @@ export default function SkillsScreen() {
 
               {skills === undefined ? (
                 <DelayedSpinner />
+              ) : builtins.length === 0 && custom.length === 0 ? (
+                <EmptyState
+                  icon="skills"
+                  title="No skills yet"
+                  body="Write instructions for how you like vendor payments, returns, or daily checks handled."
+                />
               ) : (
                 <View style={styles.sections}>
-                  {custom.length === 0 ? (
-                    <EmptyState
-                      icon="skills"
-                      title="No custom skills yet"
-                      body="Write a runbook for how you like vendor payments, travel booking, or deploys handled."
-                    />
-                  ) : (
-                    <Section title="Custom" detail={String(custom.length)}>
+                  {custom.length > 0 ? (
+                    <Section title="Yours" detail={String(custom.length)}>
                       {custom.map(renderRow)}
                     </Section>
-                  )}
+                  ) : null}
 
                   {builtins.length > 0 ? (
                     <Section title="Built-in" detail={String(builtins.length)}>
                       {builtins.map(renderRow)}
+                    </Section>
+                  ) : null}
+
+                  {custom.length === 0 ? (
+                    <Section title="Yours">
+                      <View style={styles.gutterPad}>
+                        <Text variant="meta" tone="muted">No custom skills yet</Text>
+                      </View>
                     </Section>
                   ) : null}
                 </View>
@@ -309,7 +324,7 @@ export default function SkillsScreen() {
             />
             {open.creating ? (
               <Field
-                label="Slug"
+                label="Short name"
                 value={draft.slug}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -321,23 +336,23 @@ export default function SkillsScreen() {
               />
             ) : (
               <Text variant="caption" tone="subtle" mono>
-                /{draft.slug} · slugs never change
+                /{draft.slug} · cannot change later
               </Text>
             )}
             <Field
               label="Description"
               value={draft.description}
               maxLength={500}
-              placeholder="When should the agent read this?"
+              placeholder="When should Helm use this?"
               onChangeText={(description) => setDraft((now) => ({ ...now, description }))}
             />
             <View style={styles.effortGroup}>
-              <Text variant="meta" weight="medium" tone="muted">Default effort</Text>
+              <Text variant="meta" weight="medium" tone="muted">Thinking depth</Text>
               <FilterStrip
                 scrollable
                 options={[
-                  { value: "__default__", label: "Agent default" },
-                  ...SkillEffort.options.map((effort) => ({ value: effort, label: effort })),
+                  { value: "__default__", label: "Default" },
+                  ...SkillEffort.options.map((effort) => ({ value: effort, label: EFFORT_LABELS[effort] })),
                 ]}
                 value={draft.effort ?? "__default__"}
                 onChange={(next) => setDraft((now) => ({ ...now, effort: next === "__default__" ? null : (next as SkillEffort) }))}
@@ -345,11 +360,11 @@ export default function SkillsScreen() {
               />
             </View>
             <Field
-              label="Runbook (Markdown)"
+              label="Instructions"
               value={draft.body}
               onChangeText={(body) => setDraft((now) => ({ ...now, body }))}
               multiline
-              accessibilityLabel="Runbook"
+              accessibilityLabel="Instructions"
               placeholder={"# Vendor payments\n\n- Always confirm the amount…"}
               style={styles.runbookInput}
             />
@@ -360,8 +375,8 @@ export default function SkillsScreen() {
             <Text variant="caption" tone="subtle" mono>
               {[
                 `/${current.slug}`,
-                current.builtin ? "Built-in" : "Custom",
-                current.defaultEffort ? `${current.defaultEffort} effort` : undefined,
+                current.builtin ? "Built-in" : "Yours",
+                current.defaultEffort ? EFFORT_LABELS[current.defaultEffort] : undefined,
                 current.archivedAt ? "Archived" : undefined,
               ].filter(Boolean).join(" · ")}
             </Text>
@@ -376,7 +391,7 @@ export default function SkillsScreen() {
             ) : current.body.trim() ? (
               <MarkdownText text={current.body} />
             ) : (
-              <Text variant="meta" tone="muted">This skill has no runbook yet.</Text>
+              <Text variant="meta" tone="muted">No instructions written yet.</Text>
             )}
             <ErrorLine error={sheetError} />
           </View>
@@ -392,7 +407,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: space.xxl,
-    paddingTop: space.xs,
+    paddingTop: space.md,
   },
   inner: {
     width: "100%",

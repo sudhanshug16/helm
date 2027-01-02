@@ -9,7 +9,7 @@ import type {
 } from "@helm/protocol";
 import { formatElapsed } from "../src/components/chat";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, IconButton, Menu, Row, ScreenHeader, Section, Sheet,
+  Button, DelayedSpinner, ErrorLine, Field, FilterStrip, Icon, IconButton, Menu, Row, ScreenHeader, Section, Sheet,
   StatusDot, Text, type MenuItem,
 } from "../src/components/kit";
 import { VoiceWaveform } from "../src/components/TaskPrimitives";
@@ -19,12 +19,19 @@ import { useDictation, useHelm, useToday } from "../src/lib/helm";
 import { layout, space, useThemeColors } from "../src/lib/theme";
 
 const PROVIDERS: readonly DictationProvider[] = ["auto", "sarvam", "groq", "openai", "gemini", "local-http", "local-cli"];
-const SARVAM_MODES: readonly SarvamOutputMode[] = ["translit", "transcribe", "translate", "codemix"];
+const SARVAM_MODES: ReadonlyArray<{ value: SarvamOutputMode; label: string; subtitle: string }> = [
+  { value: "translit", label: "English letters", subtitle: "Hindi and Indian speech in English letters" },
+  { value: "transcribe", label: "Original script", subtitle: "Native script such as Devanagari or Tamil" },
+  { value: "translate", label: "Translate to English", subtitle: "Turn Indian speech into English" },
+  { value: "codemix", label: "Mixed script", subtitle: "Mix native script and English words" },
+];
+const sarvamModeLabel = (mode?: SarvamOutputMode) =>
+  SARVAM_MODES.find((entry) => entry.value === mode)?.label ?? "English letters";
 const GEMINI_MODES: readonly GeminiTranscribeMode[] = ["SMART", "VERBATIM"];
 const POLISH_PROVIDERS: readonly DictationPolishProvider[] = ["auto", "groq", "openai", "gemini", "anthropic"];
 const MODES = [
   { value: "dictate", label: "Dictate" },
-  { value: "agent", label: "Talk to Agent" },
+  { value: "agent", label: "Talk to Helm" },
 ] as const;
 
 const threadRoute = (id: string) => `/thread/${id}` as Href;
@@ -50,7 +57,7 @@ const VOICE_EVENT_LABELS: Record<VoiceEvent["type"], string> = {
   transcribed: "Transcribed",
   inserted: "Inserted",
   copied: "Copied",
-  dispatched: "Sent to agent",
+  dispatched: "Sent to Helm",
   error: "Error",
 };
 const VOICE_SOURCE_LABELS: Record<string, string> = { ime: "Keyboard", overlay: "Bubble", app: "In-app" };
@@ -213,22 +220,23 @@ export default function VoiceScreen() {
     return {
       key: id,
       label: info?.label ?? (id === "auto" ? "Auto" : id),
-      subtitle: id === "auto" ? "Picks the best available engine" : info?.detail,
+      subtitle: id === "auto" ? "Picks the best available service" : info?.detail,
       selected: selectedProvider === id,
       onPress: () => { if (selectedProvider !== id) void save({ provider: id }); },
     };
   });
 
-  const sarvamMenuItems: MenuItem[] = SARVAM_MODES.map((mode) => ({
-    key: mode,
-    label: mode,
-    selected: config?.sarvamMode === mode,
-    onPress: () => { if (config?.sarvamMode !== mode) void save({ sarvamMode: mode }); },
+  const sarvamMenuItems: MenuItem[] = SARVAM_MODES.map((entry) => ({
+    key: entry.value,
+    label: entry.label,
+    subtitle: entry.subtitle,
+    selected: config?.sarvamMode === entry.value,
+    onPress: () => { if (config?.sarvamMode !== entry.value) void save({ sarvamMode: entry.value }); },
   }));
 
   const geminiMenuItems: MenuItem[] = GEMINI_MODES.map((mode) => ({
     key: mode,
-    label: mode === "SMART" ? "Smart" : "Verbatim",
+    label: mode === "SMART" ? "Smart" : "Exact words",
     selected: config?.geminiMode === mode,
     onPress: () => { if (config?.geminiMode !== mode) void save({ geminiMode: mode }); },
   }));
@@ -296,7 +304,7 @@ export default function VoiceScreen() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={
-                      recording ? "Stop and process" : dictation.mode === "agent" ? "Start talking to agent" : "Start dictation"
+                      recording ? "Stop and process" : dictation.mode === "agent" ? "Start talking to Helm" : "Start dictation"
                     }
                     disabled={working || !connection.url}
                     onPress={() => void toggleMic()}
@@ -323,9 +331,9 @@ export default function VoiceScreen() {
                         : dictation.phase === "transcribing"
                           ? "Transcribing…"
                           : dictation.phase === "sending"
-                            ? "Sending to your agent…"
+                            ? "Sending to Helm…"
                             : dictation.mode === "agent"
-                              ? "Tap to talk to your agent"
+                              ? "Tap to talk to Helm"
                               : "Tap to dictate"}
                   </Text>
 
@@ -397,7 +405,7 @@ export default function VoiceScreen() {
                 <>
                   <Row
                     title="Voice keyboard"
-                    subtitle="Dictate or talk to your agent in any app"
+                    subtitle="Dictate or talk to Helm in any app"
                     value={capabilities?.voiceImeSelected ? "Active" : capabilities?.voiceImeEnabled ? "Enabled" : "Off"}
                     leading={<StatusDot tone={capabilities?.voiceImeSelected ? "ok" : "warn"} size={8} />}
                     trailing={
@@ -523,13 +531,18 @@ export default function VoiceScreen() {
             {/* Speech settings */}
             <Section title="Speech settings" detail={!online && connection.url ? "Offline" : undefined}>
               {!connection.url ? (
-                <EmptyState
-                  icon="computer"
-                  title="Connect your computer"
-                  body="Speech settings, dictionary, snippets, and history live on your computer."
-                  actionLabel="Connect"
-                  onAction={() => router.push("/join")}
-                />
+                <View style={styles.quietEmpty}>
+                  <Text variant="meta" tone="muted">
+                    Connect your computer to change speech settings, dictionary, and snippets.
+                  </Text>
+                  <Button
+                    size="sm"
+                    tone="secondary"
+                    label="Connect"
+                    style={styles.selfStart}
+                    onPress={() => router.push("/join")}
+                  />
+                </View>
               ) : !online ? (
                 <View style={styles.gutterPad}>
                   <Text variant="meta" tone="muted">
@@ -542,33 +555,33 @@ export default function VoiceScreen() {
                 <>
                   {status ? (
                     <Row
-                      title={status.ready ? "Speech ready" : "No speech engine available"}
+                      title={status.ready ? "Speech ready" : "Speech service needed"}
                       leading={<StatusDot tone={status.ready ? "ok" : "danger"} size={8} />}
                     />
                   ) : null}
                   <Row
-                    title="Provider"
+                    title="Speech service"
                     value={providerLabel}
                     chevron
                     onPress={() => setProviderMenu(true)}
                   />
                   {selectedProvider === "auto" || selectedProvider === "sarvam" ? (
-                    <Row title="Sarvam mode" value={config.sarvamMode} chevron onPress={() => setSarvamMenu(true)} />
+                    <Row title="Indian languages" value={sarvamModeLabel(config.sarvamMode)} chevron onPress={() => setSarvamMenu(true)} />
                   ) : null}
                   {selectedProvider === "auto" || selectedProvider === "gemini" ? (
                     <Row
-                      title="Gemini mode"
-                      value={config.geminiMode === "SMART" ? "Smart" : "Verbatim"}
+                      title="Transcription style"
+                      value={config.geminiMode === "SMART" ? "Smart" : "Exact words"}
                       chevron
                       onPress={() => setGeminiMenu(true)}
                     />
                   ) : null}
                   <View style={styles.langRow}>
                     <Field
-                      label="Language hint"
+                      label="Spoken language"
                       value={language}
                       onChangeText={setLanguage}
-                      placeholder="Auto-detect (e.g. en-IN, en)"
+                      placeholder="Auto-detect (e.g. en-IN, hi-IN)"
                       autoCapitalize="none"
                       autoCorrect={false}
                       maxLength={16}
@@ -591,11 +604,11 @@ export default function VoiceScreen() {
                     ) : null}
                   </View>
                   <Row
-                    title="Polish & cleanup"
+                    title="Clean up wording"
                     subtitle="Fix punctuation and drop filler words"
                     trailing={
                       <Switch
-                        accessibilityLabel="Polish & cleanup"
+                        accessibilityLabel="Clean up wording"
                         value={config.polish}
                         onValueChange={(polish) => void save({ polish })}
                         thumbColor={config.polish ? c.ok : c.subtle}
@@ -605,7 +618,7 @@ export default function VoiceScreen() {
                   />
                   {config.polish ? (
                     <Row
-                      title="Polish engine"
+                      title="Cleanup AI"
                       value={config.polishProvider === "auto" ? "Auto" : config.polishProvider}
                       subtitle={status?.polishDetail}
                       chevron
@@ -613,11 +626,11 @@ export default function VoiceScreen() {
                     />
                   ) : null}
                   <Row
-                    title="Recognition hints"
-                    subtitle="Feed dictionary words to speech recognition"
+                    title="Use dictionary while listening"
+                    subtitle="Helps recognize your saved names and terms"
                     trailing={
                       <Switch
-                        accessibilityLabel="Recognition hints"
+                        accessibilityLabel="Use dictionary while listening"
                         value={config.recognitionHints}
                         onValueChange={(recognitionHints) => void save({ recognitionHints })}
                         thumbColor={config.recognitionHints ? c.ok : c.subtle}
@@ -626,11 +639,11 @@ export default function VoiceScreen() {
                     }
                   />
                   <Row
-                    title="Auto-insert"
-                    subtitle="Type into the focused field instead of copying"
+                    title="Type into open box"
+                    subtitle="Type directly into the active field instead of copying"
                     trailing={
                       <Switch
-                        accessibilityLabel="Auto-insert"
+                        accessibilityLabel="Type into open box"
                         value={config.autoPaste}
                         onValueChange={(autoPaste) => void save({ autoPaste })}
                         thumbColor={config.autoPaste ? c.ok : c.subtle}
@@ -640,7 +653,7 @@ export default function VoiceScreen() {
                   />
                   {config.model ? (
                     <View style={styles.gutterPad}>
-                      <Text variant="caption" tone="subtle" mono>Model override: {config.model}</Text>
+                      <Text variant="caption" tone="subtle" mono>Model: {config.model}</Text>
                     </View>
                   ) : null}
                 </>
@@ -751,7 +764,7 @@ export default function VoiceScreen() {
                       formatWhen(entry.createdAt),
                       formatElapsed(entry.durationMs),
                       entry.provider || undefined,
-                      entry.polished ? "Polished" : undefined,
+                      entry.polished ? "Cleaned up" : undefined,
                       entry.appName || undefined,
                     ].filter(Boolean);
                     return (
@@ -792,10 +805,10 @@ export default function VoiceScreen() {
         </ScrollView>
       </KeyboardAvoidingView>
 
-      <Menu open={providerMenu} onClose={() => setProviderMenu(false)} title="Speech provider" items={providerMenuItems} />
-      <Menu open={sarvamMenu} onClose={() => setSarvamMenu(false)} title="Sarvam mode" items={sarvamMenuItems} />
-      <Menu open={geminiMenu} onClose={() => setGeminiMenu(false)} title="Gemini mode" items={geminiMenuItems} />
-      <Menu open={polishMenu} onClose={() => setPolishMenu(false)} title="Polish engine" items={polishMenuItems} />
+      <Menu open={providerMenu} onClose={() => setProviderMenu(false)} title="Speech service" items={providerMenuItems} />
+      <Menu open={sarvamMenu} onClose={() => setSarvamMenu(false)} title="Indian languages" items={sarvamMenuItems} />
+      <Menu open={geminiMenu} onClose={() => setGeminiMenu(false)} title="Transcription style" items={geminiMenuItems} />
+      <Menu open={polishMenu} onClose={() => setPolishMenu(false)} title="Cleanup AI" items={polishMenuItems} />
 
       <Sheet
         open={dictSheet}
@@ -804,10 +817,10 @@ export default function VoiceScreen() {
         footer={<Button tone="primary" fullWidth label="Add term" disabled={!term.trim()} onPress={() => void addTerm()} />}
       >
         <Field
-          label="Term"
+          label="Word or name"
           value={term}
           onChangeText={setTerm}
-          placeholder="e.g. Helm, Sarvam, Kubernetes"
+          placeholder="e.g. FreshFold, Priya, Indiranagar"
           autoCorrect={false}
           maxLength={80}
           autoFocus
@@ -849,7 +862,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: space.xxl,
-    paddingTop: space.xs,
+    paddingTop: space.md,
   },
   inner: {
     width: "100%",
@@ -909,5 +922,12 @@ const styles = StyleSheet.create({
   },
   flex1: {
     flex: 1,
+  },
+  quietEmpty: {
+    paddingHorizontal: space.gutter,
+    gap: space.sm,
+  },
+  selfStart: {
+    alignSelf: "flex-start",
   },
 });

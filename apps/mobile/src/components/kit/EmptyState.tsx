@@ -68,7 +68,7 @@ const styles = StyleSheet.create({
     marginBottom: space.xxs,
   },
   body: {
-    maxWidth: 300,
+    maxWidth: 256,
   },
   action: {
     marginTop: space.md,

@@ -7,7 +7,7 @@ import {
   type AgentRole, type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, IconButton, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
   type StatusTone,
 } from "../../src/components/kit";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
@@ -444,11 +444,9 @@ export default function AppsScreen() {
         title="Apps"
         right={
           tab === "apps" ? (
-            <Button
-              label="New app"
-              tone="primary"
-              size="sm"
+            <IconButton
               icon="plus"
+              accessibilityLabel="New app"
               disabled={!online}
               onPress={() => {
                 setActionError(undefined);
@@ -456,11 +454,9 @@ export default function AppsScreen() {
               }}
             />
           ) : tab === "schedules" ? (
-            <Button
-              label="New schedule"
-              tone="primary"
-              size="sm"
+            <IconButton
               icon="plus"
+              accessibilityLabel="New schedule"
               disabled={!online}
               onPress={() => router.push("/schedule/new" as Href)}
             />
@@ -526,7 +522,7 @@ export default function AppsScreen() {
               <EmptyState
                 icon="clock"
                 title="No schedules yet"
-                body="Set up repeating checks, one-time reminders, or event triggers."
+                body="Set up repeating checks, reminders, or automatic replies."
                 actionLabel={online ? "New schedule" : undefined}
                 onAction={online ? () => router.push("/schedule/new" as Href) : undefined}
               />
@@ -585,7 +581,7 @@ export default function AppsScreen() {
                 <EmptyState
                   icon="apps"
                   title="No apps yet"
-                  body="Describe what you want — like “Today's late orders with a button to message the driver” — and Helm will build it."
+                  body="Describe what you need — like today’s late orders — and Helm builds it."
                 />
               ) : !hasMatches ? (
                 <EmptyState
@@ -690,6 +686,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   stripWrap: {
+    paddingTop: space.md,
     paddingBottom: space.sm,
   },
   scrollContent: {

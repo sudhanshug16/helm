@@ -516,7 +516,7 @@ export default function ScheduleScreen() {
                       autoCapitalize="none"
                       autoCorrect={false}
                     />
-                    <Button size="sm" tone="ghost" label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
+                    <Button size="sm" tone="ghost" style={styles.selfStart} label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
                     {showMore ? (
                       <View style={styles.subGroup}>
                         <Field label="Cron expression" value={cron} onChangeText={updateCron} placeholder="0 9 * * 1-5" autoCapitalize="none" autoCorrect={false} />
@@ -530,7 +530,7 @@ export default function ScheduleScreen() {
                   <View style={styles.subGroup}>
                     <Field label="Date (YYYY-MM-DD)" value={onceDate} onChangeText={setOnceDate} placeholder="2027-01-04" autoCapitalize="none" autoCorrect={false} />
                     <Field label="Time (24-hour, HH:MM)" value={onceTime} onChangeText={setOnceTime} placeholder="09:00" autoCapitalize="none" autoCorrect={false} />
-                    <Button size="sm" tone="ghost" label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
+                    <Button size="sm" tone="ghost" style={styles.selfStart} label={showMore ? "Hide more" : "More"} onPress={() => setShowMore((open) => !open)} />
                     {showMore ? (
                       <Field label="Timezone" value={timezone} onChangeText={setTimezone} placeholder={defaultTz} autoCapitalize="none" autoCorrect={false} />
                     ) : null}
@@ -576,10 +576,10 @@ export default function ScheduleScreen() {
             ) : null}
 
             {!isNew && runs ? (
-              <Section title="Recent turns" detail={runs.length ? String(runs.length) : undefined}>
+              <Section title="Recent runs" detail={runs.length ? String(runs.length) : undefined}>
                 {runs.length === 0 ? (
                   <View style={styles.gutterPad}>
-                    <Text variant="meta" tone="muted">No turns yet. Tap Run now to try it.</Text>
+                    <Text variant="meta" tone="muted">Has not run yet. Tap Run now to try it.</Text>
                   </View>
                 ) : (
                   runs.map((run) => {
@@ -615,7 +615,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: space.xxl,
-    paddingTop: space.xs,
+    paddingTop: space.md,
   },
   inner: {
     width: "100%",
@@ -665,5 +665,8 @@ const styles = StyleSheet.create({
   },
   flex1: {
     flex: 1,
+  },
+  selfStart: {
+    alignSelf: "flex-start",
   },
 });
