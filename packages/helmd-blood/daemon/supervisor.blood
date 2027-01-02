@@ -226,6 +226,10 @@ priv fn is_blood_rpc_method(m: str, params_is_obj: bool, params_raw: str, allow_
         || m == "threads.get"
         || m == "threads.search"
         || m == "threads.find"
+        || m == "memory.matters.list"
+        || m == "memory.matters.get"
+        || m == "memory.matters.search"
+        || m == "triggers.list"
         || (allow_fault_inject && m == "_test.trap")
     {
         return true

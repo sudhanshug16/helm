@@ -105,5 +105,11 @@ pub fn handle_blood_rpc(
     if method == "threads.search" { return rpc_threads_search(helm_db, id, params_raw) }
     if method == "threads.find" { return rpc_threads_find(helm_db, id, params_raw) }
 
+    // Wave 1 / Group 4B-2 read RPCs (memory matters + hybrid search + triggers.list)
+    if method == "memory.matters.list" { return rpc_matters_list(helm_db, id, params_raw) }
+    if method == "memory.matters.get" { return rpc_matters_get(helm_db, id, params_raw) }
+    if method == "memory.matters.search" { return rpc_matters_search(helm_db, id, params_raw) }
+    if method == "triggers.list" { return rpc_triggers_list(helm_db, id) }
+
     (200u16, helmd_protocol.rpc_error_json(id, "not_found", "unknown blood rpc method"))
 }

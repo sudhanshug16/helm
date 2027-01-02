@@ -1,0 +1,1605 @@
+namespace helmd_blood
+
+// ============================================================================
+// Wave 1 / Group 4B-2: Pure-Blood Memory Matters (list, get, hybrid FTS5+vector
+// search) and Triggers (list with cron nextDue + whenInWords + runOn + lastRun).
+// Strictly read-only (One-Writer Rule): never writes to `memory_embeddings` or
+// any table; computes identical 384-dim FNV-1a HashEmbedder vectors in memory
+// when not already cached in SQLite.
+// ============================================================================
+
+priv fn f64_sqrt(x: f64) -> f64 {
+    if x <= 0.0f64 { return 0.0f64 }
+    let g = x
+    if g < 1.0f64 { g = 1.0f64 }
+    for _i in 0u64..16u64 {
+        g = 0.5f64 * (g + x / g)
+    }
+    g
+}
+
+// ============================================================================
+// Civil date <-> Unix epoch milliseconds (Howard Hinnant algorithm, exact UTC)
+// ============================================================================
+
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yr = if m <= 2i64 { y + 1i64 } else { y }
+    (yr, m, d)
+}
+
+priv fn weekday_from_days(days: i64) -> i64 {
+    // 1970-01-01 was Thursday (4); 0=Sunday..6=Saturday
+    let r = (days + 4i64) % 7i64
+    if r < 0i64 { r + 7i64 } else { r }
+}
+
+priv fn parse_digits_slice(b: [u8], start: u64, len: u64) -> Option<i64> {
+    if start + len > b.len() { return .None }
+    let acc: i64 = 0i64
+    for i in 0u64..len {
+        let c = b[start + i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+/// Parses ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SS(.sss)?Z` into Unix epoch ms.
+priv fn parse_iso_ms(s: str) -> Option<i64> {
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    if b.len() < 20u64 { return .None }
+    let .Some(yr) = parse_digits_slice(b, 0u64, 4u64) else { return .None }
+    let .Some(mo) = parse_digits_slice(b, 5u64, 2u64) else { return .None }
+    let .Some(da) = parse_digits_slice(b, 8u64, 2u64) else { return .None }
+    let .Some(hr) = parse_digits_slice(b, 11u64, 2u64) else { return .None }
+    let .Some(mi) = parse_digits_slice(b, 14u64, 2u64) else { return .None }
+    let .Some(sc) = parse_digits_slice(b, 17u64, 2u64) else { return .None }
+    let ms: i64 = 0i64
+    if b.len() >= 23u64 && b[19u64] == 46u8 {
+        ms = parse_digits_slice(b, 20u64, 3u64) ?? 0i64
+    }
+    let days = days_from_civil(yr, mo, da)
+    .Some(((days * 86400i64 + hr * 3600i64 + mi * 60i64 + sc) * 1000i64) + ms)
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+priv fn pad3(n: i64) -> str {
+    if n < 10i64 { "00${n}" } else if n < 100i64 { "0${n}" } else { "${n}" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10i64 { "000${n}" } else if n < 100i64 { "00${n}" } else if n < 1000i64 { "0${n}" } else { "${n}" }
+}
+
+priv fn format_iso_ms(epoch_ms: i64) -> str {
+    let day_ms: i64 = 86_400_000i64
+    let days = if epoch_ms >= 0i64 { epoch_ms / day_ms } else { (epoch_ms - day_ms + 1i64) / day_ms }
+    let rem = epoch_ms - days * day_ms
+    let (yr, mo, da) = civil_from_days(days)
+    let hr = rem / 3_600_000i64
+    let rem2 = rem - hr * 3_600_000i64
+    let mi = rem2 / 60_000i64
+    let rem3 = rem2 - mi * 60_000i64
+    let sc = rem3 / 1000i64
+    let ms = rem3 - sc * 1000i64
+    "${pad4(yr)}-${pad2(mo)}-${pad2(da)}T${pad2(hr)}:${pad2(mi)}:${pad2(sc)}.${pad3(ms)}Z"
+}
+
+// ============================================================================
+// Matter hydration & formatting (exact Zod field order)
+// ============================================================================
+
+priv const MATTER_SELECT_COLS: str = "m.id, m.title, m.summary, m.first_occurred_at, m.last_occurred_at, m.lock_version, m.search_revision, m.archived_at, m.created_at, m.updated_at"
+
+priv struct MatterRowData {
+    pub id: str
+    pub title: str
+    pub summary: str
+    pub first_occurred_at: str
+    pub last_occurred_at: str
+    pub lock_version: i64
+    pub search_revision: i64
+    pub archived_at: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+priv fn parse_matter_row(cols: Vec<str>) -> MatterRowData {
+    MatterRowData {
+        id: col_str(cols[0u64]),
+        title: col_str(cols[1u64]),
+        summary: col_str(cols[2u64]),
+        first_occurred_at: col_str(cols[3u64]),
+        last_occurred_at: col_str(cols[4u64]),
+        lock_version: col_i64(cols[5u64]),
+        search_revision: col_i64(cols[6u64]),
+        archived_at: col_opt_str(cols[7u64]),
+        created_at: col_str(cols[8u64]),
+        updated_at: col_str(cols[9u64]),
+    }
+}
+
+priv fn format_assoc_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:matter_id 2:entity_type 3:entity_id 4:state 5:origin 6:ended_at 7:ended_reason 8:created_at
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "matterId", col_str(cols[1u64]), false)
+    json_push_kv_str(mut out, "entityType", col_str(cols[2u64]), false)
+    json_push_kv_str(mut out, "entityId", col_str(cols[3u64]), false)
+    json_push_kv_str(mut out, "state", col_str(cols[4u64]), false)
+    json_push_kv_str(mut out, "origin", col_str(cols[5u64]), false)
+    if col_opt_str(cols[6u64]) is .Some(ea) { json_push_kv_str(mut out, "endedAt", ea, false) }
+    if col_opt_str(cols[7u64]) is .Some(er) { json_push_kv_str(mut out, "endedReason", er, false) }
+    json_push_kv_str(mut out, "createdAt", col_str(cols[8u64]), false)
+    out.push_byte(125u8)
+}
+
+priv fn format_link_row(mut out: std.bytes.Bytes, cols: Vec<str>) {
+    // 0:id 1:from_matter_id 2:to_matter_id 3:kind 4:justification 5:ended_at 6:created_at
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "fromMatterId", col_str(cols[1u64]), false)
+    json_push_kv_str(mut out, "toMatterId", col_str(cols[2u64]), false)
+    json_push_kv_str(mut out, "kind", col_str(cols[3u64]), false)
+    json_push_kv_str(mut out, "justification", col_str(cols[4u64]), false)
+    if col_opt_str(cols[5u64]) is .Some(ea) { json_push_kv_str(mut out, "endedAt", ea, false) }
+    json_push_kv_str(mut out, "createdAt", col_str(cols[6u64]), false)
+    out.push_byte(125u8)
+}
+
+priv fn format_matter_event_row(mut out: std.bytes.Bytes, cols: Vec<str>, max_chars: i64) {
+    // 0:id 1:source_kind 2:source_key 3:body 4:metadata_json 5:occurred_at 6:decision 7:created_at
+    // 8:action 9:role 10:justification
+    let full_body = col_str(cols[3u64])
+    let fb_v = std.bytes.of_str(full_body.clone())
+    let fb = fb_v.view_of()
+    let cut = max_chars > 0i64 && fb.len() > max_chars.to_u64()
+    let body_out = if cut {
+        let keep = max_chars.to_u64() - 1u64
+        let p = keep
+        while p > 0u64 && p < fb.len() && (fb[p] & 192u8) == 128u8 { p -= 1u64 }
+        let pre = (try std.text.from_utf8_slice(fb[0u64..p]))
+        let pre_s = match pre { .Ok(s) => s, .Err(_) => "" }
+        "${pre_s}…"
+    } else {
+        full_body.clone()
+    }
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", col_str(cols[0u64]), true)
+    json_push_kv_str(mut out, "sourceKind", col_str(cols[1u64]), false)
+    json_push_kv_str(mut out, "sourceKey", col_str(cols[2u64]), false)
+    json_push_kv_str(mut out, "body", body_out, false)
+    json_push_kv_raw(mut out, "metadata", json_or_fallback(col_opt_str(cols[4u64]), "{}"), false)
+    json_push_kv_str(mut out, "occurredAt", col_str(cols[5u64]), false)
+    json_push_kv_str(mut out, "decision", col_str(cols[6u64]), false)
+    json_push_kv_str(mut out, "createdAt", col_str(cols[7u64]), false)
+    if col_opt_str(cols[8u64]) is .Some(act) { json_push_kv_str(mut out, "action", act, false) }
+    if col_opt_str(cols[9u64]) is .Some(rl) { json_push_kv_str(mut out, "role", rl, false) }
+    if col_opt_str(cols[10u64]) is .Some(jst) {
+        if jst.len() > 0u64 { json_push_kv_str(mut out, "justification", jst, false) }
+    }
+    if cut {
+        json_push_kv_i64(mut out, "bodyLength", fb.len().to_i64(), false)
+        json_push_kv_bool(mut out, "truncated", true, false)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn hydrate_matter_maps(db: helmd_sqlite.Db, ids: Vec<str>) -> (Map<str, str>, Map<str, i64>) needs { helmd_sqlite.Sqlite } {
+    let assoc_json_map: Map<str, str> = Map.new()
+    let count_map: Map<str, i64> = Map.new()
+    if ids.len() == 0u64 { return (assoc_json_map, count_map) }
+    let ph = placeholders_sql(ids.len())
+    let sp1 = SqlParams.new()
+    let sp2 = SqlParams.new()
+    for i in 0u64..ids.len() {
+        sp1.push_str(ids[i].clone())
+        sp2.push_str(ids[i].clone())
+    }
+    let arj = db.query_rows_json(
+        "SELECT id, matter_id, entity_type, entity_id, state, origin, ended_at, ended_reason, created_at FROM matter_associations WHERE ended_at IS NULL AND matter_id IN (${ph}) ORDER BY created_at, id",
+        sp1.finish(),
+    ) ?? "[]"
+    let ab_v = std.bytes.of_str(arj)
+    let ac = std.json.Cursor.new(ab_v.view_of())
+    while true {
+        match (try ac.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 9u64 { continue }
+                let mid = col_str(cols[1u64])
+                let item_b = std.bytes.Bytes.with_capacity(128u64)
+                format_assoc_row(mut item_b, cols)
+                let item_s = bytes_to_str(item_b)
+                let prev = match (try assoc_json_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
+                if prev.len() == 0u64 {
+                    assoc_json_map.insert(mid, item_s)
+                } else {
+                    assoc_json_map.insert(mid, "${prev},${item_s}")
+                }
+            },
+            _ => break,
+        }
+    }
+
+    let crj = db.query_rows_json(
+        "SELECT matter_id, COUNT(*) FROM matter_event_links WHERE matter_id IN (${ph}) GROUP BY matter_id",
+        sp2.finish(),
+    ) ?? "[]"
+    let cb_v = std.bytes.of_str(crj)
+    let cc = std.json.Cursor.new(cb_v.view_of())
+    while true {
+        match (try cc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() >= 2u64 {
+                    count_map.insert(col_str(cols[0u64]), col_i64(cols[1u64]))
+                }
+            },
+            _ => break,
+        }
+    }
+    (assoc_json_map, count_map)
+}
+
+priv fn format_matter_fields(mut out: std.bytes.Bytes, m: MatterRowData, assoc_inner: str, ev_count: i64) {
+    json_push_kv_str(mut out, "id", m.id, true)
+    json_push_kv_str(mut out, "title", m.title, false)
+    json_push_kv_str(mut out, "summary", m.summary, false)
+    json_push_kv_str(mut out, "firstOccurredAt", m.first_occurred_at, false)
+    json_push_kv_str(mut out, "lastOccurredAt", m.last_occurred_at, false)
+    json_push_kv_i64(mut out, "lockVersion", m.lock_version, false)
+    json_push_kv_i64(mut out, "searchRevision", m.search_revision, false)
+    if m.archived_at is .Some(aa) { json_push_kv_str(mut out, "archivedAt", aa, false) }
+    json_push_kv_str(mut out, "createdAt", m.created_at, false)
+    json_push_kv_str(mut out, "updatedAt", m.updated_at, false)
+    out.push_str(",\"associations\":[")
+    out.push_str(assoc_inner)
+    out.push_str("],\"eventCount\":")
+    out.push_str(std.text.show(ev_count))
+}
+
+priv fn format_matter_detail(
+    db: helmd_sqlite.Db,
+    mut out: std.bytes.Bytes,
+    m: MatterRowData,
+    assoc_inner: str,
+    ev_count: i64,
+    use_window: bool,
+    score_opt: Option<f64>,
+) needs { helmd_sqlite.Sqlite } {
+    let mid = m.id.clone()
+    out.push_byte(123u8)
+    format_matter_fields(mut out, m, assoc_inner, ev_count)
+
+    let esp = SqlParams.new()
+    esp.push_str(mid.clone())
+    let erj = db.query_rows_json(
+        "SELECT e.id, e.source_kind, e.source_key, e.body, e.metadata_json, e.occurred_at, e.decision, e.created_at, l.action, l.role, l.justification FROM matter_event_links l JOIN matter_events e ON e.id = l.event_id WHERE l.matter_id = ? ORDER BY e.occurred_at, l.created_at, e.id",
+        esp.finish(),
+    ) ?? "[]"
+    let ev_rows: Vec<Vec<str>> = []
+    let eb_v = std.bytes.of_str(erj)
+    let ec = std.json.Cursor.new(eb_v.view_of())
+    while true {
+        match (try ec.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() >= 11u64 { ev_rows.push(cols) }
+            },
+            _ => break,
+        }
+    }
+
+    let n = ev_rows.len()
+    let omitted: u64 = 0u64
+    let max_chars: i64 = if use_window { 600i64 } else { 0i64 }
+    out.push_str(",\"events\":[")
+    if use_window && n > 12u64 {
+        omitted = n - 12u64
+        let idx: u64 = 0u64
+        for i in 0u64..2u64 {
+            if idx > 0u64 { out.push_byte(44u8) }
+            format_matter_event_row(mut out, ev_rows[i].clone(), max_chars)
+            idx += 1u64
+        }
+        for i in (n - 10u64)..n {
+            if idx > 0u64 { out.push_byte(44u8) }
+            format_matter_event_row(mut out, ev_rows[i].clone(), max_chars)
+            idx += 1u64
+        }
+    } else {
+        for i in 0u64..n {
+            if i > 0u64 { out.push_byte(44u8) }
+            format_matter_event_row(mut out, ev_rows[i].clone(), max_chars)
+        }
+    }
+    out.push_byte(93u8)
+    if omitted > 0u64 {
+        json_push_kv_i64(mut out, "omittedEvents", omitted.to_i64(), false)
+    }
+
+    let lsp = SqlParams.new()
+    lsp.push_str(mid.clone())
+    lsp.push_str(mid)
+    let lrj = db.query_rows_json(
+        "SELECT id, from_matter_id, to_matter_id, kind, justification, ended_at, created_at FROM matter_links WHERE (from_matter_id = ? OR to_matter_id = ?) AND ended_at IS NULL ORDER BY created_at, id",
+        lsp.finish(),
+    ) ?? "[]"
+    out.push_str(",\"links\":[")
+    let lb_v = std.bytes.of_str(lrj)
+    let lc = std.json.Cursor.new(lb_v.view_of())
+    let li: u64 = 0u64
+    while true {
+        match (try lc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 7u64 { continue }
+                if li > 0u64 { out.push_byte(44u8) }
+                format_link_row(mut out, cols)
+                li += 1u64
+            },
+            _ => break,
+        }
+    }
+    out.push_byte(93u8)
+    if score_opt is .Some(sc) {
+        out.push_str(",\"score\":")
+        out.push_str(std.json.encode(sc))
+    }
+    out.push_byte(125u8)
+}
+
+// ============================================================================
+// 11. memory.matters.list & 12. memory.matters.get
+// ============================================================================
+
+pub fn rpc_matters_list(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 500i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..500"))
+            }
+            v
+        },
+        .Ok(.None) => 50i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+    let cursor_opt = match (try pc.opt_str("cursor")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid cursor")),
+    }
+    let offset = decode_cursor(cursor_opt)
+    let include_archived = match (try pc.opt_bool("includeArchived")) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => false,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid includeArchived")),
+    }
+    let ent_type = match (try pc.opt_str("entityType")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid entityType")),
+    }
+    let ent_id = match (try pc.opt_str("entityId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid entityId")),
+    }
+
+    let sql_b = std.bytes.Bytes.with_capacity(384u64)
+    sql_b.push_str("SELECT ")
+    sql_b.push_str(MATTER_SELECT_COLS)
+    sql_b.push_str(" FROM matters m WHERE 1=1")
+    let sp = SqlParams.new()
+    if !include_archived {
+        sql_b.push_str(" AND m.archived_at IS NULL")
+    }
+    if (ent_type is .Some(_)) || (ent_id is .Some(_)) {
+        sql_b.push_str(" AND EXISTS (SELECT 1 FROM matter_associations a WHERE a.matter_id = m.id AND a.ended_at IS NULL")
+        if ent_type is .Some(et) {
+            sql_b.push_str(" AND a.entity_type = ?")
+            sp.push_str(et)
+        }
+        if ent_id is .Some(ei) {
+            sql_b.push_str(" AND a.entity_id = ?")
+            sp.push_str(ei)
+        }
+        sql_b.push_str(")")
+    }
+    sql_b.push_str(" ORDER BY m.last_occurred_at DESC, m.id DESC LIMIT ? OFFSET ?")
+    sp.push_i64(limit + 1i64)
+    sp.push_i64(offset)
+
+    let .Some(rj) = db.query_rows_json(bytes_to_str(sql_b), sp.finish()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "sqlite query failed"))
+    }
+    let matters: Vec<MatterRowData> = []
+    let ids: Vec<str> = []
+    let has_more = false
+    let rb = std.bytes.of_str(rj)
+    let rc = std.json.Cursor.new(rb.view_of())
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                if matters.len().to_i64() >= limit {
+                    has_more = true
+                    break
+                }
+                let cols = row_cols(row)
+                if cols.len() < 10u64 { continue }
+                let m = parse_matter_row(cols)
+                ids.push(m.id.clone())
+                matters.push(m)
+            },
+            _ => break,
+        }
+    }
+    let (assoc_map, count_map) = hydrate_matter_maps(db, ids)
+    let out = std.bytes.Bytes.with_capacity(matters.len() * 256u64 + 64u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..matters.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = matters[i].clone()
+        let aid = m.id.clone()
+        let as_inner = match (try assoc_map.get(aid)) { .Ok(v) => v, .Err(_) => "" }
+        let ec = match (try count_map.get(aid)) { .Ok(v) => v, .Err(_) => 0i64 }
+        out.push_byte(123u8)
+        format_matter_fields(mut out, m, as_inner, ec)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    if has_more {
+        json_push_kv_str(mut out, "nextCursor", encode_cursor(offset + limit), false)
+    }
+    out.push_byte(125u8)
+    (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))
+}
+
+pub fn rpc_matters_get(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let mid_opt = match (try pc.opt_str("id")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid id")),
+    }
+    let .Some(mid) = mid_opt else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required"))
+    }
+    if !is_valid_id_prefix(mid, "mtr_") {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid matter id"))
+    }
+    let sp = SqlParams.new()
+    sp.push_str(mid.clone())
+    let rj = db.query_rows_json("SELECT ${MATTER_SELECT_COLS} FROM matters m WHERE m.id = ? LIMIT 1", sp.finish()) ?? "[]"
+    let rb = std.bytes.of_str(rj)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let .Ok(.Some(row)) = (try rc.next_elem()) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "matter not found"))
+    }
+    let cols = row_cols(row)
+    if cols.len() < 10u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "matter not found"))
+    }
+    let m = parse_matter_row(cols)
+    let ids: Vec<str> = [m.id.clone()]
+    let (assoc_map, count_map) = hydrate_matter_maps(db, ids)
+    let as_inner = match (try assoc_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
+    let ec = match (try count_map.get(mid)) { .Ok(v) => v, .Err(_) => 0i64 }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"matter\":")
+    format_matter_detail(db, mut out, m, as_inner, ec, false, .None)
+    out.push_byte(125u8)
+    (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))
+}
+
+// ============================================================================
+// 13. memory.matters.search (FTS5 BM25 + 384-dim FNV-1a HashEmbedder + recency)
+// ============================================================================
+
+priv fn is_embed_stopword(w: str) -> bool {
+    w == "a" || w == "an" || w == "and" || w == "are" || w == "as" || w == "at" || w == "be"
+        || w == "but" || w == "by" || w == "for" || w == "from" || w == "has" || w == "have"
+        || w == "i" || w == "in" || w == "is" || w == "it" || w == "its" || w == "of"
+        || w == "on" || w == "or" || w == "our" || w == "so" || w == "that" || w == "the"
+        || w == "their" || w == "this" || w == "to" || w == "was" || w == "we" || w == "were"
+        || w == "will" || w == "with" || w == "you" || w == "your"
+}
+
+priv fn stem_word(w: str) -> str {
+    let n = w.len()
+    let bv = std.bytes.of_str(w.clone())
+    let b = bv.view_of()
+    if n > 5u64 && w.ends_with("ing") {
+        return match (try std.text.from_utf8_slice(b[0u64..(n - 3u64)])) { .Ok(s) => s, .Err(_) => w.clone() }
+    }
+    if n > 4u64 && w.ends_with("ed") {
+        return match (try std.text.from_utf8_slice(b[0u64..(n - 2u64)])) { .Ok(s) => s, .Err(_) => w.clone() }
+    }
+    if n > 4u64 && w.ends_with("es") {
+        return match (try std.text.from_utf8_slice(b[0u64..(n - 2u64)])) { .Ok(s) => s, .Err(_) => w.clone() }
+    }
+    if n > 3u64 && w.ends_with("s") && !w.ends_with("ss") {
+        return match (try std.text.from_utf8_slice(b[0u64..(n - 1u64)])) { .Ok(s) => s, .Err(_) => w.clone() }
+    }
+    w.clone()
+}
+
+priv fn is_alnum_ascii_or_utf8(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c >= 128u8
+}
+
+priv fn embed_tokenize(text: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(text)
+    let bv = std.bytes.of_str(low)
+    let b = bv.view_of()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && !is_alnum_ascii_or_utf8(b[i]) { i += 1u64 }
+        let st = i
+        while i < n && is_alnum_ascii_or_utf8(b[i]) { i += 1u64 }
+        if i - st >= 2u64 {
+            if (try std.text.from_utf8_slice(b[st..i])) is .Ok(w) {
+                if !is_embed_stopword(w) {
+                    out.push(stem_word(w))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn matter_fts_query(text: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(text)
+    let bv = std.bytes.of_str(low)
+    let b = bv.view_of()
+    let terms: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && !is_alnum_ascii_or_utf8(b[i]) { i += 1u64 }
+        let st = i
+        while i < n && is_alnum_ascii_or_utf8(b[i]) { i += 1u64 }
+        if i - st >= 2u64 {
+            if (try std.text.from_utf8_slice(b[st..i])) is .Ok(w) {
+                if !is_embed_stopword(w) && !((try seen.get(w)) is .Ok(_)) {
+                    seen.insert(w.clone(), true)
+                    terms.push(w)
+                }
+            }
+        }
+    }
+    if terms.len() == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for k in 0u64..terms.len() {
+        if k > 0u64 { out.push_str(" OR ") }
+        out.push_byte(34u8)
+        out.push_str(terms[k].clone())
+        out.push_str("\"*")
+    }
+    .Some(bytes_to_str(out))
+}
+
+@overflow(wrap)
+priv fn fnv1a_32(s: str) -> u32 {
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    let h: u32 = 0x811c9dc5u32
+    for i in 0u64..b.len() {
+        h = h ^ b[i].to_u32()
+        h = h * 0x01000193u32
+    }
+    h
+}
+
+priv fn hash_embed_384(text: str) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _k in 0u64..384u64 { v.push(0.0f64) }
+    let toks = embed_tokenize(text)
+    for i in 0u64..toks.len() {
+        let tok = toks[i].clone()
+        let h1 = fnv1a_32("w:${tok}")
+        let s1 = if (h1 & 1u32) != 0u32 { 1.0f64 } else { -1.0f64 }
+        let idx1 = ((h1 >> 1u32) % 384u32).to_u64()
+        v[idx1] = v[idx1] + s1
+
+        if i + 1u64 < toks.len() {
+            let nxt = toks[i + 1u64].clone()
+            let h2 = fnv1a_32("b:${tok}_${nxt}")
+            let s2 = if (h2 & 1u32) != 0u32 { 0.5f64 } else { -0.5f64 }
+            let idx2 = ((h2 >> 1u32) % 384u32).to_u64()
+            v[idx2] = v[idx2] + s2
+        }
+
+        let padded = "#${tok}#"
+        let pv = std.bytes.of_str(padded)
+        let pb = pv.view_of()
+        if pb.len() >= 3u64 {
+            for j in 0u64..(pb.len() - 2u64) {
+                if (try std.text.from_utf8_slice(pb[j..(j + 3u64)])) is .Ok(tri) {
+                    let h3 = fnv1a_32("c:${tri}")
+                    let s3 = if (h3 & 1u32) != 0u32 { 0.5f64 } else { -0.5f64 }
+                    let idx3 = ((h3 >> 1u32) % 384u32).to_u64()
+                    v[idx3] = v[idx3] + s3
+                }
+            }
+        }
+    }
+    let sum: f64 = 0.0f64
+    for k in 0u64..384u64 { sum = sum + v[k] * v[k] }
+    let norm = f64_sqrt(sum)
+    if norm > 0.0f64 {
+        for k in 0u64..384u64 { v[k] = v[k] / norm }
+    }
+    v
+}
+
+priv fn hex_nibble(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_u32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_u32() }
+    0u32
+}
+
+priv fn hex_blob_to_vec(hex: str) -> Vec<f64> {
+    let bv = std.bytes.of_str(hex)
+    let b = bv.view_of()
+    let n_floats = b.len() / 8u64
+    let out: Vec<f64> = []
+    for i in 0u64..n_floats {
+        let off = i * 8u64
+        let b0 = (hex_nibble(b[off]) << 4u32) | hex_nibble(b[off + 1u64])
+        let b1 = (hex_nibble(b[off + 2u64]) << 4u32) | hex_nibble(b[off + 3u64])
+        let b2 = (hex_nibble(b[off + 4u64]) << 4u32) | hex_nibble(b[off + 5u64])
+        let b3 = (hex_nibble(b[off + 6u64]) << 4u32) | hex_nibble(b[off + 7u64])
+        let bits: u32 = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        let f: f32 = std.f32.from_bits(bits)
+        out.push(f.to_f64())
+    }
+    out
+}
+
+priv fn cosine_sim(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let dot: f64 = 0.0f64
+    let na: f64 = 0.0f64
+    let nb: f64 = 0.0f64
+    for i in 0u64..n {
+        let x = a[i]
+        let y = b[i]
+        dot = dot + x * y
+        na = na + x * x
+        nb = nb + y * y
+    }
+    if na == 0.0f64 || nb == 0.0f64 { return 0.0f64 }
+    dot / f64_sqrt(na * nb)
+}
+
+priv struct ScoredMatter {
+    pub id: str
+    pub score: f64
+}
+
+pub fn rpc_matters_search(db: helmd_sqlite.Db, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let limit = match (try pc.opt_i64("limit")) {
+        .Ok(.Some(v)) => {
+            if v < 1i64 || v > 50i64 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "limit must be 1..50"))
+            }
+            v
+        },
+        .Ok(.None) => 10i64,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid limit")),
+    }
+    let include_archived = match (try pc.opt_bool("includeArchived")) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => false,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid includeArchived")),
+    }
+    let ent_type = match (try pc.opt_str("entityType")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid entityType")),
+    }
+    let ent_id = match (try pc.opt_str("entityId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid entityId")),
+    }
+    let proj_id = match (try pc.opt_str("projectId")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid projectId")),
+    }
+    let q_opt = match (try pc.opt_str("query")) {
+        .Ok(v) => v,
+        .Err(_) => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid query")),
+    }
+    let qtrim = match q_opt {
+        .Some(qs) => qs.trim().clone(),
+        .None => "",
+    }
+    if qtrim.len() > 500u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "query too long"))
+    }
+
+    let where_b = std.bytes.Bytes.with_capacity(256u64)
+    where_b.push_str(" WHERE 1=1")
+    let sp = SqlParams.new()
+    if !include_archived { where_b.push_str(" AND m.archived_at IS NULL") }
+    if (ent_type is .Some(_)) || (ent_id is .Some(_)) {
+        where_b.push_str(" AND EXISTS (SELECT 1 FROM matter_associations a WHERE a.matter_id = m.id AND a.ended_at IS NULL")
+        if ent_type is .Some(et) {
+            where_b.push_str(" AND a.entity_type = ?")
+            sp.push_str(et)
+        }
+        if ent_id is .Some(ei) {
+            where_b.push_str(" AND a.entity_id = ?")
+            sp.push_str(ei)
+        }
+        where_b.push_str(")")
+    }
+    if proj_id is .Some(pid) {
+        where_b.push_str(" AND EXISTS (SELECT 1 FROM matter_associations p WHERE p.matter_id = m.id AND p.ended_at IS NULL AND p.entity_type = 'project' AND p.entity_id = ?)")
+        sp.push_str(pid)
+    }
+    let where_s = bytes_to_str(where_b)
+
+    // No query: most recently active first (no `score` field, matching TS!)
+    if qtrim.len() == 0u64 {
+        sp.push_i64(limit)
+        let rj = db.query_rows_json("SELECT ${MATTER_SELECT_COLS} FROM matters m${where_s} ORDER BY m.last_occurred_at DESC, m.id DESC LIMIT ?", sp.finish()) ?? "[]"
+        let rows: Vec<MatterRowData> = []
+        let ids: Vec<str> = []
+        let rb = std.bytes.of_str(rj)
+        let rc = std.json.Cursor.new(rb.view_of())
+        while true {
+            match (try rc.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 10u64 { continue }
+                    let m = parse_matter_row(cols)
+                    ids.push(m.id.clone())
+                    rows.push(m)
+                },
+                _ => break,
+            }
+        }
+        let (assoc_map, count_map) = hydrate_matter_maps(db, ids)
+        let out = std.bytes.Bytes.with_capacity(rows.len() * 512u64 + 32u64)
+        out.push_str("{\"matters\":[")
+        for i in 0u64..rows.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let m = rows[i].clone()
+            let mid = m.id.clone()
+            let as_inner = match (try assoc_map.get(mid)) { .Ok(v) => v, .Err(_) => "" }
+            let ec = match (try count_map.get(mid)) { .Ok(v) => v, .Err(_) => 0i64 }
+            format_matter_detail(db, mut out, m, as_inner, ec, true, .None)
+        }
+        out.push_str("]}")
+        return (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))
+    }
+
+    // Load filtered candidates
+    let rj = db.query_rows_json("SELECT ${MATTER_SELECT_COLS} FROM matters m${where_s}", sp.finish()) ?? "[]"
+    let cands: Vec<MatterRowData> = []
+    let by_id: Map<str, MatterRowData> = Map.new()
+    let cand_ids: Vec<str> = []
+    let rb = std.bytes.of_str(rj)
+    let rc = std.json.Cursor.new(rb.view_of())
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 10u64 { continue }
+                let m = parse_matter_row(cols)
+                cand_ids.push(m.id.clone())
+                by_id.insert(m.id.clone(), m.clone())
+                cands.push(m)
+            },
+            _ => break,
+        }
+    }
+    if cands.len() == 0u64 {
+        return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"matters\":[]}"))
+    }
+
+    // 1. FTS5 BM25 scores
+    let fts_scores: Map<str, f64> = Map.new()
+    if matter_fts_query(qtrim.clone()) is .Some(fq) {
+        // Source 1: matters_fts (weight 1.0)
+        let fsp1 = SqlParams.new()
+        fsp1.push_str(fq.clone())
+        let frj1 = db.query_rows_json(
+            "SELECT m.id, bm25(matters_fts, 2.0, 1.0) FROM matters_fts JOIN matters m ON m.rowid = matters_fts.rowid WHERE matters_fts MATCH ? ORDER BY 2 LIMIT 500",
+            fsp1.finish(),
+        ) ?? "[]"
+        let hits1: Vec<(str, f64)> = []
+        let best1: f64 = 0.0f64
+        let fb1 = std.bytes.of_str(frj1)
+        let fc1 = std.json.Cursor.new(fb1.view_of())
+        while true {
+            match (try fc1.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 2u64 { continue }
+                    let mid = col_str(cols[0u64])
+                    if !((try by_id.get(mid)) is .Ok(_)) { continue }
+                    let rk = -col_f64(cols[1u64])
+                    if rk > best1 { best1 = rk }
+                    hits1.push((mid, rk))
+                },
+                _ => break,
+            }
+        }
+        for i in 0u64..hits1.len() {
+            let (mid, rk) = hits1[i].clone()
+            let v = if best1 > 0.0f64 { rk / best1 } else { 1.0f64 }
+            let cur = match (try fts_scores.get(mid)) { .Ok(x) => x, .Err(_) => 0.0f64 }
+            if v > cur { fts_scores.insert(mid, v) }
+        }
+
+        // Source 2: matter_events_fts (weight 0.8)
+        let fsp2 = SqlParams.new()
+        fsp2.push_str(fq)
+        let frj2 = db.query_rows_json(
+            "SELECT l.matter_id, MIN(h.rank) FROM (SELECT rowid AS rid, bm25(matter_events_fts) AS rank FROM matter_events_fts WHERE matter_events_fts MATCH ? ORDER BY rank LIMIT 2000) h JOIN matter_events e ON e.rowid = h.rid JOIN matter_event_links l ON l.event_id = e.id GROUP BY l.matter_id",
+            fsp2.finish(),
+        ) ?? "[]"
+        let hits2: Vec<(str, f64)> = []
+        let best2: f64 = 0.0f64
+        let fb2 = std.bytes.of_str(frj2)
+        let fc2 = std.json.Cursor.new(fb2.view_of())
+        while true {
+            match (try fc2.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() < 2u64 { continue }
+                    let mid = col_str(cols[0u64])
+                    if !((try by_id.get(mid)) is .Ok(_)) { continue }
+                    let rk = -col_f64(cols[1u64])
+                    if rk > best2 { best2 = rk }
+                    hits2.push((mid, rk))
+                },
+                _ => break,
+            }
+        }
+        for i in 0u64..hits2.len() {
+            let (mid, rk) = hits2[i].clone()
+            let v = (if best2 > 0.0f64 { rk / best2 } else { 1.0f64 }) * 0.8f64
+            let cur = match (try fts_scores.get(mid)) { .Ok(x) => x, .Err(_) => 0.0f64 }
+            if v > cur { fts_scores.insert(mid, v) }
+        }
+    }
+
+    // 2. Load cached embeddings from memory_embeddings (read-only)
+    let cached_hash: Map<str, str> = Map.new()
+    let cached_hex: Map<str, str> = Map.new()
+    let i0: u64 = 0u64
+    while i0 < cand_ids.len() {
+        let end = if i0 + 500u64 < cand_ids.len() { i0 + 500u64 } else { cand_ids.len() }
+        let cnt = end - i0
+        let ph = placeholders_sql(cnt)
+        let esp = SqlParams.new()
+        esp.push_str("helm-hash-v1-384")
+        for k in i0..end { esp.push_str(cand_ids[k].clone()) }
+        let erj = db.query_rows_json(
+            "SELECT entity_id, text_hash, vector FROM memory_embeddings WHERE model = ? AND entity_id IN (${ph})",
+            esp.finish(),
+        ) ?? "[]"
+        let eb = std.bytes.of_str(erj)
+        let ec = std.json.Cursor.new(eb.view_of())
+        while true {
+            match (try ec.next_elem()) {
+                .Ok(.Some(row)) => {
+                    let cols = row_cols(row)
+                    if cols.len() >= 3u64 {
+                        let eid = col_str(cols[0u64])
+                        cached_hash.insert(eid.clone(), col_str(cols[1u64]))
+                        cached_hex.insert(eid, col_str(cols[2u64]))
+                    }
+                },
+                _ => break,
+            }
+        }
+        i0 = end
+    }
+
+    // 3. Score candidates (FTS 0.45 + Vector 0.45 + Recency 0.1)
+    let qv = hash_embed_384(qtrim)
+    let now_ms: f64 = (std.sys.Clock.wall().ns / 1_000_000i64).to_f64()
+    let scored: Vec<ScoredMatter> = []
+    for i in 0u64..cands.len() {
+        let m = cands[i].clone()
+        let mid = m.id.clone()
+        let f = match (try fts_scores.get(mid)) { .Ok(v) => v, .Err(_) => 0.0f64 }
+        let want_hash = "rev:${m.search_revision}:${m.lock_version}"
+        let mv: Vec<f64> = if (match (try cached_hash.get(mid)) { .Ok(h) => h == want_hash, .Err(_) => false }) {
+            let hx = match (try cached_hex.get(mid)) { .Ok(v) => v, .Err(_) => "" }
+            hex_blob_to_vec(hx)
+        } else {
+            // Compute embedding text (title + summary + latest 5 evidence bodies, each <= 1000 bytes) in memory
+            let bsp = SqlParams.new()
+            bsp.push_str(mid.clone())
+            let brj = db.query_rows_json(
+                "SELECT substr(e.body, 1, 1000) FROM matter_event_links l JOIN matter_events e ON e.id = l.event_id WHERE l.matter_id = ? ORDER BY e.occurred_at DESC LIMIT 5",
+                bsp.finish(),
+            ) ?? "[]"
+            let txt = std.bytes.Bytes.with_capacity(512u64)
+            txt.push_str(m.title.clone())
+            txt.push_byte(10u8)
+            txt.push_str(m.summary.clone())
+            let bb = std.bytes.of_str(brj)
+            let bc = std.json.Cursor.new(bb.view_of())
+            while true {
+                match (try bc.next_elem()) {
+                    .Ok(.Some(row)) => {
+                        let cols = row_cols(row)
+                        if cols.len() >= 1u64 {
+                            txt.push_byte(10u8)
+                            txt.push_str(col_str(cols[0u64]))
+                        }
+                    },
+                    _ => break,
+                }
+            }
+            hash_embed_384(bytes_to_str(txt))
+        }
+        let cos = cosine_sim(qv.clone(), mv)
+        let vec_score = if cos >= 0.12f64 { cos } else { 0.0f64 }
+        if f == 0.0f64 && vec_score == 0.0f64 { continue }
+        let last_ms = (parse_iso_ms(m.last_occurred_at) ?? 0i64).to_f64()
+        let age_days = if now_ms > last_ms { (now_ms - last_ms) / 86_400_000.0f64 } else { 0.0f64 }
+        let recency = std.f64.exp2(-age_days / 30.0f64)
+        let raw_score = 0.45f64 * f + 0.45f64 * vec_score + 0.1f64 * recency
+        let rounded = std.f64.round(raw_score * 1_000_000.0f64) / 1_000_000.0f64
+        scored.push(ScoredMatter { id: mid, score: rounded })
+    }
+
+    // Insertion sort: score DESC, id ASC
+    let sn = scored.len()
+    for i in 1u64..sn {
+        let j = i
+        while j > 0u64 {
+            let a = scored[j - 1u64].clone()
+            let b = scored[j].clone()
+            let swap = if a.score != b.score { b.score > a.score } else { b.id < a.id }
+            if swap {
+                scored[j - 1u64] = b
+                scored[j] = a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let take = if sn < limit.to_u64() { sn } else { limit.to_u64() }
+    let top_ids: Vec<str> = []
+    for i in 0u64..take { top_ids.push(scored[i].id.clone()) }
+    let (assoc_map, count_map) = hydrate_matter_maps(db, top_ids)
+
+    let out = std.bytes.Bytes.with_capacity(take * 512u64 + 32u64)
+    out.push_str("{\"matters\":[")
+    for i in 0u64..take {
+        let sc = scored[i].clone()
+        let .Ok(m) = (try by_id.get(sc.id)) else { continue }
+        if i > 0u64 { out.push_byte(44u8) }
+        let as_inner = match (try assoc_map.get(sc.id)) { .Ok(v) => v, .Err(_) => "" }
+        let ec = match (try count_map.get(sc.id)) { .Ok(v) => v, .Err(_) => 0i64 }
+        format_matter_detail(db, mut out, m, as_inner, ec, true, .Some(sc.score))
+    }
+    out.push_str("]}")
+    (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))
+}
+
+// ============================================================================
+// 14. triggers.list (whenInWords + UTC cron nextDue + runOn + lastRun)
+// ============================================================================
+
+priv fn month_name(m: i64) -> str {
+    if m == 1i64 { return "January" }
+    if m == 2i64 { return "February" }
+    if m == 3i64 { return "March" }
+    if m == 4i64 { return "April" }
+    if m == 5i64 { return "May" }
+    if m == 6i64 { return "June" }
+    if m == 7i64 { return "July" }
+    if m == 8i64 { return "August" }
+    if m == 9i64 { return "September" }
+    if m == 10i64 { return "October" }
+    if m == 11i64 { return "November" }
+    "December"
+}
+
+priv fn weekday_name(d: i64) -> str {
+    if d == 0i64 { return "Sunday" }
+    if d == 1i64 { return "Monday" }
+    if d == 2i64 { return "Tuesday" }
+    if d == 3i64 { return "Wednesday" }
+    if d == 4i64 { return "Thursday" }
+    if d == 5i64 { return "Friday" }
+    "Saturday"
+}
+
+priv fn weekday_short(d: i64) -> str {
+    if d == 0i64 { return "Sun" }
+    if d == 1i64 { return "Mon" }
+    if d == 2i64 { return "Tue" }
+    if d == 3i64 { return "Wed" }
+    if d == 4i64 { return "Thu" }
+    if d == 5i64 { return "Fri" }
+    "Sat"
+}
+
+priv fn listed_words(items: Vec<str>, word: str) -> str {
+    let n = items.len()
+    if n == 0u64 { return "" }
+    if n == 1u64 { return items[0u64].clone() }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..(n - 1u64) {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(items[i].clone())
+    }
+    out.push_str(" ${word} ")
+    out.push_str(items[n - 1u64].clone())
+    bytes_to_str(out)
+}
+
+priv fn clock_time_str(minutes: i64) -> str {
+    let h = minutes / 60i64
+    let m = minutes % 60i64
+    "${h}:${pad2(m)}"
+}
+
+priv fn zone_short_name(tz: str) -> str {
+    let parts = tz.split("/")
+    let last = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { tz.clone() }
+    let bv = std.bytes.of_str(last)
+    let b = bv.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        out.push_byte(if b[i] == 95u8 { 32u8 } else { b[i] })
+    }
+    bytes_to_str(out)
+}
+
+priv fn ordinal_str(n: i64) -> str {
+    let m100 = n % 100i64
+    if m100 > 10i64 && m100 < 14i64 { return "${n}th" }
+    let m10 = n % 10i64
+    if m10 == 1i64 { return "${n}st" }
+    if m10 == 2i64 { return "${n}nd" }
+    if m10 == 3i64 { return "${n}rd" }
+    "${n}th"
+}
+
+priv fn capitalize_first(s: str) -> str {
+    let bv = std.bytes.of_str(s.clone())
+    let b = bv.view_of()
+    if b.len() == 0u64 { return s.clone() }
+    if b[0u64] >= 97u8 && b[0u64] <= 122u8 {
+        let out = std.bytes.Bytes.with_capacity(b.len())
+        out.push_byte(b[0u64] - 32u8)
+        if b.len() > 1u64 { out.push_bytes(b[1u64..b.len()]) }
+        return bytes_to_str(out)
+    }
+    s.clone()
+}
+
+priv struct CronSpec {
+    pub minute: Vec<i64>
+    pub hour: Vec<i64>
+    pub dom: Vec<i64>
+    pub month: Vec<i64>
+    pub dow: Vec<i64>
+    pub dom_named: bool
+    pub dow_named: bool
+}
+
+priv fn vec_contains_i64(v: Vec<i64>, x: i64) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+priv fn sort_dedup_i64(mut v: Vec<i64>) -> Vec<i64> {
+    let n = v.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && v[j - 1u64] > v[j] {
+            let tmp = v[j - 1u64]
+            v[j - 1u64] = v[j]
+            v[j] = tmp
+            j -= 1u64
+        }
+    }
+    let out: Vec<i64> = []
+    for i in 0u64..n {
+        if out.len() == 0u64 || out[out.len() - 1u64] != v[i] {
+            out.push(v[i])
+        }
+    }
+    out
+}
+
+priv fn parse_cron_atom(s: str, min: i64, max: i64, is_dow: bool, is_mon: bool) -> Option<i64> {
+    let low = std.text.ascii_lower_str(s.clone())
+    if is_dow {
+        if low == "sun" { return .Some(0i64) }
+        if low == "mon" { return .Some(1i64) }
+        if low == "tue" { return .Some(2i64) }
+        if low == "wed" { return .Some(3i64) }
+        if low == "thu" { return .Some(4i64) }
+        if low == "fri" { return .Some(5i64) }
+        if low == "sat" { return .Some(6i64) }
+    }
+    if is_mon {
+        if low == "jan" { return .Some(1i64) }
+        if low == "feb" { return .Some(2i64) }
+        if low == "mar" { return .Some(3i64) }
+        if low == "apr" { return .Some(4i64) }
+        if low == "may" { return .Some(5i64) }
+        if low == "jun" { return .Some(6i64) }
+        if low == "jul" { return .Some(7i64) }
+        if low == "aug" { return .Some(8i64) }
+        if low == "sep" { return .Some(9i64) }
+        if low == "oct" { return .Some(10i64) }
+        if low == "nov" { return .Some(11i64) }
+        if low == "dec" { return .Some(12i64) }
+    }
+    let n_opt: Option<i64> = try std.num.parse_i64(s)
+    let .Some(n) = n_opt else { return .None }
+    if n >= min && n <= max { .Some(n) } else { .None }
+}
+
+priv fn parse_cron_field(field: str, min: i64, max: i64, is_dow: bool, is_mon: bool) -> Option<Vec<i64>> {
+    let raw: Vec<i64> = []
+    let parts = field.split(",")
+    for pi in 0u64..parts.len() {
+        let part = parts[pi].clone()
+        let slash = part.split("/")
+        if slash.len() > 2u64 { return .None }
+        let step: i64 = if slash.len() == 2u64 {
+            let st_opt: Option<i64> = try std.num.parse_i64(slash[1u64].clone())
+            let .Some(st) = st_opt else { return .None }
+            if st <= 0i64 { return .None }
+            st
+        } else {
+            1i64
+        }
+        let range = slash[0u64].clone()
+        let dash = range.split("-")
+        if dash.len() > 2u64 { return .None }
+        let low: i64 = if dash[0u64] == "*" {
+            if dash.len() == 2u64 { return .None }
+            min
+        } else {
+            let .Some(v) = parse_cron_atom(dash[0u64].clone(), min, max, is_dow, is_mon) else { return .None }
+            v
+        }
+        let high: i64 = if dash[0u64] == "*" || (slash.len() == 2u64 && dash.len() == 1u64) {
+            max
+        } else if dash.len() == 2u64 {
+            let .Some(v) = parse_cron_atom(dash[1u64].clone(), min, max, is_dow, is_mon) else { return .None }
+            v
+        } else {
+            low
+        }
+        if is_dow && low > 0i64 && high == 0i64 { high = 7i64 }
+        if low > high { return .None }
+        let cur = low
+        while cur <= high {
+            raw.push(if is_dow { cur % 7i64 } else { cur })
+            cur += step
+        }
+    }
+    let res = sort_dedup_i64(mut raw)
+    if res.len() == 0u64 { .None } else { .Some(res) }
+}
+
+priv fn parse_cron_5(text: str) -> Option<CronSpec> {
+    let fields: Vec<str> = []
+    let raw_parts = text.trim().split(" ")
+    for i in 0u64..raw_parts.len() {
+        let f = raw_parts[i].trim().clone()
+        if f.len() > 0u64 { fields.push(f) }
+    }
+    if fields.len() != 5u64 { return .None }
+    let .Some(minute) = parse_cron_field(fields[0u64].clone(), 0i64, 59i64, false, false) else { return .None }
+    let .Some(hour) = parse_cron_field(fields[1u64].clone(), 0i64, 23i64, false, false) else { return .None }
+    let .Some(dom) = parse_cron_field(fields[2u64].clone(), 1i64, 31i64, false, false) else { return .None }
+    let .Some(month) = parse_cron_field(fields[3u64].clone(), 1i64, 12i64, false, true) else { return .None }
+    let .Some(dow) = parse_cron_field(fields[4u64].clone(), 0i64, 7i64, true, false) else { return .None }
+    .Some(CronSpec {
+        minute,
+        hour,
+        dom,
+        month,
+        dow,
+        dom_named: !fields[2u64].starts_with("*"),
+        dow_named: !fields[4u64].starts_with("*"),
+    })
+}
+
+priv fn next_due_utc(cron: CronSpec, after_ms: i64) -> Option<str> {
+    let day_ms: i64 = 86_400_000i64
+    let start_day = (after_ms / day_ms) - 1i64
+    for delta in 0i64..2930i64 {
+        let d = start_day + delta
+        let (yr, mo, da) = civil_from_days(d)
+        let _ = yr
+        if !vec_contains_i64(cron.month.clone(), mo) { continue }
+        let wd = weekday_from_days(d)
+        let dom_ok = vec_contains_i64(cron.dom.clone(), da)
+        let dow_ok = vec_contains_i64(cron.dow.clone(), wd)
+        let day_match = if cron.dom_named && cron.dow_named { dom_ok || dow_ok } else { dom_ok && dow_ok }
+        if !day_match { continue }
+        let day_start_ms = d * day_ms
+        for hi in 0u64..cron.hour.len() {
+            let hr = cron.hour[hi]
+            for mi in 0u64..cron.minute.len() {
+                let mn = cron.minute[mi]
+                let t = day_start_ms + (hr * 60i64 + mn) * 60_000i64
+                if t > after_ms {
+                    return .Some(format_iso_ms(t))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn repeat_in_words(c: CronSpec) -> Option<str> {
+    let some_dates = c.dom.len() < 31u64
+    let some_weekdays = c.dow.len() < 7u64
+    let some_months = c.month.len() < 12u64
+    if (some_dates && !c.dom_named) || (some_weekdays && !c.dow_named)
+        || (some_dates && c.dom.len() > 5u64)
+        || (c.dom_named && c.dow_named && !(some_dates && some_weekdays))
+    {
+        return .None
+    }
+    let m_names: Vec<str> = []
+    for i in 0u64..c.month.len() { m_names.push(month_name(c.month[i])) }
+    let months_s = listed_words(m_names, "and")
+
+    let dow_key = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0u64..c.dow.len() { dow_key.push_str(std.text.show(c.dow[i])) }
+    let dk = bytes_to_str(dow_key)
+    let named_dow = if dk == "12345" {
+        "weekdays"
+    } else if dk == "06" {
+        "weekends"
+    } else {
+        // Order Mon..Sun: (d + 6) % 7
+        let ordered: Vec<i64> = []
+        for target in 0i64..7i64 {
+            let d = (target + 1i64) % 7i64
+            if vec_contains_i64(c.dow.clone(), d) { ordered.push(d) }
+        }
+        let dnames: Vec<str> = []
+        for i in 0u64..ordered.len() { dnames.push("${weekday_name(ordered[i])}s") }
+        listed_words(dnames, "and")
+    }
+    let weekdays_s = "${if some_weekdays { named_dow } else { "every day" }}${if some_months { " in ${months_s}" } else { "" }}"
+    let days_s = if !some_dates {
+        weekdays_s
+    } else {
+        let ords: Vec<str> = []
+        for i in 0u64..c.dom.len() { ords.push(ordinal_str(c.dom[i])) }
+        let dates_s = "on the ${listed_words(ords, "and")} of ${if some_months { months_s } else { "every month" }}"
+        if some_weekdays { "${dates_s} and on ${weekdays_s}" } else { dates_s }
+    }
+
+    let times: Vec<i64> = []
+    for hi in 0u64..c.hour.len() {
+        for mi in 0u64..c.minute.len() {
+            times.push(c.hour[hi] * 60i64 + c.minute[mi])
+        }
+    }
+    if times.len() == 0u64 { return .None }
+    let first = times[0u64]
+    let last = times[times.len() - 1u64]
+    let step = if times.len() > 2u64 { times[1u64] - first } else { 0i64 }
+    let even = step > 0i64
+    if even {
+        for i in 0u64..times.len() {
+            if times[i] != first + i.to_i64() * step { even = false }
+        }
+    }
+    let all_day = even && (last + step == first + 24i64 * 60i64)
+    if !all_day && times.len() <= 4u64 {
+        let ts: Vec<str> = []
+        for i in 0u64..times.len() { ts.push(clock_time_str(times[i])) }
+        return .Some("${capitalize_first(days_s)} at ${listed_words(ts, "and")}")
+    }
+    if !even { return .None }
+    let every = if (step % 60i64) != 0i64 {
+        "Every ${step} minutes"
+    } else if step == 60i64 {
+        "Every hour"
+    } else {
+        "Every ${step / 60i64} hours"
+    }
+    let which = if !all_day {
+        " from ${clock_time_str(first)} to ${clock_time_str(last)}"
+    } else if step < 60i64 || first == 0i64 {
+        ""
+    } else if step == 60i64 {
+        let ct = clock_time_str(first)
+        let ctb = std.bytes.of_str(ct)
+        let sub = match (try std.text.from_utf8_slice(ctb.view_of()[1u64..ctb.len()])) { .Ok(s) => s, .Err(_) => "" }
+        " at ${sub}"
+    } else {
+        " from ${clock_time_str(first)} on"
+    }
+    let tail = if days_s == "every day" { "" } else { ", ${days_s}" }
+    .Some("${every}${which}${tail}")
+}
+
+priv fn event_topic_words(topic: str) -> str {
+    let low = std.text.ascii_lower_str(topic.trim().clone())
+    if low == "slack.*" || low == "slack.**" || low == "slack.message" { return "a Slack message arrives" }
+    if low == "slack.mention" { return "@helm is mentioned on Slack" }
+    if low == "github.pull_request.merged" { return "a pull request is merged" }
+    if low == "github.pull_request.opened" { return "a pull request is opened" }
+    if low == "github.*" || low == "github.**" { return "a GitHub event arrives" }
+    if low == "helm.run.failed" { return "a turn fails" }
+    if low == "helm.task.blocked" { return "a task is blocked" }
+    if low == "helm.task.in_review" { return "a task is ready for review" }
+    if low == "helm.task.overdue" { return "a task is overdue" }
+    if low == "helm.computer.offline" { return "a computer goes offline" }
+    if low == "android.sms" { return "a text message arrives" }
+    if low == "android.notification" { return "a phone notification arrives" }
+    "${topic.trim()} arrives"
+}
+
+priv struct TriggerItemOut {
+    pub sort_next: str
+    pub name: str
+    pub json: str
+}
+
+pub fn rpc_triggers_list(db: helmd_sqlite.Db, id: str) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let rj = db.query_rows_json(
+        "SELECT id, name, enabled, when_json, say, thread_id, home_pod_id, since, from_outside, created_at, updated_at, deleted_at FROM triggers WHERE deleted_at IS NULL ORDER BY name, id",
+        "[]",
+    ) ?? "[]"
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let items: Vec<TriggerItemOut> = []
+    let rb = std.bytes.of_str(rj)
+    let rc = std.json.Cursor.new(rb.view_of())
+    while true {
+        match (try rc.next_elem()) {
+            .Ok(.Some(row)) => {
+                let cols = row_cols(row)
+                if cols.len() < 12u64 { continue }
+                let trg_id = col_str(cols[0u64])
+                let name = col_str(cols[1u64])
+                let enabled = col_i64(cols[2u64]) == 1i64
+                let when_json = col_str(cols[3u64])
+                let say = col_str(cols[4u64])
+                let thread_id = col_str(cols[5u64])
+                let home_pod_id = col_str(cols[6u64])
+                let since = col_str(cols[7u64])
+                let from_outside = col_i64(cols[8u64]) == 1i64
+                let created_at = col_str(cols[9u64])
+                let updated_at = col_str(cols[10u64])
+                let deleted_at = col_opt_str(cols[11u64])
+
+                // Parse `when_json` to compute `inWords` and `next`
+                let wb = std.bytes.of_str(when_json.clone())
+                let wc = std.json.Cursor.new(wb.view_of())
+                let wkind = match (try wc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
+                let in_words = ""
+                let next_opt: Option<str> = .None
+                if wkind == "repeat" {
+                    let cron_s = match (try wc.opt_str("cron")) { .Ok(.Some(v)) => v, _ => "" }
+                    let tz_s = match (try wc.opt_str("timezone")) { .Ok(.Some(v)) => v, _ => "UTC" }
+                    let parsed_c = parse_cron_5(cron_s.clone())
+                    let wpart = match parsed_c.clone() {
+                        .Some(cs) => repeat_in_words(cs) ?? "Cron ${cron_s}",
+                        .None => "Cron ${cron_s}",
+                    }
+                    in_words = "${wpart} (${zone_short_name(tz_s)})"
+                    if enabled {
+                        if parsed_c is .Some(cs) {
+                            next_opt = next_due_utc(cs, now_ms)
+                        }
+                    }
+                } else if wkind == "once" {
+                    let at_s = match (try wc.opt_str("at")) { .Ok(.Some(v)) => v, _ => "" }
+                    let tz_s = match (try wc.opt_str("timezone")) { .Ok(.Some(v)) => v, _ => "UTC" }
+                    if parse_iso_ms(at_s.clone()) is .Some(at_ms) {
+                        let day_ms: i64 = 86_400_000i64
+                        let d = if at_ms >= 0i64 { at_ms / day_ms } else { (at_ms - day_ms + 1i64) / day_ms }
+                        let rem = at_ms - d * day_ms
+                        let (yr, mo, da) = civil_from_days(d)
+                        let wd = weekday_from_days(d)
+                        let mins = rem / 60_000i64
+                        in_words = "Once, ${weekday_short(wd)} ${da} ${month_name(mo)} ${yr} at ${clock_time_str(mins)} (${zone_short_name(tz_s)})"
+                        if enabled && at_ms > now_ms {
+                            next_opt = .Some(format_iso_ms(at_ms))
+                        }
+                    } else {
+                        in_words = "Once"
+                    }
+                } else if wkind == "event" {
+                    let topic = match (try wc.opt_str("topic")) { .Ok(.Some(v)) => v, _ => "" }
+                    let from_globs: Vec<str> = []
+                    let not_globs: Vec<str> = []
+                    if (try wc.opt_field("about")) is .Ok(.Some(ab)) {
+                        let ab_cur = ab
+                        while true {
+                            match (try ab_cur.next_elem()) {
+                                .Ok(.Some(el)) => {
+                                    if (try el.as_str()) is .Ok(g) {
+                                        if g.starts_with("!") {
+                                            let gb = std.bytes.of_str(g)
+                                            if (try std.text.from_utf8_slice(gb.view_of()[1u64..gb.len()])) is .Ok(rest) {
+                                                not_globs.push(rest)
+                                            }
+                                        } else {
+                                            from_globs.push(g)
+                                        }
+                                    }
+                                },
+                                _ => break,
+                            }
+                        }
+                    }
+                    let from_part = if from_globs.len() > 0u64 { " from ${listed_words(from_globs.clone(), "or")}" } else { "" }
+                    let not_part = if not_globs.len() > 0u64 {
+                        "${if from_globs.len() > 0u64 { "," } else { "" }} except ${listed_words(not_globs, "or")}"
+                    } else { "" }
+                    in_words = "When ${event_topic_words(topic)}${from_part}${not_part}"
+                }
+
+                // runOn from thread's pinned_pod_id / first_pod_id
+                let tsp = SqlParams.new()
+                tsp.push_str(thread_id.clone())
+                let trj = db.query_rows_json("SELECT pinned_pod_id, first_pod_id FROM threads WHERE id = ? LIMIT 1", tsp.finish()) ?? "[]"
+                let run_on_json: Option<str> = .None
+                let tb = std.bytes.of_str(trj)
+                let tc = std.json.Cursor.new(tb.view_of())
+                if (try tc.next_elem()) is .Ok(.Some(trow)) {
+                    let tcols = row_cols(trow)
+                    if tcols.len() >= 2u64 {
+                        if col_opt_str(tcols[0u64]) is .Some(pp) {
+                            run_on_json = .Some("{\"podId\":${std.json.encode(pp)},\"only\":true}")
+                        } else if col_opt_str(tcols[1u64]) is .Some(fp) {
+                            run_on_json = .Some("{\"podId\":${std.json.encode(fp)},\"only\":false}")
+                        }
+                    }
+                }
+
+                // lastRun from agent_runs
+                let rsp = SqlParams.new()
+                rsp.push_str(trg_id.clone())
+                let rrj = db.query_rows_json("SELECT ${RUN_SELECT_COLS} FROM agent_runs WHERE trigger_id = ? ORDER BY created_at DESC, id DESC LIMIT 12", rsp.finish()) ?? "[]"
+                let last_run_json: Option<str> = .None
+                let newest_due = ""
+                let newest_json = ""
+                let has_newest = false
+                let other_due = ""
+                let other_json = ""
+                let has_other = false
+                let rrb = std.bytes.of_str(rrj)
+                let rrc = std.json.Cursor.new(rrb.view_of())
+                while true {
+                    match (try rrc.next_elem()) {
+                        .Ok(.Some(rrow)) => {
+                            let rcols = row_cols(rrow)
+                            if rcols.len() < 22u64 { continue }
+                            if (col_opt_str(rcols[19u64]) ?? "") == "taken up by another turn" { continue }
+                            let rb_out = std.bytes.Bytes.with_capacity(256u64)
+                            let da = col_opt_str(rcols[15u64]) ?? ""
+                            format_run_row(mut rb_out, rcols)
+                            let rjs = bytes_to_str(rb_out)
+                            if !has_newest {
+                                has_newest = true
+                                newest_due = da
+                                newest_json = rjs
+                            } else if !has_other {
+                                has_other = true
+                                other_due = da
+                                other_json = rjs
+                                break
+                            }
+                        },
+                        _ => break,
+                    }
+                }
+                if has_newest {
+                    if has_other && newest_due.len() > 0u64 && other_due.len() > 0u64 && other_due > newest_due {
+                        last_run_json = .Some(other_json)
+                    } else {
+                        last_run_json = .Some(newest_json)
+                    }
+                }
+
+                // Format TriggerView JSON (exact Zod schema field order)
+                let ib = std.bytes.Bytes.with_capacity(512u64)
+                ib.push_byte(123u8)
+                json_push_kv_str(mut ib, "id", trg_id, true)
+                json_push_kv_str(mut ib, "name", name.clone(), false)
+                json_push_kv_bool(mut ib, "enabled", enabled, false)
+                json_push_kv_raw(mut ib, "when", json_or_fallback(.Some(when_json), "{}"), false)
+                json_push_kv_str(mut ib, "say", say, false)
+                json_push_kv_str(mut ib, "threadId", thread_id, false)
+                json_push_kv_str(mut ib, "homePodId", home_pod_id, false)
+                json_push_kv_str(mut ib, "since", since, false)
+                if from_outside { json_push_kv_bool(mut ib, "fromOutside", true, false) }
+                json_push_kv_str(mut ib, "createdAt", created_at, false)
+                json_push_kv_str(mut ib, "updatedAt", updated_at, false)
+                if deleted_at is .Some(da) { json_push_kv_str(mut ib, "deletedAt", da, false) }
+                json_push_kv_str(mut ib, "inWords", in_words, false)
+                let sort_next = match next_opt.clone() {
+                    .Some(nx) => {
+                        json_push_kv_str(mut ib, "next", nx.clone(), false)
+                        nx
+                    },
+                    .None => "9",
+                }
+                if run_on_json is .Some(ro) { json_push_kv_raw(mut ib, "runOn", ro, false) }
+                if last_run_json is .Some(lr) { json_push_kv_raw(mut ib, "lastRun", lr, false) }
+                ib.push_byte(125u8)
+                items.push(TriggerItemOut { sort_next, name, json: bytes_to_str(ib) })
+            },
+            _ => break,
+        }
+    }
+
+    // Sort by (next ?? "9") ASC, name ASC
+    let n = items.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let a = items[j - 1u64].clone()
+            let b = items[j].clone()
+            let swap = if a.sort_next != b.sort_next { b.sort_next < a.sort_next } else { b.name < a.name }
+            if swap {
+                items[j - 1u64] = b
+                items[j] = a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n * 512u64 + 32u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..n {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(items[i].json.clone())
+    }
+    out.push_str("]}")
+    (200u16, helmd_protocol.rpc_ok_raw(id, bytes_to_str(out)))
+}
