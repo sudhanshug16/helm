@@ -70,7 +70,7 @@ import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, networkInterfaces, platform, tmpdir } from "node:os";
 import { join } from "node:path";
-import { HARNESS_LABEL, HARNESS_SETUP, HarnessAccess, type Harness } from "./acp/access";
+import { HARNESS_LABEL, HARNESS_SETUP, HarnessAccess, hubSupportsHarness, type Harness } from "./acp/access";
 import { discoverAcpAgents } from "./acp/discover";
 import { runTiming, RunContinuity, type RunTiming } from "./continuity";
 import { Computers, harnessRuns } from "./continuity/computers";
@@ -872,14 +872,26 @@ export class HelmDaemon {
         env,
         llm: this.llm,
         refused: (preset) => this.harnessAccess.isRefused(preset),
+        viaHub: (preset) => this.hubClient.isConnected && this.hubClient.agentMode() !== "never" && hubSupportsHarness(preset),
         ...(this.harnessesChecked && { harnesses: this.harnessAccess.list() }),
       }),
+      canStandIn: (config) => {
+        if (config.provider !== "acp") return this.llm.canServe(config, { allowMock: false });
+        if (!this.harnessesChecked) return false;
+        return harnessRuns(config, {
+          env,
+          llm: this.llm,
+          refused: (preset) => this.harnessAccess.isRefused(preset),
+          harnesses: this.harnessAccess.list(),
+        });
+      },
       canPublish: (config) => harnessRuns(config, {
         env,
         llm: this.llm,
         refused: (preset) => this.harnessAccess.isRefused(preset),
         ...(this.opts.probeHarnesses && { harnesses: this.harnessAccess.list() }),
       }),
+      knownModels: (preset) => this.acpModels.cachedModels(preset),
       cloudFolder: () => {
         const cloud = this.hubSync.getStatus();
         return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
@@ -890,6 +902,18 @@ export class HelmDaemon {
     this.runtime = new AgentRuntime({
       continuity: () => this.continuity,
       roleHere: (role) => computers.roleHere(role),
+      resolveStandIn: (role, thread) => {
+        if (
+          role.modelConfig.provider !== "acp"
+          && !thread?.pinnedPodId
+          && !this.continuity.hasOtherComputers()
+          && this.hubClient.isConnected
+          && this.hubClient.agentMode() !== "never"
+        ) return undefined;
+        const standIn = computers.resolveStandIn(this.core.podId, role);
+        return standIn ? { role: computers.roleWithStandIn(role, standIn), standIn } : undefined;
+      },
+      podName: this.config.podName,
       core: this.core,
       hub: this.hub,
       llm: this.llm,

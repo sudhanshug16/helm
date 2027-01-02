@@ -54,6 +54,7 @@ import { HarnessLoginError } from "../acp/access";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
 import { endedNotice, messageOrigins, promptMessageBody, steeringLine, type PromptCore } from "../acp/prompt";
 import type { RunContinuity } from "../continuity";
+import { standInRunModel, type StandIn } from "../continuity/computers";
 import { computerChangedNote, goOnNote, leftNote, recentMessages } from "../continuity/earlier-part";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { inlineAttachments, type AttachmentResolver } from "../attachments/prompt";
@@ -344,6 +345,10 @@ export class AgentRuntime {
   private readonly hops = new Map<string, number>();
   /** By active run: the agent and model (`agentKey`) the owner had chosen when it started. */
   private readonly agents = new Map<string, string>();
+  /** By active run: the effective role executing right now (may carry a stand-in model config). */
+  private readonly activeRoles = new Map<string, AgentRole>();
+  /** By active run: stand-in chat note to post once when the stand-in produces output. */
+  private readonly standInNotes = new Map<string, { note: string; model: string; posted: boolean }>();
   /** Ids of steering messages left for a queued run, until a run reads them: another one, if that is stopped before it starts. */
   private readonly unread = new Set<string>();
   /** By run that this pod has: the messages it is to answer, as this pod knows. See `bringBack`. */
@@ -402,6 +407,10 @@ export class AgentRuntime {
       continuity: () => RunContinuity;
       /** `role` with its folder as it is called on this pod. */
       roleHere: (role: AgentRole) => AgentRole;
+      /** Stand-in role when this pod lacks the role's exact harness (for one turn only; the saved role is unchanged). */
+      resolveStandIn?: (role: AgentRole, thread?: Thread) => { role: AgentRole; standIn: StandIn } | undefined;
+      /** Display name of this computer for stand-in notes when not yet in the pod registry. */
+      podName?: string;
     },
   ) {
     if (deps.acp) this.acp = new AcpRunner({ ...deps.acp, core: deps.core, hub: deps.hub, logger: deps.logger, resolveAttachment: deps.resolveAttachment, sameAgent: (runId) => this.sameAgent(runId) });
@@ -446,8 +455,16 @@ export class AgentRuntime {
 
   /** The harness process that `run` would share with other runs when it starts now. */
   harnessProcessFor(run: AgentRun): number | undefined {
-    const role = this.deps.core.getRole(run.agentId);
-    return role?.modelConfig.provider === "acp" ? this.acp?.processFor(this.deps.roleHere(role)) : undefined;
+    const active = this.activeRoles.get(run.id);
+    const saved = active ?? this.deps.core.getRole(run.agentId);
+    if (!saved) return undefined;
+    const effective = active ?? this.deps.resolveStandIn?.(saved)?.role ?? this.deps.roleHere(saved);
+    if (effective.modelConfig.provider !== "acp") return undefined;
+    try {
+      return this.acp?.processFor(effective);
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -695,9 +712,10 @@ export class AgentRuntime {
     for (const c of state?.toolCalls ?? []) calls.set(c.id, c);
     for (const c of [...trace?.toolCalls.values() ?? []].slice(-LIVE_TOOL_CALLS)) if (!c.omitted || !calls.has(c.id)) calls.set(c.id, c);
     const session = this.acp?.sessionInfo(threadId);
+    const effectiveRole = state?.role ?? this.activeRoles.get(run.id) ?? role;
     return {
       run,
-      harness: role ? this.harnessFor(state?.role ?? role) : "unknown",
+      harness: effectiveRole ? this.harnessFor(effectiveRole) : "unknown",
       ...(session ? { session } : {}),
       text: text.slice(-LIVE_TEXT_CHARS),
       toolCalls: [...calls.values()],
@@ -1373,9 +1391,24 @@ export class AgentRuntime {
         if (run.epoch > 1 && open.some((id) => !run!.waiting?.includes(id))) {
           core.setRunWaiting(run.id, [...new Set([...run.waiting ?? [], ...open])]);
         }
-        const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
-        currentRole = role;
-        if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
+        const baseRole = { ...saved, modelConfig };
+        const fallback = this.deps.resolveStandIn?.(baseRole, thread);
+        const role = fallback
+          ? routeChat(fallback.role, thread, latest)
+          : this.deps.roleHere(routeChat(baseRole, thread, latest));
+        currentRole = saved;
+        this.activeRoles.set(run.id, role);
+        const effectiveModel = fallback ? standInRunModel(role.modelConfig) : role.modelConfig.model;
+        if (effectiveModel !== run.model) core.runs.setRoutedModel(run.id, effectiveModel);
+        if (fallback) {
+          const computerName = core.podName(core.podId) ?? this.deps.podName ?? "this computer";
+          const note = thread.pinnedPodId === core.podId
+            ? `Answered by ${fallback.standIn.standInLabel} on ${computerName}: ${computerName} does not have ${fallback.standIn.wantedLabel}.`
+            : `Answered by ${fallback.standIn.standInLabel} on ${computerName}: no computer that is on has ${fallback.standIn.wantedLabel}.`;
+          this.standInNotes.set(run.id, { note, model: effectiveModel, posted: false });
+        } else {
+          this.standInNotes.delete(run.id);
+        }
         this.agents.set(run.id, this.agentKey(saved));
         const now = core.clock();
         const about = [nowLine(now, core.ownerTimezone()), triggerNote(core, run, now), computerChangedNote(core, run, latest)].filter(Boolean).join("\n\n");
@@ -1386,6 +1419,7 @@ export class AgentRuntime {
           await this.executeAcp(run, role, thread, latest, [notice, about].filter(Boolean).join("\n\n"), note);
           return;
         }
+        if (fallback) this.acp?.dropSession(thread.id);
         core.updateRunStatus(run.id, "running", { epoch: run.epoch });
         const state: RunState = {
           run,
@@ -1436,7 +1470,11 @@ export class AgentRuntime {
       this.fail(first, e);
     } finally {
       this.active.delete(attemptOf(first));
-      if (!this.activeRunIds.includes(runId)) this.agents.delete(runId);
+      if (!this.activeRunIds.includes(runId)) {
+        this.agents.delete(runId);
+        this.activeRoles.delete(runId);
+        this.standInNotes.delete(runId);
+      }
       this.deps.cloudWorkspace?.flushAfterTurn();
     }
   }
@@ -1951,7 +1989,7 @@ export class AgentRuntime {
   /** Persist agent text (and tool calls) in the run's thread under `messageId`. `next`: the message that came into the run after it. */
   private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[], next?: MessageId, order?: MessageOrder) {
     const before = this.firstLeftFor(state.run, next);
-    return postAgentMessage(this.deps.core, state.thread.id, messageId, {
+    const post = () => postAgentMessage(this.deps.core, state.thread.id, messageId, {
       ...(before && { before }),
       content,
       authorId: state.role.id,
@@ -1959,6 +1997,30 @@ export class AgentRuntime {
       runId: state.run.id,
       ...(toolCalls ? { toolCalls } : {}),
       ...(toolCalls?.length && order?.length ? { order } : {}),
+    });
+    if (before) {
+      const posted = post();
+      this.postStandInNoteIfNeeded(state.run, posted?.id ?? before);
+      return posted;
+    }
+    this.postStandInNoteIfNeeded(state.run);
+    return post();
+  }
+
+  /** Post the one-time stand-in notice right before the first reply in a stretch of stand-in turns. */
+  private postStandInNoteIfNeeded(run: AgentRun, before?: MessageId): void {
+    const entry = this.standInNotes.get(run.id);
+    if (!entry || entry.posted) return;
+    entry.posted = true;
+    if (alreadyNotedStandIn(this.deps.core, run, entry.model, entry.note)) return;
+    this.deps.core.replyToThread(run.threadId, {
+      ...(before && { before }),
+      authorType: "system",
+      authorId: "helm-continuity",
+      authorName: "Helm",
+      runId: run.id,
+      podId: this.deps.core.podId,
+      content: entry.note,
     });
   }
 
@@ -2072,6 +2134,24 @@ export class AgentRuntime {
 
 /** One attempt at a run: it can start again on the same pod while the old attempt still winds down. */
 const attemptOf = (run: Pick<AgentRun, "id" | "epoch">): string => `${run.id}:${run.epoch}`;
+
+/** True when this thread is already in a continuous stretch of replies by the same stand-in on this pod. */
+function alreadyNotedStandIn(core: HelmCore, run: AgentRun, standInModel: string, note: string): boolean {
+  const history = recentMessages(core, run.threadId);
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i]!;
+    if (m.authorType === "system" && m.authorId === "helm-continuity") {
+      if (m.content === note) return true;
+      if (m.content.startsWith("Answered by ")) return false;
+      continue;
+    }
+    if (m.authorType !== "agent" || m.runId === run.id) continue;
+    const prev = m.runId ? core.runs.get(m.runId) : undefined;
+    if (!prev || prev.threadId !== run.threadId) continue;
+    if (prev.podId !== core.podId || prev.model !== standInModel) return false;
+  }
+  return false;
+}
 
 function appendUserText(state: Pick<RunState, "messages">, text: string): void {
   const last = state.messages.at(-1);
