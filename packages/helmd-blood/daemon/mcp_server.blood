@@ -647,7 +647,7 @@ pub fn execute_core_tool(
     if name.starts_with("helm_browser_") {
         return area_connect_call_mcp_tool(mut st, ws_hub, name, args_json, thread_ref)
     }
-    if name == "mcp_list_tools" || name == "mcp_call" {
+    if name == "mcp_list_tools" || name == "mcp_call" || name == "helm_clips_transcribe" {
         if execute_extended_tool(mut st, events, name.clone(), args_json, thread_ref) is .Some(ext_res) {
             return match ext_res {
                 .Ok(oj) => .Ok { output_json: oj },

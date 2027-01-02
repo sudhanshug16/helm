@@ -253,6 +253,10 @@ priv fn format_clip_response_json(raw_meta: str) -> str {
     let upd = match (try c.opt_str("updatedAt")) { .Ok(.Some(v)) => v, _ => "" }
     let trim_start = match (try c.opt_i64("trimStartMs")) { .Ok(.Some(v)) => v, _ => 0i64 }
     let tr_stat = match (try c.opt_str("transcriptStatus")) { .Ok(.Some(v)) => v, _ => "none" }
+    let tr_opt: Option<str> = match (try c.opt_str("transcript")) { .Ok(v) => v, _ => .None }
+    let tr_err_opt: Option<str> = match (try c.opt_str("transcriptError")) { .Ok(v) => v, _ => .None }
+    let sum_opt: Option<str> = match (try c.opt_str("summary")) { .Ok(v) => v, _ => .None }
+    let ai_raw = helmd_agents.extract_raw_json_field(c, "actionItems") ?? "[]"
 
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_byte(123u8)
@@ -274,8 +278,11 @@ priv fn format_clip_response_json(raw_meta: str) -> str {
     if has_th { json_push_kv_str(mut out, "thumbPath", "/clips/${cid}/thumb", false) }
     json_push_kv_i64(mut out, "trimStartMs", trim_start, false)
     json_push_kv_str(mut out, "transcriptStatus", tr_stat, false)
+    if tr_opt is .Some(tr) { json_push_kv_str(mut out, "transcript", tr, false) }
+    if tr_err_opt is .Some(te) { json_push_kv_str(mut out, "transcriptError", te, false) }
+    if sum_opt is .Some(sm) { json_push_kv_str(mut out, "summary", sm, false) }
     json_push_kv_raw(mut out, "chapters", "[]", false)
-    json_push_kv_raw(mut out, "actionItems", "[]", false)
+    json_push_kv_raw(mut out, "actionItems", ai_raw, false)
     json_push_kv_str(mut out, "createdAt", cre, false)
     json_push_kv_str(mut out, "updatedAt", upd, false)
     out.push_byte(125u8)

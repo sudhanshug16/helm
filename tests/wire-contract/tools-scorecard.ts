@@ -98,12 +98,20 @@ function scanTsTools(): ToolEntry[] {
 
 function scanBloodTools(): Set<string> {
   const found = new Set<string>();
-  const bloodFiles = readdirSync(BLOOD_DAEMON).filter((f) => f.endsWith(".blood"));
-  for (const file of bloodFiles) {
-    const src = readFileSync(join(BLOOD_DAEMON, file), "utf8");
-    // Match `CoreToolMeta { name: "..."` in Blood MCP/tool registries
-    for (const m of src.matchAll(/CoreToolMeta\s*\{\s*name:\s*"([a-z0-9_]+)"/g)) {
-      found.add(m[1]!);
+  const dirs = [BLOOD_DAEMON, join(ROOT, "packages/helmd-blood/connect")];
+  for (const dir of dirs) {
+    let bloodFiles: string[] = [];
+    try {
+      bloodFiles = readdirSync(dir).filter((f) => f.endsWith(".blood"));
+    } catch {
+      continue;
+    }
+    for (const file of bloodFiles) {
+      const src = readFileSync(join(dir, file), "utf8");
+      // Match `CoreToolMeta { name: "..."` and `BrowserToolDef { name: "..."` in Blood MCP/tool registries
+      for (const m of src.matchAll(/(?:CoreToolMeta|BrowserToolDef)\s*\{\s*name:\s*"([a-z0-9_]+)"/g)) {
+        found.add(m[1]!);
+      }
     }
   }
   return found;

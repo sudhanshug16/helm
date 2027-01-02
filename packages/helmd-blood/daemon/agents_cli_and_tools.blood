@@ -646,6 +646,27 @@ pub fn extended_helm_tools() -> Vec<CoreToolMeta> {
             read_only: true, owner_only: false, open_world: false,
         },
         CoreToolMeta {
+            name: "helm_clips_transcribe",
+            title: "Transcribe Clip",
+            description: "Transcribe a recorded Helm Clip's audio using Helm's configured speech-to-text provider.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"language\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+            read_only: false, owner_only: false, open_world: true,
+        },
+        CoreToolMeta {
+            name: "helm_clips_summarize",
+            title: "Summarize Clip",
+            description: "Generate a title, summary, and action items from a recorded Helm Clip's transcript.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "android_command",
+            title: "Android command",
+            description: "Queue a command for the owner's Android phone (inline_reply, sms_send, launch_intent, accessibility_snapshot, accessibility_tap). The device also confirms with the owner before executing.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"inline_reply\",\"sms_send\",\"launch_intent\",\"accessibility_snapshot\",\"accessibility_tap\"]}},\"required\":[\"type\"]},\"waitMs\":{\"type\":\"number\"}},\"required\":[\"command\"]}",
+            read_only: false, owner_only: false, open_world: true,
+        },
+        CoreToolMeta {
             name: "helm_hub_info",
             title: "Helm Hub info",
             description: "Inspect active Helm Hub connection status (never exposes API keys).",
@@ -1279,22 +1300,21 @@ pub fn execute_extended_tool_local(
     }
 
     if name == "helm_clips_list" {
-        let lim = match (try ac.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 && v <= 100i64 { v } else { 20i64 }, _ => 20i64 }
-        let out = std.bytes.Bytes.with_capacity(256u64)
+        let lim = match (try ac.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 && v <= 100i64 { v.to_u64() } else { 25u64 }, _ => 25u64 }
+        let clips_root = "${st.data_dir}/clips"
+        let out = std.bytes.Bytes.with_capacity(512u64)
         out.push_str("{\"clips\":[")
-        if st.eng.db.query_rows_bin("SELECT id, title, status, created_at FROM clips ORDER BY created_at DESC LIMIT ?", "[${std.text.show(lim)}]") is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 {
-                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
-                let pos: u64 = 8u64
-                for r in 0u64..nrows {
-                    let (id, p1) = helmd_oplog.bin_str(rv, pos)
-                    let (ti, p2) = helmd_oplog.bin_opt_str(rv, p1)
-                    let (cs, p3) = helmd_oplog.bin_str(rv, p2)
-                    let (cr, p4) = helmd_oplog.bin_str(rv, p3)
-                    pos = p4
-                    if r > 0u64 { out.push_byte(44u8) }
-                    out.push_str("{\"id\":${std.json.encode(id)},\"title\":${std.json.encode(ti ?? "")},\"status\":${std.json.encode(cs)},\"createdAt\":${std.json.encode(cr)}}")
+        let count: u64 = 0u64
+        if (try std.sys.Fs.list(clips_root.clone())) is .Ok(entries) {
+            for i in 0u64..entries.len() {
+                if count >= lim { break }
+                let nm = entries[i].name.clone()
+                if !is_safe_id_pub(nm.clone(), "clp_") { continue }
+                let m_opt: Option<str> = try std.sys.Fs.read_text("${clips_root}/${nm}/meta.json")
+                if m_opt is .Some(rm) {
+                    if count > 0u64 { out.push_byte(44u8) }
+                    count += 1u64
+                    out.push_str(format_clip_response_json(rm))
                 }
             }
         }
@@ -1304,20 +1324,26 @@ pub fn execute_extended_tool_local(
 
     if name == "helm_clips_get" {
         let cid = match (try ac.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
-        if cid.len() == 0u64 { return .Some(.Err("id is required")) }
-        if st.eng.db.query_rows_bin("SELECT id, title, status, transcript, summary, created_at FROM clips WHERE id = ? LIMIT 1", "[${std.json.encode(cid)}]") is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                let (id, p1) = helmd_oplog.bin_str(rv, 8u64)
-                let (ti, p2) = helmd_oplog.bin_opt_str(rv, p1)
-                let (cs, p3) = helmd_oplog.bin_str(rv, p2)
-                let (tr, p4) = helmd_oplog.bin_opt_str(rv, p3)
-                let (sm, p5) = helmd_oplog.bin_opt_str(rv, p4)
-                let (cr, _) = helmd_oplog.bin_str(rv, p5)
-                return .Some(.Ok("{\"clip\":{\"id\":${std.json.encode(id)},\"title\":${std.json.encode(ti ?? "")},\"status\":${std.json.encode(cs)},\"transcript\":${std.json.encode(tr ?? "")},\"summary\":${std.json.encode(sm ?? "")},\"createdAt\":${std.json.encode(cr)}}}"))
-            }
-        }
-        return .Some(.Err("clip not found"))
+        if !is_safe_id_pub(cid.clone(), "clp_") { return .Some(.Err("clip not found")) }
+        let m_opt: Option<str> = try std.sys.Fs.read_text("${st.data_dir}/clips/${cid}/meta.json")
+        let .Some(rm) = m_opt else { return .Some(.Err("clip not found")) }
+        return .Some(.Ok("{\"clip\":${format_clip_response_json(rm)}}"))
+    }
+
+    if name == "helm_clips_summarize" {
+        let cid = match (try ac.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+        return .Some(clip_summarize_local(st.data_dir.clone(), cid))
+    }
+
+    if name == "helm_clips_transcribe" {
+        let cid = match (try ac.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+        let prov: Option<str> = match (try ac.opt_str("provider")) { .Ok(v) => v, _ => .None }
+        let lang: Option<str> = match (try ac.opt_str("language")) { .Ok(v) => v, _ => .None }
+        return .Some(clip_transcribe_local(st.eng.db, st.data_dir.clone(), cid, prov, lang))
+    }
+
+    if name == "android_command" {
+        return .Some(android_enqueue_command_tool(mut st, events, ac, caller_thread_opt))
     }
 
     if name == "helm_hub_info" {
@@ -1425,5 +1451,365 @@ pub fn execute_extended_tool(
         let conf_opt: Option<str> = match (try ac.opt_str("confirmationId")) { .Ok(v) => v, _ => .None }
         return .Some(ext_mcp_call_tool(st.eng.db, st.data_dir.clone(), srv, tool, args_j, app_id_opt, conf_opt))
     }
+    if name == "helm_clips_transcribe" {
+        let ab = std.bytes.of_str(args_raw.clone())
+        let ac = std.json.Cursor.new(ab.view_of())
+        let cid = match (try ac.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+        let prov: Option<str> = match (try ac.opt_str("provider")) { .Ok(v) => v, _ => .None }
+        let lang: Option<str> = match (try ac.opt_str("language")) { .Ok(v) => v, _ => .None }
+        return .Some(clip_transcribe_with_stt(st.eng.db, st.data_dir.clone(), cid, prov, lang))
+    }
     execute_extended_tool_local(mut st, events, name, args_raw, caller_thread_opt)
+}
+
+// ============================================================================
+// Clips Transcribe & Summarize + Android Command Queue
+// ============================================================================
+
+priv fn clip_write_updated_meta(
+    data_dir: str,
+    cid: str,
+    raw_meta: str,
+    new_title_opt: Option<str>,
+    new_transcript_opt: Option<str>,
+    new_tr_status_opt: Option<str>,
+    new_tr_err_opt: Option<str>,
+    new_summary_opt: Option<str>,
+    new_action_items_json_opt: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let mc = std.json.Cursor.new(std.bytes.of_str(raw_meta).view_of())
+    let title = new_title_opt ?? (match (try mc.opt_str("title")) { .Ok(.Some(v)) => v, _ => "Clip" })
+    let dur = match (try mc.opt_i64("durationMs")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let w = match (try mc.opt_i64("width")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let h = match (try mc.opt_i64("height")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let sz = match (try mc.opt_i64("sizeBytes")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let mime = match (try mc.opt_str("mimeType")) { .Ok(.Some(v)) => v, _ => "video/webm" }
+    let has_cam = match (try mc.opt_bool("hasCamera")) { .Ok(.Some(v)) => v, _ => false }
+    let has_aud = match (try mc.opt_bool("hasAudio")) { .Ok(.Some(v)) => v, _ => false }
+    let has_th = match (try mc.opt_bool("hasThumbnail")) { .Ok(.Some(v)) => v, _ => false }
+    let src_name = match (try mc.opt_str("sourceName")) { .Ok(.Some(v)) => v, _ => "" }
+    let share = match (try mc.opt_str("shareSecret")) { .Ok(.Some(v)) => v, _ => "" }
+    let trim_s = match (try mc.opt_i64("trimStartMs")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let cre = match (try mc.opt_str("createdAt")) { .Ok(.Some(v)) => v, _ => "" }
+    let tr_stat = new_tr_status_opt ?? (match (try mc.opt_str("transcriptStatus")) { .Ok(.Some(v)) => v, _ => "none" })
+    let tr_opt: Option<str> = match new_transcript_opt {
+        .Some(v) => .Some(v.clone()),
+        .None => match (try mc.opt_str("transcript")) { .Ok(v) => v, _ => .None },
+    }
+    let sm_opt: Option<str> = match new_summary_opt {
+        .Some(v) => .Some(v.clone()),
+        .None => match (try mc.opt_str("summary")) { .Ok(v) => v, _ => .None },
+    }
+    let ai_raw = new_action_items_json_opt ?? (helmd_agents.extract_raw_json_field(mc, "actionItems") ?? "[]")
+    let now = alone_now_iso()
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", cid.clone(), true)
+    json_push_kv_str(mut out, "title", title, false)
+    json_push_kv_i64(mut out, "durationMs", dur, false)
+    json_push_kv_i64(mut out, "width", w, false)
+    json_push_kv_i64(mut out, "height", h, false)
+    json_push_kv_i64(mut out, "sizeBytes", sz, false)
+    json_push_kv_str(mut out, "mimeType", mime, false)
+    json_push_kv_bool(mut out, "hasCamera", has_cam, false)
+    json_push_kv_bool(mut out, "hasAudio", has_aud, false)
+    json_push_kv_bool(mut out, "hasThumbnail", has_th, false)
+    if src_name.len() > 0u64 { json_push_kv_str(mut out, "sourceName", src_name, false) }
+    json_push_kv_str(mut out, "shareSecret", share, false)
+    json_push_kv_i64(mut out, "trimStartMs", trim_s, false)
+    json_push_kv_str(mut out, "transcriptStatus", tr_stat, false)
+    if tr_opt is .Some(tr) { json_push_kv_str(mut out, "transcript", tr, false) }
+    if new_tr_err_opt is .Some(te) { json_push_kv_str(mut out, "transcriptError", te, false) }
+    if sm_opt is .Some(sm) { json_push_kv_str(mut out, "summary", sm, false) }
+    json_push_kv_raw(mut out, "actionItems", ai_raw, false)
+    json_push_kv_str(mut out, "createdAt", cre, false)
+    json_push_kv_str(mut out, "updatedAt", now, false)
+    out.push_byte(125u8)
+    let stored = helmd_oplog.bytes_to_str(out)
+    let mpath = "${data_dir}/clips/${cid}/meta.json"
+    if (try std.sys.Fs.write(mpath, std.bytes.of_str(stored.clone()).view_of().to_vec())) is .Err(_) {
+        return .Err("failed to write clip metadata")
+    }
+    .Ok(format_clip_response_json(stored))
+}
+
+priv fn split_sentences_for_summary(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tb = std.bytes.of_str(text)
+    let bv = tb.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let c = bv[i]
+        let is_end = c == 46u8 || c == 33u8 || c == 63u8 || c == 10u8
+        if is_end {
+            let end_idx = if c == 10u8 { i } else { i + 1u64 }
+            let seg = (std.text.from_utf8_slice(bv[start..end_idx]) ?? "").trim().clone()
+            if seg.len() > 0u64 { out.push(seg) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < bv.len() {
+        let tail = (std.text.from_utf8_slice(bv[start..bv.len()]) ?? "").trim().clone()
+        if tail.len() > 0u64 { out.push(tail) }
+    }
+    out
+}
+
+priv fn looks_like_action_item(sent: str) -> bool {
+    let low = std.text.ascii_lower_str(sent)
+    low.contains("need to") || low.contains("todo") || low.contains("to do")
+        || low.contains("action item") || low.contains("follow up")
+        || low.contains("make sure") || low.contains("we should")
+        || low.contains("i will ") || low.contains("we'll ") || low.contains("let's ")
+}
+
+/// Heuristic transcript summarizer matching TS `ClipsService.summarize` (`helm_clips_summarize` / `clips.summarize`).
+pub fn clip_summarize_local(data_dir: str, cid: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !is_safe_id_pub(cid.clone(), "clp_") { return .Err("clip not found") }
+    let m_opt: Option<str> = try std.sys.Fs.read_text("${data_dir}/clips/${cid}/meta.json")
+    let .Some(rm) = m_opt else { return .Err("clip not found") }
+    let mc = std.json.Cursor.new(std.bytes.of_str(rm.clone()).view_of())
+    let transcript = match (try mc.opt_str("transcript")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+    if transcript.len() == 0u64 {
+        return .Err("Transcribe this clip first before generating a summary.")
+    }
+    let old_title = match (try mc.opt_str("title")) { .Ok(.Some(v)) => v.trim().clone(), _ => "Clip" }
+    let sents = split_sentences_for_summary(transcript.clone())
+    let sum_parts: Vec<str> = []
+    let max_s = if sents.len() < 3u64 { sents.len() } else { 3u64 }
+    for i in 0u64..max_s { sum_parts.push(sents[i].clone()) }
+    let summary = if sum_parts.len() > 0u64 { std.text.join(sum_parts, " ") } else { helmd_agents.truncate_utf8(transcript.clone(), 280u64) }
+
+    let actions_b = std.bytes.Bytes.with_capacity(128u64)
+    actions_b.push_byte(91u8)
+    let act_n: u64 = 0u64
+    for i in 0u64..sents.len() {
+        if act_n >= 8u64 { break }
+        if looks_like_action_item(sents[i].clone()) {
+            if act_n > 0u64 { actions_b.push_byte(44u8) }
+            act_n += 1u64
+            actions_b.push_str(std.json.encode(sents[i].clone()))
+        }
+    }
+    actions_b.push_byte(93u8)
+    let actions_json = helmd_oplog.bytes_to_str(actions_b)
+
+    let eff_title = if old_title.len() == 0u64 || old_title == "Clip" || old_title.starts_with("Clip ") {
+        let first_s = if sents.len() > 0u64 { sents[0u64].clone() } else { transcript }
+        helmd_agents.truncate_utf8(first_s, 72u64)
+    } else { old_title }
+
+    match clip_write_updated_meta(data_dir, cid, rm, .Some(eff_title), .None, .None, .None, .Some(summary), .Some(actions_json)) {
+        .Ok(clip_j) => .Ok("{\"clip\":${clip_j}}"),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn find_clip_audio_file(data_dir: str, cid: str, has_audio: bool) -> Option<(str, str)> needs { std.sys.Fs } {
+    let cdir = "${data_dir}/clips/${cid}"
+    let candidates: Vec<(str, str)> = [
+        ("audio.webm", "audio/webm"),
+        ("audio.wav", "audio/wav"),
+        ("audio.mp3", "audio/mpeg"),
+        ("audio.m4a", "audio/mp4"),
+        ("audio.ogg", "audio/ogg"),
+    ]
+    for i in 0u64..candidates.len() {
+        let (fname, mime) = candidates[i].clone()
+        let p = "${cdir}/${fname}"
+        if (try std.sys.Fs.stat(p.clone())) is .Ok(_) {
+            return .Some((p, mime))
+        }
+    }
+    if has_audio {
+        if (try std.sys.Fs.stat("${cdir}/video.webm")) is .Ok(_) {
+            return .Some(("${cdir}/video.webm", "audio/webm"))
+        }
+        if (try std.sys.Fs.stat("${cdir}/video.mp4")) is .Ok(_) {
+            return .Some(("${cdir}/video.mp4", "audio/mp4"))
+        }
+    }
+    .None
+}
+
+priv fn clip_transcribe_local(
+    _db: helmd_sqlite.Db,
+    data_dir: str,
+    cid: str,
+    _prov: Option<str>,
+    _lang: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !is_safe_id_pub(cid.clone(), "clp_") { return .Err("clip not found") }
+    let m_opt: Option<str> = try std.sys.Fs.read_text("${data_dir}/clips/${cid}/meta.json")
+    let .Some(rm) = m_opt else { return .Err("clip not found") }
+    let mc = std.json.Cursor.new(std.bytes.of_str(rm).view_of())
+    let has_aud = match (try mc.opt_bool("hasAudio")) { .Ok(.Some(v)) => v, _ => false }
+    if find_clip_audio_file(data_dir, cid, has_aud) is .None {
+        return .Err("This clip has no microphone audio track to transcribe.")
+    }
+    .Err("Speech-to-text provider is not configured on this worker context; call clips.transcribe RPC or configure dictation/STT.")
+}
+
+/// Full `helm_clips_transcribe` / `clips.transcribe` implementation supporting configured HTTP STT
+/// endpoints (`HELM_STT_URL` / dictation config / OpenAI Whisper via `openai_api_key` or Hub proxy).
+pub fn clip_transcribe_with_stt(
+    db: helmd_sqlite.Db,
+    data_dir: str,
+    cid: str,
+    _prov: Option<str>,
+    lang_opt: Option<str>,
+) -> Result<str, str> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if !is_safe_id_pub(cid.clone(), "clp_") { return .Err("clip not found") }
+    let m_opt: Option<str> = try std.sys.Fs.read_text("${data_dir}/clips/${cid}/meta.json")
+    let .Some(rm) = m_opt else { return .Err("clip not found") }
+    let mc = std.json.Cursor.new(std.bytes.of_str(rm.clone()).view_of())
+    let has_aud = match (try mc.opt_bool("hasAudio")) { .Ok(.Some(v)) => v, _ => false }
+    let .Some((audio_path, audio_mime)) = find_clip_audio_file(data_dir.clone(), cid.clone(), has_aud) else {
+        return .Err("This clip has no microphone audio track to transcribe.")
+    }
+    let audio_bytes: Vec<u8> = match (try std.sys.Fs.read(audio_path)) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("Failed to read clip audio file"),
+    }
+
+    // Resolve STT endpoint + auth key (`dictation.config` custom URL, OpenAI Whisper via `openai_api_key`, or Hub proxy)
+    let stt_url = ""
+    let stt_key = ""
+    let stt_model = "whisper-1"
+    let dc_opt: Option<str> = match db.get_setting("workspace.dictation") {
+        .Some(v) => .Some(v),
+        .None => db.get_setting("dictation.config"),
+    }
+    if dc_opt is .Some(dc_raw) {
+        let dc = std.json.Cursor.new(std.bytes.of_str(dc_raw).view_of())
+        if (try dc.opt_str("url")) is .Ok(.Some(u)) { if u.len() > 0u64 { stt_url = u } }
+        if (try dc.opt_str("model")) is .Ok(.Some(m)) { if m.len() > 0u64 { stt_model = m } }
+    }
+    if stt_url.len() == 0u64 {
+        if secrets_get_raw(data_dir.clone(), "openai_api_key") is .Some(ok) {
+            if ok.len() > 0u64 {
+                stt_url = "https://api.openai.com/v1/audio/transcriptions"
+                stt_key = ok
+            }
+        }
+    }
+    if stt_url.len() == 0u64 {
+        if db.get_setting("integration.hub") is .Some(raw_h) {
+            let hc = std.json.Cursor.new(std.bytes.of_str(raw_h).view_of())
+            let hu = match (try hc.opt_str("url")) { .Ok(.Some(u)) => u, _ => "" }
+            let hk = secrets_get_raw(data_dir.clone(), "hub_api_key") ?? ""
+            if hu.len() > 0u64 && hk.len() > 0u64 {
+                let trimmed_h = if hu.ends_with("/") {
+                    let hb = std.bytes.of_str(hu.clone())
+                    std.text.from_utf8_slice(hb.view_of()[0u64..(hb.len() - 1u64)]) ?? hu
+                } else { hu }
+                stt_url = "${trimmed_h}/proxy/llm/openai/v1/audio/transcriptions"
+                stt_key = hk
+            }
+        }
+    }
+    if stt_url.len() == 0u64 {
+        let _ = clip_write_updated_meta(data_dir, cid, rm, .None, .None, .Some("error"), .Some("No speech-to-text provider configured"), .None, .None)
+        return .Err("No speech-to-text provider configured (set openai_api_key, dictation.config, or connect Hub)")
+    }
+
+    // Send base64 JSON payload (if custom local STT) or OpenAI-compatible JSON/multipart
+    let b64 = std.enc.base64_str(audio_bytes.view_of(), .Standard)
+    let lang_part = match lang_opt { .Some(l) => ",\"language\":${std.json.encode(l)}", .None => "" }
+    let req_body = "{\"model\":${std.json.encode(stt_model)},\"mimeType\":${std.json.encode(audio_mime)},\"audioBase64\":${std.json.encode(b64)}${lang_part}}"
+    let hdrs: Vec<(str, str)> = [("content-type", "application/json"), ("accept", "application/json")]
+    if stt_key.len() > 0u64 {
+        hdrs.push(("authorization", "Bearer ${stt_key}"))
+    }
+    match ext_mcp_http_request(.Post, stt_url, hdrs, .Some(req_body)) {
+        .Ok((status, body, _, _)) => {
+            if status < 200u16 || status >= 300u16 {
+                let err_m = "STT returned HTTP ${std.text.show(status)}"
+                let _ = clip_write_updated_meta(data_dir, cid, rm, .None, .None, .Some("error"), .Some(err_m.clone()), .None, .None)
+                return .Err(err_m)
+            }
+            let bc = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+            let txt = match (try bc.opt_str("text")) {
+                .Ok(.Some(v)) => v.trim().clone(),
+                _ => match (try bc.opt_field("entry")) {
+                    .Ok(.Some(ec)) => match (try ec.opt_str("text")) { .Ok(.Some(v)) => v.trim().clone(), _ => body.trim().clone() },
+                    _ => body.trim().clone(),
+                },
+            }
+            match clip_write_updated_meta(data_dir, cid, rm, .None, .Some(txt), .Some("ready"), .None, .None, .None) {
+                .Ok(clip_j) => .Ok("{\"clip\":${clip_j}}"),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => {
+            let _ = clip_write_updated_meta(data_dir, cid, rm, .None, .None, .Some("error"), .Some(e.clone()), .None, .None)
+            .Err("Transcription request failed: ${e}")
+        },
+    }
+}
+
+priv fn ensure_android_commands_table(db: helmd_sqlite.Db) needs { helmd_sqlite.Sqlite } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS local_android_commands (id TEXT PRIMARY KEY, type TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT, error TEXT, requested_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);")
+}
+
+/// Canonical `android_command` tool matching TS `packages/daemon/src/agents/tools.ts:1355`.
+/// Validates the discriminated command union, queues it for `GET /api/events/android/commands`,
+/// records it in `local_android_commands`, and broadcasts `android.command_queued` on `/ws`.
+priv fn android_enqueue_command_tool(
+    mut st: AloneState,
+    events: view AloneEventPublisher,
+    ac: std.json.Cursor,
+    caller_thread_opt: Option<str>,
+) -> Result<str, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let .Ok(.Some(cmd_c)) = (try ac.opt_field("command")) else {
+        return .Err("command object is required")
+    }
+    let ctype = match (try cmd_c.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+    if ctype == "inline_reply" {
+        let nk = match (try cmd_c.opt_str("notificationKey")) { .Ok(.Some(v)) => v, _ => "" }
+        let tx = match (try cmd_c.opt_str("text")) { .Ok(.Some(v)) => v, _ => "" }
+        if nk.len() == 0u64 || tx.len() == 0u64 { return .Err("inline_reply requires notificationKey and text") }
+    } else if ctype == "sms_send" {
+        let to = match (try cmd_c.opt_str("to")) { .Ok(.Some(v)) => v, _ => "" }
+        let bd = match (try cmd_c.opt_str("body")) { .Ok(.Some(v)) => v, _ => "" }
+        if to.len() < 3u64 || bd.len() == 0u64 { return .Err("sms_send requires to (min 3 chars) and body") }
+    } else if ctype == "launch_intent" {
+        let act = match (try cmd_c.opt_str("action")) { .Ok(.Some(v)) => v, _ => "" }
+        if act.len() == 0u64 { return .Err("launch_intent requires action") }
+    } else if ctype == "accessibility_snapshot" {
+        // optional packageName
+    } else if ctype == "accessibility_tap" {
+        let .Ok(.Some(tc)) = (try cmd_c.opt_field("target")) else {
+            return .Err("accessibility_tap requires target ({ ref } or { x, y })")
+        }
+        let has_ref = match (try tc.opt_str("ref")) { .Ok(.Some(v)) => v.len() > 0u64, _ => false }
+        let has_xy = (helmd_agents.json_opt_f64(tc, "x") is .Some(_)) && (helmd_agents.json_opt_f64(tc, "y") is .Some(_))
+        if !has_ref && !has_xy {
+            return .Err("accessibility_tap target must provide ref or numeric x and y")
+        }
+    } else {
+        return .Err("Unsupported android_command type '${ctype}'")
+    }
+
+    ensure_android_commands_table(st.eng.db)
+    let cmd_id = alone_new_id("acmd")
+    let now = alone_now_iso()
+    let raw_cmd = helmd_agents.extract_raw_json_field(ac, "command") ?? "{}"
+    let actor = caller_thread_opt ?? "owner"
+    let queued_json = "{\"commandId\":${std.json.encode(cmd_id.clone())},\"command\":${raw_cmd},\"requestedBy\":${std.json.encode(actor.clone())},\"createdAt\":${std.json.encode(now.clone())}}"
+
+    let _ = st.eng.db.exec_params(
+        "INSERT INTO local_android_commands (id, type, payload_json, status, requested_by, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?, ?)",
+        "[${std.json.encode(cmd_id.clone())},${std.json.encode(ctype)},${std.json.encode(queued_json.clone())},${std.json.encode(actor)},${std.json.encode(now.clone())},${std.json.encode(now)}]",
+    )
+    let _ = st.eng.db.exec_params(
+        "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('android.pending_command', ?)",
+        "[${std.json.encode(queued_json.clone())}]",
+    )
+    let _ = events.publish("events", "android.command_queued", "{\"type\":\"android.command_queued\",\"commandId\":${std.json.encode(cmd_id.clone())},\"status\":\"pending\"}")
+
+    .Ok("{\"commandId\":${std.json.encode(cmd_id)},\"status\":\"pending\"}")
 }

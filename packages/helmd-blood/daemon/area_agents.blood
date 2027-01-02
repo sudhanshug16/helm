@@ -531,6 +531,26 @@ pub fn area_agents_rpc(
     if ctx.method.starts_with("cli.") {
         return handle_cli_rpc(mut st, ctx)
     }
+    if ctx.method == "clips.transcribe" {
+        let pb = std.bytes.of_str(ctx.params_raw)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let cid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+        let prov: Option<str> = match (try pc.opt_str("provider")) { .Ok(v) => v, _ => .None }
+        let lang: Option<str> = match (try pc.opt_str("language")) { .Ok(v) => v, _ => .None }
+        return match clip_transcribe_with_stt(st.eng.db, st.data_dir.clone(), cid, prov, lang) {
+            .Ok(rj) => .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, rj), event: .None },
+            .Err(e) => .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", e), event: .None },
+        }
+    }
+    if ctx.method == "clips.summarize" {
+        let pb = std.bytes.of_str(ctx.params_raw)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let cid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+        return match clip_summarize_local(st.data_dir.clone(), cid) {
+            .Ok(rj) => .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, rj), event: .None },
+            .Err(e) => .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", e), event: .None },
+        }
+    }
     if ctx.method.starts_with("antigravity.proxy.") {
         return handle_ag_proxy_rpc(mut st, ctx)
     }

@@ -403,6 +403,52 @@ rl.on("line", (line) => {
     });
     check("Leaving Hub immediately revokes Antigravity proxy grants (401)", agAfterLeave.status === 401, `status=${agAfterLeave.status}`);
 
+    // F. Round 3 Tools: Clips (transcribe + summarize) & android_command
+    const sttStub = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const j = (await req.json()) as any;
+        if (!j.audioBase64) return Response.json({ error: "missing audio" }, { status: 400 });
+        return Response.json({ text: "We shipped the Blood runtime today. We need to run the CI matrix tomorrow. Make sure Windows builds cleanly." });
+      },
+    });
+    try {
+      await rpc(daemon.base, token, "dictation.set", { config: { enabled: true, url: `http://127.0.0.1:${sttStub.port}/transcribe`, model: "whisper-local" } });
+      const clipForm = new FormData();
+      clipForm.append("meta", JSON.stringify({ title: "Clip", durationMs: 4200, mimeType: "video/webm", hasAudio: true }));
+      clipForm.append("video", new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4])], { type: "video/webm" }), "clip.webm");
+      const upClip = await fetch(`${daemon.base}/api/clips/upload`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: clipForm,
+      });
+      const upClipJson = (await upClip.json()) as any;
+      const clipId = upClipJson.clip?.id ?? "";
+      check("Uploaded clip with audio track for transcribe/summarize", upClip.status === 201 && clipId.startsWith("clp_"), JSON.stringify(upClipJson));
+
+      const trRes = await rpc(daemon.base, token, "tools.call", { name: "helm_clips_transcribe", arguments: { id: clipId } });
+      const trClip = trRes.result?.output?.clip;
+      check("helm_clips_transcribe transcribes clip via STT and marks ready", trClip?.transcriptStatus === "ready" && String(trClip?.transcript ?? "").includes("Blood runtime"), JSON.stringify(trRes));
+
+      const sumRes = await rpc(daemon.base, token, "tools.call", { name: "helm_clips_summarize", arguments: { id: clipId } });
+      const sumClip = sumRes.result?.output?.clip;
+      check("helm_clips_summarize generates title, summary, and actionItems", Boolean(sumClip?.summary?.includes("Blood runtime")) && Array.isArray(sumClip?.actionItems) && sumClip.actionItems.length >= 2 && sumClip.title !== "Clip", JSON.stringify(sumRes));
+
+      // android_command validation + queue + pickup via GET /api/events/android/commands
+      const badAnd = await rpc(daemon.base, token, "tools.call", { name: "android_command", arguments: { command: { type: "sms_send", to: "1", body: "" } } });
+      check("android_command rejects invalid sms_send payload", badAnd.result?.status === "error", JSON.stringify(badAnd));
+
+      const okAnd = await rpc(daemon.base, token, "tools.call", { name: "android_command", arguments: { command: { type: "sms_send", to: "+15551234567", body: "On my way" } } });
+      const cmdId = okAnd.result?.output?.commandId ?? "";
+      check("android_command queues sms_send with acmd_ id and pending status", okAnd.result?.status === "ok" && cmdId.startsWith("acmd_") && okAnd.result?.output?.status === "pending", JSON.stringify(okAnd));
+
+      const pickup = await fetch(`${daemon.base}/api/events/android/commands`, { headers: { authorization: `Bearer ${token}` } });
+      const pickupJson = (await pickup.json()) as any;
+      check("GET /api/events/android/commands returns queued android_command", pickup.status === 200 && pickupJson.commandId === cmdId && pickupJson.command?.body === "On my way", JSON.stringify(pickupJson));
+    } finally {
+      sttStub.stop(true);
+    }
+
     console.log(`\nSummary: ${passed} passed, ${failed} failed`);
     if (failed > 0) process.exit(1);
   } finally {
