@@ -1,5 +1,5 @@
 import type { PromptMessage } from "@helm/core";
-import { messageParts, plainText, toolInputLine, type AgentRole, type ChatUi, type MessageOrder, type RunWork, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { CONTINUITY_MODEL_NOTE, messageParts, plainText, sanitizeDisplayName, toolInputLine, type AgentRole, type ChatUi, type MessageOrder, type RunWork, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { formatMessageAttachments, type AttachmentResolver } from "../attachments/prompt";
 
 /** What the prompt helpers need from core: which thread and pod a run belongs to, thread lineage, stored tool calls, and inline UIs. */
@@ -127,7 +127,8 @@ export function steeringLine(
   const text = plainText(parts, { mode: "model" });
   const att = m.attachments?.length ? formatMessageAttachments(m.attachments, resolveAttachment) : "";
   const body = text && att ? `${text}\n${att}` : text || att;
-  return `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${body}`;
+  const author = sanitizeDisplayName(m.authorName || m.authorId) || m.authorId;
+  return `[${m.id}] ${author} (${m.authorType}): ${body}`;
 }
 
 /**
@@ -221,6 +222,10 @@ export function promptTurn(
   const threadUis = core.chatUis?.listByThread(input.thread.id) ?? [];
   const bodies = new Map<string, string>();
   for (const m of pending) {
+    if (m.authorType === "system" && m.authorId === "helm-continuity") {
+      bodies.set(m.id, CONTINUITY_MODEL_NOTE);
+      continue;
+    }
     const body = promptMessageBody(core, m, threadUis, resolveAttachment);
     if (body) bodies.set(m.id, body);
   }
@@ -229,13 +234,17 @@ export function promptTurn(
     let tag: string = m.authorType;
     if (o === "own") {
       const pod = remotePod(m);
-      tag = `${m.authorType}, you${pod ? `, your earlier reply on another machine${core.podName(pod) ? ` "${core.podName(pod)}"` : ""}` : ""}`;
+      const podLabel = pod ? sanitizeDisplayName(core.podName(pod)) : "";
+      tag = `${m.authorType}, you${pod ? `, your earlier reply on another machine${podLabel ? ` "${podLabel}"` : ""}` : ""}`;
     } else if (o === "same_role_elsewhere") {
       const from = sourceThread(m);
       tag = `${m.authorType}, from another thread${from && from !== input.thread.id ? ` ${from}` : ""}`;
     }
+    const author = m.authorType === "system" && m.authorId === "helm-continuity"
+      ? "Helm"
+      : sanitizeDisplayName(m.authorName || m.authorId) || m.authorId;
     const body = [bodies.get(m.id), tools.get(m.id)].filter(Boolean).join("\n");
-    return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${body}`;
+    return `[${m.id}] ${author} (${tag}): ${body}`;
   };
   // A reply stopped on another pod can hold only tool calls, or an agent reply can hold an inline UI.
   const msgs = pending.filter((m) => bodies.has(m.id) || tools.has(m.id));

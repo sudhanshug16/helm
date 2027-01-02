@@ -1,5 +1,6 @@
 import { HelmError, type HelmCore, type PromptMessage } from "@helm/core";
 import {
+  CONTINUITY_MODEL_NOTE,
   DEFAULT_INTERNAL_MODEL,
   INTERNAL_MODEL_SETTING_KEY,
   INTERNAL_CLOUD_DEFAULT_MODELS,
@@ -11,6 +12,7 @@ import {
   NOBODY,
   orderFromLive,
   plainText,
+  sanitizeDisplayName,
   TERMINAL_RUN_STATUSES,
   mergeInternalModelConfig,
   newId,
@@ -1401,7 +1403,7 @@ export class AgentRuntime {
         const effectiveModel = fallback ? standInRunModel(role.modelConfig) : role.modelConfig.model;
         if (effectiveModel !== run.model) core.runs.setRoutedModel(run.id, effectiveModel);
         if (fallback) {
-          const computerName = core.podName(core.podId) ?? this.deps.podName ?? "this computer";
+          const computerName = sanitizeDisplayName(core.podName(core.podId) ?? this.deps.podName) || "this computer";
           const note = thread.pinnedPodId === core.podId
             ? `Answered by ${fallback.standIn.standInLabel} on ${computerName}: ${computerName} does not have ${fallback.standIn.wantedLabel}.`
             : `Answered by ${fallback.standIn.standInLabel} on ${computerName}: no computer that is on has ${fallback.standIn.wantedLabel}.`;
@@ -2163,7 +2165,7 @@ function appendUserText(state: Pick<RunState, "messages">, text: string): void {
 function requesterOf(run: AgentRun, history: PromptMessage[]): Requester {
   const last = run.triggerId && !run.topic ? undefined : [...history].reverse().find((m) => m.authorType === "owner" || m.authorType === "team_member");
   if (!last) return { type: "owner", id: "owner", name: "Owner" };
-  return { type: last.authorType as Requester["type"], id: last.authorId, name: last.authorName || last.authorId };
+  return { type: last.authorType as Requester["type"], id: last.authorId, name: sanitizeDisplayName(last.authorName || last.authorId) || last.authorId };
 }
 
 /** The message's attachments that go to a direct-API model inline. */
@@ -2181,15 +2183,20 @@ export function toLlmHistory(history: PromptMessage[], role: AgentRole, thread: 
   const inline = inlineAttachments(history, resolveAttachment);
   const threadUis = core.chatUis?.listByThread(thread.id) ?? [];
   for (const m of history) {
+    if (m.authorType === "system" && m.authorId === "helm-continuity") {
+      push("user", `[${m.id}] Helm (system): ${CONTINUITY_MODEL_NOTE}`);
+      continue;
+    }
     const text = promptMessageBody(core, m, threadUis, resolveAttachment);
     if (!text) continue;
+    const author = sanitizeDisplayName(m.authorName || m.authorId) || m.authorId;
     const o = origin(m);
     if (o === "own") push("assistant", text);
     else if (o === "same_role_elsewhere") {
       // The same role writing from another thread (parent / sibling chat): an incoming instruction, not this thread's reply.
       const from = sourceThread(m);
-      push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}, from another thread${from && from !== thread.id ? ` ${from}` : ""}): ${text}`, inlineBlocks(m, inline));
-    } else push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${text}`, inlineBlocks(m, inline));
+      push("user", `[${m.id}] ${author} (${m.authorType}, from another thread${from && from !== thread.id ? ` ${from}` : ""}): ${text}`, inlineBlocks(m, inline));
+    } else push("user", `[${m.id}] ${author} (${m.authorType}): ${text}`, inlineBlocks(m, inline));
   }
   while (out[0]?.role === "assistant") out.shift();
   if (!out.length) out.push({ role: "user", content: [{ type: "text", text: "[system] You were started without a message. Check your tasks and continue." }] });

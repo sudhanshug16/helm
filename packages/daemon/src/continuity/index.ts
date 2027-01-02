@@ -17,6 +17,8 @@ import {
   RUN_PLACEMENT_SETTING_KEY,
   RUN_BEAT_MS,
   sameHold,
+  sanitizeDisplayName,
+  sanitizeInlineError,
   SLEEP_GAP_MS,
   toolValueBudget,
   type AgentRole,
@@ -535,7 +537,7 @@ export class RunContinuity {
     const { core, computers } = this.deps;
     if (!this.runsAgents && run.epoch <= 1 && this.runBefore(run)?.podId !== core.podId) {
       const to = thread.pinnedPodId ?? this.first(thread, true);
-      const off = `"${this.deps.podName}" runs no agents (Settings › Computers)`;
+      const off = `"${sanitizeDisplayName(this.deps.podName) || "this computer"}" runs no agents (Settings › Computers)`;
       if (to === core.podId || to === NOBODY) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
       core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
       return false;
@@ -599,10 +601,10 @@ export class RunContinuity {
       this.records.delete(run.id);
       this.deps.store.drop(run.id);
       const tool = HARNESS_LABEL[err.harness];
-      const fromName = core.podName(core.podId) ?? this.deps.podName;
-      const toName = core.podName(to) ?? "another computer";
+      const fromName = sanitizeDisplayName(core.podName(core.podId) ?? this.deps.podName) || "this computer";
+      const toName = sanitizeDisplayName(core.podName(to)) || "another computer";
       const note = err.hubReason
-        ? `${tool} could not start on ${fromName} (${err.message}); moved this turn to ${toName}.`
+        ? `${tool} could not start on ${fromName} (${sanitizeInlineError(err.message) || "unavailable"}); moved this turn to ${toName}.`
         : `${tool} is not signed in on ${fromName}; moved this turn to ${toName}.`;
       this.deps.logger.info("moved turn to another computer after missing harness sign-in", {
         area: "continuity", runId: run.id, harness: err.harness, from: core.podId, to,
@@ -640,7 +642,7 @@ export class RunContinuity {
     if (err.hubReason) return new Error(err.message);
     const { core } = this.deps;
     const tool = HARNESS_LABEL[err.harness];
-    const computer = core.podName(core.podId) ?? this.deps.podName;
+    const computer = sanitizeDisplayName(core.podName(core.podId) ?? this.deps.podName) || "this computer";
     const pinned = thread?.pinnedPodId === core.podId;
     const hub = this.deps.hubAccess?.();
     const hubAction = hubSupportsHarness(err.harness)
@@ -665,7 +667,7 @@ export class RunContinuity {
     const before = run && run.podId === core.podId && !run.stays && podBefore(core, run);
     if (!before) return undefined;
     this.waits.set(run.id, before);
-    return core.podName(before) ?? "the other computer";
+    return sanitizeDisplayName(core.podName(before)) || "the other computer";
   }
 
   /** The owner said something since: the agent decides again. */
@@ -1189,7 +1191,7 @@ export class RunContinuity {
     // Nobody says goodbye before everything stands still, also if this Hub was set up a moment ago.
     if (this.asleep) this.holdAll();
     return {
-      podName: this.deps.podName.slice(0, 200),
+      podName: sanitizeDisplayName(this.deps.podName),
       ...(leaving && { leaving }),
       working: this.own().filter((run) => !this.lost.has(run.id)).map((run) => ({ runId: run.id, epoch: run.epoch })),
       ended: [...this.ended.values()].map(({ at: _, ...ended }) => ended),
