@@ -614,7 +614,7 @@ export class ClaudeCliRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
-    let login = await this.opts.access.launch("claude-acp");
+    let login = await this.opts.access.launch("claude-acp", { chatId: input.thread.id });
     const command = this.resolveCommand(login.env);
     const config = { ...input.role.modelConfig, ...input.role.podOverrides?.[core.podId] };
     const cwd = config.acpCwd ?? process.cwd();
@@ -694,8 +694,8 @@ export class ClaudeCliRunner {
       // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
       if (refused && !turn.cancelled && nothingDone()) {
         const next = login.via === "hub"
-          ? await this.opts.access.afterHubFailure("claude-acp", login)
-          : isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
+          ? await this.opts.access.afterHubFailure("claude-acp", login, { chatId: input.thread.id })
+          : isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login, { chatId: input.thread.id }) : undefined;
         if (next) {
           login = next;
           if (goOnIn) {

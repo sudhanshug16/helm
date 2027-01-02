@@ -205,7 +205,7 @@ const LLM_ROUTES: Record<HubProxiedLlmProvider, { type?: HubAgentType; suffix: s
 const AGENT_LABEL: Record<HubAgentType, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
 
 /** "Try again after 14:05", with the day when that is not today. */
-function whenAgain(resetAt: string | null, now: Date): string {
+export function whenAgain(resetAt: string | null | undefined, now: Date = new Date()): string {
   if (!resetAt) return "";
   const at = new Date(resetAt);
   if (Number.isNaN(at.getTime())) return "";
@@ -933,22 +933,22 @@ export class HubClient implements HubAgents, HubLlm {
     })().finally(() => (this.providersLoading = undefined)));
   }
 
-  async agentProvider(type: HubAgentType, maxAgeMs: number, prefer?: string): Promise<HubAgentProvider | undefined> {
+  async agentProvider(type: HubAgentType, maxAgeMs: number): Promise<HubAgentProvider | undefined> {
     if (!this.active()) return undefined;
     await this.loadProviders(maxAgeMs);
-    return this.knownProvider(type, prefer);
+    return this.knownProvider(type);
   }
 
-  /** Pick by type from the Hub's last answer: the first provider that is ready, `prefer` before others, else why the first one is not. */
-  private knownProvider(type: HubAgentType, prefer?: string): HubAgentProvider | undefined {
+  /** Pick the single pooled provider of `type` from the Hub's last answer, else why it is not ready. */
+  private knownProvider(type: HubAgentType): HubAgentProvider | undefined {
     const base = this.active();
     if (!base) return undefined;
-    const items = (this.providers?.list?.items ?? []).filter((p) => p.type === type && p.access)
-      .sort((a, b) => Number(b.slug === prefer) - Number(a.slug === prefer));
-    const at = (slug: string) => ({ url: `${base.url}/p/${slug}`, apiKey: base.apiKey });
-    const ready = items.find((p) => p.access!.state === "ready");
-    if (ready) return { ready: true, ...at(ready.slug), unreachable: this.providers?.error };
-    if (items[0]) return { ready: false, message: `${items[0].access!.message}${whenAgain(items[0].access!.resetAt, new Date(this.now()))}`, at: at(items[0].slug) };
+    const item = (this.providers?.list?.items ?? []).find((p) => p.type === type && p.access);
+    if (item) {
+      const at = { url: `${base.url}/p/${item.slug}`, apiKey: base.apiKey };
+      if (item.access!.state === "ready") return { ready: true, ...at, unreachable: this.providers?.error };
+      return { ready: false, message: `${item.access!.message}${whenAgain(item.access!.resetAt, new Date(this.now()))}`, at };
+    }
     if (!this.providers?.list) return { ready: false, message: this.providers?.error ?? "Helm Hub has not answered yet." };
     return { ready: false, message: `Your Hub has no ${AGENT_LABEL[type]} for you. Whoever runs the Hub can add it.`, absent: true };
   }

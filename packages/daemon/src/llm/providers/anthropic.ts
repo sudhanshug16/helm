@@ -109,6 +109,7 @@ export class AnthropicProvider implements LlmProvider {
       if (cfg.effort) body.output_config = { effort: cfg.effort };
     }
     const headers: Record<string, string> = {
+      ...ctx.extraHeaders,
       "content-type": "application/json",
       "anthropic-version": "2023-06-01",
       "x-api-key": ctx.apiKey,

@@ -288,13 +288,17 @@ describe("HubSettings", () => {
   });
 
   test("renders the account choice, dictation proxy, throttling, and issues", () => {
-    const html = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [issue] }} />);
+    const pooledStatus: HubStatus = { ...hubStatus, identity: { ...identity, allowedProviders: ["claude", "codex", "antigravity", "openrouter"] } };
+    const html = renderToStaticMarkup(<HubSettings initial={{ status: pooledStatus, issues: [issue] }} />);
     expect(html).toContain("Connected");
     expect(html).toContain("Proxy Dictation requests through Hub");
     expect(html).toContain("Agents on this computer use");
     expect(html).toMatch(/<option value="hub_first" selected="">/);
     expect(inputTag(html, "proxyDictation")).not.toContain("checked");
-    expect(html).toContain("anthropic");
+    expect(html).toContain(">Claude<");
+    expect(html).toContain(">Codex<");
+    expect(html).toContain(">Antigravity<");
+    expect(html).toContain(">openrouter<");
     expect(html).toContain("5,000,000");
     expect(html).toContain('name="maxEventsPerBatch"');
     expect(html).toContain("Sync Now");
