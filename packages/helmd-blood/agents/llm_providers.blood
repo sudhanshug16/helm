@@ -1,0 +1,1140 @@
+namespace helmd_agents
+
+// ============================================================================
+// Direct API LLM Providers over native Blood TLS (`http.ClientFetch` + `tls.awslc`)
+// with true incremental SSE streaming:
+//   - Anthropic Messages API (`/v1/messages`)
+//   - OpenAI Responses API (`/responses`)
+//   - Google Gemini Streaming API (`/models/<model>:streamGenerateContent?alt=sse`)
+//   - OpenRouter & OpenAI-compatible Chat Completions (`/chat/completions`)
+//   - Helm Hub proxy routing (`/p/<slug>` & `/proxy/llm/<provider>`) with `x-helm-chat`
+//   - Per-model USD pricing & 8-decimal cost estimation (`pricing.ts`)
+// ============================================================================
+
+// ============================================================================
+// 1. Pricing & 8-decimal Cost Estimation (`packages/daemon/src/llm/pricing.ts`)
+// ============================================================================
+
+pub struct ModelPrice {
+    pub prefix: str
+    pub input_per_mtok: f64
+    pub output_per_mtok: f64
+    pub cache_read_per_mtok: f64
+    pub cache_write_per_mtok: f64
+}
+
+pub fn default_pricing_table() -> Vec<ModelPrice> {
+    [
+        ModelPrice { prefix: "claude-opus-4-6", input_per_mtok: 15.0f64, output_per_mtok: 75.0f64, cache_read_per_mtok: 1.5f64, cache_write_per_mtok: 18.75f64 },
+        ModelPrice { prefix: "claude-opus-4-5", input_per_mtok: 15.0f64, output_per_mtok: 75.0f64, cache_read_per_mtok: 1.5f64, cache_write_per_mtok: 18.75f64 },
+        ModelPrice { prefix: "claude-sonnet-4-6", input_per_mtok: 3.0f64, output_per_mtok: 15.0f64, cache_read_per_mtok: 0.3f64, cache_write_per_mtok: 3.75f64 },
+        ModelPrice { prefix: "claude-sonnet-4-5", input_per_mtok: 3.0f64, output_per_mtok: 15.0f64, cache_read_per_mtok: 0.3f64, cache_write_per_mtok: 3.75f64 },
+        ModelPrice { prefix: "claude-haiku-4-5", input_per_mtok: 1.0f64, output_per_mtok: 5.0f64, cache_read_per_mtok: 0.1f64, cache_write_per_mtok: 1.25f64 },
+        ModelPrice { prefix: "gpt-5.4", input_per_mtok: 2.5f64, output_per_mtok: 10.0f64, cache_read_per_mtok: 0.625f64, cache_write_per_mtok: 0.0f64 },
+        ModelPrice { prefix: "gpt-5", input_per_mtok: 2.5f64, output_per_mtok: 10.0f64, cache_read_per_mtok: 0.625f64, cache_write_per_mtok: 0.0f64 },
+        ModelPrice { prefix: "gpt-4.1", input_per_mtok: 2.0f64, output_per_mtok: 8.0f64, cache_read_per_mtok: 0.5f64, cache_write_per_mtok: 0.0f64 },
+        ModelPrice { prefix: "gpt-4o-mini", input_per_mtok: 0.15f64, output_per_mtok: 0.6f64, cache_read_per_mtok: 0.075f64, cache_write_per_mtok: 0.0f64 },
+        ModelPrice { prefix: "gpt-4o", input_per_mtok: 2.5f64, output_per_mtok: 10.0f64, cache_read_per_mtok: 1.25f64, cache_write_per_mtok: 0.0f64 },
+        ModelPrice { prefix: "gemini-2.5-pro", input_per_mtok: 1.25f64, output_per_mtok: 10.0f64, cache_read_per_mtok: 0.3125f64, cache_write_per_mtok: 0.0f64 },
+        ModelPrice { prefix: "gemini-2.5-flash", input_per_mtok: 0.3f64, output_per_mtok: 2.5f64, cache_read_per_mtok: 0.075f64, cache_write_per_mtok: 0.0f64 },
+    ]
+}
+
+pub fn lookup_model_price(model: str) -> Option<ModelPrice> {
+    let low = std.text.ascii_lower_str(model.trim().clone())
+    // Strip optional vendor prefix like `anthropic/claude-sonnet-4-6`
+    let find_res: Option<u64> = try low.find("/")
+    let bare = match find_res {
+        .Some(idx) => {
+            let b = std.bytes.of_str(low.clone())
+            std.text.from_utf8_slice(b.view_of()[(idx + 1u64)..b.len()]) ?? low.clone()
+        },
+        .None => low.clone(),
+    }
+    let table = default_pricing_table()
+    let best: Option<ModelPrice> = .None
+    let best_len: u64 = 0u64
+    for i in 0u64..table.len() {
+        let p = table[i].clone()
+        if bare.starts_with(p.prefix.clone()) && p.prefix.len() > best_len {
+            best_len = p.prefix.len()
+            best = .Some(p)
+        }
+    }
+    best
+}
+
+pub fn estimate_cost_usd(
+    model: str,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+) -> f64 {
+    let .Some(p) = lookup_model_price(model) else { return 0.0f64 }
+    let mtok = 1_000_000.0f64
+    let raw = (input_tokens.to_f64() * p.input_per_mtok
+        + output_tokens.to_f64() * p.output_per_mtok
+        + cache_read_tokens.to_f64() * p.cache_read_per_mtok
+        + cache_write_tokens.to_f64() * p.cache_write_per_mtok) / mtok
+    // Round to 8 decimal places (matching TS `Math.round(raw * 1e8) / 1e8`)
+    let scaled = (raw * 100_000_000.0f64 + 0.5f64).to_i64()
+    scaled.to_f64() / 100_000_000.0f64
+}
+
+// ============================================================================
+// 2. Incremental SSE Parser (`text/event-stream`)
+// ============================================================================
+
+pub struct SseEvent {
+    pub event: str
+    pub data: str
+}
+
+pub struct SseParser {
+    pub buf: std.bytes.Bytes
+    pub cur_event: str
+    pub data_lines: Vec<str>
+}
+
+pub fn SseParser.new() -> SseParser {
+    SseParser {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        cur_event: "",
+        data_lines: [],
+    }
+}
+
+priv fn sse_flush_current(mut p: SseParser, mut out: Vec<SseEvent>) {
+    if p.data_lines.len() > 0u64 {
+        let data = std.text.join(p.data_lines.clone(), "\n")
+        out.push(SseEvent { event: p.cur_event.clone(), data })
+    }
+    p.cur_event = ""
+    p.data_lines = []
+}
+
+priv fn sse_process_line(mut p: SseParser, line_raw: str, mut out: Vec<SseEvent>) {
+    let line = if line_raw.ends_with("\r") {
+        let lb = std.bytes.of_str(line_raw)
+        std.text.from_utf8_slice(lb.view_of()[0u64..(lb.len() - 1u64)]) ?? ""
+    } else {
+        line_raw
+    }
+    if line.len() == 0u64 {
+        sse_flush_current(mut p, mut out)
+        return
+    }
+    if line.starts_with(":") {
+        return
+    }
+    if line.starts_with("event:") {
+        let lb = std.bytes.of_str(line)
+        let rest = std.text.from_utf8_slice(lb.view_of()[6u64..lb.len()]) ?? ""
+        p.cur_event = rest.trim().clone()
+        return
+    }
+    if line.starts_with("data:") {
+        let lb = std.bytes.of_str(line)
+        let off = 5u64
+        if off < lb.len() && lb.view_of()[off] == 32u8 { off += 1u64 }
+        let rest = std.text.from_utf8_slice(lb.view_of()[off..lb.len()]) ?? ""
+        p.data_lines.push(rest)
+    }
+}
+
+pub fn SseParser.push_bytes(mut p: SseParser, chunk: [u8]) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    if chunk.len() > 0u64 {
+        p.buf.push_bytes(chunk)
+    }
+    let bv = p.buf.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = bv.len()
+    while i < n {
+        if bv[i] == 10u8 {
+            let line = std.text.from_utf8_slice(bv[start..i]) ?? ""
+            sse_process_line(mut p, line, mut out)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start > 0u64 {
+        let next = std.bytes.Bytes.with_capacity(if n > start { n - start } else { 256u64 })
+        if n > start {
+            next.push_bytes(bv[start..n])
+        }
+        p.buf = next
+    }
+    out
+}
+
+pub fn SseParser.finish(mut p: SseParser) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    if p.buf.len() > 0u64 {
+        let tail = std.text.from_utf8_slice(p.buf.view_of()) ?? ""
+        p.buf = std.bytes.Bytes.with_capacity(0u64)
+        sse_process_line(mut p, tail, mut out)
+    }
+    sse_flush_current(mut p, mut out)
+    out
+}
+
+// ============================================================================
+// 3. Direct LLM Request / Response Types & Hub Proxy Routing
+// ============================================================================
+
+pub struct LlmToolDef {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+pub struct LlmToolUse {
+    pub id: str
+    pub name: str
+    pub input_json: str
+    pub invalid_json: bool = false
+}
+
+pub struct LlmToolResultMsg {
+    pub tool_use_id: str
+    pub tool_name: str
+    pub content: str
+    pub is_error: bool = false
+}
+
+pub struct LlmChatMessage {
+    pub role: str // "user" | "assistant" | "tool_results"
+    pub text: str = ""
+    pub tool_uses: Vec<LlmToolUse> = []
+    pub tool_results: Vec<LlmToolResultMsg> = []
+}
+
+pub struct LlmStreamRequest {
+    pub provider: str            // "anthropic" | "openai" | "gemini" | "openrouter" | "openai-compatible"
+    pub model: str
+    pub base_url: str = ""       // Optional override (e.g. local fake server or Hub proxy base)
+    pub api_key: str = ""
+    pub hub_url: str = ""        // Optional Helm Hub URL (e.g. https://hub.example)
+    pub hub_api_key: str = ""    // Optional Helm Hub API key
+    pub hub_provider_slug: str = "" // Optional `/p/<slug>` route; else `/proxy/llm/<provider>`
+    pub thread_id: str = ""      // Sent as `x-helm-chat: <threadId>` when routing via Hub
+    pub system_prompt: str = ""
+    pub messages: Vec<LlmChatMessage> = []
+    pub tools: Vec<LlmToolDef> = []
+    pub max_tokens: i64 = 4096i64
+    pub effort: str = ""
+    pub ca_pem_path: str = ""    // Optional PEM CA file for local HTTPS TLS verification
+}
+
+pub struct LlmStreamResult {
+    pub ok: bool
+    pub text: str
+    pub tool_uses: Vec<LlmToolUse>
+    pub stop_reason: str         // "end_turn" | "tool_use" | "max_tokens" | "refusal" | "cancelled" | "error"
+    pub model: str
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub cached_tokens: i64
+    pub cache_write_tokens: i64
+    pub cost_usd: f64
+    pub error: Option<str>
+    pub status_code: u16
+    pub via_hub: bool
+    pub request_url: str
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let cur = s.clone()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        let b = std.bytes.of_str(cur)
+        cur = std.text.from_utf8_slice(b.view_of()[0u64..(b.len() - 1u64)]) ?? ""
+    }
+    cur
+}
+
+pub struct ResolvedLlmRoute {
+    pub base_url: str
+    pub api_key: str
+    pub via_hub: bool
+}
+
+/// Resolve the effective base URL & API key for a direct LLM call, routing through the Hub
+/// (`/p/<slug>` or `/proxy/llm/<provider>`) with exact vendor suffixes when no custom `base_url`
+/// or own API key is supplied.
+pub fn resolve_llm_route(req: LlmStreamRequest) -> ResolvedLlmRoute {
+    let has_custom_base = req.base_url.trim().len() > 0u64
+    let has_own_key = req.api_key.trim().len() > 0u64
+    let has_hub = req.hub_url.trim().len() > 0u64 && req.hub_api_key.trim().len() > 0u64
+    let hub_proxied = req.provider == "anthropic" || req.provider == "openai" || req.provider == "gemini" || req.provider == "openrouter"
+
+    // Use Hub when configured and either no own key+baseUrl is supplied, or `base_url` explicitly points at Hub
+    if has_hub && hub_proxied && !has_custom_base && !has_own_key {
+        let hub_root = trim_trailing_slash(req.hub_url.trim().clone())
+        let suffix = if req.provider == "anthropic" {
+            ""
+        } else if req.provider == "gemini" {
+            "/v1beta"
+        } else {
+            "/v1"
+        }
+        let base = if req.hub_provider_slug.trim().len() > 0u64 {
+            "${hub_root}/p/${req.hub_provider_slug.trim()}${suffix}"
+        } else {
+            "${hub_root}/proxy/llm/${req.provider}${suffix}"
+        }
+        return ResolvedLlmRoute {
+            base_url: base,
+            api_key: req.hub_api_key.trim().clone(),
+            via_hub: true,
+        }
+    }
+
+    let eff_base = if has_custom_base {
+        trim_trailing_slash(req.base_url.trim().clone())
+    } else if req.provider == "anthropic" {
+        "https://api.anthropic.com"
+    } else if req.provider == "openai" {
+        "https://api.openai.com/v1"
+    } else if req.provider == "gemini" {
+        "https://generativelanguage.googleapis.com/v1beta"
+    } else if req.provider == "openrouter" {
+        "https://openrouter.ai/api/v1"
+    } else {
+        "https://api.openai.com/v1"
+    }
+    let via_hub = has_hub && eff_base.starts_with(trim_trailing_slash(req.hub_url.trim().clone()))
+    let eff_key = if has_own_key { req.api_key.trim().clone() } else if via_hub { req.hub_api_key.trim().clone() } else { "" }
+    ResolvedLlmRoute { base_url: eff_base, api_key: eff_key, via_hub }
+}
+
+// ============================================================================
+// 4. Request Body Builders (Anthropic, OpenAI Responses, Gemini, OpenAI-Compat)
+// ============================================================================
+
+priv fn build_anthropic_body(req: LlmStreamRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"model\":${std.json.encode(req.model.clone())},\"max_tokens\":${std.text.show(req.max_tokens)},\"stream\":true")
+    if req.system_prompt.len() > 0u64 {
+        out.push_str(",\"system\":${std.json.encode(req.system_prompt.clone())}")
+    }
+    out.push_str(",\"messages\":[")
+    for i in 0u64..req.messages.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = req.messages[i].clone()
+        if m.role == "tool_results" {
+            out.push_str("{\"role\":\"user\",\"content\":[")
+            for ti in 0u64..m.tool_results.len() {
+                if ti > 0u64 { out.push_byte(44u8) }
+                let tr = m.tool_results[ti].clone()
+                out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(tr.tool_use_id)},\"content\":${std.json.encode(tr.content)}")
+                if tr.is_error { out.push_str(",\"is_error\":true") }
+                out.push_byte(125u8)
+            }
+            out.push_str("]}")
+        } else if m.role == "assistant" && m.tool_uses.len() > 0u64 {
+            out.push_str("{\"role\":\"assistant\",\"content\":[")
+            let first = true
+            if m.text.len() > 0u64 {
+                first = false
+                out.push_str("{\"type\":\"text\",\"text\":${std.json.encode(m.text)}}")
+            }
+            for ti in 0u64..m.tool_uses.len() {
+                if !first { out.push_byte(44u8) }
+                first = false
+                let tu = m.tool_uses[ti].clone()
+                let inp = if tu.input_json.len() > 0u64 { tu.input_json } else { "{}" }
+                out.push_str("{\"type\":\"tool_use\",\"id\":${std.json.encode(tu.id)},\"name\":${std.json.encode(tu.name)},\"input\":${inp}}")
+            }
+            out.push_str("]}")
+        } else {
+            out.push_str("{\"role\":${std.json.encode(m.role)},\"content\":${std.json.encode(m.text)}}")
+        }
+    }
+    out.push_byte(93u8)
+    if req.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[")
+        for i in 0u64..req.tools.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let t = req.tools[i].clone()
+            let sc = if t.input_schema_json.len() > 0u64 { t.input_schema_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+            out.push_str("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"input_schema\":${sc}}")
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn build_openai_responses_body(req: LlmStreamRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"model\":${std.json.encode(req.model.clone())},\"max_output_tokens\":${std.text.show(req.max_tokens)},\"stream\":true")
+    if req.system_prompt.len() > 0u64 {
+        out.push_str(",\"instructions\":${std.json.encode(req.system_prompt.clone())}")
+    }
+    out.push_str(",\"input\":[")
+    let first_in = true
+    for i in 0u64..req.messages.len() {
+        let m = req.messages[i].clone()
+        if m.role == "tool_results" {
+            for ti in 0u64..m.tool_results.len() {
+                if !first_in { out.push_byte(44u8) }
+                first_in = false
+                let tr = m.tool_results[ti].clone()
+                out.push_str("{\"type\":\"function_call_output\",\"call_id\":${std.json.encode(tr.tool_use_id)},\"output\":${std.json.encode(tr.content)}}")
+            }
+        } else if m.role == "assistant" {
+            if m.text.len() > 0u64 {
+                if !first_in { out.push_byte(44u8) }
+                first_in = false
+                out.push_str("{\"role\":\"assistant\",\"content\":${std.json.encode(m.text)}}")
+            }
+            for ti in 0u64..m.tool_uses.len() {
+                if !first_in { out.push_byte(44u8) }
+                first_in = false
+                let tu = m.tool_uses[ti].clone()
+                let args = if tu.input_json.len() > 0u64 { tu.input_json } else { "{}" }
+                out.push_str("{\"type\":\"function_call\",\"call_id\":${std.json.encode(tu.id)},\"name\":${std.json.encode(tu.name)},\"arguments\":${std.json.encode(args)}}")
+            }
+        } else {
+            if !first_in { out.push_byte(44u8) }
+            first_in = false
+            out.push_str("{\"role\":\"user\",\"content\":${std.json.encode(m.text)}}")
+        }
+    }
+    out.push_byte(93u8)
+    if req.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[")
+        for i in 0u64..req.tools.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let t = req.tools[i].clone()
+            let sc = if t.input_schema_json.len() > 0u64 { t.input_schema_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+            out.push_str("{\"type\":\"function\",\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"parameters\":${sc}}")
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn build_chat_completions_body(req: LlmStreamRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"model\":${std.json.encode(req.model.clone())},\"max_tokens\":${std.text.show(req.max_tokens)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[")
+    let first = true
+    if req.system_prompt.len() > 0u64 {
+        first = false
+        out.push_str("{\"role\":\"system\",\"content\":${std.json.encode(req.system_prompt.clone())}}")
+    }
+    for i in 0u64..req.messages.len() {
+        let m = req.messages[i].clone()
+        if m.role == "tool_results" {
+            for ti in 0u64..m.tool_results.len() {
+                if !first { out.push_byte(44u8) }
+                first = false
+                let tr = m.tool_results[ti].clone()
+                out.push_str("{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(tr.tool_use_id)},\"content\":${std.json.encode(tr.content)}}")
+            }
+        } else if m.role == "assistant" && m.tool_uses.len() > 0u64 {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"role\":\"assistant\",\"content\":${if m.text.len() > 0u64 { std.json.encode(m.text) } else { "null" }},\"tool_calls\":[")
+            for ti in 0u64..m.tool_uses.len() {
+                if ti > 0u64 { out.push_byte(44u8) }
+                let tu = m.tool_uses[ti].clone()
+                let args = if tu.input_json.len() > 0u64 { tu.input_json } else { "{}" }
+                out.push_str("{\"id\":${std.json.encode(tu.id)},\"type\":\"function\",\"function\":{\"name\":${std.json.encode(tu.name)},\"arguments\":${std.json.encode(args)}}}")
+            }
+            out.push_str("]}")
+        } else {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"role\":${std.json.encode(m.role)},\"content\":${std.json.encode(m.text)}}")
+        }
+    }
+    out.push_byte(93u8)
+    if req.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[")
+        for i in 0u64..req.tools.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let t = req.tools[i].clone()
+            let sc = if t.input_schema_json.len() > 0u64 { t.input_schema_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"parameters\":${sc}}}")
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn build_gemini_body(req: LlmStreamRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(123u8)
+    let first_top = true
+    if req.system_prompt.len() > 0u64 {
+        first_top = false
+        out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":${std.json.encode(req.system_prompt.clone())}}]}")
+    }
+    if !first_top { out.push_byte(44u8) }
+    out.push_str("\"contents\":[")
+    for i in 0u64..req.messages.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = req.messages[i].clone()
+        if m.role == "tool_results" {
+            out.push_str("{\"role\":\"user\",\"parts\":[")
+            for ti in 0u64..m.tool_results.len() {
+                if ti > 0u64 { out.push_byte(44u8) }
+                let tr = m.tool_results[ti].clone()
+                out.push_str("{\"functionResponse\":{\"name\":${std.json.encode(tr.tool_name)},\"response\":{\"result\":${std.json.encode(tr.content)}}}}")
+            }
+            out.push_str("]}")
+        } else if m.role == "assistant" {
+            out.push_str("{\"role\":\"model\",\"parts\":[")
+            let fp = true
+            if m.text.len() > 0u64 {
+                fp = false
+                out.push_str("{\"text\":${std.json.encode(m.text)}}")
+            }
+            for ti in 0u64..m.tool_uses.len() {
+                if !fp { out.push_byte(44u8) }
+                fp = false
+                let tu = m.tool_uses[ti].clone()
+                let args = if tu.input_json.len() > 0u64 { tu.input_json } else { "{}" }
+                out.push_str("{\"functionCall\":{\"name\":${std.json.encode(tu.name)},\"args\":${args}}}")
+            }
+            out.push_str("]}")
+        } else {
+            out.push_str("{\"role\":\"user\",\"parts\":[{\"text\":${std.json.encode(m.text)}}]}")
+        }
+    }
+    out.push_byte(93u8)
+    if req.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        for i in 0u64..req.tools.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let t = req.tools[i].clone()
+            let sc = if t.input_schema_json.len() > 0u64 { t.input_schema_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+            out.push_str("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"parameters\":${sc}}")
+        }
+        out.push_str("]}]")
+    }
+    out.push_str(",\"generationConfig\":{\"maxOutputTokens\":${std.text.show(req.max_tokens)}}}")
+    helmd_oplog.bytes_to_str(out)
+}
+
+// ============================================================================
+// 5. Incremental Provider SSE Event Accumulators
+// ============================================================================
+
+priv struct PendingToolAccum {
+    id: str
+    name: str
+    item_id: str
+    args_buf: std.bytes.Bytes
+}
+
+priv struct StreamAccum {
+    text_buf: std.bytes.Bytes
+    tools: Vec<PendingToolAccum>
+    stop_reason: str
+    model: str
+    input_tokens: i64
+    output_tokens: i64
+    cached_tokens: i64
+    cache_write_tokens: i64
+    error: Option<str>
+    done_flag: bool
+    utf16_offset: u64
+}
+
+priv fn StreamAccum.new(default_model: str) -> StreamAccum {
+    StreamAccum {
+        text_buf: std.bytes.Bytes.with_capacity(1024u64),
+        tools: [],
+        stop_reason: "end_turn",
+        model: default_model.clone(),
+        input_tokens: 0i64,
+        output_tokens: 0i64,
+        cached_tokens: 0i64,
+        cache_write_tokens: 0i64,
+        error: .None,
+        done_flag: false,
+        utf16_offset: 0u64,
+    }
+}
+
+priv fn accum_emit_text(
+    mut acc: StreamAccum,
+    delta: str,
+    msg_id: str,
+    part_index: u64,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) needs { std.sys.Clock } {
+    if delta.len() == 0u64 { return }
+    let off = acc.utf16_offset
+    acc.utf16_offset += utf16_len(delta.clone())
+    acc.text_buf.push_str(delta.clone())
+    if live_tx is .Some(tx) {
+        let _ = tx.send(.Delta {
+            message_id: msg_id.clone(),
+            delta: delta.clone(),
+            offset: off,
+            part_index,
+            arrived_ns: std.sys.Clock.now(),
+        })
+    }
+}
+
+priv fn process_anthropic_sse(
+    mut acc: StreamAccum,
+    ev: SseEvent,
+    msg_id: str,
+    part_index: u64,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) needs { std.sys.Clock } {
+    if ev.data.trim().len() == 0u64 { return }
+    let db = std.bytes.of_str(ev.data)
+    let cur = std.json.Cursor.new(db.view_of())
+    let typ = match (try cur.opt_str("type")) { .Ok(.Some(v)) => v, _ => ev.event.clone() }
+    if typ == "message_start" {
+        if (try cur.opt_field("message")) is .Ok(.Some(mc)) {
+            if (try mc.opt_str("model")) is .Ok(.Some(m)) { if m.len() > 0u64 { acc.model = m } }
+            if (try mc.opt_field("usage")) is .Ok(.Some(uc)) {
+                if (try uc.opt_i64("input_tokens")) is .Ok(.Some(v)) { acc.input_tokens = v }
+                if (try uc.opt_i64("cache_read_input_tokens")) is .Ok(.Some(v)) { acc.cached_tokens = v }
+                if (try uc.opt_i64("cache_creation_input_tokens")) is .Ok(.Some(v)) { acc.cache_write_tokens = v }
+            }
+        }
+    } else if typ == "content_block_start" {
+        if (try cur.opt_field("content_block")) is .Ok(.Some(cb)) {
+            let bt = match (try cb.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+            if bt == "tool_use" {
+                let tid = match (try cb.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                let tname = match (try cb.opt_str("name")) { .Ok(.Some(v)) => v, _ => "" }
+                let idx_s = match (try cur.opt_i64("index")) { .Ok(.Some(v)) => std.text.show(v), _ => std.text.show(acc.tools.len()) }
+                acc.tools.push(PendingToolAccum {
+                    id: tid,
+                    name: tname,
+                    item_id: idx_s,
+                    args_buf: std.bytes.Bytes.with_capacity(128u64),
+                })
+            }
+        }
+    } else if typ == "content_block_delta" {
+        if (try cur.opt_field("delta")) is .Ok(.Some(dc)) {
+            let dt = match (try dc.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+            if dt == "text_delta" {
+                if (try dc.opt_str("text")) is .Ok(.Some(tx)) {
+                    accum_emit_text(mut acc, tx, msg_id, part_index, live_tx)
+                }
+            } else if dt == "input_json_delta" {
+                if (try dc.opt_str("partial_json")) is .Ok(.Some(pj)) {
+                    let idx_s = match (try cur.opt_i64("index")) { .Ok(.Some(v)) => std.text.show(v), _ => "" }
+                    for i in 0u64..acc.tools.len() {
+                        if acc.tools[i].item_id == idx_s {
+                            acc.tools[i].args_buf.push_str(pj.clone())
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    } else if typ == "message_delta" {
+        if (try cur.opt_field("delta")) is .Ok(.Some(dc)) {
+            if (try dc.opt_str("stop_reason")) is .Ok(.Some(sr)) {
+                if sr.len() > 0u64 { acc.stop_reason = sr }
+            }
+        }
+        if (try cur.opt_field("usage")) is .Ok(.Some(uc)) {
+            if (try uc.opt_i64("output_tokens")) is .Ok(.Some(v)) { acc.output_tokens = v }
+        }
+    } else if typ == "message_stop" {
+        acc.done_flag = true
+    } else if typ == "error" {
+        let em = match (try cur.opt_field("error")) {
+            .Ok(.Some(ec)) => match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "Anthropic stream error" },
+            _ => "Anthropic stream error",
+        }
+        acc.error = .Some(em)
+        acc.stop_reason = "error"
+    }
+}
+
+priv fn process_openai_responses_sse(
+    mut acc: StreamAccum,
+    ev: SseEvent,
+    msg_id: str,
+    part_index: u64,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) needs { std.sys.Clock } {
+    let trimmed = ev.data.trim().clone()
+    if trimmed.len() == 0u64 || trimmed == "[DONE]" {
+        if trimmed == "[DONE]" { acc.done_flag = true }
+        return
+    }
+    let db = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(db.view_of())
+    let typ = match (try cur.opt_str("type")) { .Ok(.Some(v)) => v, _ => ev.event.clone() }
+    if typ == "response.output_text.delta" {
+        if (try cur.opt_str("delta")) is .Ok(.Some(tx)) {
+            accum_emit_text(mut acc, tx, msg_id, part_index, live_tx)
+        }
+    } else if typ == "response.output_item.added" {
+        if (try cur.opt_field("item")) is .Ok(.Some(ic)) {
+            let it = match (try ic.opt_str("type")) { .Ok(.Some(v)) => v, _ => "" }
+            if it == "function_call" {
+                let cid = match (try ic.opt_str("call_id")) { .Ok(.Some(v)) => v, _ => "" }
+                let iid = match (try ic.opt_str("id")) { .Ok(.Some(v)) => v, _ => cid.clone() }
+                let nm = match (try ic.opt_str("name")) { .Ok(.Some(v)) => v, _ => "" }
+                acc.tools.push(PendingToolAccum {
+                    id: if cid.len() > 0u64 { cid } else { iid.clone() },
+                    name: nm,
+                    item_id: iid,
+                    args_buf: std.bytes.Bytes.with_capacity(128u64),
+                })
+            }
+        }
+    } else if typ == "response.function_call_arguments.delta" {
+        let iid = match (try cur.opt_str("item_id")) { .Ok(.Some(v)) => v, _ => "" }
+        if (try cur.opt_str("delta")) is .Ok(.Some(d)) {
+            for i in 0u64..acc.tools.len() {
+                if acc.tools[i].item_id == iid {
+                    acc.tools[i].args_buf.push_str(d.clone())
+                    break
+                }
+            }
+        }
+    } else if typ == "response.function_call_arguments.done" {
+        let iid = match (try cur.opt_str("item_id")) { .Ok(.Some(v)) => v, _ => "" }
+        if (try cur.opt_str("arguments")) is .Ok(.Some(a)) {
+            for i in 0u64..acc.tools.len() {
+                if acc.tools[i].item_id == iid && acc.tools[i].args_buf.len() == 0u64 {
+                    acc.tools[i].args_buf.push_str(a.clone())
+                    break
+                }
+            }
+        }
+    } else if typ == "response.completed" || typ == "response.incomplete" {
+        if (try cur.opt_field("response")) is .Ok(.Some(rc)) {
+            if (try rc.opt_str("model")) is .Ok(.Some(m)) { if m.len() > 0u64 { acc.model = m } }
+            if (try rc.opt_field("usage")) is .Ok(.Some(uc)) {
+                if (try uc.opt_i64("input_tokens")) is .Ok(.Some(v)) { acc.input_tokens = v }
+                if (try uc.opt_i64("output_tokens")) is .Ok(.Some(v)) { acc.output_tokens = v }
+                if (try uc.opt_field("input_tokens_details")) is .Ok(.Some(dc)) {
+                    if (try dc.opt_i64("cached_tokens")) is .Ok(.Some(v)) { acc.cached_tokens = v }
+                }
+            }
+        }
+        acc.stop_reason = if typ == "response.incomplete" { "max_tokens" } else if acc.tools.len() > 0u64 { "tool_use" } else { "end_turn" }
+        acc.done_flag = true
+    } else if typ == "response.failed" || typ == "error" {
+        let em = match (try cur.opt_field("error")) {
+            .Ok(.Some(ec)) => match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "OpenAI stream error" },
+            _ => match (try cur.opt_field("response")) {
+                .Ok(.Some(rc)) => match (try rc.opt_field("error")) {
+                    .Ok(.Some(ec)) => match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "OpenAI response failed" },
+                    _ => "OpenAI response failed",
+                },
+                _ => "OpenAI stream error",
+            },
+        }
+        acc.error = .Some(em)
+        acc.stop_reason = "error"
+    }
+}
+
+priv fn process_chat_completions_sse(
+    mut acc: StreamAccum,
+    ev: SseEvent,
+    msg_id: str,
+    part_index: u64,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) needs { std.sys.Clock } {
+    let trimmed = ev.data.trim().clone()
+    if trimmed.len() == 0u64 { return }
+    if trimmed == "[DONE]" {
+        acc.done_flag = true
+        return
+    }
+    let db = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(db.view_of())
+    if (try cur.opt_field("error")) is .Ok(.Some(ec)) {
+        let em = match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "Chat completions error" }
+        acc.error = .Some(em)
+        acc.stop_reason = "error"
+        return
+    }
+    if (try cur.opt_str("model")) is .Ok(.Some(m)) { if m.len() > 0u64 { acc.model = m } }
+    if (try cur.opt_field("usage")) is .Ok(.Some(uc)) {
+        if (try uc.opt_i64("prompt_tokens")) is .Ok(.Some(v)) { acc.input_tokens = v }
+        if (try uc.opt_i64("completion_tokens")) is .Ok(.Some(v)) { acc.output_tokens = v }
+        if (try uc.opt_field("prompt_tokens_details")) is .Ok(.Some(dc)) {
+            if (try dc.opt_i64("cached_tokens")) is .Ok(.Some(v)) { acc.cached_tokens = v }
+        }
+    }
+    if (try cur.opt_field("choices")) is .Ok(.Some(cc)) {
+        let it = cc
+        if (try it.next_elem()) is .Ok(.Some(ch0)) {
+            if (try ch0.opt_str("finish_reason")) is .Ok(.Some(fr)) {
+                if fr == "tool_calls" { acc.stop_reason = "tool_use" }
+                else if fr == "length" { acc.stop_reason = "max_tokens" }
+                else if fr == "content_filter" { acc.stop_reason = "refusal" }
+                else if fr == "stop" { acc.stop_reason = "end_turn" }
+            }
+            if (try ch0.opt_field("delta")) is .Ok(.Some(dc)) {
+                if (try dc.opt_str("content")) is .Ok(.Some(tx)) {
+                    accum_emit_text(mut acc, tx, msg_id, part_index, live_tx)
+                }
+                if (try dc.opt_field("tool_calls")) is .Ok(.Some(tca)) {
+                    let tit = tca
+                    while true {
+                        match (try tit.next_elem()) {
+                            .Ok(.Some(tce)) => {
+                                let idx_s = match (try tce.opt_i64("index")) { .Ok(.Some(v)) => std.text.show(v), _ => "0" }
+                                let tid = match (try tce.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                                let fname = match (try tce.opt_field("function")) {
+                                    .Ok(.Some(fc)) => match (try fc.opt_str("name")) { .Ok(.Some(v)) => v, _ => "" },
+                                    _ => "",
+                                }
+                                let fargs = match (try tce.opt_field("function")) {
+                                    .Ok(.Some(fc)) => match (try fc.opt_str("arguments")) { .Ok(.Some(v)) => v, _ => "" },
+                                    _ => "",
+                                }
+                                let found = false
+                                for i in 0u64..acc.tools.len() {
+                                    if acc.tools[i].item_id == idx_s {
+                                        found = true
+                                        if tid.len() > 0u64 { acc.tools[i].id = tid.clone() }
+                                        if fname.len() > 0u64 { acc.tools[i].name = fname.clone() }
+                                        if fargs.len() > 0u64 { acc.tools[i].args_buf.push_str(fargs.clone()) }
+                                        break
+                                    }
+                                }
+                                if !found {
+                                    let b = std.bytes.Bytes.with_capacity(128u64)
+                                    if fargs.len() > 0u64 { b.push_str(fargs) }
+                                    acc.tools.push(PendingToolAccum {
+                                        id: if tid.len() > 0u64 { tid } else { "call_${idx_s}" },
+                                        name: fname,
+                                        item_id: idx_s,
+                                        args_buf: b,
+                                    })
+                                }
+                            },
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn process_gemini_sse(
+    mut acc: StreamAccum,
+    ev: SseEvent,
+    msg_id: str,
+    part_index: u64,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) needs { std.sys.Clock, std.sys.Random } {
+    let trimmed = ev.data.trim().clone()
+    if trimmed.len() == 0u64 { return }
+    let db = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(db.view_of())
+    if (try cur.opt_field("error")) is .Ok(.Some(ec)) {
+        let em = match (try ec.opt_str("message")) { .Ok(.Some(m)) => m, _ => "Gemini stream error" }
+        acc.error = .Some(em)
+        acc.stop_reason = "error"
+        return
+    }
+    if (try cur.opt_field("usageMetadata")) is .Ok(.Some(uc)) {
+        if (try uc.opt_i64("promptTokenCount")) is .Ok(.Some(v)) { acc.input_tokens = v }
+        let cand_tok = match (try uc.opt_i64("candidatesTokenCount")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        let th_tok = match (try uc.opt_i64("thoughtsTokenCount")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        if cand_tok + th_tok > 0i64 { acc.output_tokens = cand_tok + th_tok }
+        if (try uc.opt_i64("cachedContentTokenCount")) is .Ok(.Some(v)) { acc.cached_tokens = v }
+    }
+    if (try cur.opt_field("candidates")) is .Ok(.Some(ca)) {
+        let it = ca
+        if (try it.next_elem()) is .Ok(.Some(c0)) {
+            if (try c0.opt_str("finishReason")) is .Ok(.Some(fr)) {
+                if fr == "MAX_TOKENS" { acc.stop_reason = "max_tokens" }
+                else if fr == "SAFETY" || fr == "RECITATION" { acc.stop_reason = "refusal" }
+                else if fr == "STOP" { acc.stop_reason = if acc.tools.len() > 0u64 { "tool_use" } else { "end_turn" } }
+            }
+            if (try c0.opt_field("content")) is .Ok(.Some(cc)) {
+                if (try cc.opt_field("parts")) is .Ok(.Some(pa)) {
+                    let pit = pa
+                    while true {
+                        match (try pit.next_elem()) {
+                            .Ok(.Some(pe)) => {
+                                if (try pe.opt_str("text")) is .Ok(.Some(tx)) {
+                                    accum_emit_text(mut acc, tx, msg_id.clone(), part_index, live_tx)
+                                }
+                                if (try pe.opt_field("functionCall")) is .Ok(.Some(fc)) {
+                                    let nm = match (try fc.opt_str("name")) { .Ok(.Some(v)) => v, _ => "" }
+                                    let args_j = extract_raw_json_field(fc, "args") ?? "{}"
+                                    let b = std.bytes.Bytes.with_capacity(args_j.len())
+                                    b.push_str(args_j)
+                                    let cid = agents_new_id("call")
+                                    acc.tools.push(PendingToolAccum {
+                                        id: cid.clone(),
+                                        name: nm,
+                                        item_id: cid,
+                                        args_buf: b,
+                                    })
+                                    acc.stop_reason = "tool_use"
+                                }
+                            },
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Core Streaming HTTP/TLS Execution (`http.Client.open` + `read_body`)
+// ============================================================================
+
+priv fn run_streaming_http_request(
+    req: LlmStreamRequest,
+    route: ResolvedLlmRoute,
+    url: str,
+    body_json: str,
+    msg_id: str,
+    part_index: u64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) -> LlmStreamResult needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let hreq0 = http.ClientRequest.post(url.clone())
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout.streaming())
+
+    // Attach provider auth headers + `x-helm-chat` when routing via Hub
+    let hreq = hreq0
+    if (try hreq.clone().with_header("accept", "text/event-stream")) is .Ok(r) { hreq = r }
+    if req.provider == "anthropic" {
+        if route.api_key.len() > 0u64 {
+            if (try hreq.clone().with_header("x-api-key", route.api_key.clone())) is .Ok(r) { hreq = r }
+        }
+        if (try hreq.clone().with_header("anthropic-version", "2023-06-01")) is .Ok(r) { hreq = r }
+    } else if req.provider == "gemini" {
+        if route.api_key.len() > 0u64 {
+            if (try hreq.clone().with_header("x-goog-api-key", route.api_key.clone())) is .Ok(r) { hreq = r }
+        }
+    } else {
+        if route.api_key.len() > 0u64 {
+            if (try hreq.clone().with_bearer(route.api_key.clone())) is .Ok(r) { hreq = r }
+        }
+    }
+    if route.via_hub && req.thread_id.len() > 0u64 {
+        if (try hreq.clone().with_header("x-helm-chat", req.thread_id.clone())) is .Ok(r) { hreq = r }
+    }
+
+    let opened = match (try http.Client.open(hreq)) {
+        .Ok(o) => move o,
+        .Err(e) => return LlmStreamResult {
+            ok: false, text: "", tool_uses: [], stop_reason: "error", model: req.model.clone(),
+            input_tokens: 0i64, output_tokens: 0i64, cached_tokens: 0i64, cache_write_tokens: 0i64,
+            cost_usd: 0.0f64, error: .Some("LLM HTTP error: ${e.describe()}"), status_code: e.status() ?? 0u16,
+            via_hub: route.via_hub, request_url: url.clone(),
+        },
+    }
+    let (status, _headers, body) = opened.into_parts()
+
+    // Non-2xx: read error body and return immediately
+    if status < 200u16 || status >= 300u16 {
+        let err_buf = std.bytes.Bytes.with_capacity(512u64)
+        while err_buf.len() < 8192u64 {
+            match (try http.Client.read_body(mut body, 4096u64)) {
+                .Ok(ch) => {
+                    if ch.data.len() > 0u64 { err_buf.push_bytes(ch.data.view_of()) }
+                    if ch.done { break }
+                },
+                .Err(_) => break,
+            }
+        }
+        http.Client.close_body_quiet(move body)
+        let err_txt = helmd_oplog.bytes_to_str(err_buf)
+        return LlmStreamResult {
+            ok: false, text: "", tool_uses: [], stop_reason: "error", model: req.model.clone(),
+            input_tokens: 0i64, output_tokens: 0i64, cached_tokens: 0i64, cache_write_tokens: 0i64,
+            cost_usd: 0.0f64, error: .Some("LLM HTTP ${status}: ${truncate_utf8(err_txt, 500u64)}"),
+            status_code: status, via_hub: route.via_hub, request_url: url.clone(),
+        }
+    }
+
+    let parser = SseParser.new()
+    let acc = StreamAccum.new(req.model.clone())
+    let cancelled = false
+
+    while !acc.done_flag && acc.error is .None {
+        if cancel_flag_opt is .Some(cf) {
+            if std.sync.Shared.with(cf, |a| a.load(.Acquire)) != 0u64 {
+                cancelled = true
+                break
+            }
+        }
+        match (try http.Client.read_body(mut body, 16384u64)) {
+            .Ok(chunk) => {
+                let evs = parser.push_bytes(chunk.data.view_of())
+                for ei in 0u64..evs.len() {
+                    if req.provider == "anthropic" {
+                        process_anthropic_sse(mut acc, evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+                    } else if req.provider == "openai" {
+                        process_openai_responses_sse(mut acc, evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+                    } else if req.provider == "gemini" {
+                        process_gemini_sse(mut acc, evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+                    } else {
+                        process_chat_completions_sse(mut acc, evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+                    }
+                }
+                if chunk.done { break }
+            },
+            .Err(e) => {
+                acc.error = .Some("LLM stream read error: ${e.describe()}")
+                acc.stop_reason = "error"
+                break
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body)
+
+    if !cancelled && acc.error is .None {
+        let tail_evs = parser.finish()
+        for ei in 0u64..tail_evs.len() {
+            if req.provider == "anthropic" {
+                process_anthropic_sse(mut acc, tail_evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+            } else if req.provider == "openai" {
+                process_openai_responses_sse(mut acc, tail_evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+            } else if req.provider == "gemini" {
+                process_gemini_sse(mut acc, tail_evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+            } else {
+                process_chat_completions_sse(mut acc, tail_evs[ei].clone(), msg_id.clone(), part_index, live_tx)
+            }
+        }
+    }
+
+    // Finalize accumulated tool uses & validate JSON arguments
+    let out_tools: Vec<LlmToolUse> = []
+    for i in 0u64..acc.tools.len() {
+        let raw_args = helmd_oplog.bytes_to_str(acc.tools[i].args_buf.clone())
+        let trimmed = raw_args.trim().clone()
+        let eff_json = if trimmed.len() == 0u64 { "{}" } else { trimmed }
+        let eb = std.bytes.of_str(eff_json.clone())
+        let ec = std.json.Cursor.new(eb.view_of())
+        let v_scratch = std.bytes.Bytes.with_capacity(64u64)
+        let valid = helmd_oplog.write_canonical_cursor(ec, mut v_scratch)
+        out_tools.push(LlmToolUse {
+            id: acc.tools[i].id.clone(),
+            name: acc.tools[i].name.clone(),
+            input_json: if valid { eff_json } else { "{}" },
+            invalid_json: !valid,
+        })
+    }
+
+    let final_stop = if cancelled {
+        "cancelled"
+    } else if acc.error is .Some(_) {
+        "error"
+    } else if out_tools.len() > 0u64 && acc.stop_reason == "end_turn" {
+        "tool_use"
+    } else {
+        acc.stop_reason.clone()
+    }
+
+    let cost = estimate_cost_usd(
+        acc.model.clone(),
+        acc.input_tokens,
+        acc.output_tokens,
+        acc.cached_tokens,
+        acc.cache_write_tokens,
+    )
+    LlmStreamResult {
+        ok: !cancelled && acc.error is .None,
+        text: helmd_oplog.bytes_to_str(acc.text_buf),
+        tool_uses: out_tools,
+        stop_reason: final_stop,
+        model: acc.model,
+        input_tokens: acc.input_tokens,
+        output_tokens: acc.output_tokens,
+        cached_tokens: acc.cached_tokens,
+        cache_write_tokens: acc.cache_write_tokens,
+        cost_usd: cost,
+        error: acc.error,
+        status_code: status,
+        via_hub: route.via_hub,
+        request_url: url.clone(),
+    }
+}
+
+/// Complete a single direct-API streaming LLM turn over native Blood TLS (`tls.awslc` + `http.ClientFetch`).
+/// Safe to call from ANY worker thread (provides stateless `tls.awslc` + `http.DnsLookup` + `http.ClientFetch`
+/// locally inside this frame, supporting both system CA roots and an optional test CA PEM file).
+pub fn llm_stream_complete(
+    req: LlmStreamRequest,
+    msg_id: str,
+    part_index: u64,
+    cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
+    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+) -> LlmStreamResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, tls.awslc.Sys } {
+    let route = resolve_llm_route(req.clone())
+    let (url, body_json) = if req.provider == "anthropic" {
+        let u = if route.base_url.ends_with("/v1/messages") {
+            route.base_url.clone()
+        } else if route.base_url.ends_with("/v1") {
+            "${route.base_url}/messages"
+        } else {
+            "${route.base_url}/v1/messages"
+        }
+        (u, build_anthropic_body(req.clone()))
+    } else if req.provider == "openai" {
+        let u = if route.base_url.ends_with("/responses") {
+            route.base_url.clone()
+        } else {
+            "${route.base_url}/responses"
+        }
+        (u, build_openai_responses_body(req.clone()))
+    } else if req.provider == "gemini" {
+        let u = "${route.base_url}/models/${req.model}:streamGenerateContent?alt=sse"
+        (u, build_gemini_body(req.clone()))
+    } else {
+        let u = if route.base_url.ends_with("/chat/completions") {
+            route.base_url.clone()
+        } else {
+            "${route.base_url}/chat/completions"
+        }
+        (u, build_chat_completions_body(req.clone()))
+    }
+
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+
+    if req.ca_pem_path.trim().len() > 0u64 {
+        let pem_res: Option<Vec<u8>> = try std.sys.Fs.read(req.ca_pem_path.trim().clone())
+        if pem_res is .Some(pem_bytes) {
+            return provide {
+                tls.awslc.Live,
+                std.sys.TlsRoots.Test,
+                http.ClientFetch(fetch_cfg),
+            } {
+                std.sys.TlsRoots.Test.set_pem(pem_bytes.view_of())
+                run_streaming_http_request(req, route, url, body_json, msg_id, part_index, cancel_flag_opt, live_tx)
+            }
+        }
+    }
+
+    provide {
+        tls.awslc.Live,
+        std.sys.TlsRoots.Live,
+        http.ClientFetch(fetch_cfg),
+    } {
+        run_streaming_http_request(req, route, url, body_json, msg_id, part_index, cancel_flag_opt, live_tx)
+    }
+}

@@ -467,7 +467,83 @@ priv fn share_events_pub(pub_h: view AloneEventPublisher) -> AloneEventPublisher
     }
 }
 
-priv fn execute_run_worker(move args: RunWorkerArgs) -> Option<WarmSession> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Threads } {
+priv fn env_lookup_entry(entries: view Vec<helmd_agents.EnvEntry>, key: str) -> Option<str> {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key { return .Some(entries[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn setting_str_opt(db: helmd_sqlite.Db, key: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    let .Some(vj) = db.get_setting(key) else { return .None }
+    let vb = std.bytes.of_str(vj)
+    let vc = std.json.Cursor.new(vb.view_of())
+    match (try vc.as_str()) {
+        .Ok(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn load_llm_messages_from_db(db: helmd_sqlite.Db, thread_id: str) -> Vec<helmd_agents.LlmChatMessage> needs { helmd_sqlite.Sqlite } {
+    let out: Vec<helmd_agents.LlmChatMessage> = []
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT id, author_type, author_id, author_name, content FROM thread_messages WHERE thread_id = ? ORDER BY created_at ASC, id ASC LIMIT 50",
+        "[${std.json.encode(thread_id)}]",
+    ) else { return out }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 { return out }
+    let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+    let pos: u64 = 8u64
+    for _r in 0u64..nrows {
+        let (mid, p1) = helmd_oplog.bin_str(rv, pos)
+        let (at, p2) = helmd_oplog.bin_str(rv, p1)
+        let (aid, p3) = helmd_oplog.bin_str(rv, p2)
+        let (anm, p4) = helmd_oplog.bin_str(rv, p3)
+        let (cnt, p5) = helmd_oplog.bin_str(rv, p4)
+        pos = p5
+        if at == "agent" {
+            out.push(helmd_agents.LlmChatMessage { role: "assistant", text: cnt })
+        } else {
+            let author = if anm.len() > 0u64 { anm } else { aid }
+            out.push(helmd_agents.LlmChatMessage { role: "user", text: "[${mid}] ${author} (${at}): ${cnt}" })
+        }
+    }
+    if out.len() == 0u64 {
+        out.push(helmd_agents.LlmChatMessage { role: "user", text: "[system] You were started without a message." })
+    }
+    out
+}
+
+priv fn resolve_direct_api_key(
+    base_env: view Vec<helmd_agents.EnvEntry>,
+    provider: str,
+    api_key_inline: str,
+    api_key_ref: str,
+) -> str {
+    if api_key_inline.trim().len() > 0u64 { return api_key_inline.trim().clone() }
+    if api_key_ref.starts_with("env:") {
+        let rb = std.bytes.of_str(api_key_ref)
+        let vname = std.text.from_utf8_slice(rb.view_of()[4u64..rb.len()]) ?? ""
+        if env_lookup_entry(base_env, vname) is .Some(v) { return v }
+    }
+    if api_key_ref.len() == 0u64 {
+        let def_var = if provider == "anthropic" {
+            "ANTHROPIC_API_KEY"
+        } else if provider == "openai" {
+            "OPENAI_API_KEY"
+        } else if provider == "gemini" {
+            "GEMINI_API_KEY"
+        } else if provider == "openrouter" {
+            "OPENROUTER_API_KEY"
+        } else { "" }
+        if def_var.len() > 0u64 {
+            if env_lookup_entry(base_env, def_var) is .Some(v) { return v }
+        }
+    }
+    ""
+}
+
+priv fn execute_run_worker(move args: RunWorkerArgs) -> Option<WarmSession> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
     let RunWorkerArgs { run_id, agent_id, thread_id, epoch, owner_token, base_env, tmp_dir, warm_in, writer, events, flusher_tx, done_tx, cancel_flag, steer_rx } = move args
     let pod_id = writer.pod_id.clone()
     let mcp_url = "http://127.0.0.1:${writer.public_port}/mcp"
@@ -688,12 +764,68 @@ priv fn execute_run_worker(move args: RunWorkerArgs) -> Option<WarmSession> need
         }
     } else {
         close_warm_opt(move warm_in)
-        // Direct API providers (wired in Step 5!)
+        // Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) over native TLS + Hub routing
+        let base_url = match (try mcc.opt_str("baseUrl")) { .Ok(.Some(v)) => v, _ => "" }
+        let api_key_inline = match (try mcc.opt_str("apiKey")) { .Ok(.Some(v)) => v, _ => "" }
+        let api_key_ref = match (try mcc.opt_str("apiKeyRef")) { .Ok(.Some(v)) => v, _ => "" }
+        let max_tok = match (try mcc.opt_i64("maxTokens")) { .Ok(.Some(v)) => if v > 0i64 { v } else { 4096i64 }, _ => 4096i64 }
+        let eff_api_key = resolve_direct_api_key(base_env, provider.clone(), api_key_inline, api_key_ref)
+
+        let hub_url = env_lookup_entry(base_env, "HELM_HUB_URL") ?? ""
+        let hub_key = env_lookup_entry(base_env, "HELM_HUB_API_KEY") ?? ""
+        let hub_slug = env_lookup_entry(base_env, "HELM_HUB_PROVIDER_SLUG") ?? ""
+        let ca_pem = env_lookup_entry(base_env, "HELM_TEST_CA_PEM") ?? ""
+        let chat_msgs: Vec<helmd_agents.LlmChatMessage> = []
+        if writer.open_readonly_db() is .Ok(ro) {
+            chat_msgs = load_llm_messages_from_db(ro, thread_id.clone())
+            if hub_url.len() == 0u64 {
+                if setting_str_opt(ro, "hub.url") is .Some(u) { hub_url = u }
+            }
+            if hub_key.len() == 0u64 {
+                if setting_str_opt(ro, "hub.apiKey") is .Some(k) { hub_key = k }
+            }
+            if hub_slug.len() == 0u64 {
+                if setting_str_opt(ro, "hub.providerSlug") is .Some(s) { hub_slug = s }
+            }
+            helmd_sqlite.Db.close(ro)
+        }
+
+        let msg_id = helmd_agents.agents_new_id("msg")
+        let lreq = helmd_agents.LlmStreamRequest {
+            provider: provider.clone(),
+            model: model.clone(),
+            base_url,
+            api_key: eff_api_key,
+            hub_url,
+            hub_api_key: hub_key,
+            hub_provider_slug: hub_slug,
+            thread_id: thread_id.clone(),
+            system_prompt: role.system_instructions.clone(),
+            messages: chat_msgs,
+            tools: [],
+            max_tokens: max_tok,
+            effort: effort.clone(),
+            ca_pem_path: ca_pem,
+        }
+        let lres = helmd_agents.llm_stream_complete(lreq, msg_id.clone(), 0u64, .Some(cancel_flag), .Some(ev_tx))
+        let total_in = if provider == "anthropic" { lres.input_tokens + lres.cache_write_tokens } else { lres.input_tokens }
         (helmd_agents.TurnOutcome {
-            ok: false, text: "", message_id: helmd_agents.agents_new_id("msg"), tool_calls: [], order_json: "[]",
-            stop_reason: "error", session_id: .None, input_tokens: 0i64, output_tokens: 0i64, cached_tokens: 0i64,
-            cost_usd: 0.0f64, error: .Some("direct API provider ${provider} not wired yet"),
-            is_login_err: false, is_foreign_history: false, started_work: false, events: [],
+            ok: lres.ok,
+            text: lres.text,
+            message_id: msg_id,
+            tool_calls: [],
+            order_json: "[]",
+            stop_reason: lres.stop_reason,
+            session_id: .None,
+            input_tokens: total_in,
+            output_tokens: lres.output_tokens,
+            cached_tokens: lres.cached_tokens,
+            cost_usd: lres.cost_usd,
+            error: lres.error,
+            is_login_err: lres.status_code == 401u16 || lres.status_code == 403u16,
+            is_foreign_history: false,
+            started_work: true,
+            events: [],
         }, .None)
     }
 
@@ -853,7 +985,7 @@ priv fn drain_wake_listener(listener: std.os.Fd) needs { std.sys.Net } {
     }
 }
 
-priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Threads } {
+priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
     let CoordinatorArgs { writer, events, listener, stop, owner_token, base_env, tmp_dir, batch_ns } = move args
     let pod_id = writer.pod_id.clone()
 
@@ -1145,7 +1277,7 @@ pub fn start_agents_coordinator_service(
     writer: view AloneWriter,
     ws_hub: view AloneWsHub,
     move stop: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads } {
+) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
     let _ = writer.exec_local_sql(AGENTS_SIGNALS_DDL, "[]")
     let .Ok(listener) = (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})) else {
         std.sync.Shared.release_atomic(move stop)

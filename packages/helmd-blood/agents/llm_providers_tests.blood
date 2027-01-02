@@ -1,0 +1,81 @@
+namespace helmd_agents
+
+test "sse parser handles split chunks, crlf, comments, and multiline data" {
+    let p = SseParser.new()
+    let e1 = p.push_bytes(b": keepalive\r\nevent: content_block_delta\r\ndata: {\"a\":")
+    assert(e1.len() == 0u64)
+    let e2 = p.push_bytes(b"1}\r\n\r\ndata: line1\ndata: line2\n\n")
+    assert(e2.len() == 2u64)
+    assert(e2[0].event == "content_block_delta")
+    assert(e2[0].data == "{\"a\":1}")
+    assert(e2[1].event == "")
+    assert(e2[1].data == "line1\nline2")
+    let e3 = p.push_bytes(b"data: [DONE]")
+    assert(e3.len() == 0u64)
+    let e4 = p.finish()
+    assert(e4.len() == 1u64)
+    assert(e4[0].data == "[DONE]")
+}
+
+test "pricing estimation matches 8-decimal rounding across providers" {
+    // claude-sonnet-4-6: in $3, out $15, cache_read $0.3, cache_write $3.75 per MTok
+    let c1 = estimate_cost_usd("claude-sonnet-4-6-20260101", 1000i64, 500i64, 2000i64, 1000i64)
+    // (1000*3 + 500*15 + 2000*0.3 + 1000*3.75) / 1e6 = (3000 + 7500 + 600 + 3750) / 1e6 = 0.01485
+    assert(c1 > 0.014849f64 && c1 < 0.014851f64)
+
+    // vendor-prefixed openrouter model: anthropic/claude-haiku-4-5
+    let c2 = estimate_cost_usd("anthropic/claude-haiku-4-5", 1_000_000i64, 1_000_000i64, 0i64, 0i64)
+    assert(c2 > 5.9999f64 && c2 < 6.0001f64)
+
+    // gpt-5.4: in $2.5, out $10, cache_read $0.625
+    let c3 = estimate_cost_usd("gpt-5.4", 1_000_000i64, 0i64, 0i64, 0i64)
+    assert(c3 > 2.4999f64 && c3 < 2.5001f64)
+
+    // gemini-2.5-pro: in $1.25, out $10
+    let c4 = estimate_cost_usd("gemini-2.5-pro", 0i64, 1_000_000i64, 0i64, 0i64)
+    assert(c4 > 9.9999f64 && c4 < 10.0001f64)
+
+    // unknown model -> 0.0
+    assert(estimate_cost_usd("local-llama-unknown", 1000i64, 1000i64, 0i64, 0i64) == 0.0f64)
+}
+
+test "hub llm routing selects /proxy/llm/<provider> and /p/<slug> with exact suffixes" {
+    let r_anth = resolve_llm_route(LlmStreamRequest {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        hub_url: "https://hub.example/",
+        hub_api_key: "hub_k_1",
+        thread_id: "thr_1",
+    })
+    assert(r_anth.via_hub)
+    assert(r_anth.base_url == "https://hub.example/proxy/llm/anthropic")
+    assert(r_anth.api_key == "hub_k_1")
+
+    let r_oai = resolve_llm_route(LlmStreamRequest {
+        provider: "openai",
+        model: "gpt-5.4",
+        hub_url: "https://hub.example",
+        hub_api_key: "hub_k_1",
+    })
+    assert(r_oai.via_hub)
+    assert(r_oai.base_url == "https://hub.example/proxy/llm/openai/v1")
+
+    let r_gem = resolve_llm_route(LlmStreamRequest {
+        provider: "gemini",
+        model: "gemini-2.5-pro",
+        hub_url: "https://hub.example",
+        hub_api_key: "hub_k_1",
+    })
+    assert(r_gem.via_hub)
+    assert(r_gem.base_url == "https://hub.example/proxy/llm/gemini/v1beta")
+
+    let r_slug = resolve_llm_route(LlmStreamRequest {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        hub_url: "https://hub.example",
+        hub_api_key: "hub_k_1",
+        hub_provider_slug: "my-claude",
+    })
+    assert(r_slug.via_hub)
+    assert(r_slug.base_url == "https://hub.example/p/my-claude")
+}

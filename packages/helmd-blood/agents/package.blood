@@ -1,5 +1,8 @@
 Package {
     name: "helmd_agents"
+    ffi: Ffi {
+        symbols: []
+    }
     deps: [
         Dep { name: "helmd_sqlite", source: .Path { path: "../sqlite" }, caps: [.Fs], allow_ffi: true }
         Dep { name: "helmd_protocol", source: .Path { path: "../protocol" }, caps: [] }

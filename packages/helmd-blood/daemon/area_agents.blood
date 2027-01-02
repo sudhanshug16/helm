@@ -430,7 +430,7 @@ pub fn area_agents_start_bg(
     writer: view AloneWriter,
     ws_hub: view AloneWsHub,
     move stop: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads } {
+) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
     start_agents_coordinator_service(writer, ws_hub, move stop)
 }
 
