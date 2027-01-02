@@ -631,7 +631,7 @@ describe("stand-in selection rules", () => {
     expect(applyRes.skipped).toBe(1);
     expect(applyRes.applied).toBe(1);
     expect(receiver.settings.get(`run_pod.${victimPod}`, null)).toBeNull();
-    expect(receiver.settings.get("benign.pref", null)).toEqual({ theme: "dark" });
+    expect(receiver.settings.get<{ theme: string } | null>("benign.pref", null)).toEqual({ theme: "dark" });
     expect(receiver.oplog.verifyChain().ok).toBe(true);
     // Re-exporting from receiver's updated cursor returns 0 ops (the skipped op is counted as handled).
     expect(oldPeer.exportOpsSince(receiver.getSyncCursor())).toEqual([]);
