@@ -531,8 +531,99 @@ var HelmUsage = (function () {
     ));
   }
 
-  function logsCard(logs, ui) {
+  function accountsLookup(data, ui) {
+    var map = {};
+    var stats = ui && ui.providerStats;
+    var items = Array.isArray(stats) ? stats : (stats && Array.isArray(stats.items) ? stats.items : []);
+    items.forEach(function (p) {
+      (p.accounts || []).forEach(function (a) {
+        if (!a || !a.id) return;
+        map[a.id] = {
+          label: a.label || a.email || a.id,
+          email: a.email || null,
+          planType: a.planType || (a.quota && a.quota.planType) || "",
+          disabled: !!a.disabled,
+          chats: Number(a.chats || 0),
+          inUse: Number(a.inUse || 0)
+        };
+      });
+    });
+    ((data && data.byAccount) || []).forEach(function (r) {
+      if (!r || !r.accountId) return;
+      if (!map[r.accountId]) {
+        map[r.accountId] = { label: r.accountLabel || r.accountEmail || r.accountId, email: r.accountEmail || null, planType: "", disabled: false, chats: 0, inUse: 0 };
+      }
+    });
+    return map;
+  }
+
+  function providerOrderKey(p) {
+    if (p === "claude") return "0_claude";
+    if (p === "codex") return "1_codex";
+    if (p === "antigravity") return "2_antigravity";
+    return "3_" + String(p || "");
+  }
+
+  function accountsCard(data, ui) {
+    if (!ui || !ui.isAdmin) return "";
+    var rows = data && Array.isArray(data.byAccount) ? data.byAccount : [];
+    if (!rows.length) return "";
+    var meta = accountsLookup(data, ui);
+    var groups = {};
+    rows.forEach(function (r) {
+      var key = String(r.provider || "other");
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(r);
+    });
+    var keys = Object.keys(groups).sort(function (a, b) {
+      return providerOrderKey(a).localeCompare(providerOrderKey(b));
+    });
+    var trs = [];
+    keys.forEach(function (prov) {
+      var list = groups[prov].slice().sort(function (a, b) {
+        return tokensOf(b) - tokensOf(a) || (b.requests || 0) - (a.requests || 0);
+      });
+      var pTok = list.reduce(function (s, r) { return s + tokensOf(r); }, 0);
+      var pReq = list.reduce(function (s, r) { return s + (r.requests || 0); }, 0);
+      var pCost = list.reduce(function (s, r) { return s + (r.estimatedCostUsd || 0); }, 0);
+      var pName = providerTitle(prov);
+      trs.push('<tr class="u-acct-group"' + xf({ provider: prov }) + '>' +
+        '<td colspan="2">' + badge(esc(pName), providerTone(prov)) +
+        ' <span class="muted u-small">' + int(list.length) + (list.length === 1 ? " account" : " accounts") + "</span></td>" +
+        '<td class="num u-strong">' + int(pReq) + "</td>" +
+        '<td class="num u-strong">' + compact(pTok) + "</td>" +
+        '<td class="muted u-small">share in ' + esc(pName) + "</td>" +
+        '<td class="num muted">' + DASH + "</td>" +
+        '<td class="num u-strong">' + usd(pCost) + "</td></tr>");
+      list.forEach(function (r) {
+        var info = r.accountId ? meta[r.accountId] : null;
+        var label = r.accountLabel || (info && info.label) || r.accountEmail || "Unassigned";
+        var email = r.accountEmail || (info && info.email) || "";
+        var plan = (info && info.planType) ? info.planType : "";
+        var tok = tokensOf(r);
+        var share = pTok > 0 ? tok / pTok : (pReq > 0 ? (r.requests || 0) / pReq : 0);
+        trs.push("<tr" + xf({ provider: prov }) + '>' +
+          '<td colspan="2" class="u-acct-indent"><div class="u-strong">' + esc(label) +
+          (plan ? " " + badge(esc(plan), "") : "") +
+          (info && info.disabled ? " " + badge("Off", "") : "") + "</div>" +
+          (email && email !== label ? '<div class="muted u-small">' + esc(email) + "</div>" : "") + "</td>" +
+          '<td class="num">' + int(r.requests) + (r.errors ? ' <span class="u-err" title="errors">' + int(r.errors) + "\u2717</span>" : "") + "</td>" +
+          '<td class="num" title="' + esc(int(r.inputTokens) + " in / " + int(r.outputTokens) + " out") + '">' + compact(tok) + "</td>" +
+          '<td class="u-sharecell">' + shareBar(share, 1) + '<span class="muted u-small">' + pct(share, 0) + "</span></td>" +
+          '<td class="num">' + hitPill(r.cacheHitRate) + "</td>" +
+          '<td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>");
+      });
+    });
+    return card("Usage by account", rows.length + (rows.length === 1 ? " account" : " accounts"), table(
+      [{ label: "Provider & account" }, { label: "" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Share" }, { label: "Cache hit", num: true }, { label: "Est. cost", num: true }],
+      trs,
+      "No account usage in this range"
+    ));
+  }
+
+  function logsCard(logs, ui, data) {
     if (!logs) return card("Recent requests", null, '<div class="empty">Loading\u2026</div>');
+    var acctMap = (ui && ui.isAdmin) ? accountsLookup(data, ui) : {};
     var rows = logs.rows || [];
     var from = logs.total ? logs.offset + 1 : 0, to = logs.offset + rows.length;
     var pager = '<span class="muted u-small">Showing ' + int(from) + "\u2013" + int(to) + " of " + int(logs.total) + "</span>" +
@@ -543,9 +634,11 @@ var HelmUsage = (function () {
         { label: "Cache", num: true, title: "cache hit % of input; hover for read / write" }, { label: "Latency", num: true }, { label: "Est. cost", num: true }],
       rows.map(function (r) {
         var cache = r.cacheReadTokens || r.cacheWriteTokens ? hitPill(r.cacheHitRate) : '<span class="muted">' + DASH + "</span>";
+        var acctInfo = r.accountId ? acctMap[r.accountId] : null;
         return '<tr><td class="u-time" title="' + esc(r.createdAt) + '">' + esc(localStamp(r.createdAt)) + "</td>" +
           '<td><div>' + esc(r.userName) + "</div>" + (ui.isAdmin ? '<div class="muted u-small">' + esc(r.email) + "</div>" : "") + "</td>" +
-          '<td class="u-model"><span class="badge u-prov">' + esc(r.provider) + '</span> <span class="mono">' + esc(r.model || DASH) + "</span>" + (r.kind !== "llm" ? ' <span class="muted u-small">' + esc(r.kind) + "</span>" : "") + "</td>" +
+          '<td class="u-model"><div><span class="badge u-prov">' + esc(r.provider) + '</span> <span class="mono">' + esc(r.model || DASH) + "</span>" + (r.kind !== "llm" ? ' <span class="muted u-small">' + esc(r.kind) + "</span>" : "") + "</div>" +
+            (acctInfo ? '<div class="muted u-small">' + esc(acctInfo.label) + "</div>" : "") + "</td>" +
           "<td>" + (r.serviceTier ? badge(esc(r.serviceTier), "accent") : '<span class="muted">' + DASH + "</span>") + "</td>" +
           "<td>" + (r.upstream ? badge(esc(upstreamLabel(r.upstream)), r.upstream === "cliproxyapi" || isNativeUpstream(r.upstream) ? "accent" : "") : '<span class="muted">' + DASH + "</span>") + "</td>" +
           "<td>" + badge(String(r.statusCode), statusTone(r.statusCode)) + "</td>" +
@@ -664,7 +757,10 @@ var HelmUsage = (function () {
         return;
       }
       accounts.forEach(function (a) {
-        var inCooldown = a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs;
+        var activeLimits = (Array.isArray(a.limits) ? a.limits : []).filter(function (l) {
+          return l && l.until && Date.parse(l.until) > nowMs;
+        });
+        var inCooldown = (a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs) || activeLimits.length > 0;
         var qErr = a.lastError || (a.quota && a.quota.error) || "";
         var stBadge = a.disabled ? badge("disabled", "danger")
           : inCooldown ? badge("cooldown", "warn")
@@ -675,12 +771,16 @@ var HelmUsage = (function () {
         var winHtml = wins.length
           ? '<div class="u-qwins">' + wins.slice(0, 4).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
           : (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : '<div class="muted u-small">No quota snapshot yet</div>');
+        var actMeta = (a.inUse || a.chats)
+          ? '<div class="muted u-small">' + int(a.inUse || 0) + " running now" + DOT + int(a.chats || 0) + (Number(a.chats || 0) === 1 ? " chat in 24 h" : " chats in 24 h") + "</div>"
+          : "";
         cards.push('<div class="u-qh-card"><div class="u-qh-head">' +
           badge(esc(providerTitle(p.type)), providerTone(p.type)) +
           ' <span class="u-strong">' + esc(a.label || a.email || p.slug) + "</span>" +
           (plan ? " " + badge(esc(plan), "") : "") +
           '<span class="spacer"></span>' + stBadge + "</div>" +
           (a.email && a.label && a.email !== a.label ? '<div class="muted u-small">' + esc(a.email) + "</div>" : "") +
+          actMeta +
           winHtml + "</div>");
       });
     });
@@ -722,10 +822,12 @@ var HelmUsage = (function () {
     html += filterBar(ui, data);
     if (!data) return html + '<div class="empty">Loading\u2026</div>';
     html += quotaNote(data) + kpis(data) + chartsRow(data, ui);
+    var acctHtml = accountsCard(data, ui);
+    if (acctHtml) html += '<div class="u-gap"></div>' + acctHtml;
     html += '<div class="u-gap"></div>' + usersCard(data, ui) + '<div class="u-gap"></div>' + modelsCard(data) + '<div class="u-gap"></div>';
     html += '<div class="grid two">' + splitCard("Service tiers", data.byServiceTier || [], "serviceTier", tierLabel, "serviceTier", "No requests") +
       splitCard("Upstream routing", data.byUpstream || [], "upstream", upstreamLabel, "upstream", "No requests") + "</div>";
-    html += '<div class="u-gap"></div><div id="u-logs">' + logsCard(logs, ui) + "</div>";
+    html += '<div class="u-gap"></div><div id="u-logs">' + logsCard(logs, ui, data) + "</div>";
     return html;
   }
 
@@ -783,7 +885,7 @@ var HelmUsage = (function () {
     rangeBounds: rangeBounds, buildQuery: buildQuery, stateToHash: stateToHash, hashToState: hashToState,
     timeOfDay: timeOfDay, csvCell: csvCell, logsCsv: logsCsv, CSV_COLUMNS: CSV_COLUMNS,
     timeseriesSvg: timeseriesSvg, timeOfDaySvg: timeOfDaySvg,
-    birdseyeCard: birdseyeCard, quotaHealthStrip: quotaHealthStrip, memberBudgetBanner: memberBudgetBanner,
+    birdseyeCard: birdseyeCard, quotaHealthStrip: quotaHealthStrip, memberBudgetBanner: memberBudgetBanner, accountsCard: accountsCard,
     render: render, logsCard: logsCard, paintCharts: paintCharts, attachTooltips: attachTooltips, hideTip: hideTip
   };
 })();
@@ -839,6 +941,8 @@ export const USAGE_DASHBOARD_STYLE = `
 .u-table tr.u-xf { cursor: pointer; }
 .u-table tr.u-xf:hover td, .u-table tr.u-xf:focus td { background: rgba(143, 179, 255, 0.05); }
 .u-table tr.u-xf:focus { outline: none; }
+.u-table tr.u-acct-group td { background: var(--bg-raised); font-size: 12.5px; }
+.u-table td.u-acct-indent { padding-left: 26px; }
 .u-strong { font-weight: 600; }
 .u-small { font-size: 11.5px; }
 .u-share { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; min-width: 60px; flex: 1 1 60px; }
@@ -923,6 +1027,7 @@ export interface UsageDashboardApi {
   birdseyeCard(overview: unknown, ui?: { isAdmin?: boolean; now?: number }): string;
   quotaHealthStrip(providerStats: unknown, now?: number): string;
   memberBudgetBanner(me: unknown, now?: number): string;
+  accountsCard(data: unknown, ui?: { isAdmin?: boolean; providerStats?: unknown }): string;
   render(data: unknown, logs: unknown, ui: UsageDashboardUi): string;
 }
 

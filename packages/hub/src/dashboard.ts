@@ -1560,7 +1560,7 @@ const SCRIPT = `
     try {
       usage.logs = await api("GET", "/api/usage/logs" + usageQuery({ limit: usage.pageSize, offset: usage.offset }));
       var slot = document.getElementById("u-logs");
-      if (slot) slot.innerHTML = HU.logsCard(usage.logs, usageUi());
+      if (slot) slot.innerHTML = HU.logsCard(usage.logs, usageUi(), usage.data);
     } catch (e) { toast(e.message); }
   }
   async function exportUsageCsv() {
