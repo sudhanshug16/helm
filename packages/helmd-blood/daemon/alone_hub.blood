@@ -1,0 +1,423 @@
+namespace helmd_blood
+
+// ============================================================================
+// Native Blood Helm Hub Client & OpLog Sync Relay (`hub.*`) for `--alone`
+// ============================================================================
+
+/// Parse `<hubUrl>/join#<token>` or `helm://join?link=<encoded>` into `(hub_url, token)`.
+priv fn parse_hub_join_link(raw_in: str) -> Option<(str, str)> {
+    let raw = raw_in.trim().clone()
+    if raw.len() == 0u64 || raw.len() > 2048u64 { return .None }
+    let work = raw
+    if std.text.ascii_lower_str(work.clone()).starts_with("helm://join") {
+        let .Ok(qi) = (try work.find("?")) else { return .None }
+        let wb = std.bytes.of_str(work)
+        let qslice = wb.view_of()[(qi + 1u64)..wb.len()]
+        let .Some(inner) = query_param(qslice, "link") else { return .None }
+        work = inner.trim().clone()
+    }
+    let low = std.text.ascii_lower_str(work.clone())
+    if !low.starts_with("http://") && !low.starts_with("https://") { return .None }
+    let .Ok(hi) = (try work.find("#")) else { return .None }
+    let wb = std.bytes.of_str(work)
+    let bv = wb.view_of()
+    let before = std.text.from_utf8_slice(bv[0u64..hi]) ?? ""
+    let tok = (std.text.from_utf8_slice(bv[(hi + 1u64)..bv.len()]) ?? "").trim().clone()
+    if tok.len() < 20u64 || tok.len() > 200u64 { return .None }
+
+    // Strip optional query string from `before`
+    let clean_before = match (try before.find("?")) {
+        .Ok(qi) => {
+            let bb = std.bytes.of_str(before)
+            std.text.from_utf8_slice(bb.view_of()[0u64..qi]) ?? before
+        },
+        .Err(_) => before,
+    }
+    // Strip trailing `/join` or `/join/`
+    let hub_url = if clean_before.ends_with("/join/") {
+        let cb = std.bytes.of_str(clean_before)
+        std.text.from_utf8_slice(cb.view_of()[0u64..(cb.len() - 6u64)]) ?? ""
+    } else if clean_before.ends_with("/join") {
+        let cb = std.bytes.of_str(clean_before)
+        std.text.from_utf8_slice(cb.view_of()[0u64..(cb.len() - 5u64)]) ?? ""
+    } else {
+        return .None
+    }
+    if hub_url.len() < 8u64 { return .None }
+    .Some((hub_url, tok))
+}
+
+priv fn hub_http_req(
+    method: http.Method,
+    url: str,
+    api_key_opt: Option<str>,
+    body_opt: Option<str>,
+) -> Result<(u16, str), str> needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let cr = http.ClientRequest.new(method, url)
+    let _ = try cr.headers.set("accept", "application/json")
+    if api_key_opt is .Some(ak) {
+        let _ = try cr.headers.set("authorization", "Bearer ${ak}")
+    }
+    if body_opt is .Some(b) {
+        cr = cr.with_bytes_body(std.bytes.of_str(b))
+        let _ = try cr.headers.set("content-type", "application/json")
+    }
+    provide { http.ClientFetch(fetch_cfg) } {
+        try {
+            let r = http.Client.execute(cr)?
+            let txt = std.text.from_utf8_slice(r.body.view_of()) ?? ""
+            .Ok((r.status, txt))
+        } catch {
+            _ => .Err("Hub request failed")
+        }
+    }
+}
+
+/// Read active Hub connection `(url, apiKey)` from local settings (`local.hub.config` / `hub.config` + `local.hub.apiKey`).
+priv fn load_hub_conn(st: view AloneState) -> Option<(str, str)> needs { helmd_sqlite.Sqlite } {
+    let url = ""
+    let enabled = true
+    if st.eng.db.get_setting("hub.config") is .Some(hc) {
+        let c = std.json.Cursor.new(std.bytes.of_str(hc).view_of())
+        if (try c.opt_str("url")) is .Ok(.Some(u)) { url = u.trim().clone() }
+        if (try c.opt_bool("enabled")) is .Ok(.Some(e)) { enabled = e }
+    }
+    if !enabled || url.len() == 0u64 { return .None }
+    let api_key = match st.eng.db.get_setting("local.hub.apiKey") {
+        .Some(v) => {
+            let c = std.json.Cursor.new(std.bytes.of_str(v).view_of())
+            match (try c.as_str()) { .Ok(s) => s, .Err(_) => "" }
+        },
+        .None => "",
+    }
+    if api_key.len() == 0u64 { return .None }
+    .Some((url, api_key))
+}
+
+priv fn save_hub_local_key(mut st: AloneState, api_key: str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let _ = commit_setting_json(mut st, "local.hub.apiKey", std.json.encode(api_key))
+}
+
+priv fn build_hub_status_json(st: view AloneState, connected: bool, identity_json: str, err_opt: Option<str>) -> str needs { helmd_sqlite.Sqlite } {
+    let url = ""
+    let enabled = false
+    if st.eng.db.get_setting("hub.config") is .Some(hc) {
+        let c = std.json.Cursor.new(std.bytes.of_str(hc).view_of())
+        if (try c.opt_str("url")) is .Ok(.Some(u)) { url = u }
+        if (try c.opt_bool("enabled")) is .Ok(.Some(e)) { enabled = e }
+    }
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_byte(123u8)
+    json_push_kv_bool(mut out, "connected", connected, true)
+    json_push_kv_bool(mut out, "enabled", enabled, false)
+    json_push_kv_str(mut out, "url", url.clone(), false)
+    json_push_kv_raw(mut out, "identity", identity_json, false)
+    json_push_kv_raw(mut out, "lastSyncAt", "null", false)
+    json_push_kv_raw(mut out, "lastEventPollAt", "null", false)
+    json_push_kv_i64(mut out, "queuedEventsProcessed", 0i64, false)
+    match err_opt {
+        .Some(e) => json_push_kv_str(mut out, "error", e, false),
+        .None => json_push_kv_raw(mut out, "error", "null", false),
+    }
+    let cfg_j = "{\"enabled\":${if enabled { "true" } else { "false" }},\"url\":${std.json.encode(url)},\"apiKeyRef\":\"hub.api_key\",\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
+    json_push_kv_raw(mut out, "config", cfg_j, false)
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+/// Dispatch all implemented `hub.*` RPCs.
+pub fn alone_hub_rpc(
+    mut st: AloneState,
+    id: str,
+    method: str,
+    params_raw: str,
+    ws_hub: view AloneWsHub,
+) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    if method == "hub.invite" {
+        let raw_link = match (try pc.opt_str("link")) {
+            .Ok(.Some(v)) => v,
+            _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "link is required")),
+        }
+        let .Some((hub_url, token)) = parse_hub_join_link(raw_link) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Invalid invite link"))
+        }
+        let req_b = "{\"token\":${std.json.encode(token)}}"
+        match hub_http_req(.Post, "${hub_url}/api/invites/read", .None, .Some(req_b)) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    return (200u16, helmd_protocol.rpc_ok_raw(id, body))
+                }
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub invite read failed (${sc})"))
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", e)),
+        }
+    }
+
+    if method == "hub.join" {
+        let raw_link = match (try pc.opt_str("link")) {
+            .Ok(.Some(v)) => v,
+            _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "link is required")),
+        }
+        let .Some((hub_url, token)) = parse_hub_join_link(raw_link) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Invalid invite link"))
+        }
+        // 1. Read invite metadata
+        let read_b = "{\"token\":${std.json.encode(token.clone())}}"
+        let read_res = hub_http_req(.Post, "${hub_url}/api/invites/read", .None, .Some(read_b))
+        let (hub_id, email) = match read_res {
+            .Ok((sc, body)) => {
+                if sc < 200u16 || sc >= 300u16 {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub invite read failed (${sc})"))
+                }
+                let rc = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+                let hid = match (try rc.opt_str("hubId")) { .Ok(.Some(v)) => v, _ => "" }
+                let em = match (try rc.opt_str("email")) { .Ok(.Some(v)) => v, _ => "" }
+                (hid, em)
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", e)),
+        }
+
+        // 2. Accept invite -> receive per-device API key
+        let acc_b = "{\"token\":${std.json.encode(token)},\"deviceName\":\"helmd-blood\",\"kind\":\"computer\"}"
+        let api_key = match hub_http_req(.Post, "${hub_url}/api/invites/accept", .None, .Some(acc_b)) {
+            .Ok((sc, body)) => {
+                if sc < 200u16 || sc >= 300u16 {
+                    return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub invite accept failed (${sc})"))
+                }
+                let ac = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+                match (try ac.opt_field("apiKey")) {
+                    .Ok(.Some(akc)) => match (try akc.opt_str("key")) { .Ok(.Some(k)) => k, _ => "" },
+                    _ => "",
+                }
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", e)),
+        }
+        if api_key.len() == 0u64 {
+            return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub did not return an API key"))
+        }
+
+        // 3. Persist local account, API key, and hub.config
+        let acc_j = "{\"hubId\":${std.json.encode(hub_id)},\"url\":${std.json.encode(hub_url.clone())},\"email\":${std.json.encode(email)}}"
+        let _ = commit_setting_json(mut st, "local.hub.account", acc_j)
+        save_hub_local_key(mut st, api_key.clone())
+        let hc_j = "{\"enabled\":true,\"url\":${std.json.encode(hub_url.clone())},\"apiKeyRef\":\"hub.api_key\",\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
+        let _ = commit_setting_json(mut st, "hub.config", hc_j)
+
+        // 4. Verify identity with `GET /api/me`
+        let (connected, id_json) = match hub_http_req(.Get, "${hub_url}/api/me", .Some(api_key), .None) {
+            .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 { (true, body) } else { (false, "null") },
+            .Err(_) => (false, "null"),
+        }
+        return (200u16, helmd_protocol.rpc_ok_raw(id, build_hub_status_json(st, connected, id_json, .None)))
+    }
+
+    if method == "hub.configure" {
+        let url = match (try pc.opt_str("url")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        let enabled = match (try pc.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => url.len() > 0u64 }
+        if (try pc.opt_str("apiKey")) is .Ok(.Some(ak)) {
+            if ak.len() > 0u64 { save_hub_local_key(mut st, ak) }
+        }
+        let hc_j = "{\"enabled\":${if enabled { "true" } else { "false" }},\"url\":${std.json.encode(url)},\"apiKeyRef\":\"hub.api_key\",\"pollIntervalSec\":15,\"maxEventsPerMinute\":60}"
+        let _ = commit_setting_json(mut st, "hub.config", hc_j)
+        let conn_ok = load_hub_conn(st) is .Some(_)
+        return (200u16, helmd_protocol.rpc_ok_raw(id, build_hub_status_json(st, conn_ok, "null", .None)))
+    }
+
+    if method == "hub.status" {
+        let conn_opt = load_hub_conn(st)
+        let (connected, id_json) = match conn_opt {
+            .Some((u, k)) => match hub_http_req(.Get, "${u}/api/me", .Some(k), .None) {
+                .Ok((sc, body)) => if sc >= 200u16 && sc < 300u16 { (true, body) } else { (false, "null") },
+                .Err(_) => (false, "null"),
+            },
+            .None => (false, "null"),
+        }
+        return (200u16, helmd_protocol.rpc_ok_raw(id, build_hub_status_json(st, connected, id_json, .None)))
+    }
+
+    if method == "hub.test" {
+        let .Some((u, k)) = load_hub_conn(st) else {
+            return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"identity\":null,\"error\":\"Hub is not configured\"}"))
+        }
+        match hub_http_req(.Get, "${u}/api/me", .Some(k), .None) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"identity\":${body}}"))
+                }
+                return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"identity\":null,\"error\":\"Hub returned ${sc}\"}"))
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"identity\":null,\"error\":${std.json.encode(e)}}")),
+        }
+    }
+
+    if method == "hub.devices.invite" {
+        let .Some((u, k)) = load_hub_conn(st) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected"))
+        }
+        match hub_http_req(.Post, "${u}/api/me/invites", .Some(k), .Some("{}")) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    let c = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+                    if (try c.opt_field("invite")) is .Ok(.Some(ic)) {
+                        let ib = std.bytes.Bytes.with_capacity(256u64)
+                        if helmd_oplog.write_canonical_cursor(ic, mut ib) {
+                            return (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(ib)))
+                        }
+                    }
+                }
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub invite creation failed (${sc})"))
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", e)),
+        }
+    }
+
+    if method == "hub.devices.list" {
+        let .Some((u, k)) = load_hub_conn(st) else {
+            return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"connected\":false,\"devices\":[]}"))
+        }
+        match hub_http_req(.Get, "${u}/api/me/keys", .Some(k), .None) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    let c = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+                    if (try c.opt_field("keys")) is .Ok(.Some(kc)) {
+                        let kb = std.bytes.Bytes.with_capacity(body.len())
+                        if helmd_oplog.write_canonical_cursor(kc, mut kb) {
+                            return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"connected\":true,\"devices\":${helmd_oplog.bytes_to_str(kb)}}"))
+                        }
+                    }
+                }
+                return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"connected\":false,\"devices\":[]}"))
+            },
+            .Err(_) => return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"connected\":false,\"devices\":[]}")),
+        }
+    }
+
+    if method == "hub.devices.rename" {
+        let .Some((u, k)) = load_hub_conn(st) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected"))
+        }
+        let did = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required")) }
+        let label = match (try pc.opt_str("label")) { .Ok(.Some(v)) => v, _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "label required")) }
+        match hub_http_req(.Patch, "${u}/api/me/keys/${url_encode_component(did)}", .Some(k), .Some("{\"label\":${std.json.encode(label)}}")) {
+            .Ok((sc, body)) => {
+                if sc >= 200u16 && sc < 300u16 { return (200u16, helmd_protocol.rpc_ok_raw(id, body)) }
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub rename failed (${sc})"))
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", e)),
+        }
+    }
+
+    if method == "hub.devices.signOut" {
+        let .Some((u, k)) = load_hub_conn(st) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected"))
+        }
+        let did = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required")) }
+        match hub_http_req(.Delete, "${u}/api/me/keys/${url_encode_component(did)}", .Some(k), .None) {
+            .Ok((sc, _)) => {
+                if sc >= 200u16 && sc < 300u16 { return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}")) }
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub signOut failed (${sc})"))
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", e)),
+        }
+    }
+
+    if method == "hub.syncNow" {
+        let .Some((hub_url, api_key)) = load_hub_conn(st) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Helm Hub is not connected"))
+        }
+        let pulled: i64 = 0i64
+        let pushed: i64 = 0i64
+
+        // 1. Pull pages from Hub: `GET /api/sync/ops?cursor=...&limit=500`
+        for _page in 0u64..100u64 {
+            let cur_json = helmd_oplog.encode_cursor_json(st.eng.get_cursor_pairs())
+            let q = url_encode_component(cur_json)
+            let pull_url = "${hub_url}/api/sync/ops?cursor=${q}&limit=500"
+            let .Ok((sc, body)) = hub_http_req(.Get, pull_url, .Some(api_key.clone()), .None) else {
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub sync pull failed"))
+            }
+            if sc < 200u16 || sc >= 300u16 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub sync pull failed (${sc})"))
+            }
+            let rc = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+            let has_more = match (try rc.opt_bool("hasMore")) { .Ok(.Some(v)) => v, _ => false }
+            let ops_raw = match (try rc.opt_field("ops")) {
+                .Ok(.Some(oc)) => {
+                    let ob = std.bytes.Bytes.with_capacity(body.len())
+                    if helmd_oplog.write_canonical_cursor(oc, mut ob) { helmd_oplog.bytes_to_str(ob) } else { "[]" }
+                },
+                _ => "[]",
+            }
+            if ops_raw == "[]" { break }
+            let ar = st.eng.apply_remote_ops(ops_raw, .None)
+            pulled += ar.applied
+            if !has_more || (ar.applied == 0i64 && ar.duplicates == 0i64 && ar.skipped == 0i64) { break }
+        }
+        if pulled > 0i64 {
+            let _ = ws_hub.publish("mesh", "sync.applied", "{\"type\":\"sync.applied\",\"applied\":${std.text.show(pulled)}}")
+        }
+
+        // 2. Push pages to Hub: `GET /api/sync/cursor`, then loop `POST /api/sync/ops`
+        let .Ok((csc, cbody)) = hub_http_req(.Get, "${hub_url}/api/sync/cursor", .Some(api_key.clone()), .None) else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub cursor fetch failed"))
+        }
+        if csc < 200u16 || csc >= 300u16 {
+            return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub cursor fetch failed (${csc})"))
+        }
+        let cc = std.json.Cursor.new(std.bytes.of_str(cbody.clone()).view_of())
+        let remote_cur_json = match (try cc.opt_field("cursor")) {
+            .Ok(.Some(fcur)) => {
+                let cb = std.bytes.Bytes.with_capacity(256u64)
+                if helmd_oplog.write_canonical_cursor(fcur, mut cb) { helmd_oplog.bytes_to_str(cb) } else { "{}" }
+            },
+            _ => "{}",
+        }
+        for _page in 0u64..100u64 {
+            let cmap = helmd_oplog.parse_cursor_map(remote_cur_json.clone())
+            let page_json = st.eng.export_page_json(cmap, 500i64, .Some(1_500_000i64))
+            let pc_p = std.json.Cursor.new(std.bytes.of_str(page_json.clone()).view_of())
+            let more = match (try pc_p.opt_bool("more")) { .Ok(.Some(v)) => v, _ => false }
+            let ops_arr = match (try pc_p.opt_field("ops")) {
+                .Ok(.Some(oc)) => {
+                    let ob = std.bytes.Bytes.with_capacity(page_json.len())
+                    if helmd_oplog.write_canonical_cursor(oc, mut ob) { helmd_oplog.bytes_to_str(ob) } else { "[]" }
+                },
+                _ => "[]",
+            }
+            if ops_arr == "[]" { break }
+            // Count ops in page
+            let n_ops: i64 = 0i64
+            let cnt_c = std.json.Cursor.new(std.bytes.of_str(ops_arr.clone()).view_of())
+            while true {
+                match (try cnt_c.next_elem()) { .Ok(.Some(_)) => n_ops += 1i64, _ => break }
+            }
+            let push_body = "{\"ops\":${ops_arr}}"
+            let .Ok((psc, pbody)) = hub_http_req(.Post, "${hub_url}/api/sync/ops", .Some(api_key.clone()), .Some(push_body)) else {
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub sync push failed"))
+            }
+            if psc < 200u16 || psc >= 300u16 {
+                return (200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Hub sync push failed (${psc})"))
+            }
+            pushed += n_ops
+            let ack_c = std.json.Cursor.new(std.bytes.of_str(pbody).view_of())
+            let next_cur_json = match (try ack_c.opt_field("cursor")) {
+                .Ok(.Some(nc)) => {
+                    let nb = std.bytes.Bytes.with_capacity(256u64)
+                    if helmd_oplog.write_canonical_cursor(nc, mut nb) { helmd_oplog.bytes_to_str(nb) } else { remote_cur_json.clone() }
+                },
+                _ => remote_cur_json.clone(),
+            }
+            if !more || next_cur_json == remote_cur_json { break }
+            remote_cur_json = next_cur_json
+        }
+
+        let now = alone_now_iso()
+        return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"pulled\":${std.text.show(pulled)},\"pushed\":${std.text.show(pushed)},\"syncedAt\":${std.json.encode(now)}}"))
+    }
+
+    alone_not_implemented_rpc(id, method)
+}

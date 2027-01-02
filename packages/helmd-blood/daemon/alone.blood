@@ -88,7 +88,7 @@ pub fn init_pairing_db(data_dir: str) -> Option<helmd_sqlite.Db> needs { helmd_s
     let .Ok(db) = (try helmd_sqlite.Db.open(path, false)) else { return .None }
     let _ = db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;")
     let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS pair_tickets (id TEXT PRIMARY KEY, ticket_hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, cancelled_at TEXT, device_id TEXT, device_name TEXT); CREATE TABLE IF NOT EXISTS paired_devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT, pod_id TEXT, client_id TEXT, client_proof_hash TEXT, name_custom INTEGER NOT NULL DEFAULT 0, legacy_full_access INTEGER NOT NULL DEFAULT 0, owner_token_hash TEXT);"
+        "CREATE TABLE IF NOT EXISTS pairing_tickets (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, cancelled_at TEXT, device_id TEXT, device_name TEXT); CREATE TABLE IF NOT EXISTS paired_devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT, pod_id TEXT, client_id TEXT, client_proof_hash TEXT, name_custom INTEGER NOT NULL DEFAULT 0, legacy_full_access INTEGER NOT NULL DEFAULT 0, owner_token_hash TEXT);"
     )
     // Upgrade older pairing.sqlite files missing newer columns
     let cols: Map<str, bool> = Map.new()
@@ -228,9 +228,34 @@ pub struct AloneState {
     pub eng: helmd_oplog.OpLogEngine
     pub pairing_db: helmd_sqlite.Db
     pub pod_id: str
+    pub pod_name: str
     pub started_ns: i64
     pub data_dir: str
     pub chrome_token: str
+}
+
+priv fn resolve_alone_pod_name() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("HELM_POD_NAME") is .Some(v) {
+        let t = v.trim().clone()
+        if t.len() > 0u64 { return t }
+    }
+    let cmd = std.sys.command("/bin/hostname")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    if (try std.sys.spawn_io(cmd, opts)) is .Ok(c) {
+        defer std.sys.IoChild.abort(move c)
+        let buf = std.bytes.Bytes.new()
+        let _ = try c.read_stdout_within(mut buf, 500_000_000u64)
+        let h = (std.text.from_utf8_slice(buf.view_of()) ?? "").trim().clone()
+        if h.len() > 0u64 { return h }
+    }
+    "helmd-blood"
 }
 
 priv fn alone_ct_eq(a: str, b: str) -> bool {
@@ -281,7 +306,9 @@ priv fn handle_alone_health_full(st: view AloneState, last_seq: i64) -> str need
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"ok\":true,\"service\":\"helmd\",\"version\":\"0.1.0\",\"coreVersion\":\"0.1.0\",\"protocolVersion\":1,\"podId\":")
     out.push_str(std.json.encode(st.pod_id.clone()))
-    out.push_str(",\"name\":\"helmd-blood\",\"mode\":\"standalone\",\"uptimeSec\":")
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode(st.pod_name.clone()))
+    out.push_str(",\"mode\":\"standalone\",\"uptimeSec\":")
     out.push_str(std.text.show(up_s))
     out.push_str(",\"url\":")
     out.push_str(std.json.encode(url.clone()))
@@ -291,7 +318,9 @@ priv fn handle_alone_health_full(st: view AloneState, last_seq: i64) -> str need
     out.push_str(std.json.encode(url))
     out.push_str("],\"activeRuns\":0,\"activeJobs\":0,\"runs\":[],\"peers\":[],\"pods\":[{\"id\":")
     out.push_str(std.json.encode(st.pod_id.clone()))
-    out.push_str(",\"name\":\"helmd-blood\",\"status\":\"online\",\"browsers\":[]}],\"stream\":{\"lastSeq\":")
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode(st.pod_name.clone()))
+    out.push_str(",\"status\":\"online\",\"browsers\":[]}],\"stream\":{\"lastSeq\":")
     out.push_str(std.text.show(last_seq))
     out.push_str("},\"connectors\":{\"github\":{\"configured\":false},\"slack\":{\"canPost\":false,\"socket\":\"disconnected\",\"socketMode\":false}},\"browser\":{\"ardia\":{\"connected\":false,\"delegatedTabs\":0,\"sessions\":[]},\"capabilities\":[],\"managedPlaywright\":{\"available\":false,\"running\":false}}}")
     helmd_oplog.bytes_to_str(out)
@@ -313,18 +342,87 @@ priv struct AlonePendingWsTable {
 pub fn dispatch_alone_rpc_core(
     mut st: AloneState,
     caller: CallerKind,
+    caller_device_id: str,
     auth_h: Option<str>,
     body: [u8],
+    ws_hub: view AloneWsHub,
 ) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
     let parsed = helmd_protocol.parse_rpc_envelope_strict(body)
-    let (id, method, params_raw) = match parsed {
-        .Ok { id, method, params_is_obj: _, params_raw } => (id, method, params_raw),
+    let (id, method, params_is_obj, params_raw) = match parsed {
+        .Ok { id, method, params_is_obj, params_raw } => (id, method, params_is_obj, params_raw),
         .DuplicateKey(k) => return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "duplicate key: ${k}"), .None),
         .Invalid => return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "invalid rpc envelope"), .None),
     }
     let scope = alone_rpc_scope(method.clone())
     if !alone_caller_allowed(scope, caller) {
         return (200u16, helmd_protocol.rpc_error_json(id, "forbidden", "Caller is not allowed to invoke ${method}"), .None)
+    }
+    // Reject non-object params (e.g. `"__wc_invalid_params__"`) AFTER the scope gate, just like Zod!
+    if !params_is_obj {
+        let pt = params_raw.trim()
+        if pt.len() > 0u64 && pt != "null" {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "params must be an object"), .None)
+        }
+    }
+
+    // Settings & Updates RPCs
+    if method == "quietTime.set" { return alone_quiet_time_set(mut st, id, params_raw) }
+    if method == "runPlacement.set" { return alone_run_placement_set(mut st, id, params_raw) }
+    if method == "dictation.get" || method == "dictation.set" {
+        let (sc, rj) = alone_dictation_settings_rpc(mut st, id, method, params_raw)
+        return (sc, rj, .None)
+    }
+    if method == "agents.internal_model.get" || method == "agents.internal_model.set" {
+        let (sc, rj) = alone_internal_model_rpc(mut st, id, method, params_raw)
+        return (sc, rj, .None)
+    }
+    if method == "system.update_status" || method == "system.update_config" {
+        let (sc, rj) = alone_updates_rpc(mut st, id, method, params_raw)
+        return (sc, rj, .None)
+    }
+
+    // Pairing & Device Management RPCs
+    if method == "mesh.ticket.create" { return alone_mesh_ticket_create(mut st, id, params_raw) }
+    if method == "mesh.ticket.status" {
+        let (sc, rj) = alone_mesh_ticket_status(st, id, params_raw)
+        return (sc, rj, .None)
+    }
+    if method == "mesh.ticket.cancel" {
+        let (sc, rj) = alone_mesh_ticket_cancel(mut st, id, params_raw)
+        return (sc, rj, .None)
+    }
+    if method == "mesh.devices.list" {
+        let (sc, rj) = alone_mesh_devices_list(st, id)
+        return (sc, rj, .None)
+    }
+    if method == "mesh.devices.rename" {
+        let (sc, rj) = alone_mesh_devices_rename(mut st, caller, caller_device_id, id, params_raw)
+        return (sc, rj, .None)
+    }
+    if method == "mesh.devices.remove" {
+        let (sc, rj) = alone_mesh_devices_remove(mut st, caller, caller_device_id, id, params_raw, ws_hub)
+        return (sc, rj, .None)
+    }
+
+    // Mesh status / cursor / pods / sync RPCs
+    if method == "mesh.status" || method == "mesh.pods.list" || method == "mesh.cursor" || method == "mesh.sync" || method == "mesh.sync_status" {
+        let (sc, rj) = alone_mesh_rpc(mut st, id, method, params_raw)
+        return (sc, rj, .None)
+    }
+
+    // Hub client & OpLog sync RPCs
+    if method == "hub.invite" || method == "hub.join" || method == "hub.configure" || method == "hub.status"
+        || method == "hub.test" || method == "hub.devices.invite" || method == "hub.devices.list"
+        || method == "hub.devices.rename" || method == "hub.devices.signOut" || method == "hub.syncNow"
+    {
+        let (sc, rj) = alone_hub_rpc(mut st, id, method, params_raw, ws_hub)
+        return (sc, rj, .None)
+    }
+
+    // Extra Core CRUD RPCs
+    if method == "agents.upsert" || method.starts_with("connectors.") || method.starts_with("issues.") || method.starts_with("activity.") {
+        let (sc, rj) = alone_extra_core_rpc(mut st, id, method, params_raw)
+        return (sc, rj, .None)
     }
 
     // Core CRUD write RPCs
@@ -449,14 +547,19 @@ priv fn handle_alone_http(
 
     // 2. POST /api/rpc
     if req.method() is .Post && path == "/api/rpc" {
-        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h.clone(), host_h.clone(), orig_h.clone(), sfs_h.clone()) else {
+        let .Some((caller, dev_id)) = authenticate_with_device(st.cfg.clone(), st.eng.db, auth_h.clone(), host_h.clone(), orig_h.clone(), sfs_h.clone()) else {
             return json_resp(401u16, r#"{"error":"unauthorized"}"#)
         }
-        let (status, rj, ev_opt) = dispatch_alone_rpc_core(mut st, caller, auth_h, req.body_bytes())
+        let (status, rj, ev_opt) = dispatch_alone_rpc_core(mut st, caller, dev_id, auth_h, req.body_bytes(), ws_hub)
         if ev_opt is .Some((topic, etype, ejson)) {
             let _ = ws_hub.publish(topic, etype, ejson)
         }
         return json_resp(status, move rj)
+    }
+
+    // 2b. POST /api/pair/exchange (one-time pairing ticket redemption)
+    if req.method() is .Post && path == "/api/pair/exchange" {
+        return alone_pair_exchange_http(mut st, req, ws_hub)
     }
 
     // 3. Wave 1 HTTP media reads (already native Blood!)
@@ -549,19 +652,50 @@ priv fn handle_alone_http(
         return alone_clip_watch_html(st.data_dir.clone(), cid)
     }
 
-    // 4. Auth/scope enforcement for not-yet-implemented routes before returning `501 not_in_blood_yet`
+    // 4. Native /api/mesh/* routes & exact auth/scope enforcement for remaining routes
     if path.starts_with("/api/mesh/") {
-        if !auth_mesh_route(st.cfg.clone(), req) {
+        if !auth_mesh_route(st.cfg.clone(), req.clone()) {
             return json_resp(401u16, r#"{"error":"unauthorized"}"#)
         }
-        return alone_not_implemented_http(path)
+        if req.method() is .Post {
+            if !alone_verify_mesh_sig(st.cfg.clone(), req.header("x-helm-signature"), req.body_bytes()) {
+                return json_resp(401u16, r#"{"error":"invalid mesh signature"}"#)
+            }
+        }
+        return alone_handle_mesh_http(mut st, req, path)
+    }
+    if path.starts_with("/api/internal/antigravity-proxy/") {
+        return json_resp(401u16, r#"{"error":"unauthorized"}"#).with_header("x-helm-status", "not_in_blood_yet")
+    }
+    if req.method() is .Get && (path == "/ws/chrome-ext" || path == "/ws/desktop") {
+        if orig_h is .Some(orig) {
+            let lo = std.text.ascii_lower_str(orig.trim())
+            let ok_orig = lo.starts_with("http://127.0.0.1:") || lo.starts_with("http://localhost:")
+                || lo == "tauri://localhost" || lo == "http://tauri.localhost" || lo == "https://tauri.localhost"
+            if !ok_orig {
+                return json_resp(403u16, r#"{"error":"forbidden origin"}"#)
+            }
+        }
+        if req.head().upgrade {
+            return alone_not_implemented_http(path)
+        }
+        return http.Response.text(426u16, "Upgrade Required").with_header("x-helm-status", "not_in_blood_yet")
     }
     if path.starts_with("/api/desktop/") {
-        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h.clone(), orig_h.clone(), sfs_h) else {
             return json_resp(401u16, r#"{"error":"unauthorized"}"#)
         }
         if !(caller is .Owner) {
             return json_resp(403u16, r#"{"error":"forbidden"}"#)
+        }
+        if req.method() is .Post && path == "/api/desktop/call" {
+            let ok_orig = match (orig_h, host_h) {
+                (.Some(o), .Some(h)) => std.text.ascii_lower_str(o.trim()) == "http://${std.text.ascii_lower_str(h.trim())}",
+                _ => false,
+            }
+            if !ok_orig {
+                return json_resp(403u16, r#"{"error":"forbidden origin"}"#)
+            }
         }
         return alone_not_implemented_http(path)
     }
@@ -621,8 +755,8 @@ priv layer AloneExchange(
             let .Some((cfg_c, db_c)) = cfg_db_opt else {
                 return http.Outcome.Reply(json_resp(503u16, r#"{"error":"busy"}"#))
             }
-            let caller_opt = authenticate_allow_query_token(cfg_c, db_c, req.query(), auth_h.clone(), host_h, orig_h, sfs_h)
-            let .Some(caller) = caller_opt else {
+            let caller_opt = authenticate_allow_query_with_device(cfg_c, db_c, req.query(), auth_h.clone(), host_h, orig_h, sfs_h)
+            let .Some((caller, dev_id)) = caller_opt else {
                 return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
             }
             if !req.head().upgrade {
@@ -644,7 +778,7 @@ priv layer AloneExchange(
             let fid = std.sync.Mutex.with(pending_ws) { mut pt =>
                 pt.next_fid += 1u64
                 let f = pt.next_fid + 100u64
-                pt.map.insert(f, AlonePendingWs { caller_kind: ck, token: tok, device_id: "" })
+                pt.map.insert(f, AlonePendingWs { caller_kind: ck, token: tok, device_id: dev_id })
                 f
             }
             return http.Outcome.Upgrade { head: move rhead, flight: http.FlightId.new(fid) }
@@ -786,11 +920,13 @@ pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, he
         public_port: opts.port,
     }
     let started_ns = std.sys.Clock.wall().ns
+    let pod_name = resolve_alone_pod_name()
     let state = std.sync.Mutex.new(Option.Some(AloneState {
         cfg,
         eng,
         pairing_db,
         pod_id: pod_id.clone(),
+        pod_name,
         started_ns,
         data_dir: opts.data_dir.clone(),
         chrome_token: chrome_tok,

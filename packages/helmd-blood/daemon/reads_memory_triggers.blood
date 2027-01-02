@@ -1725,6 +1725,10 @@ priv struct TriggerItemOut {
     pub json: str
 }
 
+pub fn parse_iso_ms_pub(s: str) -> Option<i64> {
+    parse_iso_ms(s)
+}
+
 pub fn when_in_words(when_json: str) -> str needs { std.sys.Fs } {
     let wb = std.bytes.of_str(when_json)
     let wc = std.json.Cursor.new(wb.view_of())

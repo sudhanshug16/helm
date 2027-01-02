@@ -1,0 +1,638 @@
+namespace helmd_blood
+
+// ============================================================================
+// Pairing, Devices, and Crash-Safe Main-Key Rotation for `helmd-blood --alone`
+// ============================================================================
+
+priv fn url_encode_component(s: str) -> str {
+    let sb = std.bytes.of_str(s)
+    let bv = sb.view_of()
+    let out = std.bytes.Bytes.with_capacity(bv.len() * 2u64)
+    let hex = "0123456789ABCDEF"
+    let hb = std.bytes.of_str(hex).view_of()
+    for i in 0u64..bv.len() {
+        let c = bv[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hb[(c >> 4u8).to_u64()])
+            out.push_byte(hb[(c & 15u8).to_u64()])
+        }
+    }
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn base64url_encode(data: [u8]) -> str {
+    let alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_").view_of()
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    let n = data.len()
+    while i + 3u64 <= n {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(alpha[(v & 63u32).to_u64()])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let v: u32 = data[i].to_u32() << 16u32
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+    } else if rem == 2u64 {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32)
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+    }
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn random_hex(nbytes: u64) -> str needs { std.sys.Random } {
+    let rb: Vec<u8> = match (try std.sys.Random.bytes(nbytes)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let z: Vec<u8> = []
+            for _i in 0u64..nbytes { z.push(0u8) }
+            z
+        },
+    }
+    std.enc.hex_str(rb.view_of())
+}
+
+priv fn random_b64url(nbytes: u64) -> str needs { std.sys.Random } {
+    let rb: Vec<u8> = match (try std.sys.Random.bytes(nbytes)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let z: Vec<u8> = []
+            for _i in 0u64..nbytes { z.push(0u8) }
+            z
+        },
+    }
+    base64url_encode(rb.view_of())
+}
+
+priv fn sha256_hex_str(s: str) -> str {
+    let d = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    std.enc.hex_str(d)
+}
+
+priv fn clean_device_name(raw: str, fallback: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() == 0u64 { return fallback.clone() }
+    let tb = std.bytes.of_str(t)
+    let bv = tb.view_of()
+    let out = std.bytes.Bytes.with_capacity(if bv.len() > 80u64 { 80u64 } else { bv.len() })
+    for i in 0u64..bv.len() {
+        if out.len() >= 80u64 { break }
+        let c = bv[i]
+        if c >= 32u8 && c != 127u8 { out.push_byte(c) }
+    }
+    let res = helmd_oplog.bytes_to_str(out).trim().clone()
+    if res.len() == 0u64 { fallback.clone() } else { res }
+}
+
+priv fn is_helm_pair_origin(orig_opt: Option<str>, host_opt: Option<str>) -> bool {
+    let .Some(orig) = orig_opt else { return true }
+    let lo = std.text.ascii_lower_str(orig.trim())
+    if lo.len() == 0u64 { return true }
+    if lo == "tauri://localhost" || lo == "http://tauri.localhost" || lo == "https://tauri.localhost" {
+        return true
+    }
+    if host_opt is .Some(host) {
+        let lh = std.text.ascii_lower_str(host.trim())
+        if lo == "http://${lh}" || lo == "https://${lh}" { return true }
+    }
+    false
+}
+
+/// `mesh.ticket.create`
+pub fn alone_mesh_ticket_create(mut st: AloneState, id: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let kind = match (try pc.opt_str("kind")) {
+        .Ok(.Some(v)) => if v == "phone" || v == "computer" { v } else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid kind"), .None)
+        },
+        _ => "computer",
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let created_at = helmd_oplog.format_iso_utc_ms(now_ms)
+    let expires_at = helmd_oplog.format_iso_utc_ms(now_ms + 600_000i64)
+    let ticket_id = "tkt_${random_hex(12u64)}"
+    let raw_ticket = "pt_${random_b64url(24u64)}"
+    let thash = sha256_hex_str(raw_ticket.clone())
+
+    let params = "[${std.json.encode(ticket_id.clone())},${std.json.encode(thash)},${std.json.encode(kind.clone())},${std.json.encode(created_at)},${std.json.encode(expires_at.clone())}]"
+    if st.pairing_db.exec_params(
+        "INSERT INTO pairing_tickets (id, token_hash, kind, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+        params,
+    ) != 0i32 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", "failed to create pairing ticket"), .None)
+    }
+
+    let adv_url = "http://127.0.0.1:${st.cfg.public_port}"
+    let pod_name = "helmd-blood"
+    let payload_json = "{\"url\":${std.json.encode(adv_url.clone())},\"ticket\":${std.json.encode(raw_ticket)},\"podName\":${std.json.encode(pod_name)}}"
+    let code = "helm-pair:${base64url_encode(std.bytes.of_str(payload_json).view_of())}"
+    let uri = "helm://pair?code=${url_encode_component(code.clone())}"
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "ticketId", ticket_id, true)
+    json_push_kv_str(mut out, "kind", kind, false)
+    json_push_kv_str(mut out, "podId", st.pod_id.clone(), false)
+    json_push_kv_str(mut out, "podName", pod_name, false)
+    json_push_kv_str(mut out, "advertiseUrl", adv_url, false)
+    json_push_kv_bool(mut out, "reachable", false, false)
+    json_push_kv_str(mut out, "code", code, false)
+    json_push_kv_str(mut out, "uri", uri, false)
+    json_push_kv_str(mut out, "expiresAt", expires_at, false)
+    out.push_byte(125u8)
+    (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)), .None)
+}
+
+/// `mesh.ticket.status`
+pub fn alone_mesh_ticket_status(st: view AloneState, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let tid = match (try pc.opt_str("ticketId")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "ticketId is required")),
+    }
+    let .Some(rb) = st.pairing_db.query_rows_bin(
+        "SELECT id, kind, expires_at, used_at, cancelled_at, device_id, device_name FROM pairing_tickets WHERE id = ? LIMIT 1",
+        "[${std.json.encode(tid)}]",
+    ) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "Pairing ticket not found."))
+    }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "Pairing ticket not found."))
+    }
+    let (row_id, p1) = helmd_oplog.bin_str(rv, 8u64)
+    let (kind, p2) = helmd_oplog.bin_str(rv, p1)
+    let (exp_at, p3) = helmd_oplog.bin_str(rv, p2)
+    let (used_opt, p4) = helmd_oplog.bin_opt_str(rv, p3)
+    let (canc_opt, p5) = helmd_oplog.bin_opt_str(rv, p4)
+    let (dev_id_opt, p6) = helmd_oplog.bin_opt_str(rv, p5)
+    let (dev_nm_opt, _) = helmd_oplog.bin_opt_str(rv, p6)
+
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let status = if used_opt is .Some(_) {
+        "used"
+    } else if canc_opt is .Some(_) {
+        "cancelled"
+    } else {
+        match parse_iso_ms_pub(exp_at.clone()) {
+            .Some(ems) => if ems <= now_ms { "expired" } else { "pending" },
+            .None => "pending",
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "ticketId", row_id, true)
+    json_push_kv_str(mut out, "kind", kind, false)
+    json_push_kv_str(mut out, "status", status, false)
+    json_push_kv_str(mut out, "expiresAt", exp_at, false)
+    if dev_id_opt is .Some(did) { json_push_kv_str(mut out, "deviceId", did, false) }
+    if dev_nm_opt is .Some(dnm) { json_push_kv_str(mut out, "deviceName", dnm, false) }
+    if used_opt is .Some(uat) { json_push_kv_str(mut out, "usedAt", uat, false) }
+    out.push_byte(125u8)
+    (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)))
+}
+
+/// `mesh.ticket.cancel`
+pub fn alone_mesh_ticket_cancel(mut st: AloneState, id: str, params_raw: str) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let tid = match (try pc.opt_str("ticketId")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "ticketId is required")),
+    }
+    let now = alone_now_iso()
+    let existed = helmd_oplog.db_exists_row(
+        st.pairing_db,
+        "SELECT 1 FROM pairing_tickets WHERE id = ? AND used_at IS NULL AND cancelled_at IS NULL",
+        "[${std.json.encode(tid.clone())}]",
+    )
+    if existed {
+        let _ = st.pairing_db.exec_params(
+            "UPDATE pairing_tickets SET cancelled_at = ? WHERE id = ? AND used_at IS NULL AND cancelled_at IS NULL",
+            "[${std.json.encode(now)},${std.json.encode(tid)}]",
+        )
+    }
+    (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"cancelled\":${if existed { "true" } else { "false" }}}"))
+}
+
+/// `POST /api/pair/exchange`
+pub fn alone_pair_exchange_http(
+    mut st: AloneState,
+    req: http.Request,
+    ws_hub: view AloneWsHub,
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if !is_helm_pair_origin(req.header("origin"), req.header("host")) {
+        return json_resp(403u16, r#"{"error":"Only Helm can exchange pairing codes."}"#).with_header("cache-control", "no-store")
+    }
+    let raw_ct = req.header("content-type") ?? ""
+    let base_ct = match (try raw_ct.find(";")) {
+        .Ok(si) => {
+            let b = std.bytes.of_str(raw_ct)
+            match (try std.text.from_utf8_slice(b.view_of()[0u64..si])) { .Ok(v) => std.text.ascii_lower_str(v.trim()), .Err(_) => "" }
+        },
+        .Err(_) => std.text.ascii_lower_str(raw_ct.trim()),
+    }
+    if base_ct != "application/json" {
+        return json_resp(415u16, r#"{"error":"Pairing requests must use application/json."}"#).with_header("cache-control", "no-store")
+    }
+    let body = req.body_bytes()
+    let c = std.json.Cursor.new(body)
+    let raw_ticket = match (try c.opt_str("ticket")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return json_resp(400u16, r#"{"error":"Invalid pairing request."}"#).with_header("cache-control", "no-store"),
+    }
+    if raw_ticket.len() == 0u64 {
+        return json_resp(400u16, r#"{"error":"Invalid pairing request."}"#).with_header("cache-control", "no-store")
+    }
+    let req_kind_opt: Option<str> = match (try c.opt_str("kind")) {
+        .Ok(.Some(v)) => if v == "phone" || v == "computer" { .Some(v) } else {
+            return json_resp(400u16, r#"{"error":"Invalid pairing request."}"#).with_header("cache-control", "no-store")
+        },
+        _ => .None,
+    }
+    let raw_name = match (try c.opt_str("deviceName")) { .Ok(.Some(v)) => v, _ => "" }
+    let client_id_opt: Option<str> = match (try c.opt_str("clientId")) {
+        .Ok(.Some(v)) => if v.trim().len() > 0u64 { .Some(v.trim().clone()) } else { .None },
+        _ => .None,
+    }
+    let client_proof_hash_opt: Option<str> = match (try c.opt_str("clientProof")) {
+        .Ok(.Some(v)) => if v.trim().len() > 0u64 { .Some(sha256_hex_str(v.trim().clone())) } else { .None },
+        _ => .None,
+    }
+
+    let fallback_name = match req_kind_opt.clone() { .Some(k) => if k == "computer" { "Computer" } else { "Phone" }, .None => "Phone" }
+    let clean_name = clean_device_name(raw_name, fallback_name)
+    let thash = sha256_hex_str(raw_ticket)
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let now_iso = helmd_oplog.format_iso_utc_ms(now_ms)
+
+    if st.pairing_db.exec("BEGIN IMMEDIATE") != 0i32 {
+        return json_resp(500u16, r#"{"error":"pairing db busy"}"#).with_header("cache-control", "no-store")
+    }
+    let .Some(rb) = st.pairing_db.query_rows_bin(
+        "SELECT id, kind, expires_at, used_at, cancelled_at FROM pairing_tickets WHERE token_hash = ? LIMIT 1",
+        "[${std.json.encode(thash)}]",
+    ) else {
+        let _ = st.pairing_db.exec("ROLLBACK")
+        return json_resp(401u16, r#"{"error":"This pairing code is not valid."}"#).with_header("cache-control", "no-store")
+    }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 {
+        let _ = st.pairing_db.exec("ROLLBACK")
+        return json_resp(401u16, r#"{"error":"This pairing code is not valid."}"#).with_header("cache-control", "no-store")
+    }
+    let (ticket_id, p1) = helmd_oplog.bin_str(rv, 8u64)
+    let (t_kind, p2) = helmd_oplog.bin_str(rv, p1)
+    let (exp_at, p3) = helmd_oplog.bin_str(rv, p2)
+    let (used_opt, p4) = helmd_oplog.bin_opt_str(rv, p3)
+    let (canc_opt, _) = helmd_oplog.bin_opt_str(rv, p4)
+
+    if used_opt is .Some(_) {
+        let _ = st.pairing_db.exec("ROLLBACK")
+        return json_resp(410u16, r#"{"error":"This pairing code was already used."}"#).with_header("cache-control", "no-store")
+    }
+    if canc_opt is .Some(_) {
+        let _ = st.pairing_db.exec("ROLLBACK")
+        return json_resp(410u16, r#"{"error":"This pairing code was cancelled."}"#).with_header("cache-control", "no-store")
+    }
+    if parse_iso_ms_pub(exp_at) is .Some(ems) {
+        if ems <= now_ms {
+            let _ = st.pairing_db.exec("ROLLBACK")
+            return json_resp(410u16, r#"{"error":"This pairing code has expired."}"#).with_header("cache-control", "no-store")
+        }
+    }
+    if req_kind_opt is .Some(rk) {
+        if rk == "computer" && t_kind == "phone" {
+            let _ = st.pairing_db.exec("ROLLBACK")
+            return json_resp(403u16, r#"{"error":"This pairing code is for a phone, not a computer."}"#).with_header("cache-control", "no-store")
+        }
+    }
+    if client_id_opt is .Some(cid) {
+        if helmd_oplog.db_exists_row(
+            st.pairing_db,
+            "SELECT 1 FROM paired_devices WHERE client_id = ? AND revoked_at IS NULL LIMIT 1",
+            "[${std.json.encode(cid)}]",
+        ) {
+            let _ = st.pairing_db.exec("ROLLBACK")
+            return json_resp(409u16, r#"{"error":"Another paired device on this computer already uses this device id."}"#).with_header("cache-control", "no-store")
+        }
+    }
+
+    let device_id = "dev_${random_hex(12u64)}"
+    let device_token = "hp_${random_b64url(32u64)}"
+    let token_hash = sha256_hex_str(device_token.clone())
+
+    let upd_rc = st.pairing_db.exec_params(
+        "UPDATE pairing_tickets SET used_at = ?, device_id = ?, device_name = ? WHERE id = ? AND used_at IS NULL AND cancelled_at IS NULL",
+        "[${std.json.encode(now_iso.clone())},${std.json.encode(device_id.clone())},${std.json.encode(clean_name.clone())},${std.json.encode(ticket_id.clone())}]",
+    )
+    let cid_sql = match client_id_opt.clone() { .Some(v) => std.json.encode(v), .None => "null" }
+    let cph_sql = match client_proof_hash_opt.clone() { .Some(v) => std.json.encode(v), .None => "null" }
+    let ins_rc = st.pairing_db.exec_params(
+        "INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at, pod_id, client_id, client_proof_hash, name_custom, legacy_full_access) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
+        "[${std.json.encode(device_id.clone())},${std.json.encode(clean_name.clone())},${std.json.encode(t_kind.clone())},${std.json.encode(token_hash.clone())},${std.json.encode(now_iso.clone())},${std.json.encode(now_iso.clone())},${std.json.encode(st.pod_id.clone())},${cid_sql},${cph_sql}]",
+    )
+    if upd_rc != 0i32 || ins_rc != 0i32 || st.pairing_db.exec("COMMIT") != 0i32 {
+        let _ = st.pairing_db.exec("ROLLBACK")
+        return json_resp(500u16, r#"{"error":"failed to store paired device"}"#).with_header("cache-control", "no-store")
+    }
+
+    // Mirror non-secret metadata + tokenHash (for solo-mesh failover) to replicated `settings`
+    let rep_val = std.bytes.Bytes.with_capacity(320u64)
+    rep_val.push_byte(123u8)
+    json_push_kv_str(mut rep_val, "id", device_id.clone(), true)
+    json_push_kv_str(mut rep_val, "name", clean_name.clone(), false)
+    json_push_kv_str(mut rep_val, "kind", t_kind.clone(), false)
+    json_push_kv_str(mut rep_val, "tokenHash", token_hash, false)
+    json_push_kv_str(mut rep_val, "podId", st.pod_id.clone(), false)
+    if client_id_opt is .Some(cid) { json_push_kv_str(mut rep_val, "clientId", cid, false) }
+    if client_proof_hash_opt is .Some(cph) { json_push_kv_str(mut rep_val, "clientProofHash", cph, false) }
+    json_push_kv_str(mut rep_val, "createdAt", now_iso.clone(), false)
+    json_push_kv_str(mut rep_val, "lastUsedAt", now_iso.clone(), false)
+    rep_val.push_byte(125u8)
+    let skey = "mesh.pairedDevice.${device_id}"
+    let sf = "{\"key\":${std.json.encode(skey.clone())},\"value_json\":${std.json.encode(helmd_oplog.bytes_to_str(rep_val))},\"updated_at\":${std.json.encode(now_iso)}}"
+    let _ = st.eng.commit("settings", "setting:${skey}", "upsert", sf, false, .None, .None)
+
+    // Broadcast mesh.ticket.used event
+    let ev = "{\"type\":\"mesh.ticket.used\",\"ticketId\":${std.json.encode(ticket_id)},\"deviceId\":${std.json.encode(device_id.clone())},\"deviceName\":${std.json.encode(clean_name.clone())},\"kind\":${std.json.encode(t_kind.clone())}}"
+    let _ = ws_hub.publish("mesh", "mesh.ticket.used", ev)
+
+    let adv_url = "http://127.0.0.1:${st.cfg.public_port}"
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "podId", st.pod_id.clone(), true)
+    json_push_kv_str(mut out, "podName", "helmd-blood", false)
+    json_push_kv_str(mut out, "advertiseUrl", adv_url, false)
+    json_push_kv_str(mut out, "deviceId", device_id, false)
+    json_push_kv_str(mut out, "deviceName", clean_name, false)
+    json_push_kv_str(mut out, "kind", t_kind.clone(), false)
+    json_push_kv_str(mut out, "token", device_token, false)
+    if t_kind == "computer" {
+        let live_mesh = if st.cfg.mesh_token_pinned { st.cfg.mesh_token.clone() } else {
+            let f = load_token_from_credentials(st.data_dir.clone(), "meshToken")
+            if f.len() > 0u64 { f } else { st.cfg.mesh_token.clone() }
+        }
+        json_push_kv_str(mut out, "meshToken", live_mesh, false)
+    }
+    out.push_byte(125u8)
+    json_resp(201u16, helmd_oplog.bytes_to_str(out)).with_header("cache-control", "no-store")
+}
+
+priv fn build_devices_array_json(st: view AloneState) -> str needs { helmd_sqlite.Sqlite } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(91u8)
+    let first = true
+    let seen: Map<str, bool> = Map.new()
+
+    // 1. Active local paired devices from `pairing.sqlite`
+    if st.pairing_db.query_rows_bin(
+        "SELECT id, name, kind, created_at, last_used_at, pod_id, legacy_full_access FROM paired_devices WHERE revoked_at IS NULL ORDER BY created_at DESC, id",
+        "[]",
+    ) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (did, p1) = helmd_oplog.bin_str(rv, pos)
+                let (dname, p2) = helmd_oplog.bin_str(rv, p1)
+                let (dkind, p3) = helmd_oplog.bin_str(rv, p2)
+                let (cre, p4) = helmd_oplog.bin_str(rv, p3)
+                let (lu_opt, p5) = helmd_oplog.bin_opt_str(rv, p4)
+                let (pid_opt, p6) = helmd_oplog.bin_opt_str(rv, p5)
+                let (leg, p7) = helmd_oplog.bin_i64(rv, p6)
+                pos = p7
+                let rev_k = "mesh.revokedDevice.${did}"
+                if st.eng.db.get_setting(rev_k) is .Some(rv_s) {
+                    if rv_s.trim() != "null" && rv_s.len() > 0u64 { continue }
+                }
+                seen.insert(did.clone(), true)
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(123u8)
+                json_push_kv_str(mut out, "id", did, true)
+                json_push_kv_str(mut out, "name", dname, false)
+                json_push_kv_str(mut out, "kind", dkind, false)
+                json_push_kv_str(mut out, "createdAt", cre, false)
+                if lu_opt is .Some(lu) { json_push_kv_str(mut out, "lastUsedAt", lu, false) }
+                let eff_pid = pid_opt ?? st.pod_id.clone()
+                json_push_kv_str(mut out, "podId", eff_pid, false)
+                json_push_kv_str(mut out, "podName", "helmd-blood", false)
+                if leg == 1i64 { json_push_kv_bool(mut out, "legacyFullAccess", true, false) }
+                out.push_byte(125u8)
+            }
+        }
+    }
+
+    // 2. Any replicated devices from other pods stored in `settings` (`mesh.pairedDevice.*`)
+    if st.eng.db.query_rows_bin(
+        "SELECT key, value_json FROM settings WHERE key LIKE 'mesh.pairedDevice.%' ORDER BY key",
+        "[]",
+    ) is .Some(rb2) {
+        let rv = rb2.view_of()
+        if rv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (_k, p1) = helmd_oplog.bin_str(rv, pos)
+                let (vj, p2) = helmd_oplog.bin_str(rv, p1)
+                pos = p2
+                let vc = std.json.Cursor.new(std.bytes.of_str(vj).view_of())
+                let did = match (try vc.opt_str("id")) { .Ok(.Some(v)) => v, _ => continue }
+                if (try seen.get(did)) is .Ok(_) { continue }
+                if st.eng.db.get_setting("mesh.revokedDevice.${did}") is .Some(rv_s) {
+                    if rv_s.trim() != "null" && rv_s.len() > 0u64 { continue }
+                }
+                let dname = match (try vc.opt_str("name")) { .Ok(.Some(v)) => v, _ => "Device" }
+                let dkind = match (try vc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "phone" }
+                let cre = match (try vc.opt_str("createdAt")) { .Ok(.Some(v)) => v, _ => "" }
+                seen.insert(did.clone(), true)
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(123u8)
+                json_push_kv_str(mut out, "id", did, true)
+                json_push_kv_str(mut out, "name", dname, false)
+                json_push_kv_str(mut out, "kind", dkind, false)
+                json_push_kv_str(mut out, "createdAt", cre, false)
+                if (try vc.opt_str("lastUsedAt")) is .Ok(.Some(lu)) { json_push_kv_str(mut out, "lastUsedAt", lu, false) }
+                if (try vc.opt_str("podId")) is .Ok(.Some(pid)) { json_push_kv_str(mut out, "podId", pid, false) }
+                out.push_byte(125u8)
+            }
+        }
+    }
+
+    out.push_byte(93u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+/// `mesh.devices.list`
+pub fn alone_mesh_devices_list(st: view AloneState, id: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
+    (200u16, helmd_protocol.rpc_ok_raw(id, "{\"devices\":${build_devices_array_json(st)}}"))
+}
+
+/// `mesh.devices.rename` (phones can rename ONLY themselves; `id: "self"` resolves to `caller_device_id`)
+pub fn alone_mesh_devices_rename(
+    mut st: AloneState,
+    caller: CallerKind,
+    caller_device_id: str,
+    id: str,
+    params_raw: str,
+) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let raw_target = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required")),
+    }
+    let raw_name = match (try pc.opt_str("name")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name is required")),
+    }
+    let target_id = if raw_target == "self" {
+        if caller_device_id.len() == 0u64 {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "self requires a paired device token"))
+        }
+        caller_device_id.clone()
+    } else {
+        raw_target
+    }
+    if caller is .Phone {
+        if caller_device_id.len() == 0u64 || target_id != caller_device_id {
+            return (200u16, helmd_protocol.rpc_error_json(id, "forbidden", "A phone can only rename itself."))
+        }
+    }
+    let new_name = clean_device_name(raw_name, "Device")
+    let updated = helmd_oplog.db_exists_row(
+        st.pairing_db,
+        "SELECT 1 FROM paired_devices WHERE id = ? AND revoked_at IS NULL",
+        "[${std.json.encode(target_id.clone())}]",
+    )
+    if updated {
+        let _ = st.pairing_db.exec_params(
+            "UPDATE paired_devices SET name = ?, name_custom = 1 WHERE id = ? AND revoked_at IS NULL",
+            "[${std.json.encode(new_name.clone())},${std.json.encode(target_id.clone())}]",
+        )
+        // Update replicated setting too
+        let skey = "mesh.pairedDevice.${target_id}"
+        if st.eng.db.get_setting(skey.clone()) is .Some(old_vj) {
+            let oc = std.json.Cursor.new(std.bytes.of_str(old_vj).view_of())
+            let now = alone_now_iso()
+            let rep = std.bytes.Bytes.with_capacity(256u64)
+            rep.push_byte(123u8)
+            json_push_kv_str(mut rep, "id", target_id, true)
+            json_push_kv_str(mut rep, "name", new_name, false)
+            let dkind = match (try oc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "phone" }
+            json_push_kv_str(mut rep, "kind", dkind, false)
+            if (try oc.opt_str("tokenHash")) is .Ok(.Some(th)) { json_push_kv_str(mut rep, "tokenHash", th, false) }
+            if (try oc.opt_str("podId")) is .Ok(.Some(pid)) { json_push_kv_str(mut rep, "podId", pid, false) }
+            if (try oc.opt_str("createdAt")) is .Ok(.Some(ca)) { json_push_kv_str(mut rep, "createdAt", ca, false) }
+            if (try oc.opt_str("lastUsedAt")) is .Ok(.Some(lu)) { json_push_kv_str(mut rep, "lastUsedAt", lu, false) }
+            rep.push_byte(125u8)
+            let sf = "{\"key\":${std.json.encode(skey.clone())},\"value_json\":${std.json.encode(helmd_oplog.bytes_to_str(rep))},\"updated_at\":${std.json.encode(now)}}"
+            let _ = st.eng.commit("settings", "setting:${skey}", "upsert", sf, false, .None, .None)
+        }
+    }
+    let devs = build_devices_array_json(st)
+    (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"updated\":${if updated { "true" } else { "false" }},\"devices\":${devs}}"))
+}
+
+/// `mesh.devices.remove`: revokes paired device (or rotates main key atomically for legacy full-access rows)
+/// and immediately disconnects active `/ws` sessions for that device/token.
+pub fn alone_mesh_devices_remove(
+    mut st: AloneState,
+    caller: CallerKind,
+    caller_device_id: str,
+    id: str,
+    params_raw: str,
+    ws_hub: view AloneWsHub,
+) -> (u16, str) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let raw_target = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required")),
+    }
+    let target_id = if raw_target == "self" {
+        if caller_device_id.len() == 0u64 {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "self requires a paired device token"))
+        }
+        caller_device_id.clone()
+    } else {
+        raw_target
+    }
+    if caller is .Phone {
+        if caller_device_id.len() == 0u64 || target_id != caller_device_id {
+            return (200u16, helmd_protocol.rpc_error_json(id, "forbidden", "A phone can only remove itself."))
+        }
+    }
+
+    let now = alone_now_iso()
+    let removed = false
+    let is_legacy = false
+
+    if st.pairing_db.query_rows_bin(
+        "SELECT legacy_full_access FROM paired_devices WHERE id = ? AND revoked_at IS NULL LIMIT 1",
+        "[${std.json.encode(target_id.clone())}]",
+    ) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (leg, _) = helmd_oplog.bin_i64(rv, 8u64)
+            is_legacy = leg == 1i64
+            removed = true
+        }
+    }
+
+    if is_legacy && !st.cfg.owner_token_pinned {
+        // Crash-safe main-key rotation: write new `ownerToken` to `credentials.json` atomically FIRST,
+        // update live AuthConfig, disconnect WS sockets holding the old token, then revoke legacy rows.
+        let old_owner = st.cfg.owner_token.clone()
+        let new_owner = alone_random_token("helm_")
+        if write_credentials_atomic(st.data_dir.clone(), new_owner.clone(), st.chrome_token.clone(), st.cfg.mesh_token.clone()) {
+            st.cfg.owner_token = new_owner
+            ws_hub.disconnect_token(old_owner, 4001u16, "Main key rotated")
+            let _ = st.pairing_db.exec_params(
+                "UPDATE paired_devices SET revoked_at = ? WHERE legacy_full_access = 1 AND revoked_at IS NULL",
+                "[${std.json.encode(now.clone())}]",
+            )
+        }
+    } else if removed {
+        let _ = st.pairing_db.exec_params(
+            "UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+            "[${std.json.encode(now.clone())},${std.json.encode(target_id.clone())}]",
+        )
+        ws_hub.disconnect_device(target_id.clone(), 4001u16, "Device removed")
+    }
+
+    if removed {
+        let rkey = "mesh.revokedDevice.${target_id}"
+        let rval = "{\"id\":${std.json.encode(target_id.clone())},\"revokedAt\":${std.json.encode(now.clone())},\"podId\":${std.json.encode(st.pod_id.clone())}}"
+        let sf = "{\"key\":${std.json.encode(rkey.clone())},\"value_json\":${std.json.encode(rval)},\"updated_at\":${std.json.encode(now.clone())}}"
+        let _ = st.eng.commit("settings", "setting:${rkey}", "upsert", sf, false, .None, .None)
+
+        let akey = "mesh.revokedDeviceAck.${target_id}"
+        let aval = "{\"id\":${std.json.encode(target_id)},\"ackedAt\":${std.json.encode(now.clone())},\"podId\":${std.json.encode(st.pod_id.clone())}}"
+        let af = "{\"key\":${std.json.encode(akey.clone())},\"value_json\":${std.json.encode(aval)},\"updated_at\":${std.json.encode(now)}}"
+        let _ = st.eng.commit("settings", "setting:${akey}", "upsert", af, false, .None, .None)
+    }
+
+    let devs = build_devices_array_json(st)
+    (200u16, helmd_protocol.rpc_ok_raw(id, "{\"removed\":${if removed { "true" } else { "false" }},\"devices\":${devs}}"))
+}

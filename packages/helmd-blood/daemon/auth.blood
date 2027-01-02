@@ -68,7 +68,7 @@ priv fn is_own_host(host: str, port: u16) -> bool {
     h == "127.0.0.1:${port}" || h == "localhost:${port}" || h == "helm.localhost:${port}" || h == "[::1]:${port}"
 }
 
-priv fn lookup_paired_device(cfg: AuthConfig, helm_db: helmd_sqlite.Db, token: str) -> Option<CallerKind> needs { helmd_sqlite.Sqlite } {
+priv fn lookup_paired_device_with_id(cfg: AuthConfig, helm_db: helmd_sqlite.Db, token: str) -> Option<(CallerKind, str)> needs { helmd_sqlite.Sqlite } {
     if !token.starts_with("hp_") { return .None }
     let digest = std.crypto.sha256(std.bytes.of_str(token).view_of())
     let hash_hex = std.enc.hex_str(digest)
@@ -85,38 +85,64 @@ priv fn lookup_paired_device(cfg: AuthConfig, helm_db: helmd_sqlite.Db, token: s
         }
     }
     if row.kind == "phone" {
-        .Some(.Phone)
+        .Some((.Phone, row.id))
     } else if row.kind == "computer" {
-        .Some(.Computer)
+        .Some((.Computer, row.id))
     } else {
         .None
     }
 }
 
-pub fn authenticate(cfg: AuthConfig, helm_db: helmd_sqlite.Db, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+pub fn authenticate_with_device(cfg: AuthConfig, helm_db: helmd_sqlite.Db, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<(CallerKind, str)> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
     if auth_header is .Some(ah) {
         if extract_bearer(ah) is .Some(tok) {
             let (live_owner, live_mesh) = current_tokens(cfg)
-            if safe_eq_str(tok, live_owner) { return .Some(.Owner) }
-            if live_mesh.len() > 0u64 && safe_eq_str(tok, live_mesh) { return .Some(.Computer) }
-            return lookup_paired_device(cfg, helm_db, tok)
+            if safe_eq_str(tok, live_owner) { return .Some((.Owner, "")) }
+            if live_mesh.len() > 0u64 && safe_eq_str(tok, live_mesh) { return .Some((.Computer, "")) }
+            return lookup_paired_device_with_id(cfg, helm_db, tok)
         }
         return .None
     }
-    // Tokenless own-page loopback check (identical to TS authenticateOwnerInfo)
     let .Some(host) = host_header else { return .None }
     if !is_own_host(host, cfg.public_port) { return .None }
     if origin_header is .Some(orig) {
         let lo = std.text.ascii_lower_str(orig.trim())
         let expected = "http://${std.text.ascii_lower_str(host.trim())}"
-        if lo == expected { return .Some(.Owner) } else { return .None }
+        if lo == expected { return .Some((.Owner, "")) } else { return .None }
     }
     if sec_fetch_site is .Some(sfs) {
         if std.text.ascii_lower_str(sfs.trim()) == "same-origin" {
-            return .Some(.Owner)
+            return .Some((.Owner, ""))
         }
     }
     .None
+}
+
+pub fn authenticate_allow_query_with_device(
+    cfg: AuthConfig,
+    helm_db: helmd_sqlite.Db,
+    raw_query: [u8],
+    auth_header: Option<str>,
+    host_header: Option<str>,
+    origin_header: Option<str>,
+    sec_fetch_site: Option<str>,
+) -> Option<(CallerKind, str)> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    if auth_header is .None {
+        if query_param(raw_query, "token") is .Some(qt) {
+            let (live_owner, live_mesh) = current_tokens(cfg)
+            if safe_eq_str(qt, live_owner) { return .Some((.Owner, "")) }
+            if live_mesh.len() > 0u64 && safe_eq_str(qt, live_mesh) { return .Some((.Computer, "")) }
+            return lookup_paired_device_with_id(cfg, helm_db, qt)
+        }
+    }
+    authenticate_with_device(cfg, helm_db, auth_header, host_header, origin_header, sec_fetch_site)
+}
+
+pub fn authenticate(cfg: AuthConfig, helm_db: helmd_sqlite.Db, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
+    match authenticate_with_device(cfg, helm_db, auth_header, host_header, origin_header, sec_fetch_site) {
+        .Some((c, _)) => .Some(c),
+        .None => .None,
+    }
 }
 
 pub fn authenticate_allow_query_token(
@@ -128,15 +154,10 @@ pub fn authenticate_allow_query_token(
     origin_header: Option<str>,
     sec_fetch_site: Option<str>,
 ) -> Option<CallerKind> needs { helmd_sqlite.Sqlite, std.sys.Fs } {
-    if auth_header is .None {
-        if query_param(raw_query, "token") is .Some(qt) {
-            let (live_owner, live_mesh) = current_tokens(cfg)
-            if safe_eq_str(qt, live_owner) { return .Some(.Owner) }
-            if live_mesh.len() > 0u64 && safe_eq_str(qt, live_mesh) { return .Some(.Computer) }
-            return lookup_paired_device(cfg, helm_db, qt)
-        }
+    match authenticate_allow_query_with_device(cfg, helm_db, raw_query, auth_header, host_header, origin_header, sec_fetch_site) {
+        .Some((c, _)) => .Some(c),
+        .None => .None,
     }
-    authenticate(cfg, helm_db, auth_header, host_header, origin_header, sec_fetch_site)
 }
 
 pub fn load_token_from_credentials(data_dir: str, field: str) -> str needs { std.sys.Fs } {

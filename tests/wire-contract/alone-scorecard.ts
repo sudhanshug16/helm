@@ -10,6 +10,7 @@
  *
  * Also checks auth/scope enforcement on every single route and RPC!
  */
+import { createHmac } from "node:crypto";
 import { join, resolve } from "node:path";
 import { ROUTE_ACCESS_TABLE, RPC_ACCESS_TABLE } from "./access-matrix";
 import { startHelmd } from "./harness";
@@ -70,29 +71,34 @@ export async function runAloneScorecard(printMissing = true): Promise<ScorecardR
       const probePath = exp.probePath ?? "/";
       let isMissing = false;
       if (verb === "WS") {
-        // Test WS upgrade directly via raw HTTP Upgrade or fetch
+        // Test WS endpoint: unimplemented WS routes either return 501 or set x-helm-status: not_in_blood_yet
         const res = await helmd.http("GET", probePath, { caller: "owner" });
-        if (res.status === 501) {
-          const txt = await res.text().catch(() => "");
-          if (txt.includes("not_in_blood_yet")) isMissing = true;
+        if (res.status === 501 || res.headers.get("x-helm-status") === "not_in_blood_yet") {
+          isMissing = true;
         }
       } else {
         const method = verb === "ALL" ? "POST" : verb;
         const headers: Record<string, string> = {};
+        const bodyStr = (method === "POST" || method === "PUT" || method === "PATCH") ? "{}" : undefined;
         if (exp.owner === "mesh") {
           headers["x-helm-mesh-token"] = helmd.meshToken;
+          if (method === "POST" && bodyStr !== undefined) {
+            headers["x-helm-signature"] = `sha256=${createHmac("sha256", helmd.meshToken).update(bodyStr).digest("hex")}`;
+          }
         }
-        if (method === "POST" || method === "PUT" || method === "PATCH") {
+        if (routeKey === "POST /api/desktop/call") {
+          headers.origin = helmd.baseUrl;
+        }
+        if (bodyStr !== undefined) {
           headers["content-type"] = "application/json";
         }
         const res = await helmd.http(method, probePath, {
           caller: "owner",
           headers,
-          body: (method === "POST" || method === "PUT" || method === "PATCH") ? "{}" : undefined,
+          body: bodyStr,
         });
-        if (res.status === 501) {
-          const txt = await res.text().catch(() => "");
-          if (txt.includes("not_in_blood_yet")) isMissing = true;
+        if (res.status === 501 || res.headers.get("x-helm-status") === "not_in_blood_yet") {
+          isMissing = true;
         }
       }
       if (isMissing) routesMissing.push(routeKey);
