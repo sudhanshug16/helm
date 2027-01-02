@@ -3608,15 +3608,15 @@ export class HubStore {
   }
 
   /**
-   * Collect identifying tokens (id, label, email, vendor account/org/workspace/project ids) across
-   * every provider account the Hub knows, so upstream error passthrough never leaks any account detail.
+   * Collect vendor-known account identity tokens (email, vendor account/org/workspace/project ids,
+   * including numeric ids and Codex `metadata.organizations`) across every provider account the Hub
+   * knows. Local Hub labels and provider slugs are excluded — upstream vendors never know them and
+   * short labels like "Max" or "Pro" would falsely match `max_tokens` or `gemini-2.5-pro`.
    */
   listAllAccountIdentityTokens(): string[] {
     const rows = this.raw
-      .query("SELECT id, label, email, account_id, project_id, metadata_json FROM hub_provider_accounts")
+      .query("SELECT email, account_id, project_id, metadata_json FROM hub_provider_accounts")
       .all() as {
-      id: string;
-      label: string;
       email: string | null;
       account_id: string | null;
       project_id: string | null;
@@ -3624,13 +3624,15 @@ export class HubStore {
     }[];
     const seen = new Set<string>();
     const add = (raw: unknown) => {
-      if (typeof raw !== "string") return;
-      const trimmed = raw.trim();
-      if (trimmed.length >= 3) seen.add(trimmed);
+      const s = typeof raw === "string" ? raw.trim() : typeof raw === "number" && Number.isFinite(raw) ? String(raw) : "";
+      if (!s) return;
+      if (/^\d+$/.test(s)) {
+        if (s.length >= 6) seen.add(s);
+        return;
+      }
+      if (s.length >= 3) seen.add(s);
     };
     for (const r of rows) {
-      add(r.id);
-      add(r.label);
       add(r.email);
       add(r.account_id);
       add(r.project_id);
@@ -3640,6 +3642,19 @@ export class HubStore {
           add(meta.organizationUuid);
           add(meta.organizationName);
           add(meta.userId);
+          add(meta.projectNumber);
+          if (Array.isArray(meta.organizations)) {
+            for (const org of meta.organizations) {
+              if (typeof org === "string" || typeof org === "number") {
+                add(org);
+              } else if (org && typeof org === "object") {
+                const o = org as Record<string, unknown>;
+                add(o.id);
+                add(o.title);
+                add(o.name);
+              }
+            }
+          }
         } catch {
           // ignore malformed metadata
         }

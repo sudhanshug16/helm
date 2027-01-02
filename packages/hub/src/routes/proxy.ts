@@ -587,8 +587,9 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const vendorType =
       provider === "anthropic" ? "claude" : provider === "gemini" ? "antigravity" : "openai_compatible";
     const knownAccountTokens = ctx.store.listAllAccountIdentityTokens();
+    const viewerIsAdmin = isAdmin(c.get("principal"));
 
-    // Pass safe 400/404/413/422/request-429 JSON unchanged; redact account details and 401/402/403/429-busy/5xx.
+    // Admins get 400/404/413/422/request-429 unchanged; members go through the allow-list + second belt.
     if (upstream.status >= 400) {
       const rawErr = await upstream.text().catch(() => "");
       telemetry.ttftMs = Date.now() - telemetry.startedAt;
@@ -602,6 +603,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
         upstreamStatus: upstream.status,
         rawBody: rawErr,
         knownAccountTokens,
+        viewerIsAdmin,
         retryAfterSec: retrySec,
         headers: outHeaders,
       });
@@ -618,6 +620,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
             providerType: vendorType,
             providerLabel: provider,
             knownAccountTokens,
+            viewerIsAdmin,
             onAccountError: (brief) => ctx.log(`direct proxy ${provider} stream error redacted: ${brief}`),
           }),
         onFirstByte: () => { telemetry.ttftMs = Date.now() - telemetry.startedAt; },
@@ -642,6 +645,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
           providerType: vendorType,
           providerLabel: provider,
           knownAccountTokens,
+          viewerIsAdmin,
           onAccountError: (brief) => ctx.log(`direct proxy ${provider} json error redacted: ${brief}`),
         });
       }

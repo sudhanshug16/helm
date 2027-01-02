@@ -152,10 +152,12 @@ export function shouldRecheckLongRest(
  */
 export function isRequestDependentLimitError(bodyText?: string): boolean {
   if (!bodyText || !bodyText.trim()) return false;
+  // Never run regexes over unlimited text: inspect at most the first 64 KB.
+  const sample = bodyText.length > 65_536 ? bodyText.slice(0, 65_536) : bodyText;
   const fragments: string[] = [];
   let parsed: unknown;
   try {
-    parsed = JSON.parse(bodyText);
+    parsed = JSON.parse(sample);
   } catch {
     parsed = undefined;
   }
@@ -165,26 +167,33 @@ export function isRequestDependentLimitError(bodyText?: string): boolean {
       if (typeof v === "string" && v.trim()) fragments.push(v.trim());
     }
   };
-  if (isRecord(parsed)) {
-    collect(parsed);
-    if (isRecord(parsed.error)) {
-      collect(parsed.error);
-      if (Array.isArray(parsed.error.details)) {
-        for (const d of parsed.error.details) {
+  const collectNode = (node: unknown) => {
+    if (!isRecord(node)) return;
+    collect(node);
+    if (isRecord(node.error)) {
+      collect(node.error);
+      if (Array.isArray(node.error.details)) {
+        for (const d of node.error.details) {
           if (isRecord(d)) collect(d);
         }
       }
     }
+  };
+  if (Array.isArray(parsed)) {
+    for (const item of parsed.slice(0, 8)) collectNode(item);
+  } else {
+    collectNode(parsed);
   }
-  const combined = fragments.length > 0 ? fragments.join("\n") : bodyText;
+  const combined = fragments.length > 0 ? fragments.join("\n") : sample;
+  const bounded = combined.length > 65_536 ? combined.slice(0, 65_536) : combined;
   return (
-    /\b(?:request_too_large|context_length_exceeded|model_not_found|invalid_model|unsupported_model|string_above_max_length)\b/i.test(combined) ||
-    /\b(?:request|prompt|input|message|payload)\s+(?:is\s+)?too\s+(?:large|long|big)\b/i.test(combined) ||
-    /\b(?:exceeds?|over)\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:context|prompt|input|request)\s+(?:length|size|limit|tokens)\b/i.test(combined) ||
-    /\b(?:maximum|max)\s+context\s+length\b/i.test(combined) ||
-    /\btoo\s+many\s+tokens\s+in\s+(?:a\s+single\s+|this\s+)?request\b/i.test(combined) ||
-    /\b(?:unknown|invalid|unsupported|unrecognized)\s+model\b/i.test(combined) ||
-    /\bmodel\b[^.\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:supported|valid|available))\b/i.test(combined)
+    /\b(?:request_too_large|context_length_exceeded|model_not_found|invalid_model|unsupported_model|string_above_max_length)\b/i.test(bounded) ||
+    /\b(?:request|prompt|input|message|payload)\s+(?:is\s+)?too\s+(?:large|long|big)\b/i.test(bounded) ||
+    /\b(?:exceeds?|over)\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:context|prompt|input|request)\s+(?:length|size|limit|tokens)\b/i.test(bounded) ||
+    /\b(?:maximum|max)\s+context\s+length\b/i.test(bounded) ||
+    /\btoo\s+many\s+tokens\s+in\s+(?:a\s+single\s+|this\s+)?request\b/i.test(bounded) ||
+    /\b(?:unknown|invalid|unsupported|unrecognized)\s+model\b/i.test(bounded) ||
+    /\bmodel\b[^.\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:supported|valid|available))\b/i.test(bounded)
   );
 }
 
