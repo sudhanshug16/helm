@@ -622,7 +622,7 @@ export function parseDurationMs(raw: unknown): number | undefined {
   }
   let totalMs = 0;
   let matched = false;
-  const re = /(\d+(?:\.\d+)?)\s*(d|h|hr|hrs|m|min|mins|s|sec|secs|ms)\b/gi;
+  const re = /(\d+(?:\.\d+)?)\s*(ms|hrs|hr|mins|min|secs|sec|d|h|m|s)(?![a-z])/gi;
   for (const m of s.matchAll(re)) {
     const val = Number(m[1]);
     const unit = m[2]!.toLowerCase();

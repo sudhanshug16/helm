@@ -1,0 +1,878 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { HubProviderAccountSummarySchema, HubProviderListSchema, HubUsageAnalyticsSchema } from "@helm/protocol";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  choosePoolAccounts,
+  extractChatKey,
+  modelGroupFor,
+  parseDurationMs,
+  parseRestDecision,
+  PoolRuntimeTracker,
+  QUOTA_FRESH_MS,
+  quotaShowsRoomForGroup,
+} from "../providers/pool";
+import type { HubProviderAccount } from "../db";
+import { createHubServer, type HubServer, type HubServerOptions } from "../server";
+import { call, createUser, type Json } from "./helpers";
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()?.();
+});
+
+function makeTempDir(prefix = "helm-hub-pools-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeHub(opts: Partial<HubServerOptions> & { dataDir?: string } = {}): HubServer {
+  const dataDir = opts.dataDir ?? makeTempDir();
+  const hub = createHubServer({
+    dataDir,
+    publicUrl: "https://hub.test",
+    env: {},
+    log: () => {},
+    finishAnswersMs: 500,
+    ...opts,
+  });
+  cleanups.push(() => hub.close());
+  return hub;
+}
+
+function fakeAccount(overrides: Partial<HubProviderAccount> & { id: string }): HubProviderAccount {
+  return {
+    providerId: "prv_1",
+    kind: "subscription",
+    label: overrides.id,
+    email: `${overrides.id}@example.com`,
+    accountId: overrides.id,
+    projectId: null,
+    planType: "pro",
+    accessToken: `at_${overrides.id}`,
+    refreshToken: `rt_${overrides.id}`,
+    idToken: null,
+    expiresAt: null,
+    metadata: {},
+    quota: null,
+    quotaUpdatedAt: null,
+    cooldownUntil: null,
+    lastUsedAt: null,
+    lastError: null,
+    disabled: false,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("pool pure functions (clock-driven)", () => {
+  const T0 = Date.parse("2026-06-01T12:00:00.000Z");
+
+  test("picks account with most room in tightest relevant window, treating expired resetAt as empty (100%)", () => {
+    const a1 = fakeAccount({
+      id: "acc_1",
+      quotaUpdatedAt: new Date(T0 - 60_000).toISOString(),
+      quota: {
+        fetchedAt: new Date(T0 - 60_000).toISOString(),
+        source: "poll",
+        windows: [
+          { name: "5h", usedPercent: 20, remainingPercent: 80, resetAt: new Date(T0 + 3600_000).toISOString() },
+          { name: "7d", usedPercent: 75, remainingPercent: 25, resetAt: new Date(T0 + 86_400_000).toISOString() },
+        ],
+      },
+    });
+    const a2 = fakeAccount({
+      id: "acc_2",
+      quotaUpdatedAt: new Date(T0 - 60_000).toISOString(),
+      quota: {
+        fetchedAt: new Date(T0 - 60_000).toISOString(),
+        source: "poll",
+        windows: [
+          { name: "5h", usedPercent: 50, remainingPercent: 50, resetAt: new Date(T0 + 3600_000).toISOString() },
+          { name: "7d", usedPercent: 40, remainingPercent: 60, resetAt: new Date(T0 + 86_400_000).toISOString() },
+        ],
+      },
+    });
+    const a3 = fakeAccount({
+      id: "acc_3",
+      quotaUpdatedAt: new Date(T0 - 60_000).toISOString(),
+      quota: {
+        fetchedAt: new Date(T0 - 60_000).toISOString(),
+        source: "poll",
+        windows: [
+          // Reset time already passed -> counts as 100% room!
+          { name: "5h", usedPercent: 95, remainingPercent: 5, resetAt: new Date(T0 - 1_000).toISOString() },
+          { name: "7d", usedPercent: 10, remainingPercent: 90, resetAt: new Date(T0 + 86_400_000).toISOString() },
+        ],
+      },
+    });
+
+    const res = choosePoolAccounts({
+      providerType: "claude",
+      accounts: [a1, a2, a3],
+      model: "claude-sonnet-4-6",
+      nowMs: T0,
+    });
+    // Effective rooms: a3 = min(100, 90) = 90, a2 = min(50, 60) = 50, a1 = min(80, 25) = 25.
+    expect(res.candidates.map((a) => a.id)).toEqual(["acc_3", "acc_2", "acc_1"]);
+    expect(res.staleQuotaAccountIds).toEqual([]);
+  });
+
+  test("Antigravity balances by the asked model's group window, not unrelated groups", () => {
+    const a1 = fakeAccount({
+      id: "acc_1",
+      quotaUpdatedAt: new Date(T0 - 60_000).toISOString(),
+      quota: {
+        fetchedAt: new Date(T0 - 60_000).toISOString(),
+        source: "poll",
+        windows: [
+          { name: "claude-sonnet-4-6", remainingPercent: 10 },
+          { name: "gemini-3-pro-high", remainingPercent: 95 },
+        ],
+      },
+    });
+    const a2 = fakeAccount({
+      id: "acc_2",
+      quotaUpdatedAt: new Date(T0 - 60_000).toISOString(),
+      quota: {
+        fetchedAt: new Date(T0 - 60_000).toISOString(),
+        source: "poll",
+        windows: [
+          { name: "claude-sonnet-4-6", remainingPercent: 85 },
+          { name: "gemini-3-pro-high", remainingPercent: 20 },
+        ],
+      },
+    });
+
+    expect(
+      choosePoolAccounts({ providerType: "antigravity", accounts: [a1, a2], model: "claude-opus-4-6", nowMs: T0 }).candidates.map((a) => a.id),
+    ).toEqual(["acc_2", "acc_1"]);
+    expect(
+      choosePoolAccounts({ providerType: "antigravity", accounts: [a1, a2], model: "gemini-3-pro", nowMs: T0 }).candidates.map((a) => a.id),
+    ).toEqual(["acc_1", "acc_2"]);
+    expect(modelGroupFor("antigravity", "claude-sonnet-4-6")).toBe("claude");
+    expect(modelGroupFor("antigravity", "gemini-3-flash")).toBe("gemini-flash");
+    expect(modelGroupFor("antigravity", "gemini-3-pro-high")).toBe("gemini");
+  });
+
+  test("burst of 20 simultaneous new chats spreads across accounts instead of landing on one", () => {
+    const quota = {
+      fetchedAt: new Date(T0 - 10_000).toISOString(),
+      source: "poll" as const,
+      windows: [{ name: "primary", remainingPercent: 80 }],
+    };
+    const accounts = [
+      fakeAccount({ id: "acc_a", quota, quotaUpdatedAt: quota.fetchedAt }),
+      fakeAccount({ id: "acc_b", quota, quotaUpdatedAt: quota.fetchedAt }),
+      fakeAccount({ id: "acc_c", quota, quotaUpdatedAt: quota.fetchedAt }),
+    ];
+    const tracker = new PoolRuntimeTracker();
+    const counts = new Map<string, number>();
+
+    for (let i = 0; i < 20; i++) {
+      const sel = choosePoolAccounts({
+        providerType: "codex",
+        accounts,
+        inUseCounts: tracker.inUseSnapshot(),
+        recentAssignments: tracker.recentSnapshot(T0),
+        turnCursor: tracker.getCursor("prv_1"),
+        nowMs: T0,
+      });
+      const picked = sel.candidates[0]!.id;
+      counts.set(picked, (counts.get(picked) ?? 0) + 1);
+      tracker.recordNewAssignment("prv_1", picked, T0);
+    }
+
+    expect(counts.get("acc_a")).toBeGreaterThanOrEqual(6);
+    expect(counts.get("acc_b")).toBeGreaterThanOrEqual(6);
+    expect(counts.get("acc_c")).toBeGreaterThanOrEqual(6);
+  });
+
+  test("stale (>15 min) or missing quota marks accounts for background refresh and uses LRU + turn order", () => {
+    const staleAt = new Date(T0 - QUOTA_FRESH_MS - 60_000).toISOString();
+    const a1 = fakeAccount({
+      id: "acc_1",
+      lastUsedAt: new Date(T0 - 10_000).toISOString(),
+      quotaUpdatedAt: staleAt,
+      quota: { fetchedAt: staleAt, source: "poll", windows: [{ name: "5h", remainingPercent: 99 }] },
+    });
+    const a2 = fakeAccount({
+      id: "acc_2",
+      lastUsedAt: new Date(T0 - 120_000).toISOString(),
+      quota: null,
+    });
+
+    const res = choosePoolAccounts({ providerType: "claude", accounts: [a1, a2], nowMs: T0 });
+    expect(res.candidates.map((a) => a.id)).toEqual(["acc_2", "acc_1"]);
+    expect(res.staleQuotaAccountIds.sort()).toEqual(["acc_1", "acc_2"]);
+  });
+
+  test("parses rest durations without 1-hour cap from Retry-After, vendor body, Google RetryInfo/quotaResetDelay, and quota windows", () => {
+    expect(parseDurationMs("2h15m30s")).toBe((2 * 3600 + 15 * 60 + 30) * 1000);
+    expect(parseDurationMs({ seconds: 180, nanos: 500_000_000 })).toBe(180_500);
+
+    // 1. Retry-After > 1 hour (3 hours) is NOT capped at 1 hour.
+    const rHeader = parseRestDecision({
+      providerType: "claude",
+      model: "claude-sonnet-4-6",
+      headers: new Headers({ "retry-after": "10800" }),
+      nowMs: T0,
+    });
+    expect(rHeader.scope).toBe("account");
+    expect(Date.parse(rHeader.until) - T0).toBe(10_800_000);
+
+    // 2. Codex body `resets_at` (4 hours ahead).
+    const fourHoursEpoch = Math.floor((T0 + 4 * 3600_000) / 1000);
+    const rCodex = parseRestDecision({
+      providerType: "codex",
+      model: "gpt-5.3-codex",
+      headers: new Headers(),
+      bodyText: JSON.stringify({ error: { type: "usage_limit_reached", resets_at: fourHoursEpoch } }),
+      nowMs: T0,
+    });
+    expect(rCodex.scope).toBe("account");
+    expect(Date.parse(rCodex.until)).toBe(fourHoursEpoch * 1000);
+
+    // 3. Google Antigravity ErrorInfo quotaResetDelay (2h30m) rests only the asked model group ("claude").
+    const rAgy = parseRestDecision({
+      providerType: "antigravity",
+      model: "claude-sonnet-4-6",
+      headers: new Headers(),
+      bodyText: JSON.stringify({
+        error: {
+          code: 429,
+          details: [
+            { "@type": "type.googleapis.com/google.rpc.ErrorInfo", metadata: { quotaResetDelay: "2h30m" } },
+          ],
+        },
+      }),
+      nowMs: T0,
+    });
+    expect(rAgy.scope).toBe("group");
+    expect(rAgy.group).toBe("claude");
+    expect(Date.parse(rAgy.until) - T0).toBe(2.5 * 3600_000);
+
+    // 4. Full quota window resetAt when no header or body reset is given.
+    const winReset = new Date(T0 + 5 * 3600_000).toISOString();
+    const rWin = parseRestDecision({
+      providerType: "codex",
+      model: "gpt-5.3-codex",
+      headers: new Headers(),
+      storedQuota: {
+        fetchedAt: new Date(T0).toISOString(),
+        source: "poll",
+        windows: [{ name: "primary", usedPercent: 100, remainingPercent: 0, resetAt: winReset }],
+      },
+      nowMs: T0,
+    });
+    expect(rWin.until).toBe(winReset);
+
+    // 5. Fallback 60s when nothing else is present.
+    const rFallback = parseRestDecision({
+      providerType: "claude",
+      headers: new Headers(),
+      nowMs: T0,
+    });
+    expect(Date.parse(rFallback.until) - T0).toBe(60_000);
+
+    // 6. Quota showing room again clears rest.
+    expect(
+      quotaShowsRoomForGroup(
+        "antigravity",
+        { fetchedAt: new Date(T0).toISOString(), source: "poll", windows: [{ name: "claude-sonnet-4-6", remainingPercent: 40 }] },
+        "claude",
+        T0,
+      ),
+    ).toBe(true);
+    expect(
+      quotaShowsRoomForGroup(
+        "antigravity",
+        { fetchedAt: new Date(T0).toISOString(), source: "poll", windows: [{ name: "claude-sonnet-4-6", remainingPercent: 0 }] },
+        "claude",
+        T0,
+      ),
+    ).toBe(false);
+  });
+
+  test("extractChatKey priority: x-helm-chat > session header > body cache/session key > first user message + system, per user+provider", () => {
+    const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
+
+    const k1 = extractChatKey(new Headers({ "x-helm-chat": "thr_123", "session-id": "s1" }), enc({ prompt_cache_key: "p1" }), "u1", "prv1");
+    expect(k1?.source).toBe("helm");
+    // Same x-helm-chat for another user -> different hash!
+    const kOtherUser = extractChatKey(new Headers({ "x-helm-chat": "thr_123" }), null, "u2", "prv1");
+    expect(kOtherUser?.chatHash).not.toBe(k1?.chatHash);
+    expect(k1?.chatHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(k1?.chatHash).not.toContain("thr_123");
+
+    // Invalid x-helm-chat (>200 chars or non-ASCII) falls through to session header.
+    const kInvalid = extractChatKey(new Headers({ "x-helm-chat": "bad\u0007chat", "session-id": "s1" }), null, "u1", "prv1");
+    expect(kInvalid?.source).toBe("header");
+
+    // Body prompt_cache_key.
+    const kBody = extractChatKey(new Headers(), enc({ prompt_cache_key: "cache_k_1", messages: [{ role: "user", content: "hi" }] }), "u1", "prv1");
+    expect(kBody?.source).toBe("body");
+
+    // First user message + system text stays identical across multi-turn follow-ups!
+    const turn1 = extractChatKey(
+      new Headers(),
+      enc({ system: "Be concise.", messages: [{ role: "user", content: "Explain pools." }] }),
+      "u1",
+      "prv1",
+    );
+    const turn2 = extractChatKey(
+      new Headers(),
+      enc({
+        system: "Be concise.",
+        messages: [
+          { role: "user", content: "Explain pools." },
+          { role: "assistant", content: "Sure..." },
+          { role: "user", content: "Give an example." },
+        ],
+      }),
+      "u1",
+      "prv1",
+    );
+    expect(turn1?.source).toBe("message");
+    expect(turn2?.chatHash).toBe(turn1?.chatHash);
+  });
+});
+
+describe("pool HTTP engine: affinity, restarts, legacy addresses, per-group rests, failover, signatures, concurrency", () => {
+  test("x-helm-chat never leaks upstream, affinity survives Hub restart, and moved chat does not jump back", async () => {
+    const dir = makeTempDir("helm-hub-restart-");
+    const seenHeaders: Headers[] = [];
+    const usedTokens: string[] = [];
+    let failAcc1With429 = false;
+
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      seenHeaders.push(new Headers(req.headers));
+      const auth = req.headers.get("authorization") ?? "";
+      usedTokens.push(auth);
+      if (failAcc1With429 && auth === "Bearer at_1") {
+        return new Response(JSON.stringify({ error: { type: "rate_limit_error" } }), {
+          status: 429,
+          headers: { "retry-after": "120" },
+        });
+      }
+      return Response.json({ id: "m1", model: "claude-sonnet-4-6", usage: { input_tokens: 50, output_tokens: 20 } });
+    };
+
+    const hub1 = makeHub({ dataDir: dir, fetch: fakeFetch });
+    const user = await createUser(hub1, "ana@example.com");
+    const prov = hub1.store.ensurePooledProvider("claude").provider;
+    const now = new Date().toISOString();
+    const a1 = hub1.store.createProviderAccount({
+      providerId: prov.id,
+      label: "Sub 1",
+      email: "s1@example.com",
+      accessToken: "at_1",
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 90 }] },
+      quotaUpdatedAt: now,
+    });
+    const a2 = hub1.store.createProviderAccount({
+      providerId: prov.id,
+      label: "Sub 2",
+      email: "s2@example.com",
+      accessToken: "at_2",
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 50 }] },
+      quotaUpdatedAt: now,
+    });
+
+    // Turn 1 picks a1 (90% > 50%).
+    const r1 = await call(hub1, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_handover_42" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hello" }] },
+    });
+    expect(r1.status).toBe(200);
+    expect(usedTokens.at(-1)).toBe("Bearer at_1");
+    // x-helm-chat MUST NEVER be forwarded upstream!
+    expect(seenHeaders.at(-1)!.get("x-helm-chat")).toBeNull();
+    // Raw chat id must not be stored in SQLite (only SHA-256).
+    const chatRows = hub1.store.raw.query("SELECT chat FROM hub_chat_accounts").all() as { chat: string }[];
+    expect(chatRows).toHaveLength(1);
+    expect(chatRows[0]!.chat).toMatch(/^[0-9a-f]{64}$/);
+    expect(chatRows[0]!.chat).not.toContain("thr_handover_42");
+
+    // Close and restart Hub on the SAME DB. Even if a2 now has MORE room, thr_handover_42 stays on a1!
+    await hub1.close();
+    const hub2 = makeHub({ dataDir: dir, fetch: fakeFetch });
+    hub2.store.updateProviderAccountQuota(a1.id, { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 30 }] }, now);
+    hub2.store.updateProviderAccountQuota(a2.id, { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 95 }] }, now);
+
+    const r2 = await call(hub2, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_handover_42" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "follow-up" }] },
+    });
+    expect(r2.status).toBe(200);
+    expect(usedTokens.at(-1)).toBe("Bearer at_1");
+
+    // Now a1 hits 429 -> chat moves to a2.
+    failAcc1With429 = true;
+    const r3 = await call(hub2, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_handover_42" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "moved" }] },
+    });
+    expect(r3.status).toBe(200);
+    expect(usedTokens.at(-1)).toBe("Bearer at_2");
+
+    // Clear a1's cooldown and give a1 MORE room than a2 -> chat STAYS on a2 and does NOT jump back!
+    failAcc1With429 = false;
+    hub2.store.updateProviderAccount(a1.id, { cooldownUntil: null, lastError: null });
+    hub2.store.updateProviderAccountQuota(a1.id, { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 99 }] }, now);
+    hub2.store.updateProviderAccountQuota(a2.id, { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 20 }] }, now);
+
+    const r4 = await call(hub2, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_handover_42" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "stay on a2" }] },
+    });
+    expect(r4.status).toBe(200);
+    expect(usedTokens.at(-1)).toBe("Bearer at_2");
+
+    // Summary shows chats count (1 on a2, 0 on a1).
+    const adminList = await call(hub2, "GET", "/api/admin/providers", { key: hub2.adminKey });
+    const accts = adminList.json.items[0].accounts as Json[];
+    expect(accts.find((x) => x.id === a2.id)?.chats).toBe(1);
+    expect(accts.find((x) => x.id === a1.id)?.chats).toBe(0);
+  });
+
+  test("legacy /p/<old-slug> address routes into pool, checks pool access, and is hidden from provider lists", async () => {
+    const hub = makeHub({
+      fetch: async () => Response.json({ id: "m1", model: "claude-sonnet-4-6", usage: { input_tokens: 10, output_tokens: 5 } }),
+    });
+    const prov = hub.store.ensurePooledProvider("claude").provider;
+    hub.store.createProviderAccount({ providerId: prov.id, label: "Sub", accessToken: "at_1" });
+    hub.store.raw.query("INSERT INTO hub_provider_addresses (slug, provider_id) VALUES (?, ?)").run("claude-legacy-work", prov.id);
+
+    const allowedUser = await createUser(hub, "allowed@example.com", { allowedProviders: ["claude"] });
+    const blockedUser = await createUser(hub, "blocked@example.com", { allowedProviders: ["codex"] });
+
+    // Legacy slug works for user allowed on the pool.
+    const ok = await call(hub, "POST", "/p/claude-legacy-work/v1/messages", {
+      key: allowedUser.key,
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("x-helm-hub-provider")).toBe("claude");
+
+    // Blocked user cannot bypass access control via legacy slug.
+    const denied = await call(hub, "POST", "/p/claude-legacy-work/v1/messages", {
+      key: blockedUser.key,
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(denied.status).toBe(403);
+
+    // Neither member nor admin lists show the legacy slug.
+    const pubList = HubProviderListSchema.parse((await call(hub, "GET", "/api/providers", { key: allowedUser.key })).json);
+    const admList = await call(hub, "GET", "/api/admin/providers", { key: hub.adminKey });
+    expect(pubList.items.map((p) => p.slug)).toEqual(["claude"]);
+    expect((admList.json.items as Json[]).map((p) => p.slug)).toEqual(["claude"]);
+  });
+
+  test("Antigravity per-model-group rest leaves Gemini usable when Claude rests, survives restart, and clears when quota shows room", async () => {
+    const dir = makeTempDir("helm-hub-agy-rest-");
+    let claudeRemaining = 0.0;
+    const seen: { auth: string; model: string }[] = [];
+
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      const url = new URL(req.url);
+      const auth = req.headers.get("authorization") ?? "";
+      if (url.pathname === "/v1internal:retrieveUserQuotaSummary") {
+        return Response.json({
+          buckets: [
+            { modelId: "claude-sonnet-4-6", remainingFraction: claudeRemaining, resetTime: new Date(Date.now() + 7200_000).toISOString() },
+            { modelId: "gemini-3-pro", remainingFraction: 0.9, resetTime: new Date(Date.now() + 7200_000).toISOString() },
+          ],
+        });
+      }
+      const body = JSON.parse(await req.text()) as { model: string };
+      seen.push({ auth, model: body.model });
+      if (body.model.includes("claude")) {
+        const delay = auth === "Bearer at_1" ? "4h" : "2h";
+        return Response.json(
+          {
+            error: {
+              code: 429,
+              details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", metadata: { quotaResetDelay: delay } }],
+            },
+          },
+          { status: 429 },
+        );
+      }
+      return Response.json({
+        response: { candidates: [{ content: { parts: [{ text: "gemini-ok" }] } }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
+      });
+    };
+
+    const hub1 = makeHub({ dataDir: dir, fetch: fakeFetch });
+    const user = await createUser(hub1, "ana@example.com");
+    const prov = hub1.store.ensurePooledProvider("antigravity").provider;
+    const now = new Date().toISOString();
+    const a1 = hub1.store.createProviderAccount({
+      providerId: prov.id,
+      label: "G1",
+      email: "g1@example.com",
+      projectId: "proj_1",
+      accessToken: "at_1",
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "claude-sonnet-4-6", remainingPercent: 80 }, { name: "gemini-3-pro", remainingPercent: 80 }] },
+      quotaUpdatedAt: now,
+    });
+    const a2 = hub1.store.createProviderAccount({
+      providerId: prov.id,
+      label: "G2",
+      email: "g2@example.com",
+      projectId: "proj_2",
+      accessToken: "at_2",
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "claude-sonnet-4-6", remainingPercent: 60 }, { name: "gemini-3-pro", remainingPercent: 60 }] },
+      quotaUpdatedAt: now,
+    });
+
+    // Claude request hits 429 on a1 (4h) and a2 (2h) -> returns Hub busy with EARLIEST reset (~2h, NOT capped at 1h!).
+    const claudeBusy = await call(hub1, "POST", "/p/antigravity/v1beta/models/claude-sonnet-4-6:generateContent", {
+      key: user.key,
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    });
+    expect(claudeBusy.status).toBe(429);
+    expect(claudeBusy.json.error.type).toBe("hub_busy");
+    const resetDeltaMs = Date.parse(claudeBusy.json.error.resetAt) - Date.now();
+    // Earliest is a2's 2h rest (~7200s), strictly > 1h and < 3h.
+    expect(resetDeltaMs).toBeGreaterThan(1.9 * 3600_000);
+    expect(resetDeltaMs).toBeLessThan(2.5 * 3600_000);
+
+    // Meanwhile Gemini on the EXACT SAME accounts STILL WORKS!
+    const gemOk = await call(hub1, "POST", "/p/antigravity/v1beta/models/gemini-3-pro:generateContent", {
+      key: user.key,
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    });
+    expect(gemOk.status).toBe(200);
+    expect(gemOk.json.candidates[0].content.parts[0].text).toBe("gemini-ok");
+
+    // Admin summary exposes per-group `limits` on both accounts, with whole-account cooldownUntil still null.
+    const admin1 = await call(hub1, "GET", "/api/admin/providers", { key: hub1.adminKey });
+    const accts1 = admin1.json.items[0].accounts as Json[];
+    for (const acc of accts1) {
+      const parsed = HubProviderAccountSummarySchema.parse(acc);
+      expect(parsed.cooldownUntil).toBeNull();
+      expect(parsed.limits).toHaveLength(1);
+      expect(parsed.limits[0]!.group).toBe("claude");
+    }
+
+    // Restart Hub -> per-group rest survives restart!
+    await hub1.close();
+    const hub2 = makeHub({ dataDir: dir, fetch: fakeFetch });
+    const stillBusy = await call(hub2, "POST", "/p/antigravity/v1beta/models/claude-sonnet-4-6:generateContent", {
+      key: user.key,
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    });
+    expect(stillBusy.status).toBe(429);
+    expect(stillBusy.json.error.type).toBe("hub_busy");
+
+    // Fresh quota showing room again (50%) ends the "claude" rest automatically!
+    claudeRemaining = 0.5;
+    await call(hub2, "POST", "/api/admin/providers/antigravity/stats/refresh", { key: hub2.adminKey });
+    expect(hub2.store.listAccountLimits(a1.id)).toHaveLength(0);
+    expect(hub2.store.listAccountLimits(a2.id)).toHaveLength(0);
+  });
+
+  test("signature recovery after chat moves: Claude thinking blocks and Antigravity thoughtSignature", async () => {
+    const claudeBodies: Json[] = [];
+    const agyBodies: Json[] = [];
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      const url = new URL(req.url);
+      const body = JSON.parse(await req.text()) as Json;
+
+      if (url.hostname === "api.anthropic.com") {
+        claudeBodies.push(body);
+        const hasThinking = (body.messages as Json[]).some(
+          (m) => Array.isArray(m.content) && m.content.some((b: Json) => b.type === "thinking" || b.type === "redacted_thinking"),
+        );
+        if (hasThinking) {
+          return Response.json(
+            { type: "error", error: { type: "invalid_request_error", message: "Invalid `signature` in `thinking` block" } },
+            { status: 400 },
+          );
+        }
+        return Response.json({ id: "msg_ok", model: "claude-sonnet-4-6", usage: { input_tokens: 40, output_tokens: 10 } });
+      }
+
+      if (url.pathname.includes("generateContent")) {
+        agyBodies.push(body);
+        const contents = (body.request?.contents ?? []) as Json[];
+        const hasThoughtSig = contents.some(
+          (c) => Array.isArray(c.parts) && c.parts.some((p: Json) => p.thought === true || "thoughtSignature" in p || "thought_signature" in p),
+        );
+        if (hasThoughtSig) {
+          return Response.json(
+            { error: { code: 400, message: "Unable to verify thought signature for this project." } },
+            { status: 400 },
+          );
+        }
+        return Response.json({
+          response: { candidates: [{ content: { parts: [{ text: "recovered" }] } }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10 } },
+        });
+      }
+
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const hub = makeHub({ fetch: fakeFetch });
+    const user = await createUser(hub, "ana@example.com");
+    const clProv = hub.store.ensurePooledProvider("claude").provider;
+    hub.store.createProviderAccount({ providerId: clProv.id, label: "C1", accessToken: "cl_at" });
+    const agProv = hub.store.ensurePooledProvider("antigravity").provider;
+    hub.store.createProviderAccount({ providerId: agProv.id, label: "A1", projectId: "proj_a", accessToken: "ag_at" });
+
+    // Claude thinking + redacted_thinking stripped on retry, text preserved.
+    const clRes = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      body: {
+        model: "claude-sonnet-4-6",
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "hmm", signature: "foreign_sig" },
+              { type: "redacted_thinking", data: "opaque" },
+              { type: "text", text: "hello there" },
+            ],
+          },
+          { role: "user", content: "continue" },
+        ],
+      },
+    });
+    expect(clRes.status).toBe(200);
+    expect(claudeBodies).toHaveLength(2);
+    expect(claudeBodies[1]!.messages[1].content).toEqual([{ type: "text", text: "hello there" }]);
+
+    // Antigravity thought parts dropped & thoughtSignature stripped from functionCall while keeping the functionCall itself!
+    const agRes = await call(hub, "POST", "/p/antigravity/v1beta/models/gemini-3-pro:generateContent", {
+      key: user.key,
+      body: {
+        contents: [
+          { role: "user", parts: [{ text: "run tool" }] },
+          {
+            role: "model",
+            parts: [
+              { text: "internal thought", thought: true, thoughtSignature: "sig_1" },
+              { functionCall: { name: "search", args: { q: "x" } }, thoughtSignature: "sig_2" },
+            ],
+          },
+        ],
+      },
+    });
+    expect(agRes.status).toBe(200);
+    expect(agyBodies).toHaveLength(2);
+    expect(agyBodies[1]!.request.contents[1].parts).toEqual([{ functionCall: { name: "search", args: { q: "x" } } }]);
+  });
+
+  test("failover tries each account at most once on 403/5xx/402/network, never retries 400 or post-first-byte", async () => {
+    const tried: string[] = [];
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      const auth = req.headers.get("authorization") ?? "";
+      tried.push(auth);
+      if (auth === "Bearer at_500") return new Response("boom", { status: 500 });
+      if (auth === "Bearer at_403") return new Response("forbidden", { status: 403 });
+      if (auth === "Bearer at_402") return new Response("pay up", { status: 402 });
+      if (auth === "Bearer at_net") throw new Error("ECONNRESET");
+      if (auth === "Bearer at_400") return Response.json({ error: { message: "bad parameter" } }, { status: 400 });
+      return Response.json({ id: "ok", model: "claude-sonnet-4-6", usage: { input_tokens: 10, output_tokens: 5 } });
+    };
+
+    const hub = makeHub({ fetch: fakeFetch });
+    const user = await createUser(hub, "ana@example.com");
+    const prov = hub.store.ensurePooledProvider("claude").provider;
+    const now = new Date().toISOString();
+    const mk = (token: string, rem: number) =>
+      hub.store.createProviderAccount({
+        providerId: prov.id,
+        label: token,
+        accessToken: token,
+        quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: rem }] },
+        quotaUpdatedAt: now,
+      });
+    mk("at_500", 95);
+    mk("at_403", 90);
+    mk("at_402", 85);
+    mk("at_net", 80);
+    mk("at_ok", 75);
+
+    const res = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(res.status).toBe(200);
+    expect(tried).toEqual(["Bearer at_500", "Bearer at_403", "Bearer at_402", "Bearer at_net", "Bearer at_ok"]);
+
+    // Now test 400 from the request itself -> NEVER tries a second account!
+    tried.length = 0;
+    mk("at_400", 99);
+    const bad = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "bad" }] },
+    });
+    expect(bad.status).toBe(400);
+    expect(tried).toEqual(["Bearer at_400"]);
+  });
+
+  test("concurrency: live inUse, client hang-up lowers inUse, account deleted/disabled mid-flight, and Antigravity per-account OAuth refresh", async () => {
+    let releaseFirstStream!: () => void;
+    let firstStreamStarted!: () => void;
+    const startedPromise = new Promise<void>((r) => { firstStreamStarted = r; });
+    const refreshClients: { refreshToken: string; clientId: string; clientSecret: string }[] = [];
+
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      const url = new URL(req.url);
+      if (url.hostname === "oauth2.googleapis.com") {
+        const form = new URLSearchParams(await req.text());
+        refreshClients.push({
+          refreshToken: form.get("refresh_token") ?? "",
+          clientId: form.get("client_id") ?? "",
+          clientSecret: form.get("client_secret") ?? "",
+        });
+        return Response.json({ access_token: `new_${form.get("refresh_token")}`, expires_in: 3600 });
+      }
+      if (url.pathname === "/v1/messages") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"type":"message_start","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":10}}}\n\n'));
+            firstStreamStarted();
+            new Promise<void>((r) => { releaseFirstStream = r; }).then(() => {
+              try {
+                controller.enqueue(new TextEncoder().encode('data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'));
+                controller.close();
+              } catch { /* cancelled */ }
+            });
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return Response.json({ ok: true });
+    };
+
+    const hub = makeHub({ fetch: fakeFetch });
+    const user = await createUser(hub, "ana@example.com");
+    const clProv = hub.store.ensurePooledProvider("claude").provider;
+    const c1 = hub.store.createProviderAccount({ providerId: clProv.id, label: "C1", accessToken: "at_c1" });
+
+    // Start streaming request -> inUse should be 1 while active, and drop to 0 when client hangs up!
+    const res = await hub.fetch(
+      new Request("http://hub.local/p/claude/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${user.key}`, "content-type": "application/json", "x-helm-chat": "thr_stream" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      }),
+    );
+    await startedPromise;
+    const midStatus = await call(hub, "GET", "/api/admin/providers", { key: hub.adminKey });
+    expect((midStatus.json.items[0].accounts as Json[]).find((a) => a.id === c1.id)?.inUse).toBe(1);
+
+    // Client hangs up (cancels stream reader) -> inUse immediately returns to 0!
+    const reader = res.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    const afterCancel = await call(hub, "GET", "/api/admin/providers", { key: hub.adminKey });
+    expect((afterCancel.json.items[0].accounts as Json[]).find((a) => a.id === c1.id)?.inUse).toBe(0);
+    releaseFirstStream();
+
+    // Deleting an account while a request finishes does not crash and removes chat affinity cleanly.
+    const res2 = await hub.fetch(
+      new Request("http://hub.local/p/claude/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${user.key}`, "content-type": "application/json", "x-helm-chat": "thr_del" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      }),
+    );
+    await call(hub, "DELETE", `/api/admin/providers/claude/accounts/${c1.id}`, { key: hub.adminKey });
+    releaseFirstStream();
+    await res2.text();
+    expect(hub.store.getProviderAccount(c1.id)).toBeNull();
+
+    // Antigravity: two accounts with different OAuth clients refresh using THEIR OWN client credentials!
+    const agProv = hub.store.ensurePooledProvider("antigravity").provider;
+    const ag1 = hub.store.createProviderAccount({
+      providerId: agProv.id,
+      label: "A1",
+      accessToken: "old_1",
+      refreshToken: "rt_1",
+      metadata: { clientVariant: "consumer", oauthClientId: "cid_1", oauthClientSecret: "csec_1" },
+    });
+    const ag2 = hub.store.createProviderAccount({
+      providerId: agProv.id,
+      label: "A2",
+      accessToken: "old_2",
+      refreshToken: "rt_2",
+      metadata: { clientVariant: "unified", oauthClientId: "cid_2", oauthClientSecret: "csec_2" },
+    });
+
+    // Two concurrent refreshes of ag1 execute ONCE (singleflight) with ag1's client.
+    const [r1a, r1b, r2] = await Promise.all([
+      call(hub, "POST", `/api/admin/providers/antigravity/accounts/${ag1.id}/refresh`, { key: hub.adminKey }),
+      call(hub, "POST", `/api/admin/providers/antigravity/accounts/${ag1.id}/refresh`, { key: hub.adminKey }),
+      call(hub, "POST", `/api/admin/providers/antigravity/accounts/${ag2.id}/refresh`, { key: hub.adminKey }),
+    ]);
+    expect([r1a.status, r1b.status, r2.status]).toEqual([200, 200, 200]);
+    expect(refreshClients).toEqual([
+      { refreshToken: "rt_1", clientId: "cid_1", clientSecret: "csec_1" },
+      { refreshToken: "rt_2", clientId: "cid_2", clientSecret: "csec_2" },
+    ]);
+    expect(r1a.text + r2.text).not.toContain("csec_1");
+    expect(r1a.text + r2.text).not.toContain("csec_2");
+  });
+
+  test("usage analytics includes per-account breakdown within a provider", async () => {
+    const hub = makeHub();
+    const user = await createUser(hub, "ana@example.com");
+    const prov = hub.store.ensurePooledProvider("codex").provider;
+    const a1 = hub.store.createProviderAccount({ providerId: prov.id, label: "Work", email: "work@example.com", accessToken: "t1" });
+    const a2 = hub.store.createProviderAccount({ providerId: prov.id, label: "Personal", email: "pers@example.com", accessToken: "t2" });
+
+    hub.store.logUsage({
+      userId: user.userId,
+      kind: "llm",
+      provider: "codex",
+      accountId: a1.id,
+      model: "gpt-5.3-codex",
+      inputTokens: 1000,
+      outputTokens: 200,
+      audioSeconds: 0,
+      estimatedCostUsd: 0.05,
+    });
+    hub.store.logUsage({
+      userId: user.userId,
+      kind: "llm",
+      provider: "codex",
+      accountId: a2.id,
+      model: "gpt-5.3-codex",
+      inputTokens: 400,
+      outputTokens: 100,
+      audioSeconds: 0,
+      estimatedCostUsd: 0.02,
+    });
+
+    const res = await call(hub, "GET", "/api/usage/analytics", { key: hub.adminKey });
+    expect(res.status).toBe(200);
+    const parsed = HubUsageAnalyticsSchema.parse(res.json);
+    expect(parsed.byAccount).toHaveLength(2);
+    expect(parsed.byAccount![0]).toMatchObject({
+      provider: "codex",
+      accountId: a1.id,
+      accountLabel: "Work",
+      accountEmail: "work@example.com",
+      inputTokens: 1000,
+    });
+    expect(parsed.byAccount![1]).toMatchObject({
+      provider: "codex",
+      accountId: a2.id,
+      accountLabel: "Personal",
+      inputTokens: 400,
+    });
+  });
+});
