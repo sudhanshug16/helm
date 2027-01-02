@@ -1,78 +1,79 @@
 # `packages/helmd-blood`
 
-## One-Writer Rule (Read First)
+## Standalone Mode (`helmd-blood --alone`) & One-Writer Guarantee
 
-> **Rule: Exactly one process writes to `helm.db` (`op_log`, `sync_entity_state`, and every synced table).**
-> While TypeScript `helmd` still owns any table or event listener, **TypeScript is the sole writer**, and Blood forwards every mutating RPC/HTTP request to TypeScript over loopback (`127.0.0.1`). Blood opens `helm.db` and `pairing.sqlite` **read-only** (`SQLITE_OPEN_READONLY`) for live requests until the entire writer moves in one atomic cutover (see [`WRITER_PLAN.md`](./WRITER_PLAN.md)).
-
-### Why two-process writes were disproved (code audit + 5,000-write stress proof)
-
-Auditing `packages/core/src` and `packages/daemon/src` and running `tests/wire-contract/writer-safety-stress.ts` (5,000 concurrent writes across `quietTime.set` + `projects.update` with mid-flight worker restarts) proved that appending to `op_log` from both Blood and TypeScript is **unsafe**:
-
-1. **In-memory HLC state in TypeScript (`packages/core/src/oplog/sync.ts`):** `OpLogEngine.hlcState` is loaded once from `SELECT MAX(hlc) FROM op_log` at startup and ticked only in memory. Under dual-process writes, TypeScript missed Blood's same-millisecond HLC increments (**8 HLC monotonicity regressions** measured in 5,000 writes).
-2. **`BEGIN DEFERRED` lock-upgrade races (`packages/core/src/db/database.ts`):** `HelmDatabase.tx()` uses SQLite `DEFERRED` transactions, so upgrading `SHARED -> RESERVED` on `INSERT INTO op_log` immediately raises `SQLITE_BUSY` without honoring `busy_timeout`, and concurrent `last_op` reads collide on `UNIQUE(pod_id, pod_seq)` (**211 failed writes** measured in 5,000 concurrent writes).
-3. **Silent loss of `/ws` broadcasts and daemon reactions:** Direct Blood writes bypassed `quiet_time.changed` on `/ws` (**0 / 2,387** delivered), `Desk.onOp` (`runPlacement.set` nudges + 500 ms Hub sync), `updates.configChanged()`, replicated device revocations, and `automations` mesh reconcile.
-
-With the **One-Writer Rule** enforced: **0 write errors, 0 HLC regressions, 0 hash/seq breaks, 100% `/ws` delivery, and 100% two-pod Hub convergence.**
+> **Rule: Exactly one process owns and writes to a Helm data folder (`<dataDir>/helm.db` and `pairing.sqlite`).**
+> In **`helmd-blood --alone`**, Blood runs **with no TypeScript child process**: Blood is the sole process on the data folder and therefore the sole writer by construction. Mutual exclusion with TypeScript `helmd` (and any second Blood process) is enforced on `<dataDir>/helmd.lock` using SQLite `BEGIN EXCLUSIVE` (identical to `packages/daemon/src/util/data-folder-lock.ts`).
+>
+> **Zero edits to `packages/core` and `packages/daemon`.** Switching the same data folder back and forth between TypeScript `helmd` and `helmd-blood --alone` works cleanly in both directions (verified across 20 random-order switches in `tests/wire-contract/alone-switchover.ts`).
+>
+> The earlier front-door proxy mode (Blood front door + TypeScript child) remains frozen as a comparison harness only and is not developed further. See [`WRITER_PLAN.md`](./WRITER_PLAN.md) for the full history and cutover plan.
 
 ---
 
-## Honest Inventory: What Is in Blood Today vs. What Is Not
+## Auto-Generated Live Scorecard (`bun tests/wire-contract/run.ts alone`)
 
-Current workspace size (**measured**): **12,239 lines** (`daemon/`: 8,413 Blood; `oplog/`: 2,544 Blood; `protocol/`: 246 Blood; `sqlite/`: 249 Blood + 761 C shim wrapping bundled SQLite `3.49.1` amalgamation). Zero C in `daemon/`, `oplog/`, or `protocol/`.
+Probed live against `helmd-blood --alone` by `tests/wire-contract/alone-scorecard.ts` (never hand-maintained; every unimplemented endpoint returns `501 {"error":"not_in_blood_yet"}` / RPC `error.code = "not_in_blood_yet"` after enforcing its auth/scope gate):
 
-### In Blood Today (Live in `helmd-blood`, Verified Under Wire Contract Suite)
+- **Total Implemented:** **21 / 38 HTTP & WS routes** | **96 / 222 RPC methods** (**[measured]**)
+- **Wire Contract Suite (`alone` target):** **3 / 3 groups PASS in 843 ms** (`16/16` tests, `2,400/2,400` assertions, `18/18` wire snapshots exact, including 2-pod replication through real `packages/hub`) (**[measured]**)
 
-| Area | What Runs in Blood Today | Parity / Coverage |
-| --- | --- | --- |
-| **Front-door supervisor & HTTP/1.1** | `daemon/main.blood`, `daemon/supervisor.blood` (`http.BoundServer` + `http.PipeLane.Live` keep-alive pool). RFC 9110/9112 strict framing (rejects duplicate/conflicting `Content-Length`, `CL+TE`, `obs-fold`, 64 KiB head -> `431`, slow client -> `408`; supports byte-by-byte heads, pipelining, chunked uploads). | 12/12 adversarial hardening tests pass (**measured**). |
-| **WebSocket mux (`/ws*`)** | `daemon/ws_mux.blood`: single `std.sys.Poller` (kqueue/epoll) thread multiplexes all upgraded `/ws`, `/ws/events`, `/ws/chrome-ext`, `/ws/desktop` tunnels to TS upstream. | 300 open `/ws` connections use **2 OS threads total** (**measured**). |
-| **Process isolation & watchdog** | `--worker` child process isolates Blood runtime traps (`exit 101`); supervisor respawns dead worker in **3.6–5.6 ms** (**measured**) without dropping `/ws`. Parent-death watchdog (`kqueue` `EVFILT_PROC` on macOS, `PR_SET_PDEATHSIG` on Linux, stdin-EOF preload for Bun child) terminates all children in **~11 ms** on supervisor `SIGKILL` (**measured**). | 5/5 & 10/10 trap tests + `SIGKILL` test pass (**measured**). |
-| **Auth & live key rotation** | `daemon/auth.blood`: constant-time bearer/query token auth (`owner`, `computer`, `phone`, `agent`), loopback-origin rules, paired device lookup in `pairing.sqlite`, live reload of `credentials.json` on main-key rotation (Schema 27 / 0.2.28). | 2,315/2,315 access-matrix assertions pass across all 39 routes × 214 RPCs (**measured**). |
-| **HTTP media & health reads (7 / 39 routes)** | Unauthenticated `GET /health` & `/api/health`; `GET /api/files/list`; and 1-hop UDS-planned (`<dataDir>/worker.sock`, mode `0600`) binary reads for `GET /api/files/content`, `GET /api/attachments/:id`, `GET /clips/:id/video` (incl. `206 Range` / `416`), `GET /clips/:id/thumb`. | **1.04x–2.36x faster** than TS at p50; exact byte-for-byte parity (**measured**). |
-| **Core, memory & trigger read RPCs (17 / 214 RPCs)** | `system.health`, `quietTime.get`, `runPlacement.get`, `projects.list`, `tasks.list`, `tasks.get`, `threads.list` (incl. `includeQuestions`, `includeNotices`), `threads.get`, `threads.messages`/`message`/`changes` (incl. `toolPreviewChars`, `toolBudgetChars`, `toolRowBudgetChars`, `toolCallId`), `threads.search`, `threads.find`, `memory.matters.list`/`get`/`search` (binary SQLite rows + zero-copy Float32 BLOB cosine similarity + FTS5 BM25), `triggers.list` (pure-Blood RFC 8536 IANA TZif DST `nextDue` + live `waits`). | **25/26 exact byte-for-byte, 1/26 exact JSON** at realistic scale (450 threads, 560 tasks, 20k-message chat); 5,040/5,040 IANA DST cases exact to 1 ms; hybrid vector search **1.69x faster** than TS (**measured**). |
-| **Standalone Op-Log Engine library (NOT live yet)** | `oplog/` (`helmd_oplog`, `1.7 MiB` standalone binary): HLC + overflow rollover, `RunClock`/`mergeRun`, recursive UTF-16-ordered `canonicalJson`, SHA-256 hash chain, `BEGIN IMMEDIATE` + nested `SAVEPOINT`, `commit`, `applyRemoteOps` (incl. Release-28 self-authored settings rules, `canonicalizeRoleRefs`, `withoutApprovals`, 8-pass `reprojectPending`), `verifyChain`, skip-scan `getCursor`, `countOpsSince`, UTF-8 byte-capped `exportPage`. | **0 diffs** vs TS `OpLogEngine` across 500 canonical cases, 5,000 TS→Blood + 5,000 Blood→TS + 1,000 local commits, 240 run-move permutations, 177 UTF-8 pages, and 5,070 shuffled fuzz + 60 adversarial ops (**measured**). Writes **only** to throwaway test DBs in Round 3. |
-
-### NOT in Blood Yet (Still Forwarded to TypeScript `helmd`)
-
-- **All live writes & 197 / 214 RPCs:** Every mutating RPC and HTTP write (`POST`/`PUT`/`PATCH`/`DELETE` across settings, projects, threads, messages, tasks, matters, triggers, files, clips, attachments, apps, skills, habits, pairing, device rename/revoke) still proxies to TypeScript under the One-Writer Rule.
-- **32 / 39 HTTP/WS routes:** Authenticated `/health` (live harness/Hub status), pairing endpoints, file/clip/attachment uploads & deletes, clip watch HTML, OAuth callback, MCP proxy, Antigravity proxy, app/sandbox routes, and the server-side logic behind `/ws`, `/ws/events`, `/ws/chrome-ext`, `/ws/desktop`.
-- **`/ws` EventHub & `sinceSeq` replay ring:** Live event fan-out, client subscriptions, and disconnect/reconnect sequence replay still live in TypeScript.
-- **SQLite schema migrations (`PRAGMA user_version` 1..27+):** Still run by TypeScript `HelmDatabase.migrate()`.
-- **Pod-local `message_search_fts` live indexing:** Triggered by TS `afterProjection` on message/chat-UI ops.
-- **Mesh / Hub replication client & `Desk` continuity engine:** Op push/pull loop over Hub/Tailscale, peer liveness, run placement & handover (`packages/daemon/src/continuity/`).
-- **Agent runtime & harness runners (`packages/daemon/src/agents/`):** `codex app-server`, `claude` CLI stream-json, ACP fallback, direct LLM API streaming, secret prompts, token/cost accounting.
-- **Trigger clock scheduler & background jobs:** Cron firing loop, missed-run catchup, memory synthesis/embedding refresh.
-- **Automations & App scripts (WebAssembly sandbox):** Compiling/running Blood-authored scripts as Wasm with host-only `ctx` imports (decided in research phase; not built yet).
-- **Connectors, browser bridge, voice/dictation, updater:** Slack/GitHub connectors, Ardia/CDP browser bridge, Whisper/dictation, GitHub release downloader & installer.
+| Area | Routes (done / total) | RPCs (done / total) | Status |
+| --- | ---: | ---: | --- |
+| `health_settings` | **2 / 2** | — | Complete (`/health`, `/api/health`) |
+| `core_rpc` | **1 / 1** | — | Complete (`POST /api/rpc`) |
+| `media` | **11 / 11** | **4 / 7** | All HTTP files/attachments/clips + 206 Range + watch HTML + `clips.list/get/update/delete`; missing `clips.transcribe/summarize/publishToHub` |
+| `pairing_devices` | **1 / 1** | **10 / 10** | Complete (`POST /api/pair/exchange`, `mesh.ticket.*`, `mesh.devices.*`, `hub.devices.*`, crash-safe main-key rotation) |
+| `memory` | — | **13 / 13** | Complete (`memory.matters.*` incl. hybrid FTS5+vector search, `habits.*`, `skills.*`) |
+| `core_crud` | — | **35 / 39** | Projects, tasks, threads/messages/edits/links/search/find, agents, runs reads/cancel; missing `board.dispatch`, `run.dispatch`, `runs.continue_here`, `chats.*` |
+| `triggers` | — | **3 / 5** | `triggers.list` (IANA TZif DST), `triggers.save`, `triggers.delete`; missing `triggers.draft`, `triggers.runNow` |
+| `settings_mesh_hub` | — | **29 / 48** | `system.health`, `quietTime.*`, `runPlacement.*`, `dictation.get/set`, `agents.internal_model.*`, `mesh.status/pods/cursor/sync`, `hub.invite/join/configure/status/test/syncNow`, `connectors.*`, `issues.*`, `activity.*` |
+| `updates` | — | **2 / 4** | `system.update_status`, `system.update_config`; missing `system.update_check`, `system.update_apply` |
+| `mesh_sync` | **4 / 8** | — | `GET/POST /api/mesh/ops`, `POST /api/mesh/heartbeat`, `GET /api/mesh/update-status` (HMAC-SHA256 signed); missing `update`, `secrets`, `browser/action`, `mcp/proxy` |
+| `ws_events` | **2 / 4** | — | Native `/ws` & `/ws/events` (single `std.sys.Poller` thread, monotonic `seq`, 5,000-frame `sinceSeq` replay ring, WS RPC); missing `/ws/chrome-ext`, `/ws/desktop` |
+| `apps_automations` | — | **0 / 47** | Not started (Wave 4 — Wasm sandbox) |
+| `agents_connectors_other` | — | **0 / 49** | Not started (Wave 3/5 — `AgentRuntime`, MCP/CLI/ACP/browser/secrets/Slack/GitHub) |
+| `desktop_apps` | **0 / 5** | — | Not started (`/app`, `/app/*`, `/api/desktop/*`) |
+| `agents_mcp_proxy` | **0 / 3** | — | Not started (`/mcp`, `/api/mcp/oauth/callback`, `/api/internal/antigravity-proxy/*`) |
+| `android_events` | **0 / 2** | — | Not started (`/api/events/android*`) |
+| `other` | **0 / 1** | — | Not started (`/v1/debug/chat`) |
 
 ---
 
-## Migration Order & Honest Memory / Binary Size Impact
+## Measured Performance & Memory (`helmd-blood --alone` vs TypeScript `helmd`, macOS arm64)
 
-> **Important honesty note:** As long as the TypeScript `helmd` child process (running on Bun) is still spawned behind `helmd-blood`, **total memory and shipped bundle size do NOT shrink much — in fact, `helmd-blood` temporarily adds `+5.5 MiB` on disk and `+11.6 MiB` `phys_footprint` (`17.6 MiB` RSS) alongside Bun**. The large win lands in **Step 6**, when the Bun runtime (`67 MiB` binary, `~63–129 MiB` `phys_footprint`) is removed completely.
+All numbers below are **[measured]** on macOS (`darwin/arm64`) with identical throwaway databases via `tests/wire-contract/alone-bench.ts`:
 
-Every figure below is explicitly marked **[measured]** (from macOS `darwin/arm64` runs on this codebase) or **[estimated]**.
-
-| Order | Step / Piece Moving to Blood | What Shrinks When This Step Lands | Memory (`phys_footprint` / RSS) | Shipped Binary Size |
-| --- | --- | --- | --- | --- |
-| **Done (Waves 0–1 + R3)** | Pure-Blood front door + `WsMux` + auth + 7 HTTP media/health reads + 17 read RPCs + standalone `helmd_oplog` library | Moves read workload off Bun's JSC heap (idle TS child drops from **97–129 MiB** loaded to **~63 MiB** idle **[measured]**). Blood itself is **11.6 MiB footprint / 17.6 MiB RSS** **[measured]**. | Blood: **11.6 / 17.6 MiB** **[measured]**; TS child: **63 / 94 MiB** **[measured]**; Total tree: **74.6 / 111.3 MiB** vs standalone TS **97–129 / 168–185 MiB** **[measured]** | `helmd-blood`: **5.5 MiB** **[measured]** (+ `helmd-oplog-driver`: **1.7 MiB** test-only); Bun runtime still shipped: **67 MiB** **[measured]** |
-| **Step 1 (Next — Wave 2)** | **One-Piece Writer Cutover** ([`WRITER_PLAN.md`](./WRITER_PLAN.md)): wire `helmd_oplog` + migrations + `message_search_fts` + `/ws` EventHub/`sinceSeq` + all CRUD write RPCs + media writes + pairing into `--writer`; flip TS to client-only over loopback | TS drops its SQLite RW handle, page cache, `OpLogEngine`, and `EventHub` replay ring; Blood absorbs all core DB + `/ws` traffic directly. | Blood: **~16–22 MiB** **[estimated]**; TS child drops by **~10–15 MiB** to **~50 MiB** **[estimated]**; Total: **~66–72 MiB** **[estimated]** | `helmd-blood`: **~6.5 MiB** **[estimated]**; Bun still shipped (**67 MiB**) |
-| **Step 2 (Wave 3a)** | **Hub sync client, mesh peer loop, `Desk` continuity & trigger scheduler** | Removes continuous background polling/JSON churn from Bun's GC heap; all multi-pod sync and cron scheduling become native Blood. | Blood: **~20–26 MiB** **[estimated]**; TS child drops to **~45 MiB** idle **[estimated]** | `helmd-blood`: **~7.5 MiB** **[estimated]**; Bun still shipped (**67 MiB**) |
-| **Step 3 (Wave 3b)** | **Agent runtime (`AgentRuntime`) + harness runners (`codex`, `claude`, ACP, direct TLS LLM streaming) + secrets** | Eliminates the heaviest live workload from TypeScript (streaming tool-call transcripts, subprocess pipe buffers, SSE parsers). | Blood: **~24–35 MiB** active **[estimated]**; TS child only needed for connectors/updater/scripts (**~35–40 MiB** **[estimated]**) | `helmd-blood`: **~9 MiB** **[estimated]**; Bun still shipped (**67 MiB**) |
-| **Step 4 (Wave 4)** | **Wasm script runtime for Blood-authored automations & app scripts** (host-only `ctx` imports, strict fuel/memory caps) | Replaces `automations/runner.ts` + JS script execution with isolated Wasm instances (0 JS engine). | Blood: **+2–6 MiB** while a Wasm script runs, **0 MiB** idle **[estimated]** | `helmd-blood`: **~10–12 MiB** (incl. Wasmtime/WAMR C shim) **[estimated]**; Bun still shipped (**67 MiB**) |
-| **Step 5 (Wave 5)** | **Remaining tail: Slack/GitHub connectors, Ardia/CDP browser bridge, dictation, GitHub release updater, OAuth/MCP/Antigravity proxies** | Brings TS route/RPC count to **0 / 39** and **0 / 214**. | Blood: **~25–35 MiB** total **[estimated]**; TS child ready for removal | `helmd-blood`: **~12–14 MiB** **[estimated]** |
-| **Step 6 (Final Cutover)** | **Delete Bun / TypeScript `helmd` child process from the bundle** | **The main payoff:** removes the entire Bun/JavaScriptCore runtime and bundled TS daemon from both RAM and disk. | **Total `helmd` RAM drops from 97–129 MiB `phys_footprint` (168–185 MiB RSS) [measured] to ~20–35 MiB `phys_footprint` (~30–45 MiB RSS) [estimated] (~4–5x reduction)** | **Shipped `helmd` binary drops from ~67+ MiB (Bun runtime [measured] + JS bundle) to ~12–14 MiB single native binary [estimated] (~5x smaller)** |
+| Metric | `helmd-blood --alone` | Standalone TS `helmd` (Bun) | Ratio |
+| --- | ---: | ---: | ---: |
+| **Binary size on disk** | **6.4 MiB** (single native binary) | **~67+ MiB** (Bun runtime + JS) | **~10x smaller** |
+| **Startup to `/health` 200 (median of 5)** | **51.4 ms** (min `51.1 ms`) | **257.1 ms** (min `255.4 ms`) | **5.0x faster** |
+| **Idle `phys_footprint` / RSS** | **4.94 MiB / 8.69 MiB** | **69.0 MiB / 110.84 MiB** | **14.0x / 12.8x smaller** |
+| **Post-workload `phys_footprint` / RSS** | **6.75 MiB / 10.75 MiB** | **226.0 MiB / 361.73 MiB** | **33.5x / 33.6x smaller** |
+| **`projects.create` write (p50 / p95)** | **0.474 ms / 0.570 ms** | **0.419 ms / 0.685 ms** | **1.2x lower p95** |
+| **`tasks.create` write (p50 / p95)** | **0.582 ms / 0.755 ms** | **0.594 ms / 1.558 ms** | **2.1x lower p95** |
+| **`threads.send` write (p50 / p95)** | **0.569 ms / 0.640 ms** | **0.750 ms / 3.524 ms** | **5.5x lower p95** |
+| **`quietTime.set` write (p50 / p95)** | **0.289 ms / 0.366 ms** | **0.355 ms / 0.485 ms** | **1.3x faster** |
+| **Streamed answer: 200 rapid `threads.editMessage` writes** | **94.9 ms total** (`0.447 ms` p50, `0.595 ms` p95, **2,107 edits/s**) | **2,107.5 ms total** (`10.629 ms` p50, `19.002 ms` p95, **95 edits/s**) | **22.2x faster** |
 
 ---
 
-## Architecture Notes
+## What Is Not Good Yet (Honest Gaps)
 
-- **Supervisor trap surface:** Zero SQLite, zero business logic, and zero user scripts run in the supervisor. A Blood runtime trap (`bounds_check`, integer overflow, OOM abort) inside `pkg/http`, `supervisor.blood`, or `ws_mux.blood` would still exit the supervisor (`101`), so the supervisor stays minimal (sockets, routing table, child supervision, and 1-hop `Fs.read_exact_at` of worker-validated media plans).
-- **Benchmarks & verification scripts:**
-  - Latency, parity & memory history: [`BENCHMARKS.md`](./BENCHMARKS.md)
-  - Wire contract suite: `tests/wire-contract/` (`g1_health_auth.test.ts`, `g2_core_crud_ws.test.ts`, `g3_media_updates_repl.test.ts`)
-  - Adversarial front-door hardening: `tests/wire-contract/frontdoor-hardening.test.ts`
-  - Realistic-scale parity & latency benchmark: `tests/wire-contract/wave1-scale-bench.ts`
-  - IANA DST / presentation-budget / rotation / `SIGKILL` watchdog verification: `tests/wire-contract/r3_part1_verify.ts`
-  - Standalone op-log engine differential proof: `tests/wire-contract/oplog-engine-diff.ts`
+1. **No agent execution, triggers clock, or Wasm app/automation runner yet:** `126 / 222` RPCs and `17 / 38` routes still return `not_in_blood_yet` (all agent turns, continuity handover, scheduled trigger firing, browser bridge, Slack/GitHub connectors, dictation audio, updater apply, and Wasm scripts).
+2. **Hub sync is on-demand (`hub.syncNow`), not a background timer yet:** `--alone` pulls/pushes ops cleanly on `hub.syncNow` (and via direct peer `/api/mesh/ops`), but does not yet run a periodic background sync loop, attachment blob sync to Hub, or Hub webhook event polling.
+3. **No in-process trap isolation in `--alone`:** In `--alone`, HTTP + SQLite + `/ws` run in one OS process (`Mutex<Option<AloneState>>`). A Blood runtime panic/trap would terminate the daemon (relying on launchd/desktop supervisor restart), unlike the older two-process supervisor+worker front door. Adding a thin supervisor restart wrapper around `--alone` is straightforward once more subsystems move in.
+4. **Serialized write/read mutex in `--alone`:** `AloneState` currently wraps the single `OpLogEngine` handle behind a coarse `Mutex<Option<AloneState>>`, so a slow read (e.g. hybrid vector search over thousands of matters) temporarily blocks concurrent writes until it finishes. Opening a separate read-only SQLite pool for pure read RPCs will remove that contention.
+5. **macOS-only Gate D measurements:** Round 4 benchmarks and 1,000-kill stress runs were measured on macOS `darwin/arm64`; Linux `RssAnon` and Windows behavior are not re-verified in Round 4.
+6. **Hub API key storage in `--alone`:** `--alone` currently stores the Hub device key in local `settings` (`local.hub.apiKey`, which is excluded from replication by the `local.` prefix) rather than the full encrypted `SecretStore` (`secrets.sqlite` + Keychain/master key). That must migrate to the native Blood `SecretStore` in Wave 3.
+
+---
+
+## Verification Commands
+
+- **Wire contract suite + live scorecard (`alone` target):** `bun tests/wire-contract/run.ts alone`
+- **Gate A (20 bidirectional `TS <-> Blood` switches + `helmd.lock`):** `bun run tests/wire-contract/alone-switchover.ts`
+- **Gate B (1,000 random `SIGKILL` kills + real `packages/hub` sync):** `bun run tests/wire-contract/alone-kill-1000.ts`
+- **Gate C (`v0.2.26` & `v0.2.27` 20k-message migrations + mid-migration `SIGKILL`):** `bun run tests/wire-contract/alone-migrations.ts`
+- **Gate D (macOS startup, memory, write & streamed-answer benchmarks):** `bun run tests/wire-contract/alone-bench.ts`
+- **Op-log differential proof (`helmd_oplog` vs TS `OpLogEngine`):** `bun run tests/wire-contract/oplog-engine-diff.ts`

@@ -26,6 +26,9 @@ pub fn alone_quiet_time_set(mut st: AloneState, id: str, params_raw: str) -> (u1
     if start_h < 0i64 || start_h > 23i64 || end_h < 0i64 || end_h > 23i64 {
         return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "startHour and endHour must be 0..23"), .None)
     }
+    if enabled && start_h == end_h {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "startHour and endHour must differ when quiet time is enabled"), .None)
+    }
     let tz = match (try cc.opt_str("timezone")) { .Ok(.Some(v)) => v.trim().clone(), _ => "UTC" }
     if tz.len() == 0u64 || load_tz(tz.clone()) is .None {
         return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Invalid time zone specified: ${tz}"), .None)

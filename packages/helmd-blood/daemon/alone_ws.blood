@@ -324,15 +324,16 @@ priv fn handle_ws_client_text(
                 (bc.seq, out)
             }
         })
-        let at_iso = alone_now_iso()
-        let live_json = "{\"kind\":\"event\",\"seq\":${std.text.show(cur_seq)},\"at\":${std.json.encode(at_iso)},\"event\":{\"type\":\"message.live\",\"messages\":[]}}"
-        let lf = ws_encode_text(live_json)
-        alone_ws_queue_bytes(mut c, lf.view_of())
-
+        // Send replayed durable events FIRST in strict seq order, then append the synthetic `message.live` snapshot
+        // (matching `packages/daemon/src/server.ts:2585-2591`).
         for i in 0u64..replays.len() {
             let rf = ws_encode_text(replays[i].clone())
             alone_ws_queue_bytes(mut c, rf.view_of())
         }
+        let at_iso = alone_now_iso()
+        let live_json = "{\"kind\":\"event\",\"seq\":${std.text.show(cur_seq)},\"at\":${std.json.encode(at_iso)},\"event\":{\"type\":\"message.live\",\"messages\":[]}}"
+        let lf = ws_encode_text(live_json)
+        alone_ws_queue_bytes(mut c, lf.view_of())
         return
     }
     if kind == "rpc" {
