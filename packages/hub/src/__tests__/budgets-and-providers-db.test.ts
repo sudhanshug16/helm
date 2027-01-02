@@ -299,16 +299,27 @@ describe("provider CRUD, account upsert, quota updates, and secret sanitization"
       metadata: { orgId: "org_1", internalSecret: "meta_secret", refreshed: true },
     });
 
-    // Upsert by accountId updates the same record even if email changes.
+    // Same workspace accountId with a DIFFERENT email is a second seat (e.g. ChatGPT Team), never overwrites the first.
+    const secondSeatSameWorkspace = store.upsertProviderAccount({
+      providerId: codex.id,
+      accountId: "acct_openai_1",
+      email: "seatb@example.com",
+      accessToken: "at_seatb_secret",
+      refreshToken: "rt_seatb_secret",
+    });
+    expect(secondSeatSameWorkspace.id).not.toBe(first.id);
+    expect(store.listProviderAccounts(codex.id)).toHaveLength(2);
+    store.deleteProviderAccount(secondSeatSameWorkspace.id);
+
+    // Same accountId + same email (case-insensitive) updates the same record.
     const byAcctId = store.upsertProviderAccount({
       providerId: codex.id,
       accountId: "acct_openai_1",
-      email: "renamed@example.com",
+      email: "SEATA@example.com",
       accessToken: "at_v3_secret",
       refreshToken: "rt_v3_secret",
     });
     expect(byAcctId.id).toBe(first.id);
-    expect(byAcctId.email).toBe("renamed@example.com");
     expect(byAcctId.refreshToken).toBe("rt_v3_secret");
 
     // Same email under a DIFFERENT provider creates a separate account.

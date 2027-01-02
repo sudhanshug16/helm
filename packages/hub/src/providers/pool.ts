@@ -808,11 +808,12 @@ export function parseRestDecision(params: {
 // Live in-memory pool load tracker (inUse, recent new-chat assignments, turn cursor)
 // ---------------------------------------------------------------------------
 
-/** Per-Hub in-memory tracker for live request concurrency, recent new-chat assignments, and turn rotation. */
+/** Per-Hub in-memory tracker for live request concurrency, recent new-chat assignments, in-flight chat reservations, and turn rotation. */
 export class PoolRuntimeTracker {
   private readonly inUse = new Map<string, number>();
   private readonly recent = new Map<string, number[]>();
   private readonly cursors = new Map<string, number>();
+  private readonly chatReservations = new Map<string, { accountId: string; count: number }>();
 
   acquire(accountId: string): () => void {
     this.inUse.set(accountId, (this.inUse.get(accountId) ?? 0) + 1);
@@ -832,6 +833,42 @@ export class PoolRuntimeTracker {
 
   inUseSnapshot(): ReadonlyMap<string, number> {
     return this.inUse;
+  }
+
+  /** Account currently reserved by an in-flight request for `chatKey`, if any. */
+  getReservedChatAccount(chatKey: string): string | undefined {
+    return this.chatReservations.get(chatKey)?.accountId;
+  }
+
+  /**
+   * Reserve `accountId` for `chatKey` while requests for a new chat are in flight so concurrent
+   * first requests (title + answer, or subagents) all use the same account.
+   * Call `release(true)` when `accountId` fails so the reservation is given up immediately.
+   */
+  reserveChat(chatKey: string, accountId: string): { isFirst: boolean; release: (failed?: boolean) => void } {
+    const existing = this.chatReservations.get(chatKey);
+    const isFirst = !existing;
+    if (existing && existing.accountId === accountId) {
+      existing.count++;
+    } else {
+      this.chatReservations.set(chatKey, { accountId, count: 1 });
+    }
+    let done = false;
+    return {
+      isFirst,
+      release: (failed = false) => {
+        if (done) return;
+        done = true;
+        const cur = this.chatReservations.get(chatKey);
+        if (!cur || cur.accountId !== accountId) return;
+        if (failed) {
+          this.chatReservations.delete(chatKey);
+          return;
+        }
+        cur.count--;
+        if (cur.count <= 0) this.chatReservations.delete(chatKey);
+      },
+    };
   }
 
   /** Record that a new chat was just assigned to `accountId` at `nowMs`, and advance the provider's turn cursor. */
@@ -867,6 +904,9 @@ export class PoolRuntimeTracker {
   forgetAccount(accountId: string): void {
     this.inUse.delete(accountId);
     this.recent.delete(accountId);
+    for (const [k, v] of this.chatReservations) {
+      if (v.accountId === accountId) this.chatReservations.delete(k);
+    }
   }
 }
 

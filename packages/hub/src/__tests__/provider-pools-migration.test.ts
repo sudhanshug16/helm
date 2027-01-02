@@ -419,4 +419,92 @@ describe("Migration 23: one pool per provider", () => {
       store.close();
     }
   });
+
+  test("account identity: two seats of one workspace and same email across two workspaces stay separate, no transitive merging, same seat renews", () => {
+    const dbPath = makeTempDb();
+    const raw = buildDbAtVersion22(dbPath);
+
+    raw.exec(`
+      INSERT INTO hub_providers (id, slug, name, type, enabled, config_json, created_at, updated_at)
+      VALUES
+        ('prv_x1', 'codex-team-1', 'Team 1', 'codex', 1, '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('prv_x2', 'codex-team-2', 'Team 2', 'codex', 1, '{}', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z'),
+        ('prv_x3', 'codex-personal', 'Personal', 'codex', 1, '{}', '2026-01-03T00:00:00.000Z', '2026-01-03T00:00:00.000Z');
+    `);
+
+    const ins = raw.query(
+      `INSERT INTO hub_provider_accounts (
+         id, provider_id, kind, label, email, account_id, access_token, refresh_token, disabled, created_at, updated_at
+       ) VALUES (?, ?, 'subscription', ?, ?, ?, ?, ?, 0, ?, ?)`,
+    );
+    // 1. Two different people in the SAME ChatGPT Team workspace (`ws_team`) -> MUST stay TWO accounts!
+    ins.run("acc_ana_team", "prv_x1", "Ana Team", "ana@example.com", "ws_team", "at_ana_team", "rt_1", "2026-01-01T01:00:00.000Z", "2026-01-01T01:00:00.000Z");
+    ins.run("acc_ben_team", "prv_x2", "Ben Team", "ben@example.com", "ws_team", "at_ben_team", "rt_2", "2026-01-02T01:00:00.000Z", "2026-01-02T01:00:00.000Z");
+
+    // 2. Same email (`ana@example.com`) in a PERSONAL workspace (`ws_personal`) -> MUST stay separate from `ws_team`!
+    ins.run("acc_ana_personal", "prv_x3", "Ana Personal", "ana@example.com", "ws_personal", "at_ana_pers", "rt_3", "2026-01-03T01:00:00.000Z", "2026-01-03T01:00:00.000Z");
+
+    // 3. Transitive bridge row (`email = ana@example.com`, `account_id = NULL`) -> MUST NOT join `ws_team` and `ws_personal`!
+    ins.run("acc_ana_bridge", "prv_x2", "Ana Bridge", "ana@example.com", null, "at_ana_bridge", "rt_4", "2026-01-01T00:30:00.000Z", "2026-01-01T00:30:00.000Z");
+
+    // 4. Genuine duplicate of `acc_ben_team` (same workspace `ws_team` AND same email `BEN@example.com`, newer) -> merges cleanly!
+    ins.run("acc_ben_team_new", "prv_x3", "Ben Team New", "BEN@example.com", "ws_team", "at_ben_team_new", "rt_2b", "2026-01-04T01:00:00.000Z", "2026-01-04T01:00:00.000Z");
+
+    raw.close();
+
+    const store = new HubStore(dbPath);
+    try {
+      const codex = store.getProviderByType("codex")!;
+      const accts = store.listProviderAccounts(codex.id);
+      // Expect exactly 3 accounts: Ana (ws_team), Ana (ws_personal), Ben (ws_team, newest sign-in).
+      expect(accts).toHaveLength(3);
+      expect(accts.map((a) => `${a.accountId}:${a.email?.toLowerCase()}`).sort()).toEqual([
+        "ws_personal:ana@example.com",
+        "ws_team:ana@example.com",
+        "ws_team:ben@example.com",
+      ]);
+      expect(accts.find((a) => a.accountId === "ws_team" && a.email?.toLowerCase() === "ben@example.com")?.accessToken).toBe("at_ben_team_new");
+
+      // Now test `upsertProviderAccountWithStatus` directly:
+      // a) Adding a third seat in `ws_team` (cara@example.com) -> NEW account (`renewed: false`).
+      const cara = store.upsertProviderAccountWithStatus({
+        providerId: codex.id,
+        label: "Cara Team",
+        email: "cara@example.com",
+        accountId: "ws_team",
+        accessToken: "at_cara",
+        refreshToken: "rt_cara",
+      });
+      expect(cara.renewed).toBe(false);
+      expect(store.listProviderAccounts(codex.id)).toHaveLength(4);
+
+      // b) Adding `cara@example.com` in a second workspace (`ws_other`) -> NEW account (`renewed: false`).
+      const caraOther = store.upsertProviderAccountWithStatus({
+        providerId: codex.id,
+        label: "Cara Other",
+        email: "cara@example.com",
+        accountId: "ws_other",
+        accessToken: "at_cara_other",
+        refreshToken: "rt_cara_other",
+      });
+      expect(caraOther.renewed).toBe(false);
+      expect(store.listProviderAccounts(codex.id)).toHaveLength(5);
+
+      // c) Re-signing in the SAME seat (`ws_team` + `CARA@example.com`) -> RENEWED (`renewed: true`), still 5 accounts!
+      const caraRenewed = store.upsertProviderAccountWithStatus({
+        providerId: codex.id,
+        label: "Cara Team Renewed",
+        email: "CARA@example.com",
+        accountId: "ws_team",
+        accessToken: "at_cara_v2",
+        refreshToken: "rt_cara_v2",
+      });
+      expect(caraRenewed.renewed).toBe(true);
+      expect(caraRenewed.account.id).toBe(cara.account.id);
+      expect(caraRenewed.account.accessToken).toBe("at_cara_v2");
+      expect(store.listProviderAccounts(codex.id)).toHaveLength(5);
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -422,5 +422,5 @@ describe("dictation is not a second way to the models", () => {
 
 test("the dashboard adds keys, picks the first kind and sets each user's accounts", () => {
   const html = readFileSync(join(import.meta.dir, "..", "dashboard.ts"), "utf8");
-  for (const part of ['data-add-key="', 'name="firstKind"', 'name="accountAccess"', 'data-access-for="', "patch.accountAccess", "The key is not shown again."]) expect(html).toContain(part);
+  for (const part of ['data-add-key-type="', 'data-prov-first-kind="', 'name="accountAccess"', 'data-access-for="', "patch.accountAccess", "never shown again."]) expect(html).toContain(part);
 });

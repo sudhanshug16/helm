@@ -877,6 +877,35 @@ CREATE INDEX IF NOT EXISTS idx_hub_account_limits_until ON hub_account_limits(un
   },
 ];
 
+/**
+ * True when two provider accounts represent the same vendor seat / API key:
+ * - `api_key`: identical raw key (`accessToken`).
+ * - `subscription`: every one of `(accountId, email)` that BOTH sides know must be equal,
+ *   and at least one of the two must be known on both sides.
+ *   (ChatGPT Team seats share `accountId` = workspace id but differ in `email`; one email across
+ *   personal and team workspaces shares `email` but differs in `accountId` — both stay separate.)
+ */
+export function sameProviderAccount(
+  a: { kind: string; accountId?: string | null; email?: string | null; accessToken?: string },
+  b: { kind: string; accountId?: string | null; email?: string | null; accessToken?: string },
+): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "api_key") {
+    return Boolean(a.accessToken && b.accessToken && a.accessToken === b.accessToken);
+  }
+  const aId = a.accountId?.trim() || "";
+  const bId = b.accountId?.trim() || "";
+  const aEmail = a.email?.trim().toLowerCase() || "";
+  const bEmail = b.email?.trim().toLowerCase() || "";
+
+  const bothHaveId = Boolean(aId && bId);
+  const bothHaveEmail = Boolean(aEmail && bEmail);
+  if (!bothHaveId && !bothHaveEmail) return false;
+  if (bothHaveId && aId !== bId) return false;
+  if (bothHaveEmail && aEmail !== bEmail) return false;
+  return true;
+}
+
 /** Merge multiple claude/codex/antigravity provider connections into one pooled row per type (migration 23). */
 function migrateProviderPools(db: Database): void {
   const providers = db
@@ -950,41 +979,6 @@ function migrateProviderPools(db: Database): void {
       }
     }
 
-    // Group duplicate accounts (same kind + same account_id, or same kind + same lower(email), or identical api_key).
-    const parent = collected.map((_, i) => i);
-    const find = (i: number): number => {
-      while (parent[i] !== i) {
-        parent[i] = parent[parent[i]!]!;
-        i = parent[i]!;
-      }
-      return i;
-    };
-    const union = (a: number, b: number) => {
-      const ra = find(a);
-      const rb = find(b);
-      if (ra !== rb) parent[rb] = ra;
-    };
-
-    for (let i = 0; i < collected.length; i++) {
-      for (let j = i + 1; j < collected.length; j++) {
-        const a = collected[i]!.row;
-        const b = collected[j]!.row;
-        if (a.kind !== b.kind) continue;
-        const sameAccountId = Boolean(a.account_id && b.account_id && a.account_id.trim() === b.account_id.trim());
-        const sameEmail = Boolean(a.email && b.email && a.email.trim().toLowerCase() === b.email.trim().toLowerCase());
-        const sameApiKey = a.kind === "api_key" && a.access_token === b.access_token;
-        if (sameAccountId || sameEmail || sameApiKey) union(i, j);
-      }
-    }
-
-    const clusters = new Map<number, MigratingAccount[]>();
-    for (let i = 0; i < collected.length; i++) {
-      const root = find(i);
-      const list = clusters.get(root) ?? [];
-      list.push(collected[i]!);
-      clusters.set(root, list);
-    }
-
     const isRefreshableOrValid = (m: MigratingAccount): boolean => {
       if (m.row.kind === "api_key" || m.row.refresh_token) return true;
       if (!m.row.expires_at) return true;
@@ -1011,13 +1005,41 @@ function migrateProviderPools(db: Database): void {
       );
     };
 
+    // Clique-safe duplicate grouping: an account joins a cluster ONLY if it matches EVERY member
+    // already in that cluster via `sameProviderAccount`. Transitive chains (A~B, B~C with A!~C)
+    // can never merge A and C that differ. Seed with accounts carrying both id & email first.
+    const asIdent = (r: ProviderAccountRow) => ({
+      kind: r.kind,
+      accountId: r.account_id,
+      email: r.email,
+      accessToken: r.access_token,
+    });
+    const infoRank = (r: ProviderAccountRow) =>
+      (r.account_id?.trim() ? 1 : 0) + (r.email?.trim() ? 1 : 0);
+    const orderedForCluster = [...collected].sort(
+      (a, b) => infoRank(b.row) - infoRank(a.row) || compareWinner(a, b),
+    );
+    const clusters: MigratingAccount[][] = [];
+    for (const item of orderedForCluster) {
+      const ident = asIdent(item.row);
+      let placed = false;
+      for (const cluster of clusters) {
+        if (cluster.every((m) => sameProviderAccount(ident, asIdent(m.row)))) {
+          cluster.push(item);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) clusters.push([item]);
+    }
+
     const hasGoodQuota = (raw: string | null): boolean => {
       if (!raw) return false;
       const q = parseObj<ProviderQuotaSnapshot | null>(raw, null);
       return Boolean(q && !q.error && Array.isArray(q.windows));
     };
 
-    for (const cluster of clusters.values()) {
+    for (const cluster of clusters) {
       cluster.sort(compareWinner);
       const winner = cluster[0]!;
       let label = winner.label;
@@ -3129,11 +3151,42 @@ export class HubStore {
     return { provider: created, created: true };
   }
 
+  /**
+   * Plain-English reason why `slug` cannot be used for an `openai_compatible` server, or `null` if free.
+   * Pooled type names (`claude`, `codex`, `antigravity`) and legacy slugs in `hub_provider_addresses`
+   * are always reserved so existing tools keep reaching their pool and never leak prompts elsewhere.
+   */
+  reservedSlugReason(slug: string, ignoreProviderId?: string): string | null {
+    const clean = slug.trim();
+    if (isPooledProviderType(clean)) {
+      return `The address '/p/${clean}' is reserved for the built-in ${HUB_POOLED_PROVIDER_NAMES[clean]} provider.`;
+    }
+    const existing = this.getProviderBySlug(clean);
+    if (existing && existing.id !== ignoreProviderId) {
+      return `A provider with address '/p/${clean}' already exists.`;
+    }
+    const legacy = this.raw
+      .query(
+        `SELECT a.slug, p.name FROM hub_provider_addresses a
+         JOIN hub_providers p ON p.id = a.provider_id
+         WHERE a.slug = ? LIMIT 1`,
+      )
+      .get(clean) as { slug: string; name: string } | null;
+    if (legacy) {
+      return `The address '/p/${clean}' is kept for ${legacy.name} because existing tools may still send prompts there. Choose a different slug.`;
+    }
+    return null;
+  }
+
   createProvider(input: CreateProviderInput): HubProvider {
     const type = HubProviderTypeSchema.parse(input.type);
     const slug = isPooledProviderType(type) ? type : HubProviderSlugSchema.parse(input.slug.trim());
     const name = isPooledProviderType(type) ? HUB_POOLED_PROVIDER_NAMES[type] : input.name.trim();
     if (!name) throw new Error("provider name must not be empty");
+    if (!isPooledProviderType(type)) {
+      const reason = this.reservedSlugReason(slug);
+      if (reason) throw new Error(reason);
+    }
     const id = newHubId("prv");
     const now = nowIso();
     this.raw
@@ -3167,6 +3220,10 @@ export class HubStore {
         ? patch.name.trim()
         : current.name;
     if (!name) throw new Error("provider name must not be empty");
+    if (!isPooledProviderType(current.type) && slug !== current.slug) {
+      const reason = this.reservedSlugReason(slug, current.id);
+      if (reason) throw new Error(reason);
+    }
     const enabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
     const config: HubProviderConfig =
       patch.config !== undefined
@@ -3436,26 +3493,34 @@ export class HubStore {
   }
 
   /**
-   * Insert a provider account, or update an existing account of the same kind under the same provider
-   * when `(providerId, kind, accountId)` or `(providerId, kind, lower(email))` already matches
-   * so re-authenticating updates tokens cleanly instead of creating duplicates.
+   * Insert a provider account, or renew an existing account of the same kind under the same provider
+   * when `sameProviderAccount(existing, input)` holds (every identifier both sides have matches,
+   * and at least one of accountId/email is known on both sides).
    */
   upsertProviderAccountWithStatus(input: CreateProviderAccountInput): { account: HubProviderAccount; renewed: boolean } {
     const kind = input.kind ?? "subscription";
-    let existingRow: ProviderAccountRow | null = null;
-    if (input.accountId) {
-      existingRow = this.raw
-        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND kind = ? AND account_id = ? LIMIT 1")
-        .get(input.providerId, kind, input.accountId) as ProviderAccountRow | null;
-    }
-    if (!existingRow && input.email) {
-      existingRow = this.raw
-        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND kind = ? AND LOWER(email) = LOWER(?) LIMIT 1")
-        .get(input.providerId, kind, input.email) as ProviderAccountRow | null;
-    }
-    if (!existingRow) return { account: this.createProviderAccount(input), renewed: false };
+    const candidates = (
+      this.raw
+        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND kind = ? ORDER BY updated_at DESC, created_at DESC, id DESC")
+        .all(input.providerId, kind) as ProviderAccountRow[]
+    ).map(toProviderAccount);
 
-    const existing = toProviderAccount(existingRow);
+    const inputIdent = {
+      kind,
+      accountId: input.accountId ?? null,
+      email: input.email ?? null,
+      accessToken: input.accessToken,
+    };
+    const matches = candidates.filter((c) => sameProviderAccount(c, inputIdent));
+    // Prefer a match where both accountId and email are present and equal.
+    const existing =
+      matches.find(
+        (c) =>
+          Boolean(c.accountId?.trim() && input.accountId?.trim()) &&
+          Boolean(c.email?.trim() && input.email?.trim()),
+      ) ?? matches[0] ?? null;
+
+    if (!existing) return { account: this.createProviderAccount(input), renewed: false };
     const now = nowIso();
     const label = input.label !== undefined && input.label.trim() !== "" ? input.label.trim() : existing.label;
     const quota = input.quota !== undefined ? input.quota : existing.quota;

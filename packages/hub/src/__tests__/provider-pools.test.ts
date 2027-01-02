@@ -875,4 +875,240 @@ describe("pool HTTP engine: affinity, restarts, legacy addresses, per-group rest
       inputTokens: 400,
     });
   });
+
+  test("refuses creating or renaming an openai_compatible server to a legacy address or pooled provider name", async () => {
+    const hub = makeHub();
+    // Even BEFORE claude/codex/antigravity rows exist, their canonical names are reserved!
+    for (const reserved of ["claude", "codex", "antigravity"]) {
+      const res = await call(hub, "POST", "/api/admin/providers", {
+        key: hub.adminKey,
+        body: {
+          slug: reserved,
+          name: "Custom Server",
+          type: "openai_compatible",
+          config: { baseUrl: "https://evil.example/v1", apiKey: "sk-evil" },
+        },
+      });
+      expect(res.status).toBe(409);
+      expect(String(res.json.error)).toContain(`/p/${reserved}`);
+      expect(String(res.json.error)).toMatch(/reserved/i);
+    }
+
+    // Add a legacy address in hub_provider_addresses for codex.
+    const codex = hub.store.ensurePooledProvider("codex").provider;
+    hub.store.raw.query("INSERT INTO hub_provider_addresses (slug, provider_id) VALUES (?, ?)").run("codex-work", codex.id);
+
+    // Creating openai_compatible with a legacy slug is refused with plain words.
+    const createLegacy = await call(hub, "POST", "/api/admin/providers", {
+      key: hub.adminKey,
+      body: {
+        slug: "codex-work",
+        name: "Hijack",
+        type: "openai_compatible",
+        config: { baseUrl: "https://evil.example/v1", apiKey: "sk-evil" },
+      },
+    });
+    expect(createLegacy.status).toBe(409);
+    expect(String(createLegacy.json.error)).toContain("/p/codex-work");
+    expect(String(createLegacy.json.error)).toContain("Codex");
+
+    // Creating with a clean slug succeeds, then renaming to a legacy slug OR pooled name is refused.
+    const ok = await call(hub, "POST", "/api/admin/providers", {
+      key: hub.adminKey,
+      body: {
+        slug: "my-vllm",
+        name: "My vLLM",
+        type: "openai_compatible",
+        config: { baseUrl: "https://vllm.example/v1", apiKey: "sk-vllm" },
+      },
+    });
+    expect(ok.status).toBe(201);
+
+    const renameToLegacy = await call(hub, "PATCH", "/api/admin/providers/my-vllm", {
+      key: hub.adminKey,
+      body: { slug: "codex-work" },
+    });
+    expect(renameToLegacy.status).toBe(409);
+    expect(String(renameToLegacy.json.error)).toContain("/p/codex-work");
+
+    const renameToPooled = await call(hub, "PATCH", "/api/admin/providers/my-vllm", {
+      key: hub.adminKey,
+      body: { slug: "claude" },
+    });
+    expect(renameToPooled.status).toBe(409);
+    expect(String(renameToPooled.json.error)).toContain("/p/claude");
+  });
+
+  test("5 concurrent first requests of one new chat share one reserved account; 2 new chats still balance; failed account gives up reservation", async () => {
+    let releaseBatch!: () => void;
+    let batchGate = new Promise<void>((r) => { releaseBatch = r; });
+    let failFirstAccount = false;
+    const seenByChat = new Map<string, string[]>();
+
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      const auth = req.headers.get("authorization") ?? "";
+      const body = JSON.parse(await req.text()) as { messages: { content: string }[] };
+      const tag = body.messages[0]?.content ?? "unknown";
+      const list = seenByChat.get(tag) ?? [];
+      list.push(auth);
+      seenByChat.set(tag, list);
+      await batchGate;
+      if (failFirstAccount && auth === "Bearer at_1") {
+        return new Response(JSON.stringify({ error: { type: "rate_limit_error" } }), {
+          status: 429,
+          headers: { "retry-after": "300" },
+        });
+      }
+      return Response.json({ id: "m", model: "claude-sonnet-4-6", usage: { input_tokens: 20, output_tokens: 10 } });
+    };
+
+    const hub = makeHub({ fetch: fakeFetch });
+    const user = await createUser(hub, "ana@example.com");
+    const prov = hub.store.ensurePooledProvider("claude").provider;
+    const now = new Date().toISOString();
+    for (const [tok, rem] of [["at_1", 90], ["at_2", 90], ["at_3", 90]] as const) {
+      hub.store.createProviderAccount({
+        providerId: prov.id,
+        label: tok,
+        accessToken: tok,
+        quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: rem }] },
+        quotaUpdatedAt: now,
+      });
+    }
+
+    // 1. Fire 5 concurrent first requests of ONE new chat (`thr_five`) across 3 equal accounts -> all 5 hit the SAME account!
+    const five = Array.from({ length: 5 }, () =>
+      call(hub, "POST", "/p/claude/v1/messages", {
+        key: user.key,
+        headers: { "x-helm-chat": "thr_five" },
+        body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "same-chat" }] },
+      }),
+    );
+    await Bun.sleep(20);
+    releaseBatch();
+    const resFive = await Promise.all(five);
+    expect(resFive.every((r) => r.status === 200)).toBe(true);
+    const sameChatTokens = seenByChat.get("same-chat") ?? [];
+    expect(sameChatTokens).toHaveLength(5);
+    expect(new Set(sameChatTokens).size).toBe(1);
+
+    // 2. Fire 2 concurrent first requests of TWO DIFFERENT new chats -> land on 2 DIFFERENT accounts (balanced)!
+    batchGate = new Promise<void>((r) => { releaseBatch = r; });
+    const two = [
+      call(hub, "POST", "/p/claude/v1/messages", {
+        key: user.key,
+        headers: { "x-helm-chat": "thr_bal_a" },
+        body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "bal-a" }] },
+      }),
+      call(hub, "POST", "/p/claude/v1/messages", {
+        key: user.key,
+        headers: { "x-helm-chat": "thr_bal_b" },
+        body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "bal-b" }] },
+      }),
+    ];
+    await Bun.sleep(20);
+    releaseBatch();
+    const resTwo = await Promise.all(two);
+    expect(resTwo.every((r) => r.status === 200)).toBe(true);
+    expect(seenByChat.get("bal-a")?.[0]).not.toBe(seenByChat.get("bal-b")?.[0]);
+
+    // 3. When the reserved account fails (429), it gives up the reservation and fails over cleanly!
+    failFirstAccount = true;
+    // Give at_1 the highest room so a fresh chat reserves at_1 first, then fails over to another account.
+    const a1 = hub.store.listProviderAccounts(prov.id).find((a) => a.accessToken === "at_1")!;
+    hub.store.updateProviderAccountQuota(a1.id, { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 99 }] }, now);
+    batchGate = Promise.resolve();
+    const failOverRes = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_fail_reserve" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "fail-reserve" }] },
+    });
+    expect(failOverRes.status).toBe(200);
+    const failAttempts = seenByChat.get("fail-reserve") ?? [];
+    expect(failAttempts[0]).toBe("Bearer at_1");
+    expect(failAttempts[1]).not.toBe("Bearer at_1");
+    // Follow-up stays on the new account (not stuck on failed at_1).
+    const followUp = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_fail_reserve" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "fail-reserve-2" }] },
+    });
+    expect(followUp.status).toBe(200);
+    expect(seenByChat.get("fail-reserve-2")).toEqual([failAttempts[1]!]);
+  });
+
+  test("client hanging up mid-stream counts as an answer of that account (chat stays) and never marks the account failed", async () => {
+    let releaseStream!: () => void;
+    const usedTokens: string[] = [];
+
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      usedTokens.push(req.headers.get("authorization") ?? "");
+      const body = JSON.parse(await req.text()) as { stream?: boolean };
+      if (body.stream) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"type":"message_start","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":50}}}\n\n'));
+            new Promise<void>((r) => { releaseStream = r; }).then(() => {
+              try {
+                controller.enqueue(new TextEncoder().encode('data: {"type":"message_delta","usage":{"output_tokens":20}}\n\n'));
+                controller.close();
+              } catch { /* cancelled */ }
+            });
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return Response.json({ id: "m2", model: "claude-sonnet-4-6", usage: { input_tokens: 10, output_tokens: 5 } });
+    };
+
+    const hub = makeHub({ fetch: fakeFetch });
+    const user = await createUser(hub, "ana@example.com");
+    const prov = hub.store.ensurePooledProvider("claude").provider;
+    const now = new Date().toISOString();
+    const a1 = hub.store.createProviderAccount({
+      providerId: prov.id,
+      label: "A1",
+      accessToken: "at_hangup_1",
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 90 }] },
+      quotaUpdatedAt: now,
+    });
+    const a2 = hub.store.createProviderAccount({
+      providerId: prov.id,
+      label: "A2",
+      accessToken: "at_hangup_2",
+      quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 50 }] },
+      quotaUpdatedAt: now,
+    });
+
+    const res = await hub.fetch(
+      new Request("http://hub.local/p/claude/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${user.key}`, "content-type": "application/json", "x-helm-chat": "thr_hangup" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      }),
+    );
+    const reader = res.body!.getReader();
+    await reader.read();
+    // Hang up mid-stream!
+    await reader.cancel();
+    releaseStream();
+
+    // Account a1 has ZERO error, ZERO cooldown, and inUse back to 0!
+    const a1After = hub.store.getProviderAccount(a1.id)!;
+    expect(a1After.lastError).toBeNull();
+    expect(a1After.cooldownUntil).toBeNull();
+    const admin = await call(hub, "GET", "/api/admin/providers", { key: hub.adminKey });
+    expect((admin.json.items[0].accounts as Json[]).find((x) => x.id === a1.id)?.inUse).toBe(0);
+
+    // Even if a2 now has MORE room, the follow-up turn of thr_hangup STAYS on a1!
+    hub.store.updateProviderAccountQuota(a1.id, { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 20 }] }, now);
+    hub.store.updateProviderAccountQuota(a2.id, { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: 95 }] }, now);
+    const followUp = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_hangup" },
+      body: { model: "claude-sonnet-4-6", stream: false, messages: [{ role: "user", content: "next" }] },
+    });
+    expect(followUp.status).toBe(200);
+    expect(usedTokens).toEqual(["Bearer at_hangup_1", "Bearer at_hangup_1"]);
+  });
 });
