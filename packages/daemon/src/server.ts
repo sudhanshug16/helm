@@ -1034,10 +1034,16 @@ export class HelmDaemon {
     try {
       await this.apps?.sync.onLeaveCompany(reason);
     } finally {
+      void this.hubClient.refreshLlm(0).then(() => this.checkHarnesses()).catch(() => undefined);
       if (opts.publishSignedOut) {
         this.hub.publish({ type: "hub.signed_out", message: reason ?? "Signed out of your company Hub." });
       }
     }
+  }
+
+  /** Re-check which local and Hub-backed harnesses this pod can offer right now. */
+  refreshHarnesses(): Promise<void> {
+    return this.checkHarnesses();
   }
 
   /** `threads.send` that also asks the Chat Titler to name a new chat after its first (waking) owner message. */

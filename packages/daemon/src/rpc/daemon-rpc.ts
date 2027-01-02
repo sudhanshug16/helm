@@ -506,7 +506,10 @@ export const DaemonMethods = {
   "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names(), localOnly: d.secrets.localOnlyNames() })),
   "secrets.delete": system(DaemonSystemMethods["secrets.delete"], (p, d) => {
     const existed = d.secrets.names().includes(p.name);
-    if (existed) d.secrets.delete(p.name);
+    if (existed) {
+      d.secrets.delete(p.name);
+      if (d.hubClient.getConfig().apiKeyRef === `secret:${p.name}`) void d.refreshHarnesses();
+    }
     return { deleted: existed };
   }),
 } satisfies Record<string, DaemonMethod<any>>;
