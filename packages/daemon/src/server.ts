@@ -2672,7 +2672,7 @@ export class HelmDaemon {
               }),
               { status: 401 },
             );
-          } else if (tracked.signal && c.res?.body) {
+          } else if (tracked.signal && c.res?.body && c.req.path !== "/api/rpc") { // an RPC reply is complete in memory: it keeps its length
             const origRes = c.res;
             const origBody = origRes.body!;
             c.res = new Response(abortableReadableStream(origBody, tracked.signal, tracked.release), {
