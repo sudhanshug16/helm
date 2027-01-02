@@ -52,7 +52,7 @@ describe("dashboard HTML: Providers tab, OAuth controls, USD limits & strict CSP
     expect(() => new Function(script)).not.toThrow();
   });
 
-  test("includes Providers tab, Add Provider form, OAuth controls, quota refresh & explicit URL hints", () => {
+  test("includes pooled Providers cards, sub-choice add flow, plain account states, and no slug field for built-in providers", () => {
     const html = renderDashboardHtml();
 
     // Providers tab registered right after overview and gated to admins alongside users.
@@ -60,56 +60,43 @@ describe("dashboard HTML: Providers tab, OAuth controls, USD limits & strict CSP
     expect(html).toContain('providers: "Providers"');
     expect(html).toContain('var ADMIN_TABS = { providers: true, users: true, audit: true }');
 
-    // Add Provider form with type selector, slug input, live /p/<slug> preview, and conditional fields.
+    // Three fixed pooled providers + one sentence on each card + Other servers section.
+    expect(html).toContain('var POOLED_TYPES = ["claude", "codex", "antigravity"]');
+    expect(html).toContain("New chats go to the account with the most room. A chat stays with its account.");
+    expect(html).toContain("Other servers");
+    expect(html).toContain("Add another server");
     expect(html).toContain('id="create-provider"');
-    expect(html).toContain('value="claude"');
-    expect(html).toContain('value="codex"');
-    expect(html).toContain('value="antigravity"');
-    expect(html).toContain('value="openai_compatible"');
-    expect(html).toContain('data-prov-slug-input="1"');
-    expect(html).toContain('id="prov-slug-preview"');
-    expect(html).toContain('data-prov-cond="openai_compatible"');
-    expect(html).toContain('data-prov-cond="antigravity"');
-    expect(html).toContain('name="baseUrl"');
-    expect(html).toContain('name="apiKey"');
-    expect(html).toContain('name="models"');
-    expect(html).toContain('name="clientVariant"');
-    expect(html).toContain('value="consumer"');
-    expect(html).toContain('value="unified"');
+    expect(html).not.toContain('data-prov-type-select="1"');
 
-    // Explicit endpoint URL + quick CLI hints.
-    expect(html).toContain("Explicit Endpoint URL");
-    expect(html).toContain("helm hub setup claude --provider ");
-    expect(html).toContain("helm hub setup codex --provider ");
-    expect(html).toContain("helm hub setup antigravity --provider ");
-    expect(html).toContain("OPENAI_BASE_URL=");
-    expect(html).toContain("API key configured");
-
-    // Provider CRUD + stats endpoints.
-    expect(html).toContain('"/api/admin/providers"');
-    expect(html).toContain('"/api/admin/providers/"');
-    expect(html).toContain('"/stats/refresh"');
-    expect(html).toContain('"/api/admin/providers/stats?refresh=1"');
-    expect(html).toContain("Refresh stats");
-
-    // OAuth inline connect flow + CLI auth tip.
-    expect(html).toContain("Connect OAuth Account");
+    // Add another account + Subscription / API key sub-choice + OAuth + duplicate/expired/last-account messages.
+    expect(html).toContain("Add another account");
+    expect(html).toContain('data-act="prov-add-mode"');
     expect(html).toContain('"/oauth/start"');
     expect(html).toContain('"/oauth/complete"');
     expect(html).toContain('data-oauth-callback="');
-    expect(html).toContain("Complete OAuth");
+    expect(html).toContain("Finish sign-in");
     expect(html).toContain('target="_blank" rel="noopener noreferrer"');
+    expect(html).toContain("This account is already here. Its sign-in was renewed.");
+    expect(html).toContain("This sign-in link expired. Start a fresh one to try again.");
     expect(html).toContain("helm hub auth ");
+    expect(html).toContain("helm hub setup ");
 
-    // Account management controls + stale stats cache reset on viewProviders reload.
-    expect(html).toContain('"/accounts/"');
-    expect(html).toContain('"/refresh"');
-    expect(html).toContain("Refresh token");
+    // Plain account states, running now / chats in 24 h, card switch, and stale stats cache reset.
+    expect(html).toContain("Resting until ");
+    expect(html).toContain(" rest until ");
+    expect(html).toContain("Sign in again");
+    expect(html).toContain("running now");
+    expect(html).toContain("chats in 24 h");
+    expect(html).toContain('role="switch"');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('"/api/admin/providers"');
+    expect(html).toContain('"/stats/refresh"');
+    expect(html).toContain('"/api/admin/providers/stats?refresh=1"');
     expect(html).toContain("async function viewProviders()");
     expect(html).toMatch(/async function viewProviders\(\)\s*\{[\s\S]*?prov\.statsById\s*=\s*\{\};/);
   });
 
-  test("includes 5h / weekly / monthly USD budget controls in Create User and Edit User", () => {
+  test("includes 5h / weekly / monthly USD budget controls and provider checkboxes in Create User and Edit User", () => {
     const html = renderDashboardHtml();
 
     // Create user form inputs.
@@ -120,12 +107,15 @@ describe("dashboard HTML: Providers tab, OAuth controls, USD limits & strict CSP
     expect(html).toContain("Weekly (7d) USD Limit ($)");
     expect(html).toContain("Monthly USD Limit ($)");
 
-    // Inline edit user inputs + summary formatter.
+    // Inline edit user inputs + named provider checkboxes (no raw slug text inputs).
     expect(html).toContain('data-limit-5h-for="');
     expect(html).toContain('data-limit-weekly-for="');
     expect(html).toContain('data-limit-monthly-for="');
     expect(html).toContain('data-limit-for="');
-    expect(html).toContain('data-providers-for="');
+    expect(html).toContain("data-prov-check-for");
+    expect(html).toContain("data-invite-prov");
+    expect(html).not.toContain('data-providers-for="');
+    expect(html).not.toContain("comma-separated slugs");
     expect(html).toContain(" / 5h");
     expect(html).toContain(" / 7d");
     expect(html).toContain("Save limits");
@@ -703,6 +693,126 @@ describe("usage dashboard: bird's-eye team budgets, quota health & member USD ba
     expect(html).toContain("55% used");
     expect(html).toContain("upstream 502 during refresh");
   });
+
+  test("renders usage per account within each provider (share, cache hit, XSS escaping) for admins only", () => {
+    const analyticsWithAccounts = {
+      ...baseAnalytics,
+      byAccount: [
+        {
+          ...baseCounters,
+          provider: "claude",
+          accountId: "acc_c1",
+          accountLabel: "Ana <script>Work",
+          accountEmail: "ana@example.com",
+          requests: 30,
+          inputTokens: 600_000,
+          outputTokens: 150_000,
+          cacheReadTokens: 480_000,
+          cacheHitRate: 0.8,
+          estimatedCostUsd: 24.0,
+        },
+        {
+          ...baseCounters,
+          provider: "claude",
+          accountId: "acc_c2",
+          accountLabel: "Ben Team",
+          accountEmail: "ben@example.com",
+          requests: 20,
+          inputTokens: 200_000,
+          outputTokens: 50_000,
+          cacheReadTokens: 150_000,
+          cacheHitRate: 0.75,
+          estimatedCostUsd: 8.0,
+        },
+        {
+          ...baseCounters,
+          provider: "codex",
+          accountId: "acc_x1",
+          accountLabel: "Codex Seat",
+          accountEmail: "codex@example.com",
+          requests: 15,
+          inputTokens: 300_000,
+          outputTokens: 100_000,
+          cacheReadTokens: 200_000,
+          cacheHitRate: 0.667,
+          estimatedCostUsd: 10.5,
+        },
+      ],
+    };
+
+    const logsWithAcct = {
+      total: 1,
+      limit: 25,
+      offset: 0,
+      rows: [
+        {
+          ...baseCounters,
+          id: "log_1",
+          createdAt: new Date(NOW).toISOString(),
+          userId: "usr_1",
+          userName: "Ana",
+          email: "ana@example.com",
+          kind: "llm",
+          provider: "claude",
+          model: "claude-sonnet-4-6",
+          serviceTier: "",
+          upstream: "native:claude",
+          accountId: "acc_c1",
+          statusCode: 200,
+          requests: 1,
+          latencyMs: 320,
+          ttftMs: 80,
+        },
+      ],
+    };
+
+    const adminHtml = U.render(analyticsWithAccounts, logsWithAcct, {
+      range: "30d",
+      filters: {},
+      metric: "tokens",
+      isAdmin: true,
+      providerStats: {
+        items: [
+          {
+            providerId: "prv_claude",
+            slug: "claude",
+            name: "Claude",
+            type: "claude",
+            enabled: true,
+            accounts: [
+              { id: "acc_c1", label: "Ana <script>Work", email: "ana@example.com", planType: "max", disabled: false, chats: 12, inUse: 2, limits: [] },
+            ],
+          },
+        ],
+      },
+      now: NOW,
+    });
+
+    expect(adminHtml).toContain("Usage by account");
+    expect(adminHtml).toContain("3 accounts");
+    expect(adminHtml).toContain("share in Claude");
+    expect(adminHtml).toContain("share in Codex");
+    expect(adminHtml).toContain("Ana &lt;script&gt;Work");
+    expect(adminHtml).not.toContain("Ana <script>Work");
+    expect(adminHtml).toContain("ana@example.com");
+    expect(adminHtml).toContain("Ben Team");
+    expect(adminHtml).toContain("75%");
+    expect(adminHtml).toContain("25%");
+    expect(adminHtml).toContain("$24.00");
+    expect(adminHtml).toContain("$8.00");
+    expect(adminHtml).toContain("2 running now");
+    expect(adminHtml).toContain("12 chats in 24 h");
+
+    const memberHtml = U.render(analyticsWithAccounts, logsWithAcct, {
+      range: "30d",
+      filters: {},
+      metric: "tokens",
+      isAdmin: false,
+      now: NOW,
+    });
+    expect(memberHtml).not.toContain("Usage by account");
+    expect(memberHtml).not.toContain("Ben Team");
+  });
 });
 
 describe("dashboard runtime execution: every admin tab and provider type renders with zero ReferenceErrors", () => {
@@ -820,31 +930,31 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     };
     await flush();
 
-    // 1. Initial `#providers` tab must render all 4 providers (including Antigravity) with zero errors.
+    // 1. Initial `#providers` tab renders Claude, Codex, Antigravity cards + Other servers with zero errors.
     expect(viewEl.innerHTML).not.toContain("color:var(--danger)");
     expect(viewEl.innerHTML).not.toContain("is not defined");
     expect(rootEl.innerHTML).toContain(`Helm Hub <small>${HUB_VERSION}</small>`);
-    expect(viewEl.innerHTML).toContain("Team Claude");
-    expect(viewEl.innerHTML).toContain("Team Codex");
-    expect(viewEl.innerHTML).toContain("Team Antigravity");
+    expect(viewEl.innerHTML).toContain('data-provider-type="claude"');
+    expect(viewEl.innerHTML).toContain('data-provider-type="codex"');
+    expect(viewEl.innerHTML).toContain('data-provider-type="antigravity"');
+    expect(viewEl.innerHTML).toContain("New chats go to the account with the most room. A chat stays with its account.");
     expect(viewEl.innerHTML).toContain("OpenRouter");
-    expect(viewEl.innerHTML).toContain("/p/agy-main");
-    expect(viewEl.innerHTML).toContain("OAuth client configured");
     expect(viewEl.innerHTML).not.toContain("test-ag-secret");
     expect(viewEl.innerHTML).not.toContain("sk-or-test-key");
 
-    // 2. Toggle Edit form open on the Antigravity provider card via real delegated click handler.
+    // 2. Toggle Edit form open on the OpenRouter (openai_compatible) server card via real delegated click handler.
+    const openRouter = hub.store.getProviderBySlug("openrouter")!;
     const clickTarget = {
-      dataset: { act: "prov-edit-toggle", prov: agy.id },
+      dataset: { act: "prov-edit-toggle", prov: openRouter.id },
       closest: (sel: string) => (sel.includes("[data-act]") ? clickTarget : null),
     };
     for (const fn of listeners.click ?? []) fn({ target: clickTarget, preventDefault() {} });
     await flush();
     expect(providersRootEl.innerHTML).not.toContain("color:var(--danger)");
-    expect(providersRootEl.innerHTML).toContain(`data-edit-provider="${agy.id}"`);
-    expect(providersRootEl.innerHTML).toContain('name="oauthClientId"');
-    expect(providersRootEl.innerHTML).toContain("test-ag-id");
-    expect(providersRootEl.innerHTML).not.toContain("test-ag-secret");
+    expect(providersRootEl.innerHTML).toContain(`data-edit-provider="${openRouter.id}"`);
+    expect(providersRootEl.innerHTML).toContain("https://openrouter.ai/api/v1");
+    expect(providersRootEl.innerHTML).not.toContain("sk-or-test-key");
+    void agy;
 
     // 3. Switch across every single admin tab and confirm zero runtime errors.
     for (const tab of ["overview", "setup", "apps", "users", "cloud", "usage", "automations", "events", "issues", "audit", "providers"]) {
@@ -981,5 +1091,266 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     expect(viewEl.innerHTML).toContain("Phone");
     await click("dismiss-reveal");
     expect(viewEl.innerHTML).not.toContain(made);
+  });
+
+  test("pooled Providers flows: empty cards, all account states, duplicate renewal, expired sign-in, and removing the last account", async () => {
+    const html = renderDashboardHtml();
+    const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? "";
+    const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+
+    const nowMs = Date.now();
+    const inTwoHours = new Date(nowMs + 2 * 3_600_000).toISOString();
+    const restUntilIso = new Date(nowMs + 45 * 60_000).toISOString();
+    const hh = String(new Date(restUntilIso).getHours()).padStart(2, "0");
+    const mm = String(new Date(restUntilIso).getMinutes()).padStart(2, "0");
+    const restClock = `${hh}:${mm}`;
+
+    let providersData: Array<Record<string, unknown>> = [
+      {
+        id: "prv_claude",
+        slug: "claude",
+        name: "Claude",
+        type: "claude",
+        enabled: true,
+        endpointUrl: "https://hub.test/p/claude",
+        protocol: "anthropic",
+        accountCount: 3,
+        activeAccountCount: 2,
+        accounts: [
+          {
+            id: "acc_ana",
+            providerId: "prv_claude",
+            kind: "subscription",
+            label: "Ana <img src=x>Work",
+            email: "ana@example.com",
+            planType: "max",
+            disabled: false,
+            chats: 9,
+            inUse: 2,
+            limits: [],
+            cooldownUntil: null,
+            lastError: null,
+            quota: {
+              planType: "max",
+              windows: [{ name: "five_hour", label: "5-hour", usedPercent: 35, resetAt: inTwoHours }],
+              fetchedAt: new Date(nowMs - 60_000).toISOString(),
+              source: "poll",
+            },
+          },
+          {
+            id: "acc_rest",
+            providerId: "prv_claude",
+            kind: "subscription",
+            label: "Ben Seat",
+            email: "ben@example.com",
+            planType: "pro",
+            disabled: false,
+            chats: 4,
+            inUse: 0,
+            limits: [{ group: "*", until: restUntilIso }],
+            cooldownUntil: restUntilIso,
+            lastError: "HTTP 429 rate limited",
+            quota: null,
+          },
+          {
+            id: "acc_off",
+            providerId: "prv_claude",
+            kind: "subscription",
+            label: "Paused Seat",
+            email: "paused@example.com",
+            planType: "pro",
+            disabled: true,
+            chats: 0,
+            inUse: 0,
+            limits: [],
+            cooldownUntil: null,
+            lastError: null,
+            quota: null,
+          },
+        ],
+      },
+      {
+        id: "prv_agy",
+        slug: "antigravity",
+        name: "Antigravity",
+        type: "antigravity",
+        enabled: true,
+        endpointUrl: "https://hub.test/p/antigravity",
+        protocol: "gemini",
+        accountCount: 2,
+        activeAccountCount: 2,
+        accounts: [
+          {
+            id: "acc_agy_1",
+            providerId: "prv_agy",
+            kind: "subscription",
+            label: "Cara Google",
+            email: "cara@example.com",
+            planType: "pro",
+            disabled: false,
+            chats: 5,
+            inUse: 1,
+            limits: [{ group: "claude", until: restUntilIso }],
+            cooldownUntil: null,
+            lastError: null,
+            quota: {
+              windows: [{ name: "gemini-pro", label: "Gemini Pro", remainingPercent: 80, resetAt: inTwoHours }],
+              fetchedAt: new Date(nowMs - 120_000).toISOString(),
+              source: "poll",
+            },
+          },
+          {
+            id: "acc_agy_expired",
+            providerId: "prv_agy",
+            kind: "subscription",
+            label: "Dan Old",
+            email: "dan@example.com",
+            planType: "pro",
+            disabled: false,
+            chats: 0,
+            inUse: 0,
+            limits: [],
+            cooldownUntil: null,
+            lastError: "token refresh failed: invalid_grant",
+            quota: null,
+          },
+        ],
+      },
+    ];
+
+    let completeMode: "renew" | "expired" = "renew";
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+
+    const viewEl = { id: "view", innerHTML: "", querySelectorAll: () => [] };
+    const providersRootEl = { id: "providers-root", innerHTML: "" };
+    const rootEl = { id: "app", innerHTML: "" };
+    const toastEl = { id: "toast", textContent: "", classList: { add() {}, remove() {} } };
+    const listeners: Record<string, ((ev: unknown) => void)[]> = {};
+    const storage = new Map<string, string>([["helm-hub-key", "admin-test-key"]]);
+    let cbInputValue = "http://localhost:1455/callback?code=ok&state=st1";
+
+    const win: Record<string, unknown> = {
+      location: { origin: "https://hub.test", hash: "#providers" },
+      sessionStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      navigator: { onLine: true, clipboard: { writeText: async () => {} } },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => { (listeners[type] ??= []).push(fn); },
+      history: { replaceState: () => {} },
+      confirm: () => true,
+      fetch: async (path: string, init?: { method?: string; body?: string }) => {
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(init.body) : undefined;
+        calls.push({ method, path, body });
+        if (path === "/api/session") return jsonRes({ kind: "admin", role: "admin", isAdmin: true, user: null, hubVersion: "0.2.16" });
+        if (path === "/api/approvals") return jsonRes({ items: [] });
+        if (path === "/api/admin/providers" && method === "GET") return jsonRes({ items: providersData });
+        if (path === "/api/admin/providers" && method === "POST") {
+          const created = { id: `prv_${body.type}`, slug: body.slug, name: body.name, type: body.type, enabled: true, accounts: [], accountCount: 0, activeAccountCount: 0 };
+          providersData.push(created);
+          return jsonRes({ provider: created }, 201);
+        }
+        if (path === "/api/admin/providers/prv_claude/oauth/start" && method === "POST") {
+          return jsonRes({ sessionId: "oas_1", state: "st1", authorizeUrl: "https://auth.example.com/claude", redirectUri: "http://localhost:1455/callback" });
+        }
+        if (path === "/api/admin/providers/prv_claude/oauth/complete" && method === "POST") {
+          if (completeMode === "expired") return jsonRes({ error: "invalid or expired OAuth session" }, 400);
+          return jsonRes({ account: { id: "acc_ana", email: "ana@example.com", label: "Ana Work" }, renewed: true }, 201);
+        }
+        if (path === "/api/admin/providers/prv_codex" && method === "PATCH") {
+          const p = providersData.find((x) => x.id === "prv_codex")!;
+          p.enabled = body.enabled;
+          return jsonRes({ provider: p });
+        }
+        if (path.startsWith("/api/admin/providers/prv_claude/accounts/") && method === "DELETE") {
+          const id = path.split("/").pop();
+          const cl = providersData.find((x) => x.id === "prv_claude")!;
+          cl.accounts = (cl.accounts as Array<{ id: string }>).filter((a) => a.id !== id);
+          return jsonRes({ ok: true });
+        }
+        return jsonRes({ error: "not found" }, 404);
+      },
+      setTimeout, clearTimeout, encodeURIComponent, decodeURIComponent, URL, URLSearchParams, Date, Math, JSON,
+      Object, Array, Number, String, Boolean, RegExp, Error, Promise, Set, Map, Intl, parseInt, parseFloat, isFinite, isNaN,
+    };
+    win.window = win;
+    win.self = win;
+    win.globalThis = win;
+    win.document = {
+      documentElement: { setAttribute() {}, removeAttribute() {} },
+      getElementById: (id: string) => {
+        if (id === "app") return rootEl;
+        if (id === "view") return viewEl;
+        if (id === "providers-root") return providersRootEl;
+        if (id === "toast") return toastEl;
+        return null;
+      },
+      querySelector: (sel: string) => {
+        if (sel.includes("data-oauth-callback")) return { value: cbInputValue };
+        if (sel.includes("data-oauth-label")) return { value: "" };
+        return null;
+      },
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: (ev: unknown) => void) => { (listeners[type] ??= []).push(fn); },
+    };
+
+    vm.runInContext(script, vm.createContext(win));
+    const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 4)); };
+    await flush();
+
+    // 1. All 3 cards render even though Codex has no provider row yet.
+    const rendered = viewEl.innerHTML;
+    expect(rendered).toContain('data-provider-type="claude"');
+    expect(rendered).toContain('data-provider-type="codex"');
+    expect(rendered).toContain('data-provider-type="antigravity"');
+    expect(rendered).toContain("No Codex account yet.");
+    // Plain states, XSS escaping, running now / chats in 24 h, resets in 2 h.
+    expect(rendered).toContain("Ana &lt;img src=x&gt;Work");
+    expect(rendered).not.toContain("<img src=x>");
+    expect(rendered).toContain(">Ready<");
+    expect(rendered).toContain(`>Resting until ${restClock}<`);
+    expect(rendered).toContain(`>Claude models rest until ${restClock}<`);
+    expect(rendered).toContain(">Sign in again<");
+    expect(rendered).toContain(">Off<");
+    expect(rendered).toContain("2 running now");
+    expect(rendered).toContain("9 chats in 24 h");
+    expect(rendered).toContain("resets in 2 h");
+    expect(rendered).toContain("Add another account");
+
+    const click = async (dataset: Record<string, string>) => {
+      const target = { dataset, closest: (sel: string) => (sel.includes("[data-act]") ? target : null) };
+      for (const fn of listeners.click ?? []) fn({ target, preventDefault() {} });
+      await flush();
+    };
+
+    // 2. Open "Add another account" on Claude -> sub-choice Subscription / API key -> expired OAuth error -> renew duplicate account.
+    await click({ act: "prov-add-open", type: "claude", prov: "prv_claude" });
+    expect(providersRootEl.innerHTML).toContain("Subscription");
+    expect(providersRootEl.innerHTML).toContain("API key");
+    expect(providersRootEl.innerHTML).toContain("Open Claude sign-in");
+
+    completeMode = "expired";
+    await click({ act: "oauth-complete", type: "claude" });
+    expect(providersRootEl.innerHTML).toContain("This sign-in link expired. Start a fresh one to try again.");
+    expect(providersRootEl.innerHTML).toContain("Start fresh sign-in");
+
+    completeMode = "renew";
+    await click({ act: "oauth-complete", type: "claude" });
+    expect(viewEl.innerHTML).toContain("This account is already here. Its sign-in was renewed.");
+
+    // 3. Pausing placeholder Codex card creates its row and turns it off.
+    await click({ act: "prov-toggle", type: "codex", prov: "", enabled: "1" });
+    expect(calls.some((c) => c.method === "POST" && c.path === "/api/admin/providers" && (c.body as { slug?: string })?.slug === "codex")).toBe(true);
+    expect(calls.some((c) => c.method === "PATCH" && c.path === "/api/admin/providers/prv_codex" && (c.body as { enabled?: boolean })?.enabled === false)).toBe(true);
+    expect(viewEl.innerHTML).toContain("Codex is paused.");
+
+    // 4. Removing the last remaining account on Claude shows a clear warning and notice.
+    const claude = providersData.find((x) => x.id === "prv_claude")!;
+    claude.accounts = [(claude.accounts as Array<{ id: string }>)[0]!];
+    await click({ act: "refresh" });
+    await click({ act: "acct-remove-ask", key: "claude:acc_ana" });
+    expect(providersRootEl.innerHTML).toContain("This is the last Claude account.");
+    await click({ act: "acct-delete", prov: "prv_claude", acct: "acc_ana", type: "claude", last: "1" });
+    expect(viewEl.innerHTML).toContain("Last Claude account removed.");
+    expect(viewEl.innerHTML).toContain("No Claude account yet.");
   });
 });
