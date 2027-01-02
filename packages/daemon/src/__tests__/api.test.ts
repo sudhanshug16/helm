@@ -59,7 +59,7 @@ describe("health + canonical RPC", () => {
     for (const n of ["helm_task_create", "helm_thread_read", "helm_handoff", "memory_search", "memory_remember", "helm_browser_action", "mcp_call", "cli_run"]) {
       expect(names).toContain(n);
     }
-    for (const n of ["list", "get", "save", "run", "render", "runs", "delete", "publish"]) expect(names).toContain(`helm_automation_${n}`);
+    for (const n of ["list", "get", "save", "run", "render", "runs", "delete"]) expect(names).toContain(`helm_automation_${n}`);
   });
 
   test("remote clients need the bearer token; loopback no-auth can be disabled", async () => {

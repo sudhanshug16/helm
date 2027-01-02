@@ -242,13 +242,15 @@ describe("S25: random play with the real clock, due times and events", () => {
         trouble(w);
         await w.play(100 * SECOND);
       }
-      // Pause the schedule so no new due times arrive while we settle, then heal everything.
       const untilAt = new Date(w.now);
       w.heal();
       await w.play(20 * SECOND);
-      w.pods[0]!.core.saveTrigger({ id: schedule.id, enabled: false });
       const rows = (pod: Computer) => pod.core.listRuns({ limit: 200 }).items.map((r) => [r.id, r.status, r.podId, r.epoch, r.summary]).sort();
       const settled = () => w.pods.every((p) => p.helmd && p.core.listActiveRuns().length === 0 && JSON.stringify(rows(p)) === JSON.stringify(rows(w.pods[0]!)));
+      // Pausing calls off what still waits, and rightly: so the schedule is paused when nothing does.
+      await w.play(10 * MINUTE, settled);
+      expect(settled()).toBe(true);
+      w.pods[0]!.core.saveTrigger({ id: schedule.id, enabled: false });
       await w.play(10 * MINUTE, settled);
       expect(settled()).toBe(true);
       expect(w.wrong).toEqual([]);
