@@ -175,10 +175,19 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
     return nice ? nice.charAt(0).toUpperCase() + nice.slice(1) : tool;
   };
 
+  const formatConnectionList = (): string => {
+    const names = [...connections.values()]
+      .sort((a, b) => a.slot.localeCompare(b.slot))
+      .map((c) => c.name);
+    if (names.length === 0) return "your connected tools";
+    if (names.length === 1) return names[0]!;
+    if (names.length === 2) return `${names[0]} and ${names[1]}`;
+    return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
+  };
+
   for (const [qid, q] of Object.entries(doc.queries)) {
     if (q.kind === "script") {
-      const niceScript = q.automationId.replace(/[_-]+/g, " ").trim();
-      reads.add(`Runs a read-only check (${niceScript || q.automationId})`);
+      reads.add(`Runs its own code. Can read everything that ${formatConnectionList()} lets you read.`);
       readKeys.add(`script:${q.automationId}`);
       scriptQueries.set(qid, {
         automationId: q.automationId,

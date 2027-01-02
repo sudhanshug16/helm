@@ -667,7 +667,7 @@ export const AppCodeComponentSchema = z.strictObject({
 });
 export type AppCodeComponent = z.infer<typeof AppCodeComponentSchema>;
 
-/** Live structured UI blocks produced by a `kind: "script"` source (`render(ctx)` / `onAction(ctx, action, payload)`). */
+/** Live structured UI blocks produced by a strictly read-only `kind: "script"` source (`render(ctx)` / `run(ctx)`). Interactive buttons/forms name declared `doc.actions`. */
 export const AppBlocksComponentSchema = z.strictObject({
   type: z.literal("blocks"),
   title: z.string().trim().max(120).optional(),

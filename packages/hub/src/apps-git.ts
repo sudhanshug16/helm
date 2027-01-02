@@ -737,6 +737,25 @@ export function inspectAndAssembleAppCommit(repoPath: string, commitOid: string)
 // ---------------------------------------------------------------------------
 
 /**
+ * Describe any added or changed script query between `previousDoc` and `nextDoc`.
+ * First scripts and changed scripts ALWAYS require admin approval (trusted author or not).
+ */
+export function describeScriptChanges(previousDoc: AppDoc | null, nextDoc: AppDoc): string[] {
+  const prev = previousDoc ? summarizeAppCapabilities(previousDoc) : null;
+  const next = summarizeAppCapabilities(nextDoc);
+  const reasons: string[] = [];
+  for (const [qid, nextScript] of [...next.scriptQueries.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const prevScript = prev?.scriptQueries.get(qid);
+    if (!prevScript) {
+      reasons.push(`Adds script "${nextScript.automationId}".`);
+    } else if (prevScript.sig !== nextScript.sig) {
+      reasons.push(`Changes script "${nextScript.automationId}".`);
+    }
+  }
+  return reasons;
+}
+
+/**
  * Describe every capability change that requires admin approval even from a trusted author,
  * returning one plain-English sentence per change (using normalized values, never glued strings).
  */
@@ -769,14 +788,7 @@ export function describeRiskyChanges(previousDoc: AppDoc | null, nextDoc: AppDoc
   }
 
   // 2. Script sources: any new or changed script.
-  for (const [qid, nextScript] of [...next.scriptQueries.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const prevScript = prev?.scriptQueries.get(qid);
-    if (!prevScript) {
-      reasons.push(`Adds script "${nextScript.automationId}".`);
-    } else if (prevScript.sig !== nextScript.sig) {
-      reasons.push(`Changes script "${nextScript.automationId}".`);
-    }
-  }
+  reasons.push(...describeScriptChanges(previousDoc, nextDoc));
 
   // 3. Write actions: new write action, changed connection/tool, changed fixed arguments, or weaker confirmation.
   for (const [key, nextAct] of [...next.writeActions.entries()].sort(([a], [b]) => a.localeCompare(b))) {
@@ -808,7 +820,10 @@ export function describeRiskyChanges(previousDoc: AppDoc | null, nextDoc: AppDoc
 
 /**
  * Determine whether a share requires admin approval.
- * - Editors & admins (on own device, never cloud container) publish live immediately.
+ * - Admins (on own device, never cloud container) publish live immediately.
+ * - A first script or a changed script ALWAYS requires an admin, whether the author
+ *   is an editor, trusted author, or person.
+ * - Editors publish non-script releases live immediately.
  * - Non-editors require admin approval UNLESS `authorUser.trustedAppAuthor` is true
  *   AND the release has no risky capability changes (new connection, changed connection
  *   address/template/command, new/changed script, new write action, changed write tool
@@ -821,6 +836,13 @@ export function detectApprovalRequirement(
   nextDoc: AppDoc,
   opts: { previousAudience?: HubAppAudience | null; nextAudience?: HubAppAudience } = {},
 ): string | null {
+  if (isAdmin(principal)) return null;
+
+  const scriptReasons = describeScriptChanges(previousDoc, nextDoc);
+  if (scriptReasons.length > 0 && isEditor(principal)) {
+    return `${scriptReasons.join(" ")} Adding or changing a script always requires admin approval.`;
+  }
+
   if (isEditor(principal)) return null;
 
   const reasons: string[] = [];
@@ -2498,11 +2520,16 @@ export function validateAppPreReceive(
       }
     }
 
-    // Enforce admin-locked app fields for non-admin pushers.
-    if (tipDoc && opts.role && opts.role !== "admin" && opts.appLocks && opts.appLocks.length > 0 && u.oldOid !== ZERO_OID) {
-      const prevInspected = inspectAndAssembleAppCommit(repoPath, u.oldOid);
-      if (prevInspected.ok) {
-        const violations = findLockedChanges(opts.appLocks, prevInspected.doc, tipDoc, { itemKind: "app" });
+    // Enforce admin-locked app fields and admin-only script changes for non-admin pushers.
+    if (tipDoc && opts.role && opts.role !== "admin") {
+      const prevInspected = u.oldOid !== ZERO_OID ? inspectAndAssembleAppCommit(repoPath, u.oldOid) : null;
+      const prevDoc = prevInspected && prevInspected.ok ? prevInspected.doc : null;
+      const scriptChanges = describeScriptChanges(prevDoc, tipDoc);
+      if (scriptChanges.length > 0) {
+        errors.push(`${scriptChanges.join(" ")} Adding or changing a script requires admin approval.`);
+      }
+      if (prevDoc && opts.appLocks && opts.appLocks.length > 0) {
+        const violations = findLockedChanges(opts.appLocks, prevDoc, tipDoc, { itemKind: "app" });
         if (violations.length > 0) {
           errors.push(violations[0]?.message ?? "Only admins can change locked parts of this app.");
         }

@@ -1,8 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import {
+  canonicalAppDoc,
+  createBlankApp,
+  type ActionId,
+  type AppId,
+  type ComponentId,
+  type PageId,
+  type QueryId,
+} from "@helm/protocol";
 import { openScreen } from "./helpers/screen";
 import { resetNative } from "./helpers/native-mocks";
+import type { MobileAppHost } from "../components/apps/types";
 
 const { NativeBlocksView } = await import("../components/chat/UiPart");
+const { AppPageRenderer } = await import("../components/apps/AppPageRenderer");
 
 let screen: Awaited<ReturnType<typeof openScreen>> | undefined;
 const settle = () => new Promise((r) => setTimeout(r, 20));
@@ -78,5 +89,111 @@ describe("Mobile NativeBlocksView filters and actions", () => {
     pressByText("Sync now");
     await settle();
     expect(actions).toEqual([{ action: "refresh_queue", payload: undefined }]);
+  });
+
+  test("BlocksPart on mobile replaces undeclared legacy buttons once with Ask Helm notice and runs declared doc.actions", async () => {
+    const appId = "app_mobblk0001" as AppId;
+    const pageId = "pg_mobblk0001" as PageId;
+    const qid = "qry_mobblk0001" as QueryId;
+    const cid = "cmp_mobblk0001" as ComponentId;
+    const declaredId = "act_sync001" as ActionId;
+
+    const doc = createBlankApp({ id: appId, homePageId: pageId, name: "Mobile Blocks" });
+    doc.connections = { ops: { name: "Ops", template: "ops", why: "Ops" } };
+    doc.queries[qid] = { kind: "script", pageId, automationId: "mob-blocks", code: "export async function render(){ return { title: 'x', blocks: [] }; }" };
+    doc.actions = {
+      [declaredId]: {
+        label: "Sync now",
+        connection: "ops",
+        tool: "sync_queue",
+        input: {},
+        confirm: { title: "Sync?" },
+      },
+    };
+    doc.components[cid] = { type: "blocks", title: "Mobile Blocks", query: qid };
+    doc.pages[pageId]!.components.push(cid);
+
+    const ran: { actionKey: string; actionId?: string }[] = [];
+    const fixed: { prompt?: string }[] = [];
+
+    const host: MobileAppHost = {
+      appId,
+      doc: canonicalAppDoc(doc),
+      isCompanyApp: false,
+      loading: false,
+      offline: false,
+      entry: { pageId, params: {}, state: {} },
+      params: {},
+      pageData: {
+        appId,
+        pageId,
+        docHash: "h1",
+        fetchedAt: "2026-04-10T10:00:00.000Z",
+        offline: false,
+        connections: [{ slot: "ops", name: "Ops", why: "Ops", state: "matched", boundConnectionId: "ops", candidates: [] }],
+        warnings: [],
+        sources: {
+          [qid]: {
+            queryId: qid,
+            status: "ok",
+            data: {
+              title: "Mobile Blocks",
+              blocks: [
+                {
+                  type: "header",
+                  title: "Mobile Blocks",
+                  actions: [
+                    { id: "sync", label: "Sync now", action: declaredId },
+                    { id: "old", label: "Legacy Action", action: "old_on_action" },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+      inputs: () => undefined,
+      setInputs: () => {},
+      setPage: () => {},
+      setSort: () => {},
+      resolve: () => ({ kind: "disabled", reason: "none" }),
+      follow: () => {},
+      selected: () => [],
+      toggleSelected: () => {},
+      clearSelected: () => {},
+      runAction: (t) => ran.push({ actionKey: t.actionKey, actionId: t.actionId }),
+      refresh: () => {},
+      reset: () => {},
+      retrySource: () => {},
+      fixWithHelm: (c) => fixed.push(c),
+      tellOwner: () => {},
+      bindSlot: async () => {},
+      loadRecordHistory: async () => [],
+      loadRecordComments: async () => [],
+      lookupRecords: async () => [],
+    };
+
+    screen = await openScreen(<AppPageRenderer host={host} />);
+    await settle();
+
+    const fullText = document.body.textContent ?? "";
+    expect(fullText).toContain("The buttons of this page need to be set up again");
+    expect(fullText).not.toContain("Legacy Action");
+
+    const pressByText = (label: string) => {
+      const target = [...document.querySelectorAll<HTMLElement & { press?: () => void }>('[data-view="Pressable"]')]
+        .find((el) => el.textContent?.trim() === label);
+      expect(target).toBeDefined();
+      target!.press?.();
+    };
+
+    pressByText("Ask Helm to do it");
+    await settle();
+    expect(fixed).toHaveLength(1);
+    expect(fixed[0]!.prompt).toContain("onAction");
+
+    pressByText("Sync now");
+    await settle();
+    expect(ran).toEqual([{ actionKey: declaredId, actionId: declaredId }]);
   });
 });

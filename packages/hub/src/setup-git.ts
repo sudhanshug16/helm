@@ -1890,14 +1890,27 @@ function deterministicLegacyStudioId<T extends string>(prefix: "app" | "pg" | "q
   return `${prefix}_${sha256Hex(`helm-legacy-ui:${prefix}:${seed}`).slice(0, 20)}` as T;
 }
 
+const MAX_LEGACY_HUB_SCRIPT_BYTES = 190_000;
+
+function isSafeLegacyRelPath(relPath: string): boolean {
+  if (!relPath || relPath.includes("\0") || relPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(relPath)) return false;
+  return !relPath.split(/[\\/]+/).some((s) => s === "..");
+}
+
 function buildMigratedUiAppDoc(
   manifest: LegacyAutomationManifest,
   files: Record<string, string>,
 ): { ok: true; doc: AppDoc } | { ok: false; reason: string } {
   const entryFile = manifest.entryFile ?? "index.ts";
+  if (!isSafeLegacyRelPath(entryFile)) {
+    return { ok: false, reason: `Refused unsafe script entry path "${entryFile}".` };
+  }
   const scriptSrc = files[entryFile];
   if (typeof scriptSrc !== "string" || !scriptSrc.trim()) {
     return { ok: false, reason: `Missing script entry file "${entryFile}".` };
+  }
+  if (Buffer.byteLength(scriptSrc, "utf8") > MAX_LEGACY_HUB_SCRIPT_BYTES) {
+    return { ok: false, reason: `Script entry file "${entryFile}" exceeds the ${MAX_LEGACY_HUB_SCRIPT_BYTES}-byte limit.` };
   }
   const scriptSecretIssues = scanRawTextForSecrets(scriptSrc, entryFile);
   if (scriptSecretIssues.length > 0) {
@@ -1941,8 +1954,14 @@ function buildMigratedUiAppDoc(
   };
 
   const uiHtmlName = manifest.uiEntryFile ?? "ui.html";
+  if (manifest.uiEntryFile !== undefined && !isSafeLegacyRelPath(manifest.uiEntryFile)) {
+    return { ok: false, reason: `Refused unsafe UI entry path "${manifest.uiEntryFile}".` };
+  }
   const uiHtml = manifest.uiMode === "sandbox" ? files[uiHtmlName] : undefined;
   if (uiHtml !== undefined) {
+    if (Buffer.byteLength(uiHtml, "utf8") > MAX_LEGACY_HUB_SCRIPT_BYTES) {
+      return { ok: false, reason: `UI entry file "${uiHtmlName}" exceeds the ${MAX_LEGACY_HUB_SCRIPT_BYTES}-byte limit.` };
+    }
     const htmlSecretIssues = scanRawTextForSecrets(uiHtml, uiHtmlName);
     if (htmlSecretIssues.length > 0) {
       return { ok: false, reason: htmlSecretIssues[0]! };
@@ -2150,6 +2169,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
 
         const dirFiles: Record<string, string> = {};
         for (const e of entries) {
+          if (e.mode === "120000" || e.mode === "160000" || e.type !== "blob") continue;
           if (!e.path.startsWith(dirPrefix)) continue;
           const rel = e.path.slice(dirPrefix.length);
           if (!rel || rel.includes("/")) continue;

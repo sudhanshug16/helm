@@ -261,6 +261,95 @@ export const AutomationUiSpecSchema = z.object({
 });
 export type AutomationUiSpec = z.infer<typeof AutomationUiSpecSchema>;
 
+export const LEGACY_BLOCKS_BUTTONS_NOTICE = "The buttons of this page need to be set up again";
+export const LEGACY_BLOCKS_BUTTONS_CTA = "Ask Helm to do it";
+
+/**
+ * Filter a live `blocks` spec so every button, row action, detail action, and form
+ * names a declared `doc.actions` entry. Any legacy `onAction`-only interactive controls
+ * are stripped (leaving all read-only views intact) and reported so the UI can show
+ * a single calm notice ("The buttons of this page need to be set up again" + "Ask Helm to do it").
+ */
+export function filterBlocksSpecForDeclaredActions(
+  spec: AutomationUiSpec,
+  declaredActions: Readonly<Record<string, unknown>> | undefined,
+): {
+  spec: AutomationUiSpec;
+  removedActions: string[];
+  hasUndeclaredActions: boolean;
+} {
+  const hasAction = (name: string): boolean =>
+    Boolean(declaredActions && Object.prototype.hasOwnProperty.call(declaredActions, name));
+  const removed = new Set<string>();
+  const nextBlocks: AutomationUiBlock[] = [];
+
+  for (const block of spec.blocks) {
+    if (block.type === "header") {
+      if (block.actions && block.actions.length > 0) {
+        const kept = block.actions.filter((a) => {
+          if (hasAction(a.action)) return true;
+          removed.add(a.action);
+          return false;
+        });
+        nextBlocks.push(kept.length > 0 ? { ...block, actions: kept } : { ...block, actions: undefined });
+      } else {
+        nextBlocks.push(block);
+      }
+      continue;
+    }
+    if (block.type === "detail") {
+      if (block.actions && block.actions.length > 0) {
+        const kept = block.actions.filter((a) => {
+          if (hasAction(a.action)) return true;
+          removed.add(a.action);
+          return false;
+        });
+        nextBlocks.push(kept.length > 0 ? { ...block, actions: kept } : { ...block, actions: undefined });
+      } else {
+        nextBlocks.push(block);
+      }
+      continue;
+    }
+    if (block.type === "table") {
+      let nextRowActions = block.rowActions;
+      if (block.rowActions && block.rowActions.length > 0) {
+        const kept = block.rowActions.filter((a) => {
+          if (hasAction(a.action)) return true;
+          removed.add(a.action);
+          return false;
+        });
+        nextRowActions = kept.length > 0 ? kept : undefined;
+      }
+      let nextDetailAction = block.detailAction;
+      if (block.detailAction && !hasAction(block.detailAction)) {
+        removed.add(block.detailAction);
+        nextDetailAction = undefined;
+      }
+      nextBlocks.push({
+        ...block,
+        rowActions: nextRowActions,
+        detailAction: nextDetailAction,
+      });
+      continue;
+    }
+    if (block.type === "form") {
+      if (!hasAction(block.action)) {
+        removed.add(block.action);
+        continue;
+      }
+      nextBlocks.push(block);
+      continue;
+    }
+    nextBlocks.push(block);
+  }
+
+  return {
+    spec: { ...spec, blocks: nextBlocks },
+    removedActions: [...removed],
+    hasUndeclaredActions: removed.size > 0,
+  };
+}
+
 /** Result of `automations.renderUi` / `automations.runUiAction`. `spec` for structured mode, `html` for sandbox mode. */
 export const AutomationUiRenderResultSchema = z.object({
   runId: z.string().min(1),

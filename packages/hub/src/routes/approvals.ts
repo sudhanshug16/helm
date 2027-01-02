@@ -22,6 +22,127 @@ const DecideBodySchema = z.object({
   requestId: z.string().trim().min(1).max(160).optional(),
 });
 
+interface ApprovalScriptView {
+  queryId: string;
+  automationId: string;
+  entryFile: string;
+  code: string;
+  isNew: boolean;
+  changed: boolean;
+  diff?: string;
+}
+
+/** Produce a compact unified-style line diff between two script versions (bounded for large files). */
+function computeScriptLineDiff(prevCode: string, nextCode: string): string {
+  const a = prevCode.replace(/\r\n/g, "\n").split("\n");
+  const b = nextCode.replace(/\r\n/g, "\n").split("\n");
+
+  // Trim shared prefix and suffix so LCS stays small and fast.
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+
+  const lines: string[] = [];
+  const ctxBefore = Math.max(0, prefix - 2);
+  for (let i = ctxBefore; i < prefix; i++) lines.push(` ${a[i]}`);
+
+  if (aMid.length * bMid.length <= 200_000) {
+    const m = aMid.length;
+    const n = bMid.length;
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i]![j] = aMid[i] === bMid[j] ? 1 + dp[i + 1]![j + 1]! : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        lines.push(` ${aMid[i]}`);
+        i++;
+        j++;
+      } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+        lines.push(`-${aMid[i]}`);
+        i++;
+      } else {
+        lines.push(`+${bMid[j]}`);
+        j++;
+      }
+    }
+    while (i < m) { lines.push(`-${aMid[i++]}`); }
+    while (j < n) { lines.push(`+${bMid[j++]}`); }
+  } else {
+    for (const l of aMid) lines.push(`-${l}`);
+    for (const l of bMid) lines.push(`+${l}`);
+  }
+
+  const ctxAfter = Math.min(a.length, a.length - suffix + 2);
+  for (let i = a.length - suffix; i < ctxAfter; i++) lines.push(` ${a[i]}`);
+
+  return lines.slice(0, 400).join("\n");
+}
+
+function extractApprovalScripts(ctx: HubContext, appId: string, docJson: string): ApprovalScriptView[] {
+  let doc: { queries?: Record<string, { kind?: string; automationId?: string; entryFile?: string; code?: string }> };
+  try {
+    doc = JSON.parse(docJson) as typeof doc;
+  } catch {
+    return [];
+  }
+  const scriptEntries = Object.entries(doc.queries ?? {})
+    .filter(([, q]) => q && q.kind === "script")
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (scriptEntries.length === 0) return [];
+
+  let prevQueries: Record<string, { kind?: string; automationId?: string; entryFile?: string; code?: string }> = {};
+  const hubApp = ctx.store.getHubApp(appId);
+  if (hubApp && hubApp.release > 0) {
+    const prevRel = ctx.store.getHubAppReleaseWithDoc(appId, hubApp.release);
+    if (prevRel) {
+      try {
+        const prevDoc = JSON.parse(prevRel.docJson) as typeof doc;
+        prevQueries = prevDoc.queries ?? {};
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return scriptEntries.map(([queryId, q]) => {
+    const automationId = typeof q.automationId === "string" ? q.automationId : queryId;
+    const entryFile = typeof q.entryFile === "string" && q.entryFile.trim() ? q.entryFile : "index.ts";
+    const code = typeof q.code === "string" ? q.code : "";
+    const prevQ =
+      prevQueries[queryId]?.kind === "script"
+        ? prevQueries[queryId]
+        : Object.values(prevQueries).find((pq) => pq?.kind === "script" && pq.automationId === automationId);
+    const isNew = !prevQ;
+    const prevCode = typeof prevQ?.code === "string" ? prevQ.code : undefined;
+    const changed = !isNew && prevCode !== code;
+    const diff = changed && prevCode !== undefined ? computeScriptLineDiff(prevCode, code) : undefined;
+    return {
+      queryId,
+      automationId,
+      entryFile,
+      code,
+      isNew,
+      changed,
+      ...(diff ? { diff } : {}),
+    };
+  });
+}
+
 function extractApprovalConnections(
   docJson: string,
   companyConnIds: ReadonlySet<string>,
@@ -83,6 +204,7 @@ export function approvalRoutes(ctx: HubContext): Hono<HubEnv> {
       changes: r.changes,
       screenshots: r.screenshots,
       connections: extractApprovalConnections(r.docJson, companyConnIds, companyConnUrls),
+      scripts: extractApprovalScripts(ctx, r.appId, r.docJson),
       ...(r.requiresApprovalReason ? { requiresApprovalReason: r.requiresApprovalReason } : {}),
       submittedAt: r.createdAt,
       status: r.status,
@@ -111,6 +233,7 @@ export function approvalRoutes(ctx: HubContext): Hono<HubEnv> {
       writes: record.writes,
       changes: record.changes,
       screenshots: record.screenshots,
+      scripts: extractApprovalScripts(ctx, record.appId, record.docJson),
       ...(record.requiresApprovalReason ? { requiresApprovalReason: record.requiresApprovalReason } : {}),
       submittedAt: record.createdAt,
       status: record.status,

@@ -4,12 +4,13 @@ import {
   canonicalAppDoc,
   createBlankApp,
   HUB_SETTING_KEY,
+  type ActionId,
   type AppId,
   type ComponentId,
   type PageId,
   type QueryId,
 } from "@helm/protocol";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
@@ -518,60 +519,29 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
       expect(pageFiltered.sources[qid]!.status).toBe("ok");
       expect(pageFiltered.sources[qid]!.data).toEqual(v25Filtered.spec);
 
-      // E. Row click (`detailAction: "open_order"`) -> read-only MCP call runs immediately with no write confirmation!
-      const detailRes = await apps.runtime.action({
+      // E. Legacy onAction calls (`open_order`, `assign_crew`) are NOT executed by page scripts anymore (read-only scripts only),
+      //    and the original files on disk remain completely intact.
+      expect(existsSync(join(autoDir, "index.ts"))).toBe(true);
+      expect(existsSync(join(autoDir, "automation.json"))).toBe(true);
+      const legacyOpen = await apps.runtime.action({
         appId: migrated!.id,
         componentId: blocksCid,
         actionKey: "open_order",
         requestId: "req_open_wo101",
-        args: { __blocksAction: true, payload: { id: "WO-101" }, input: { days: "30" } },
       });
-      expect(detailRes.ok).toBe(true);
-      expect(detailRes.status).toBe("done");
-      expect(detailRes.refresh).toBe(false);
-      const detailSpec = (detailRes.result as { spec?: { blocks: { type: string }[] } }).spec;
-      expect(detailSpec?.blocks.map((b) => b.type)).toEqual(["header", "detail", "alert", "markdown", "form"]);
-
-      // F. Write action (`assign_crew`) -> WITHOUT confirm: paused with `needs_confirm` and tool NOT called!
-      const unconfirmed = await apps.runtime.action({
+      expect(legacyOpen.ok).toBe(false);
+      const legacyAssign = await apps.runtime.action({
         appId: migrated!.id,
         componentId: blocksCid,
         actionKey: "assign_crew",
-        requestId: "req_assign_wo101_unconf",
-        args: { __blocksAction: true, payload: { orderId: "WO-101", crew: "North Team" }, input: { days: "30" } },
+        requestId: "req_assign_legacy",
+        confirmed: true,
       });
-      expect(unconfirmed.ok).toBe(true);
-      expect(unconfirmed.status).toBe("needs_confirm");
-      expect(unconfirmed.summary?.tool).toBe("assign_work_order");
-      expect(unconfirmed.summary?.connection).toBe("Ops Hub");
+      expect(legacyAssign.ok).toBe(false);
       expect(writeCalls).toHaveLength(0);
 
-      // G. Write action WITH `confirmed: true` -> runs through one MCP door + ledger, returns toast, and refresh shows updated row!
-      const confirmed = await apps.runtime.action({
-        appId: migrated!.id,
-        componentId: blocksCid,
-        actionKey: "assign_crew",
-        requestId: "req_assign_wo101_conf",
-        confirmed: true,
-        args: { __blocksAction: true, payload: { orderId: "WO-101", crew: "North Team" }, input: { days: "30" } },
-      });
-      expect(confirmed.ok).toBe(true);
-      expect(confirmed.status).toBe("done");
-      expect(confirmed.message).toContain("Assigned WO-101 to North Team");
-      expect(writeCalls).toHaveLength(1);
-      expect(apps.runtime.getActionStatus("req_assign_wo101_conf")?.status).toBe("done");
-
-      const pageAfterAssign = await apps.runtime.page({
-        appId: migrated!.id,
-        pageId: doc.homePageId,
-        fresh: true,
-      });
-      const afterSpec = pageAfterAssign.sources[qid]!.data as { blocks: { type: string; rows?: { id: string; crew: string; status: string }[] }[] };
-      const wo101 = afterSpec.blocks.find((b) => b.type === "table")?.rows?.find((r) => r.id === "WO-101");
-      expect(wo101?.crew).toBe("North Team");
-      expect(wo101?.status).toBe("in_progress");
-
-      // H. Changing it by talking works: agent reads app with `helm_app_get` and edits script via `helm_app_change` (`upsertQuery`), and Undo restores!
+      // F. Changing it by talking works ("Ask Helm to do it"): agent reads the script via `helm_app_get`,
+      //    declares `act_assign_crew` in `doc.actions`, and edits the script via `helm_app_change`.
       const registry = new ToolRegistry(core);
       registerAppTools(registry, {
         core,
@@ -587,6 +557,7 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
       expect(scriptQuery?.kind).toBe("script");
       expect(scriptQuery?.kind === "script" && scriptQuery.code).toContain("Facilities Dispatch Board");
 
+      const assignActionId = "act_assigncrew1" as ActionId;
       const editedCode = (scriptQuery as { code: string }).code.replace(
         'title: "Facilities Dispatch Board"',
         'title: "Facilities Dispatch HQ"',
@@ -596,8 +567,22 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
         {
           appId: migrated!.id,
           baseRevision: readDoc.revision,
-          words: "Rename header to Facilities Dispatch HQ",
+          words: "Declare Assign North action and rename header",
           ops: [
+            {
+              op: "upsertAction",
+              actionId: assignActionId,
+              action: {
+                label: "Assign North",
+                connection: "ops_hub",
+                tool: "assign_work_order",
+                input: {
+                  id: { row: "id" },
+                  crew: { const: "North Team" },
+                },
+                confirm: { title: "Assign North Team?" },
+              },
+            },
             {
               op: "upsertQuery",
               queryId: qid,
@@ -613,9 +598,42 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
       expect(changeRes.status).toBe("ok");
       expect((changeRes.status === "ok" ? (changeRes.output as { ok: boolean }).ok : false)).toBe(true);
 
+      // G. Declared action (`act_assign_crew`) runs through the ONE normal path:
+      //    WITHOUT confirm -> `needs_confirm` with real tool + args; WITH confirm -> MCP door + ledger + updated row!
+      const unconfirmed = await apps.runtime.action({
+        appId: migrated!.id,
+        componentId: blocksCid,
+        actionKey: assignActionId,
+        actionId: assignActionId,
+        requestId: "req_assign_wo101_unconf",
+        row: { id: "WO-101" },
+      });
+      expect(unconfirmed.ok).toBe(true);
+      expect(unconfirmed.status).toBe("needs_confirm");
+      expect(unconfirmed.summary?.tool).toBe("assign_work_order");
+      expect(unconfirmed.summary?.connection).toBe("Ops Hub");
+      expect(writeCalls).toHaveLength(0);
+
+      const confirmed = await apps.runtime.action({
+        appId: migrated!.id,
+        componentId: blocksCid,
+        actionKey: assignActionId,
+        actionId: assignActionId,
+        requestId: "req_assign_wo101_conf",
+        confirmed: true,
+        row: { id: "WO-101" },
+      });
+      expect(confirmed.ok).toBe(true);
+      expect(confirmed.status).toBe("done");
+      expect(writeCalls).toHaveLength(1);
+      expect(apps.runtime.getActionStatus("req_assign_wo101_conf")?.status).toBe("done");
+
       const pageEdited = await apps.runtime.page({ appId: migrated!.id, pageId: doc.homePageId, fresh: true });
-      const editedSpec = pageEdited.sources[qid]!.data as { title?: string };
+      const editedSpec = pageEdited.sources[qid]!.data as { title?: string; blocks: { type: string; rows?: { id: string; crew: string; status: string }[] }[] };
       expect(editedSpec.title).toBe("Facilities Dispatch HQ");
+      const wo101 = editedSpec.blocks.find((b) => b.type === "table")?.rows?.find((r) => r.id === "WO-101");
+      expect(wo101?.crew).toBe("North Team");
+      expect(wo101?.status).toBe("in_progress");
 
       // Undo restores the original script cleanly!
       apps.store.undo(migrated!.id);
@@ -807,15 +825,20 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
         expect(appsHub.store.list().filter((a) => a.name === "Shared Team Screen")).toHaveLength(0);
         const orphan = appsHub.store.list().find((a) => a.name === "Orphan Shared Screen");
         expect(orphan).toBeDefined();
+        // Shared pages ask for connections like any company app (never silently auto-prebound).
+        expect(orphan!.slotBindings.ops_hub).toBeUndefined();
         const orphanDoc = appsHub.store.get(orphan!.id).doc;
-        const orphanPage = await appsHub.runtime.page({ appId: orphan!.id, pageId: orphanDoc.homePageId });
+        const orphanBeforeConsent = await appsHub.runtime.page({ appId: orphan!.id, pageId: orphanDoc.homePageId });
+        expect(orphanBeforeConsent.connections[0]?.state).toBe("needs_consent");
+        coreHub.apps.setSlotBinding(orphan!.id, "ops_hub", "ops_hub");
+        const orphanPage = await appsHub.runtime.page({ appId: orphan!.id, pageId: orphanDoc.homePageId, fresh: true });
         const orphanQid = Object.keys(orphanDoc.queries)[0]!;
         expect(orphanPage.sources[orphanQid]!.status).toBe("ok");
       } finally {
         coreHub.close();
       }
 
-      // C. Computer WITHOUT a Hub: local `shared/` page is migrated at startup as the person's OWN app and runs without `not_allowed`!
+      // C. Computer WITHOUT a Hub: local `shared/` page is migrated at startup, asks for connection consent first, then runs cleanly!
       const coreSolo = new HelmCore({ path: join(podNoHubDir, "core.db"), podId: "pod_solo" });
       coreSolo.ensureDefaultMainAgent();
       const soloSharedDir = join(podNoHubDir, "workspace", "automations", "shared", "shared-team-screen");
@@ -826,8 +849,12 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
         const appsSolo = new AppsService(coreSolo, { dataDir: podNoHubDir, runtime: { dataDir: podNoHubDir, mcp } });
         const localShared = appsSolo.store.list().filter((a) => a.name === "Shared Team Screen");
         expect(localShared).toHaveLength(1);
+        expect(localShared[0]!.slotBindings.ops_hub).toBeUndefined();
         const soloDoc = appsSolo.store.get(localShared[0]!.id).doc;
-        const soloPage = await appsSolo.runtime.page({ appId: localShared[0]!.id, pageId: soloDoc.homePageId });
+        const soloBeforeConsent = await appsSolo.runtime.page({ appId: localShared[0]!.id, pageId: soloDoc.homePageId });
+        expect(soloBeforeConsent.connections[0]?.state).toBe("needs_consent");
+        coreSolo.apps.setSlotBinding(localShared[0]!.id, "ops_hub", "ops_hub");
+        const soloPage = await appsSolo.runtime.page({ appId: localShared[0]!.id, pageId: soloDoc.homePageId, fresh: true });
         const soloQid = Object.keys(soloDoc.queries)[0]!;
         expect(soloPage.sources[soloQid]!.status).toBe("ok");
         expect((soloPage.sources[soloQid]!.data as { title?: string }).title).toBe("Shared Team Screen");
@@ -876,6 +903,16 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
         `,
         entryFile: "index.ts",
       };
+      const assignId = "act_assign01" as ActionId;
+      doc.actions = {
+        [assignId]: {
+          label: "Assign",
+          connection: "ops_hub",
+          tool: "assign_work_order",
+          input: { id: { const: "WO-1" }, crew: { const: "North" } },
+          confirm: { title: "Assign WO-1?" },
+        },
+      };
       doc.components[cid] = { type: "blocks", title: "Unconnected Script Page", query: qid };
       doc.pages[pageId]!.components.push(cid);
       const canon = canonicalAppDoc(doc);
@@ -903,11 +940,12 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
       expect(htmlMissing).toContain("Ops Hub");
       expect(htmlMissing).toContain('data-part-type="blocks"');
       expect(htmlMissing).toContain("empty-part");
-      // Action on missing slot gives the same Connect wording
+      // Declared action on missing slot gives the same Connect wording
       const actMissing = await appsMissing.runtime.action({
         appId,
         componentId: cid,
-        actionKey: "assign",
+        actionKey: assignId,
+        actionId: assignId,
         requestId: "req_missing_slot",
       });
       expect(actMissing.ok).toBe(false);
