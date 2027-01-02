@@ -192,11 +192,11 @@ pub enum ToolExecOutcome {
     Denied { reason: str },
 }
 
-/// Execute one canonical Helm core tool against `AloneState` + `AloneWsHub`.
+/// Execute one canonical Helm core tool against `AloneState` + `AloneEventPublisher`.
 /// Every mutation commits through `st.eng.commit(...)` (op-log) and broadcasts on `/ws`!
 pub fn execute_core_tool(
     mut st: AloneState,
-    ws_hub: view AloneWsHub,
+    events: view AloneEventPublisher,
     name: str,
     args_json: str,
     thread_ref: Option<str>,
@@ -289,7 +289,7 @@ pub fn execute_core_tool(
         match st.eng.commit("tasks", tid.clone(), "upsert", f, false, .None, .None) {
             .Ok(_) => {
                 let task_obj = "{\"id\":${std.json.encode(tid)},\"key\":${std.json.encode("T-${next_key}")},\"title\":${std.json.encode(title)},\"description\":${std.json.encode(desc)},\"status\":${std.json.encode(status)},\"priority\":${std.json.encode(priority)},\"domain\":${std.json.encode(domain)},\"createdAt\":${std.json.encode(now.clone())},\"updatedAt\":${std.json.encode(now)}}"
-                let _ = ws_hub.publish("tasks", "task.created", "{\"type\":\"task.created\",\"task\":${task_obj.clone()}}")
+                let _ = events.publish("tasks", "task.created", "{\"type\":\"task.created\",\"task\":${task_obj.clone()}}")
                 return .Ok { output_json: "{\"ok\":true,\"task\":${task_obj}}" }
             },
             .Err(e) => return .Err { message: e },
@@ -431,10 +431,10 @@ pub fn execute_core_tool(
         match st.eng.commit("thread_messages", mid.clone(), "upsert", mf, false, .None, .None) {
             .Ok(_) => {
                 let mj = format_thread_msg_json(mid.clone(), tid.clone(), "agent", role_id.clone(), "Helm", cnt.clone(), "[]", "[]", .None, .None, now, st.pod_id.clone())
-                let _ = ws_hub.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
+                let _ = events.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
                 let wake = match (try ac.opt_bool("wake")) { .Ok(.Some(b)) => b, _ => false }
                 if name == "helm_thread_send" && wake {
-                    let _ = start_queued_run_in_state(mut st, ws_hub, role_id, tid.clone(), .None, .None, .Some(mid.clone()))
+                    let _ = start_queued_run_in_state_pub(mut st, events, role_id, tid.clone(), .None, .None, .Some(mid.clone()))
                 }
                 return .Ok { output_json: "{\"ok\":true,\"messageId\":${std.json.encode(mid)},\"threadId\":${std.json.encode(tid)}}" }
             },
@@ -580,7 +580,7 @@ pub fn execute_core_tool(
         let req_id = alone_new_id("srq")
         let tid = thread_ref.clone() ?? ""
         let ev = "{\"type\":\"secret_request.created\",\"request\":{\"id\":${std.json.encode(req_id.clone())},\"name\":${std.json.encode(sname.clone())},\"label\":${std.json.encode(label)},\"reason\":${std.json.encode(reason)},\"threadId\":${std.json.encode(tid)},\"status\":\"pending\"}}"
-        let _ = ws_hub.publish("runs", "secret_request.created", ev)
+        let _ = events.publish("runs", "secret_request.created", ev)
         return .Ok { output_json: "{\"ok\":true,\"requestId\":${std.json.encode(req_id)},\"name\":${std.json.encode(sname)},\"status\":\"pending\"}" }
     }
 
@@ -687,11 +687,13 @@ priv fn mcp_dispatch_one(
                 return .Some(mcp_rpc_err(id_raw, -32602i64, "Unknown Helm thread: ${tr}"))
             }
         }
-        let res_j = match execute_core_tool(mut st, ws_hub, tname, args_j, thread_ref) {
+        let pub_h = ws_hub.publisher()
+        let res_j = match execute_core_tool(mut st, pub_h, tname, args_j, thread_ref) {
             .Ok { output_json } => mcp_ok_result_json(output_json),
             .Denied { reason } => "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode("Denied: ${reason}")}}],\"isError\":true}",
             .Err { message } => "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}],\"isError\":true}",
         }
+        AloneEventPublisher.release(move pub_h)
         return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${res_j}}")
     }
 
@@ -809,11 +811,13 @@ pub fn handle_tools_rpc(
             _ => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "name is required"), event: .None },
         }
         let args_j = helmd_agents.extract_raw_json_field(pc, "arguments") ?? "{}"
-        let body = match execute_core_tool(mut st, ws_hub, name, args_j, .None) {
+        let pub_h = ws_hub.publisher()
+        let body = match execute_core_tool(mut st, pub_h, name, args_j, .None) {
             .Ok { output_json } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"ok\",\"output\":${output_json}}"),
             .Denied { reason } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"denied\",\"reason\":${std.json.encode(reason)}}"),
             .Err { message } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"error\",\"error\":${std.json.encode(message)}}"),
         }
+        AloneEventPublisher.release(move pub_h)
         return .Reply { status: 200u16, body, event: .None }
     }
     AloneRpcDispatch.Unhandled

@@ -48,9 +48,9 @@ priv fn role_default_model(db: helmd_sqlite.Db, role_id: str) -> str needs { hel
     "default"
 }
 
-priv fn start_queued_run_in_state(
+pub fn start_queued_run_in_state_pub(
     mut st: AloneState,
-    ws_hub: view AloneWsHub,
+    events: view AloneEventPublisher,
     agent_id: str,
     thread_id: str,
     task_id: Option<str>,
@@ -72,10 +72,25 @@ priv fn start_queued_run_in_state(
     let f = "{\"id\":${std.json.encode(rid.clone())},\"agent_id\":${std.json.encode(agent_id)},\"thread_id\":${std.json.encode(thread_id)},\"task_id\":${tk_v},\"pod_id\":${std.json.encode(pod)},\"epoch\":1,\"stays\":0,\"stalls\":0,\"status\":\"queued\",\"model\":${std.json.encode(mdl)},\"input_tokens\":0,\"output_tokens\":0,\"cached_tokens\":0,\"estimated_cost_usd\":0,\"started_at\":null,\"finished_at\":null,\"summary\":null,\"error\":null,\"waiting_json\":${wait_j},\"tried_json\":null,\"created_at\":${std.json.encode(now)}}"
     let _ = st.eng.commit("agent_runs", rid.clone(), "upsert", f, false, .None, .None)?
     if format_full_run_row_by_id(st.eng.db, rid.clone()) is .Some(rj) {
-        let _ = ws_hub.publish("runs", "run.started", "{\"type\":\"run.started\",\"run\":${rj}}")
+        let _ = events.publish("runs", "run.started", "{\"type\":\"run.started\",\"run\":${rj}}")
     }
     wake_agents_coordinator(st.eng.db)
     .Ok(rid)
+}
+
+priv fn start_queued_run_in_state(
+    mut st: AloneState,
+    ws_hub: view AloneWsHub,
+    agent_id: str,
+    thread_id: str,
+    task_id: Option<str>,
+    target_pod: Option<str>,
+    msg_id: Option<str>,
+) -> Result<str, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let pub_h = ws_hub.publisher()
+    let res = start_queued_run_in_state_pub(mut st, pub_h, agent_id, thread_id, task_id, target_pod, msg_id)
+    AloneEventPublisher.release(move pub_h)
+    res
 }
 
 priv fn find_active_run_on_thread(db: helmd_sqlite.Db, thread_id: str, pod_id: str) -> Option<(str, str)> needs { helmd_sqlite.Sqlite } {
@@ -336,12 +351,33 @@ pub fn area_agents_rpc(
     mut st: AloneState,
     ctx: AloneRpcCtx,
     ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
     if ctx.method == "agents.upsert" {
         return handle_agents_upsert_rpc(mut st, ctx)
     }
     if ctx.method == "run.dispatch" {
         return handle_run_dispatch_rpc(mut st, ctx, ws_hub)
+    }
+    if ctx.method == "board.dispatch" {
+        return handle_board_dispatch_rpc(mut st, ctx, ws_hub)
+    }
+    if ctx.method == "secrets.requests.list" || ctx.method == "secrets.requests.submit" || ctx.method == "secrets.requests.cancel" {
+        return handle_secret_requests_rpc(mut st, ctx, ws_hub)
+    }
+    if ctx.method == "agents.live_messages" {
+        let lj = agents_live_messages_json(st.eng.db)
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"messages\":${lj}}"), event: .None }
+    }
+    if ctx.method == "agents.active_runs" {
+        let ar = query_active_runs_from_db(st.eng.db)
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        out.push_str("{\"runs\":[")
+        for i in 0u64..ar.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"id\":${std.json.encode(ar[i].id.clone())},\"agentId\":${std.json.encode(ar[i].agent_id.clone())},\"status\":${std.json.encode(ar[i].status.clone())},\"costUsd\":${std.text.show(ar[i].cost_usd)}}")
+        }
+        out.push_str("]}")
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, helmd_oplog.bytes_to_str(out)), event: .None }
     }
     if ctx.method == "threads.send" {
         return handle_threads_send_with_wake(mut st, ctx, ws_hub)

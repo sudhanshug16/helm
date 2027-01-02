@@ -125,39 +125,48 @@ priv linear struct FlusherArgs {
 }
 
 priv fn publish_coalesced_delta(
+    writer: view AloneWriter,
     events: view AloneEventPublisher,
+    mut live_texts: Map<str, str>,
     thread_id: str,
     run_id: str,
     d: helmd_agents.CoalescedDelta,
-) needs { std.sys.Clock } {
+) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
     let ev = std.bytes.Bytes.with_capacity(d.delta.len() + 192u64)
     ev.push_str("{\"type\":\"message.delta\",\"threadId\":")
-    ev.push_str(std.json.encode(thread_id))
+    ev.push_str(std.json.encode(thread_id.clone()))
     ev.push_str(",\"runId\":")
-    ev.push_str(std.json.encode(run_id))
+    ev.push_str(std.json.encode(run_id.clone()))
     ev.push_str(",\"messageId\":")
-    ev.push_str(std.json.encode(d.message_id))
+    ev.push_str(std.json.encode(d.message_id.clone()))
     ev.push_str(",\"delta\":")
-    ev.push_str(std.json.encode(d.delta))
+    ev.push_str(std.json.encode(d.delta.clone()))
     ev.push_str(",\"offset\":")
     ev.push_u64(d.offset)
     ev.push_str(",\"partIndex\":")
     ev.push_u64(d.part_index)
     ev.push_byte(125u8)
     let _ = events.publish("threads", "message.delta", helmd_oplog.bytes_to_str(ev))
+    let lkey = "${run_id}|${d.message_id}"
+    let cur = live_texts.lookup(lkey.clone()) ?? ""
+    let next = "${cur}${d.delta}"
+    live_texts.insert(lkey, next.clone())
+    live_trace_upsert(writer, run_id, d.message_id, thread_id, next, "[]", "[]")
 }
 
 priv fn flush_run_coalescer(
+    writer: view AloneWriter,
     mut coalescers: Map<str, helmd_agents.DeltaCoalescer>,
+    mut live_texts: Map<str, str>,
     run_threads: view Map<str, str>,
     events: view AloneEventPublisher,
     run_id: str,
-) needs { std.sys.Clock } {
+) needs { helmd_sqlite.Sqlite, std.sys.Clock } {
     if coalescers.lookup(run_id.clone()) is .Some(c0) {
         let c = c0
         if c.flush() is .Some(d) {
             let tid = run_threads.lookup(run_id.clone()) ?? ""
-            publish_coalesced_delta(events, tid, run_id.clone(), d)
+            publish_coalesced_delta(writer, events, mut live_texts, tid, run_id.clone(), d)
         }
         coalescers.insert(run_id.clone(), c)
     }
@@ -166,6 +175,7 @@ priv fn flush_run_coalescer(
 priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
     let FlusherArgs { rx, writer, events, batch_ns } = move args
     let coalescers: Map<str, helmd_agents.DeltaCoalescer> = Map.new()
+    let live_texts: Map<str, str> = Map.new()
     let run_threads: Map<str, str> = Map.new()
     let last_summary_text: Map<str, str> = Map.new()
     let running = true
@@ -183,13 +193,13 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                             let klist: Vec<str> = []
                             for i in 0u64..ks.len() { klist.push(ks[i].clone()) }
                             for i in 0u64..klist.len() {
-                                flush_run_coalescer(mut coalescers, run_threads, events, klist[i].clone())
+                                flush_run_coalescer(writer, mut coalescers, mut live_texts, run_threads, events, klist[i].clone())
                             }
                             running = false
                             break
                         },
                         .FlushRun { run_id } => {
-                            flush_run_coalescer(mut coalescers, run_threads, events, run_id.clone())
+                            flush_run_coalescer(writer, mut coalescers, mut live_texts, run_threads, events, run_id.clone())
                             let _ = coalescers.remove(run_id.clone())
                             let _ = run_threads.remove(run_id.clone())
                             let _ = last_summary_text.remove(run_id)
@@ -200,13 +210,13 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                                 .Delta { message_id, delta, offset, part_index, arrived_ns } => {
                                     let c = coalescers.lookup(item.run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
                                     if c.push(message_id, delta, offset, part_index, arrived_ns) is .Some(d) {
-                                        publish_coalesced_delta(events, item.thread_id.clone(), item.run_id.clone(), d)
+                                        publish_coalesced_delta(writer, events, mut live_texts, item.thread_id.clone(), item.run_id.clone(), d)
                                     }
                                     coalescers.insert(item.run_id.clone(), c)
                                 },
                                 .ToolCall { message_id, tool_call, at, part_index } => {
                                     // Flush pending text deltas before tool_call so stream order matches OrderTracker
-                                    flush_run_coalescer(mut coalescers, run_threads, events, item.run_id.clone())
+                                    flush_run_coalescer(writer, mut coalescers, mut live_texts, run_threads, events, item.run_id.clone())
                                     let ev = std.bytes.Bytes.with_capacity(512u64)
                                     ev.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
                                     ev.push_str(std.json.encode(item.thread_id.clone()))
@@ -240,7 +250,7 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                                     }
                                 },
                                 .ReplyCut { message_id, text, tool_calls, order_json } => {
-                                    flush_run_coalescer(mut coalescers, run_threads, events, item.run_id.clone())
+                                    flush_run_coalescer(writer, mut coalescers, mut live_texts, run_threads, events, item.run_id.clone())
                                     let now = alone_now_iso()
                                     let tc_json = helmd_agents.tool_calls_to_json(tool_calls)
                                     let f = std.bytes.Bytes.with_capacity(text.len() + tc_json.len() + 256u64)
@@ -277,7 +287,7 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                 let c = c0
                 if c.flush_if_due(now_ns) is .Some(d) {
                     let tid = run_threads.lookup(rid.clone()) ?? ""
-                    publish_coalesced_delta(events, tid, rid.clone(), d)
+                    publish_coalesced_delta(writer, events, mut live_texts, tid, rid.clone(), d)
                 }
                 if c.pending is .Some(_) { has_pending = true }
                 coalescers.insert(rid, c)
@@ -293,7 +303,7 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                         match cmd {
                             .Shutdown => { running = false },
                             .FlushRun { run_id } => {
-                                flush_run_coalescer(mut coalescers, run_threads, events, run_id.clone())
+                                flush_run_coalescer(writer, mut coalescers, mut live_texts, run_threads, events, run_id.clone())
                                 let _ = coalescers.remove(run_id.clone())
                                 let _ = run_threads.remove(run_id.clone())
                                 let _ = last_summary_text.remove(run_id)
@@ -304,12 +314,12 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                                     .Delta { message_id, delta, offset, part_index, arrived_ns } => {
                                         let c = coalescers.lookup(item.run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
                                         if c.push(message_id, delta, offset, part_index, arrived_ns) is .Some(d) {
-                                            publish_coalesced_delta(events, item.thread_id.clone(), item.run_id.clone(), d)
+                                            publish_coalesced_delta(writer, events, mut live_texts, item.thread_id.clone(), item.run_id.clone(), d)
                                         }
                                         coalescers.insert(item.run_id.clone(), c)
                                     },
                                     .ToolCall { message_id, tool_call, at, part_index } => {
-                                        flush_run_coalescer(mut coalescers, run_threads, events, item.run_id.clone())
+                                        flush_run_coalescer(writer, mut coalescers, mut live_texts, run_threads, events, item.run_id.clone())
                                         let ev = std.bytes.Bytes.with_capacity(512u64)
                                         ev.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
                                         ev.push_str(std.json.encode(item.thread_id.clone()))
@@ -343,7 +353,7 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                                         }
                                     },
                                     .ReplyCut { message_id, text, tool_calls, order_json } => {
-                                        flush_run_coalescer(mut coalescers, run_threads, events, item.run_id.clone())
+                                        flush_run_coalescer(writer, mut coalescers, mut live_texts, run_threads, events, item.run_id.clone())
                                         let now = alone_now_iso()
                                         let tc_json = helmd_agents.tool_calls_to_json(tool_calls)
                                         let f = std.bytes.Bytes.with_capacity(text.len() + tc_json.len() + 256u64)
@@ -626,6 +636,337 @@ priv fn resolve_direct_api_key(
     ""
 }
 
+priv fn build_core_llm_tool_defs() -> Vec<helmd_agents.LlmToolDef> {
+    let tools = core_helm_tools()
+    let out: Vec<helmd_agents.LlmToolDef> = []
+    for i in 0u64..tools.len() {
+        out.push(helmd_agents.LlmToolDef {
+            name: tools[i].name.clone(),
+            description: tools[i].description.clone(),
+            input_schema_json: tools[i].input_schema_json.clone(),
+        })
+    }
+    out
+}
+
+priv fn execute_direct_api_tool_loop(
+    writer: view AloneWriter,
+    events: view AloneEventPublisher,
+    run_id: str,
+    thread_id: str,
+    epoch: i64,
+    provider: str,
+    model: str,
+    base_url: str,
+    eff_api_key: str,
+    hub_url: str,
+    hub_key: str,
+    hub_slug: str,
+    ca_pem: str,
+    system_prompt: str,
+    initial_msgs: Vec<helmd_agents.LlmChatMessage>,
+    max_tok: i64,
+    effort: str,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
+    ev_tx: view std.sync.Sink<helmd_agents.TurnEvent>,
+    steer_rx: view std.sync.Receiver<str>,
+) -> helmd_agents.TurnOutcome needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, tls.awslc.Sys } {
+    let msgs = initial_msgs.clone()
+    let tool_defs = build_core_llm_tool_defs()
+    let msg_id = helmd_agents.agents_new_id("msg")
+    let order = helmd_agents.OrderTracker.new()
+    let raw_text = std.bytes.Bytes.with_capacity(512u64)
+    let tool_calls: Vec<helmd_agents.ToolCallRecord> = []
+    let had_tool_since_text = false
+
+    let total_in: i64 = 0i64
+    let total_out: i64 = 0i64
+    let total_cached: i64 = 0i64
+    let total_cost: f64 = 0.0f64
+    let final_stop = "end_turn"
+    let final_err: Option<str> = .None
+    let is_login = false
+    let max_turns: u64 = 20u64
+
+    for _turn in 0u64..max_turns {
+        if std.sync.Shared.with(cancel_flag, |a| a.load(.Acquire)) != 0u64 {
+            final_stop = "cancelled"
+            break
+        }
+        // Drain any steering messages before calling the model
+        let steer_lines: Vec<str> = []
+        while true {
+            match steer_rx.try_recv() {
+                .Ok(st) => { if st.trim().len() > 0u64 { steer_lines.push(st) } },
+                .Err(_) => break,
+            }
+        }
+        if steer_lines.len() > 0u64 {
+            if raw_text.len() > 0u64 || tool_calls.len() > 0u64 {
+                let ids: Vec<str> = []
+                for ti in 0u64..tool_calls.len() { ids.push(tool_calls[ti].id.clone()) }
+                let (cut_txt, cut_ord) = order.finalize(helmd_oplog.bytes_to_str(raw_text.clone()), ids)
+                let _ = ev_tx.send(.ReplyCut {
+                    message_id: msg_id.clone(),
+                    text: cut_txt,
+                    tool_calls: tool_calls.clone(),
+                    order_json: cut_ord,
+                })
+                raw_text = std.bytes.Bytes.with_capacity(512u64)
+                order = helmd_agents.OrderTracker.new()
+                tool_calls = []
+                msg_id = helmd_agents.agents_new_id("msg")
+                had_tool_since_text = false
+            }
+            msgs.push(helmd_agents.LlmChatMessage { role: "user", text: std.text.join(steer_lines, "\n") })
+        }
+
+        let part_idx = order.entries.len()
+        let lreq = helmd_agents.LlmStreamRequest {
+            provider: provider.clone(),
+            model: model.clone(),
+            base_url: base_url.clone(),
+            api_key: eff_api_key.clone(),
+            hub_url: hub_url.clone(),
+            hub_api_key: hub_key.clone(),
+            hub_provider_slug: hub_slug.clone(),
+            thread_id: thread_id.clone(),
+            system_prompt: system_prompt.clone(),
+            messages: msgs.clone(),
+            tools: tool_defs.clone(),
+            max_tokens: max_tok,
+            effort: effort.clone(),
+            ca_pem_path: ca_pem.clone(),
+        }
+        let lres = helmd_agents.llm_stream_complete(lreq, msg_id.clone(), part_idx, .Some(cancel_flag), .Some(ev_tx))
+        let turn_in = if provider == "anthropic" { lres.input_tokens + lres.cache_write_tokens } else { lres.input_tokens }
+        total_in += turn_in
+        total_out += lres.output_tokens
+        total_cached += lres.cached_tokens
+        total_cost += lres.cost_usd
+
+        if lres.text.len() > 0u64 {
+            let chunk = if had_tool_since_text && raw_text.len() > 0u64 && !lres.text.starts_with("\n") {
+                "\n\n${lres.text}"
+            } else { lres.text.clone() }
+            had_tool_since_text = false
+            let _ = order.add_text(chunk.clone())
+            raw_text.push_str(chunk)
+        }
+
+        if lres.stop_reason == "cancelled" {
+            final_stop = "cancelled"
+            break
+        }
+        if !lres.ok {
+            final_stop = "error"
+            final_err = lres.error
+            is_login = lres.status_code == 401u16 || lres.status_code == 403u16
+            break
+        }
+
+        msgs.push(helmd_agents.LlmChatMessage {
+            role: "assistant",
+            text: lres.text.clone(),
+            tool_uses: lres.tool_uses.clone(),
+        })
+
+        if lres.stop_reason == "refusal" {
+            if raw_text.len() == 0u64 {
+                let _ = order.add_text("The model declined this request.")
+                raw_text.push_str("The model declined this request.")
+            }
+            final_stop = "refusal"
+            break
+        }
+
+        if lres.tool_uses.len() == 0u64 {
+            // Check if a steering message arrived right as the turn landed
+            let late_steer: Vec<str> = []
+            while true {
+                match steer_rx.try_recv() {
+                    .Ok(st) => { if st.trim().len() > 0u64 { late_steer.push(st) } },
+                    .Err(_) => break,
+                }
+            }
+            if late_steer.len() > 0u64 {
+                let ids: Vec<str> = []
+                for ti in 0u64..tool_calls.len() { ids.push(tool_calls[ti].id.clone()) }
+                let (cut_txt, cut_ord) = order.finalize(helmd_oplog.bytes_to_str(raw_text.clone()), ids)
+                let _ = ev_tx.send(.ReplyCut {
+                    message_id: msg_id.clone(),
+                    text: cut_txt,
+                    tool_calls: tool_calls.clone(),
+                    order_json: cut_ord,
+                })
+                raw_text = std.bytes.Bytes.with_capacity(512u64)
+                order = helmd_agents.OrderTracker.new()
+                tool_calls = []
+                msg_id = helmd_agents.agents_new_id("msg")
+                had_tool_since_text = false
+                msgs.push(helmd_agents.LlmChatMessage { role: "user", text: std.text.join(late_steer, "\n") })
+                continue
+            }
+            final_stop = "end_turn"
+            break
+        }
+
+        // Guard against executing truncated tool inputs when max_tokens hit
+        if lres.stop_reason == "max_tokens" {
+            if raw_text.len() > 0u64 { had_tool_since_text = true }
+            let trunc_res: Vec<helmd_agents.LlmToolResultMsg> = []
+            for ti in 0u64..lres.tool_uses.len() {
+                let tu = lres.tool_uses[ti].clone()
+                trunc_res.push(helmd_agents.LlmToolResultMsg {
+                    tool_use_id: tu.id,
+                    tool_name: tu.name,
+                    content: "Output was truncated (max_tokens); the call was not executed. Retry with a smaller input.",
+                    is_error: true,
+                })
+            }
+            msgs.push(helmd_agents.LlmChatMessage { role: "tool_results", tool_results: trunc_res })
+            continue
+        }
+
+        // Execute each requested tool call in order
+        let turn_results: Vec<helmd_agents.LlmToolResultMsg> = []
+        for ti in 0u64..lres.tool_uses.len() {
+            if std.sync.Shared.with(cancel_flag, |a| a.load(.Acquire)) != 0u64 {
+                final_stop = "cancelled"
+                break
+            }
+            let tu = lres.tool_uses[ti].clone()
+            if raw_text.len() > 0u64 { had_tool_since_text = true }
+            let place = order.add_tool(tu.id.clone())
+            let started_iso = alone_now_iso()
+            let rec = helmd_agents.ToolCallRecord {
+                id: tu.id.clone(),
+                tool: tu.name.clone(),
+                input_json: tu.input_json.clone(),
+                status: "running",
+                started_at: started_iso,
+            }
+            if tu.invalid_json {
+                rec.status = "failed"
+                rec.error = .Some("invalid JSON input")
+                rec.finished_at = .Some(alone_now_iso())
+                tool_calls.push(rec.clone())
+                let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                turn_results.push(helmd_agents.LlmToolResultMsg {
+                    tool_use_id: tu.id,
+                    tool_name: tu.name,
+                    content: "INVALID_JSON: tool input was not valid JSON; re-issue the call.",
+                    is_error: true,
+                })
+                continue
+            }
+
+            let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec.clone(), at: place.at, part_index: place.part_index })
+
+            // Special blocking wait for `helm_request_secret`: park run in `waiting_input` WITHOUT holding `writer`!
+            if tu.name == "helm_request_secret" {
+                let ib = std.bytes.of_str(tu.input_json.clone())
+                let ic = std.json.Cursor.new(ib.view_of())
+                let sname = match (try ic.opt_str("name")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+                let slabel = match (try ic.opt_str("label")) { .Ok(.Some(v)) => v, _ => sname.clone() }
+                let sreason = match (try ic.opt_str("reason")) { .Ok(.Some(v)) => v, _ => "" }
+                if sname.len() == 0u64 {
+                    rec.status = "failed"
+                    rec.error = .Some("name is required")
+                    rec.finished_at = .Some(alone_now_iso())
+                    tool_calls.push(rec.clone())
+                    let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    turn_results.push(helmd_agents.LlmToolResultMsg { tool_use_id: tu.id, tool_name: tu.name, content: "name is required", is_error: true })
+                    continue
+                }
+                let req_id = create_secret_request_record(writer, events, sname.clone(), slabel, sreason, thread_id.clone(), run_id.clone(), epoch)
+                let wait_st = wait_for_secret_request(writer, events, req_id.clone(), run_id.clone(), thread_id.clone(), epoch, .Some(cancel_flag), 300_000u64)
+                rec.finished_at = .Some(alone_now_iso())
+                if wait_st == "submitted" {
+                    let out_j = "{\"ok\":true,\"requestId\":${std.json.encode(req_id)},\"ref\":${std.json.encode("secret:${sname}")},\"status\":\"submitted\"}"
+                    rec.status = "succeeded"
+                    rec.output_json = .Some(out_j.clone())
+                    tool_calls.push(rec.clone())
+                    let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    turn_results.push(helmd_agents.LlmToolResultMsg { tool_use_id: tu.id, tool_name: tu.name, content: out_j, is_error: false })
+                } else {
+                    let em = if wait_st == "cancelled" { "Secret request cancelled" } else { "Secret request timed out" }
+                    rec.status = "failed"
+                    rec.error = .Some(em.clone())
+                    tool_calls.push(rec.clone())
+                    let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    turn_results.push(helmd_agents.LlmToolResultMsg { tool_use_id: tu.id, tool_name: tu.name, content: em, is_error: true })
+                }
+                continue
+            }
+
+            // Standard canonical core tool execution under `AloneWriter`
+            let exec_res = match writer.acquire() {
+                .Some(st0) => {
+                    let st = st0
+                    let r = execute_core_tool(mut st, events, tu.name.clone(), tu.input_json.clone(), .Some(thread_id.clone()))
+                    writer.put(st)
+                    r
+                },
+                .None => ToolExecOutcome.Err { message: "writer busy" },
+            }
+            rec.finished_at = .Some(alone_now_iso())
+            match exec_res {
+                .Ok { output_json } => {
+                    rec.status = "succeeded"
+                    rec.output_json = .Some(output_json.clone())
+                    tool_calls.push(rec.clone())
+                    let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    turn_results.push(helmd_agents.LlmToolResultMsg {
+                        tool_use_id: tu.id,
+                        tool_name: tu.name,
+                        content: helmd_agents.truncate_utf8(output_json, 16000u64),
+                        is_error: false,
+                    })
+                },
+                .Denied { reason } => {
+                    rec.status = "blocked"
+                    rec.error = .Some(reason.clone())
+                    tool_calls.push(rec.clone())
+                    let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    turn_results.push(helmd_agents.LlmToolResultMsg { tool_use_id: tu.id, tool_name: tu.name, content: "Denied: ${reason}", is_error: true })
+                },
+                .Err { message } => {
+                    rec.status = "failed"
+                    rec.error = .Some(message.clone())
+                    tool_calls.push(rec.clone())
+                    let _ = ev_tx.send(.ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    turn_results.push(helmd_agents.LlmToolResultMsg { tool_use_id: tu.id, tool_name: tu.name, content: message, is_error: true })
+                },
+            }
+        }
+        if final_stop == "cancelled" { break }
+        msgs.push(helmd_agents.LlmChatMessage { role: "tool_results", tool_results: turn_results })
+    }
+
+    let ids: Vec<str> = []
+    for ti in 0u64..tool_calls.len() { ids.push(tool_calls[ti].id.clone()) }
+    let (final_text, final_ord) = order.finalize(helmd_oplog.bytes_to_str(raw_text), ids)
+    helmd_agents.TurnOutcome {
+        ok: final_stop != "error" && final_stop != "cancelled",
+        text: final_text,
+        message_id: msg_id,
+        tool_calls,
+        order_json: final_ord,
+        stop_reason: final_stop,
+        session_id: .None,
+        input_tokens: total_in,
+        output_tokens: total_out,
+        cached_tokens: total_cached,
+        cost_usd: total_cost,
+        error: final_err,
+        is_login_err: is_login,
+        is_foreign_history: false,
+        started_work: true,
+        events: [],
+    }
+}
+
 priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
     let AgentRunWorkerArgs { run_id, agent_id, thread_id, epoch, owner_token, base_env, tmp_dir, warm_in, writer, events, flusher_tx, done_tx, cancel_flag, steer_rx } = move args
     let pod_id = writer.pod_id.clone()
@@ -663,10 +1004,11 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         return .None
     }
 
-    // 2. Transition `queued` -> `running` in op-log and publish `run.updated`
+    // 2. Transition `queued` -> `running` in op-log, register live `RunExecutor`, and publish `run.updated`
     let started_iso = alone_now_iso()
     let start_pf = "{\"status\":\"running\",\"pod_id\":${std.json.encode(pod_id.clone())},\"epoch\":${std.text.show(epoch)},\"started_at\":${std.json.encode(started_iso)}}"
     let _ = writer.commit("agent_runs", run_id.clone(), "patch", start_pf, false, .None, .None)
+    active_run_register(writer, run_id.clone(), thread_id.clone(), role.id.clone(), "running", 0.0f64)
     if writer.open_readonly_db() is .Ok(ro) {
         if format_full_run_row_by_id(ro, run_id.clone()) is .Some(rj) {
             let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
@@ -873,43 +1215,29 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
             helmd_sqlite.Db.close(ro)
         }
 
-        let msg_id = helmd_agents.agents_new_id("msg")
-        let lreq = helmd_agents.LlmStreamRequest {
-            provider: provider.clone(),
-            model: model.clone(),
+        let out_res = execute_direct_api_tool_loop(
+            writer,
+            events,
+            run_id.clone(),
+            thread_id.clone(),
+            epoch,
+            provider.clone(),
+            model.clone(),
             base_url,
-            api_key: eff_api_key,
+            eff_api_key,
             hub_url,
-            hub_api_key: hub_key,
-            hub_provider_slug: hub_slug,
-            thread_id: thread_id.clone(),
-            system_prompt: role.system_instructions.clone(),
-            messages: chat_msgs,
-            tools: [],
-            max_tokens: max_tok,
-            effort: effort.clone(),
-            ca_pem_path: ca_pem,
-        }
-        let lres = helmd_agents.llm_stream_complete(lreq, msg_id.clone(), 0u64, .Some(cancel_flag), .Some(ev_tx))
-        let total_in = if provider == "anthropic" { lres.input_tokens + lres.cache_write_tokens } else { lres.input_tokens }
-        (helmd_agents.TurnOutcome {
-            ok: lres.ok,
-            text: lres.text,
-            message_id: msg_id,
-            tool_calls: [],
-            order_json: "[]",
-            stop_reason: lres.stop_reason,
-            session_id: .None,
-            input_tokens: total_in,
-            output_tokens: lres.output_tokens,
-            cached_tokens: lres.cached_tokens,
-            cost_usd: lres.cost_usd,
-            error: lres.error,
-            is_login_err: lres.status_code == 401u16 || lres.status_code == 403u16,
-            is_foreign_history: false,
-            started_work: true,
-            events: [],
-        }, .None)
+            hub_key,
+            hub_slug,
+            ca_pem,
+            role.system_instructions.clone(),
+            chat_msgs,
+            max_tok,
+            effort.clone(),
+            cancel_flag,
+            ev_tx,
+            steer_rx,
+        )
+        (out_res, .None)
     }
 
     // 6. Close relay channel and join relay thread, then flush coalesced deltas BEFORE posting final message
@@ -927,6 +1255,8 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
     let _ = flusher_tx.send(FlusherCmd.FlushRun { run_id: run_id.clone() })
     // Brief yield so flusher emits final buffered delta before message.created
     std.sys.Clock.sleep(std.time.millis(10i64))
+    live_trace_clear_run(writer, run_id.clone())
+    active_run_unregister(writer, run_id.clone())
 
     // 7. Record token usage & cost in op-log (`agent_runs` patch + `run.updated`)
     if outcome.input_tokens > 0i64 || outcome.output_tokens > 0i64 || outcome.cached_tokens > 0i64 || outcome.cost_usd > 0.0f64 {
@@ -945,6 +1275,17 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
     let is_no_reply = trimmed_text == "NO_REPLY"
     let eff_text = if is_no_reply { "" } else { outcome.text.clone() }
     if eff_text.len() > 0u64 || outcome.tool_calls.len() > 0u64 {
+        // Post one-time stand-in notice (`authorType: "system"`, `authorId: "helm-continuity"`) if this run is a stand-in
+        let stand_in_note = match (try mcc.opt_str("standInNote")) { .Ok(.Some(v)) => v, _ => "" }
+        if stand_in_note.len() == 0u64 {
+            if writer.open_readonly_db() is .Ok(ro) {
+                if ro.get_local_meta("standin_note:${run_id}") is .Some(n) { stand_in_note = n }
+                helmd_sqlite.Db.close(ro)
+            }
+        }
+        if stand_in_note.len() > 0u64 {
+            post_stand_in_note_if_needed(writer, events, thread_id.clone(), stand_in_note)
+        }
         let now_msg = alone_now_iso()
         let tc_json = helmd_agents.tool_calls_to_json(outcome.tool_calls.clone())
         let has_ord = outcome.tool_calls.len() > 0u64 && outcome.order_json.len() > 2u64 && outcome.order_json != "[]"
@@ -1361,7 +1702,7 @@ pub fn start_agents_coordinator_service(
     ws_hub: view AloneWsHub,
     move stop: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Option<std.sys.Thread<u64>> needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.awslc.Sys } {
-    let _ = writer.exec_local_sql(AGENTS_SIGNALS_DDL, "[]")
+    ensure_agents_local_tables(writer)
     let .Ok(listener) = (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})) else {
         std.sync.Shared.release_atomic(move stop)
         return .None
