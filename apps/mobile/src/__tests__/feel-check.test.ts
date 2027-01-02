@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -288,7 +289,7 @@ describe("feel-check real-phone (agent-device) parsers and evaluators", () => {
   });
 
   test("reads `thread_messages` (not `messages`) from world SQLite DB", () => {
-    const tmp = mkdtempSync("/private/tmp/feel-check-db-");
+    const tmp = mkdtempSync(join(tmpdir(), "feel-check-db-"));
     try {
       const dbPath = join(tmp, "helm.db");
       const db = new Database(dbPath);
@@ -354,7 +355,7 @@ describe("feel-check real-phone (agent-device) parsers and evaluators", () => {
   });
 
   test("replayRecordedWalk fails on recorded GM1911 before-trees and passes on smooth recorded trees", () => {
-    const tmp = mkdtempSync("/private/tmp/feel-check-replay-");
+    const tmp = mkdtempSync(join(tmpdir(), "feel-check-replay-"));
     try {
       const makeSnap = (lines: { text: string; top: number; bottom: number }[]) => JSON.stringify({
         success: true,

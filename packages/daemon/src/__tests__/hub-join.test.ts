@@ -472,7 +472,8 @@ describe("joining a Hub with a link", () => {
     expect(read()).toEqual(before.map((file) => file.replaceAll(key, next).replace(`MY_TOOL_KEY="${next}"`, `MY_TOOL_KEY="${key}"`)));
     expect(before.every((file, i) => file !== read()[i])).toBe(true);
     expect(lstatSync(join(home, ".zshrc")).isSymbolicLink()).toBe(true);
-    expect(statSync(join(home, "dotfiles/zshrc")).mode & 0o777).toBe(0o640);
+    // A file that holds the Hub key is readable for its owner only, whatever it was before.
+    expect(statSync(join(home, "dotfiles/zshrc")).mode & 0o777).toBe(0o600);
 
     hub.hub.ctx.auth.stopKeys([hub.hub.store.findActiveKeyByHash(sha256Hex(key))!.id], "person");
     expect(await cli("status")).toBe(0);

@@ -749,7 +749,7 @@ async function spawnCli(cmd: string[], env: Record<string, string>, homeDir: str
       PATH: process.env.PATH ?? "",
       HOME: homeDir,
       HELM_DATA_DIR: join(homeDir, ".helm"),
-      TMPDIR: "/private/tmp",
+      TMPDIR: tmpdir(),
       HELM_TAILSCALE: "0",
       ...env,
     },
