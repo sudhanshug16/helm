@@ -7,6 +7,7 @@ import {
   isStudioRecordWidget,
   readField,
   resolveStudioProps,
+  stripBidiControls,
   studioWidgetOptions,
   type ComponentId,
   type StudioCustomComponent,
@@ -205,12 +206,13 @@ function ContentWidget({
   }
 
   const bound = c.valueField && source?.rows[0] ? readField(source.rows[0], c.valueField) : undefined;
-  const text =
+  const text = stripBidiControls(
     bound !== undefined && bound !== null && bound !== ""
       ? c.kind === "badge"
         ? humanizeState(String(bound))
         : String(bound)
-      : c.text;
+      : c.text,
+  );
   const tone = c.tone ?? (c.kind === "alert" ? "accent" : "neutral");
 
   switch (c.kind) {

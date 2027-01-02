@@ -7,7 +7,9 @@ import {
   readCurrencyFromRecord,
   readField,
   renderConfirmText,
+  stripBidiControls,
   studioImageSource,
+  validateDataImageUri,
   type AppAction,
   type ComponentId,
   type StudioDetailComponent,
@@ -31,9 +33,12 @@ function safeImageUrl(value: unknown, fieldName?: string): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
+  if (/^data:image\//i.test(trimmed)) {
+    const check = validateDataImageUri(trimmed);
+    return check.ok ? check.uri : undefined;
+  }
   const checked = studioImageSource(trimmed);
   if (!checked) return undefined;
-  if (checked.startsWith("data:image/")) return checked;
   try {
     const parsed = new URL(checked);
     if (IMAGE_URL_PATH_RE.test(parsed.pathname)) return checked;
@@ -46,6 +51,7 @@ function safeImageUrl(value: unknown, fieldName?: string): string | undefined {
 
 function DetailImageOrLink({ url, label }: { url: string; label: string }) {
   const [failed, setFailed] = useState(false);
+  const cleanLabel = stripBidiControls(label);
   let host = url;
   try {
     host = new URL(url).host || url;
@@ -61,7 +67,7 @@ function DetailImageOrLink({ url, label }: { url: string; label: string }) {
         className="inline-flex min-h-7 items-center gap-1.5 text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg"
       >
         <ImageIcon size={13} className="shrink-0 text-fg-3" aria-hidden />
-        <span>Open {label.toLowerCase()}</span>
+        <span>Open {cleanLabel.toLowerCase()}</span>
         <span className="text-xs text-fg-3">({host})</span>
         <ExternalLink size={11} className="shrink-0 text-fg-3" aria-hidden />
       </a>
@@ -71,7 +77,7 @@ function DetailImageOrLink({ url, label }: { url: string; label: string }) {
     <a href={url} target="_blank" rel="noreferrer" className="group inline-flex flex-col gap-1">
       <img
         src={url}
-        alt={label}
+        alt={cleanLabel}
         loading="lazy"
         onError={() => setFailed(true)}
         className="max-h-44 max-w-full rounded-lg border border-line bg-field object-cover"

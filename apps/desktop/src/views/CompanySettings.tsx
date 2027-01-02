@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   safeImageSrc,
+  stripBidiControls,
   toPlainError,
   type CompanySetupItemStatus,
   type CompanySetupStatus,
@@ -270,7 +271,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
             <div role="status" data-company-server-down className="flex flex-col gap-2 px-4 py-3.5 text-xs">
               <div className="flex flex-wrap items-center gap-2.5">
                 {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} />}
-                {companyName && <span className="text-sm font-semibold text-fg">{companyName}</span>}
+                {companyName && <span className="text-sm font-semibold text-fg">{stripBidiControls(companyName)}</span>}
                 {status.role && (
                   <Pill tone={status.role === "admin" ? "info" : "quiet"}>
                     {roleLabel(status.role)}
@@ -290,7 +291,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
           ) : (
             <div className="flex flex-wrap items-center gap-2.5 px-4 py-3.5 text-xs text-fg-2">
               {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} hubUrl={hubStatus?.url} />}
-              {companyName && <span className="text-sm font-semibold text-fg">{companyName}</span>}
+              {companyName && <span className="text-sm font-semibold text-fg">{stripBidiControls(companyName)}</span>}
               <Pill tone="ok">Connected</Pill>
               {status.role && (
                 <Pill tone={status.role === "admin" ? "info" : "quiet"}>
@@ -301,8 +302,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                 <span className="text-fg-3">Checked {formatRelativeTime(status.syncedAt, now)}</span>
               )}
               {status.news[0]?.words && (
-                <span className="min-w-0 truncate text-fg-3" title={status.news[0].words}>
-                  · {status.news[0].words}
+                <span className="min-w-0 truncate text-fg-3" title={stripBidiControls(status.news[0].words)}>
+                  · {stripBidiControls(status.news[0].words)}
                 </span>
               )}
               {status.latestRelease !== null && status.release !== null && status.latestRelease > status.release && (
@@ -717,7 +718,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
           <ul className="divide-y divide-line" data-company-news>
             {status.news.map((entry, idx) => (
               <li key={`${entry.release}-${entry.at}-${idx}`} className="flex items-start gap-3 px-4 py-3 text-sm">
-                <p className="min-w-0 flex-1 text-fg-2">{entry.words}</p>
+                <p className="min-w-0 flex-1 text-fg-2">{stripBidiControls(entry.words)}</p>
                 <span className="shrink-0 text-2xs text-fg-3">{formatRelativeTime(entry.at, now)}</span>
               </li>
             ))}
@@ -737,9 +738,9 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
             {releases.map((rel) => (
               <li key={rel.number} className="flex items-center gap-3 px-4 py-2.5 text-xs">
                 <span className="shrink-0 font-medium text-fg-2 tnum">{formatShortDate(rel.at)}</span>
-                <span className="min-w-0 flex-1 truncate text-fg-2">{rel.words || "Company update"}</span>
+                <span className="min-w-0 flex-1 truncate text-fg-2">{stripBidiControls(rel.words || "Company update")}</span>
                 <span className="shrink-0 text-fg-3">
-                  {rel.author}
+                  {stripBidiControls(rel.author)}
                 </span>
               </li>
             ))}

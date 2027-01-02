@@ -18,7 +18,7 @@ const {
   stripBidiControls,
   stripContainerIndent,
   stripOneBlockquoteMarker,
-} = await import("../components/chat/markdown-safety");
+} = await import("@helm/protocol");
 const {
   clearMarkdownCache,
   isExternalImageRevealed,

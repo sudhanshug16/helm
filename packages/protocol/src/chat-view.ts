@@ -24,6 +24,7 @@ import {
 import type { ChatUi } from "./chat-ui";
 import type { Attachment, ToolCall } from "./common";
 import { cleanName } from "./device-name";
+import { stripBidiControls } from "./text-safety";
 import { redactChatDebugText } from "./redact";
 import { isIdOf, type ChatUiId, type MessageId, type PodId, type ProjectId, type ThreadId } from "./ids";
 import type { SecretRequest } from "./secret-requests";
@@ -2696,7 +2697,7 @@ export function exportChatMarkdown(input: ExportChatMarkdownInput): string {
 /** Canonical finished display & notification texts for one chat, computed via `chatPreview`. */
 export function threadNotices(input: ChatPreviewInput): ThreadNotices {
   const preview = chatPreview(input);
-  const shortTitle = preview.shortTitle || "Chat";
+  const shortTitle = stripBidiControls(preview.shortTitle || "Chat");
   return {
     shortTitle,
     replyReady: input.thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${shortTitle}`,
@@ -2707,7 +2708,7 @@ export function threadNotices(input: ChatPreviewInput): ThreadNotices {
 
 function cleanNoticeDetail(error: string | undefined, maxChars = 200): string {
   if (!error) return "";
-  const cleaned = redactChatDebugText(stripMarkdown(error)).replace(/\s+/g, " ").trim();
+  const cleaned = stripBidiControls(redactChatDebugText(stripMarkdown(error))).replace(/\s+/g, " ").trim();
   if (!cleaned) return "";
   return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
 }

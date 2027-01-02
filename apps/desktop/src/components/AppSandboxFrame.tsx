@@ -4,6 +4,7 @@ import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MAX_PAYLOAD_BYTES,
   CHAT_UI_MIN_HEIGHT,
+  safePublicWebUrl,
   SANDBOX_CONNECTION_ALLOWLIST,
   SANDBOX_SHELL_HEADERS,
   type AutomationUiRenderResult,
@@ -11,7 +12,7 @@ import {
 import type { HubAutomationsApi } from "../lib/helm-client";
 import type { IssueDraft } from "../lib/automations";
 import { errorText } from "../store/useHelmStore";
-import { cx, openExternal, validWebUrl } from "./ui";
+import { cx, openExternal } from "./ui";
 
 /**
  * The one sandbox for all untrusted HTML in Helm (chat `helm_show` HTML, MCP Apps `ui://`,
@@ -486,7 +487,7 @@ export function createViewLinkGate(): ViewLinkGate {
 
   return {
     request(rawUrl: string) {
-      const href = validWebUrl(rawUrl);
+      const href = safePublicWebUrl(rawUrl);
       if (!href) return { kind: "invalid" };
       if (muted) return { kind: "ignored" };
       if (current !== null || awaitingClick) {

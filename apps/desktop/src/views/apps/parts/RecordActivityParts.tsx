@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Clock, MessageSquare, RefreshCw, Send } from
 import {
   appActionId,
   readField,
+  stripBidiControls,
   type AppRecordCommentsComponent,
   type AppRecordHistoryComponent,
   type ComponentId,
@@ -224,8 +225,8 @@ export function RecordHistoryPart({
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <span className="font-medium text-fg">{entry.by}</span>
-                    <span className="text-fg-2">{entry.summary}</span>
+                    <span className="font-medium text-fg">{stripBidiControls(entry.by)}</span>
+                    <span className="text-fg-2">{stripBidiControls(entry.summary)}</span>
                     <time
                       dateTime={entry.at}
                       title={dt?.full}
@@ -479,13 +480,13 @@ export function RecordCommentsPart({
                     </span>
                     <div className="min-w-0 flex-1 rounded-lg bg-field px-3 py-2 shadow-[inset_0_0_0_1px_var(--c-line)]">
                       <div className="flex items-baseline gap-2">
-                        <span className="font-medium text-fg">{c.by}</span>
+                        <span className="font-medium text-fg">{stripBidiControls(c.by)}</span>
                         <time dateTime={c.at} title={dt?.full} className="ml-auto text-[10.5px] text-fg-3 tnum">
                           {formatFreshness(c.at, ctx.now)}
                         </time>
                       </div>
                       <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-fg-2 selectable">
-                        {c.text}
+                        {stripBidiControls(c.text)}
                       </p>
                     </div>
                   </li>

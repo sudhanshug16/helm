@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { AppWindow, ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, Globe, Info, Terminal } from "lucide-react";
-import type { EventTone, MessagePart, T3CodeWatch, Thread, ThreadId } from "@helm/protocol";
+import { stripBidiControls, type EventTone, type MessagePart, type T3CodeWatch, type Thread, type ThreadId } from "@helm/protocol";
 import { citationLabel, type MessageCitation } from "../../lib/composer-quotes";
 import { urlHost } from "../../lib/browser";
 import { useIsDeveloperMode } from "../../lib/dev-mode";
@@ -232,7 +232,7 @@ export function EventRow({
         )}
       >
         <Icon size={11} strokeWidth={2} className={cx("shrink-0", eventToneClass[event.tone])} />
-        <span className="min-w-0 truncate font-medium">{event.summary}</span>
+        <span className="min-w-0 truncate font-medium">{stripBidiControls(event.summary)}</span>
         {hasHandoffThread && handoffThreadId && (
           <button
             type="button"

@@ -1,10 +1,12 @@
+import { hasBidiControls } from "@helm/protocol";
+
 /**
  * Convert a `slack://` desktop deep link into a navigable `https://app.slack.com/...` URL.
  * Supports `slack://channel?team=T…&id=C…&message=…`, `slack://user?team=T…&id=U…`, and `slack://open?team=T…`.
  */
 export function convertSlackDeepLink(rawUrl: string): string | undefined {
   const trimmed = rawUrl.trim();
-  if (!/^slack:\/\//i.test(trimmed)) return undefined;
+  if (!/^slack:\/\//i.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed) || hasBidiControls(trimmed)) return undefined;
   try {
     const parsed = new URL(trimmed);
     const action = (parsed.hostname || parsed.pathname.replace(/^\/+/, "")).toLowerCase();
@@ -48,7 +50,7 @@ const BLOCKED_EXTERNAL_SCHEMES = new Set([
  */
 export function externalAppUrl(rawUrl: string | undefined): { scheme: string; url: string } | undefined {
   const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  if (!url || url.length > 4096 || /[\u0000-\u001f\u007f]/.test(url)) return undefined;
+  if (!url || url.length > 4096 || /[\u0000-\u001f\u007f]/.test(url) || hasBidiControls(url)) return undefined;
   const match = /^([a-z][a-z0-9+.-]{1,31}):/i.exec(url);
   if (!match) return undefined;
   const scheme = match[1]!.toLowerCase();
