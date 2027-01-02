@@ -376,6 +376,37 @@ function claudeApiPath(path: string, method: string): string {
 /** The key has no credit left, or is at the limit set for it: HTTP 402, or 400 with "Your credit balance is too low" or "You have reached your specified API usage limits". */
 export const isOutOfCreditError = (status: number, text: string): boolean => status === 402 || /credit balance is too low|reached your specified API usage limits/i.test(text);
 
+/** Anthropic refused a thinking block signature from another account/org after a conversation moved. */
+export const isForeignThinkingError = (text: string): boolean =>
+  /invalid.*signature.*thinking|signature.*in.*thinking.*block|thinking.*block.*signature|redacted_thinking.*(?:invalid|verif|corrupt)|invalid.*redacted_thinking/i.test(
+    text,
+  );
+
+/** Remove `thinking` / `redacted_thinking` content blocks from assistant messages so a moved chat can continue on another account. */
+export function withoutThinkingBlocks(body: Uint8Array): Uint8Array | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.messages)) return null;
+  let changed = false;
+  const messages = parsed.messages.map((msg) => {
+    if (!isRecord(msg) || !Array.isArray(msg.content)) return msg;
+    const filtered = msg.content.filter((block) => {
+      if (isRecord(block) && (block.type === "thinking" || block.type === "redacted_thinking")) {
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length === msg.content.length) return msg;
+    return { ...msg, content: filtered.length > 0 ? filtered : [{ type: "text", text: "" }] };
+  });
+  return changed ? new TextEncoder().encode(JSON.stringify({ ...parsed, messages })) : null;
+}
+
 /**
  * The same request paid with an Anthropic API key. The caller's headers and body go through as they are, apart from
  * the beta that turns on subscription sign-in: nothing of what a subscription needs is added.
