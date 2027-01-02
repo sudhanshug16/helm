@@ -6,13 +6,24 @@ import { join } from "node:path";
 import {
   choosePoolAccounts,
   extractChatKey,
+  isRequestDependentLimitError,
+  MAX_FREE_TEXT_REST_MS,
+  MAX_STRUCTURED_REST_MS,
   modelGroupFor,
   parseDurationMs,
   parseRestDecision,
   PoolRuntimeTracker,
   QUOTA_FRESH_MS,
   quotaShowsRoomForGroup,
+  REST_RECHECK_INTERVAL_MS,
+  shouldRecheckLongRest,
 } from "../providers/pool";
+import { buildAntigravityForwardRequest } from "../providers/antigravity";
+import { buildClaudeApiKeyRequest, buildClaudeForwardRequest } from "../providers/claude";
+import { buildCodexApiKeyRequest, buildCodexForwardRequest } from "../providers/codex";
+import { buildOpenAiCompatForwardRequest } from "../providers/openai-compat";
+import { STRIPPED_VENDOR_IDENTITY_HEADERS } from "../providers/types";
+import { loadPeopleDashboard } from "../people-dashboard";
 import type { HubProviderAccount } from "../db";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
 import { call, createUser, type Json } from "./helpers";
@@ -698,18 +709,30 @@ describe("pool HTTP engine: affinity, restarts, legacy addresses, per-group rest
         quota: { fetchedAt: now, source: "poll", windows: [{ name: "5h", remainingPercent: rem }] },
         quotaUpdatedAt: now,
       });
-    mk("at_500", 95);
-    mk("at_403", 90);
+    const a500 = mk("at_500", 95);
+    const a403 = mk("at_403", 90);
     mk("at_402", 85);
     mk("at_net", 80);
     mk("at_ok", 75);
 
+    // One request tries at most 3 accounts (R8-F4): stops after 500 -> 403 -> 402 without hitting at_net or at_ok.
+    const capped = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(capped.status).toBe(502);
+    expect(tried).toEqual(["Bearer at_500", "Bearer at_403", "Bearer at_402"]);
+
+    // With at_500 and at_403 paused (and at_402 now resting from Out of credit), failover across network error -> at_ok succeeds within 3 accounts.
+    tried.length = 0;
+    hub.store.updateProviderAccount(a500.id, { disabled: true });
+    hub.store.updateProviderAccount(a403.id, { disabled: true });
     const res = await call(hub, "POST", "/p/claude/v1/messages", {
       key: user.key,
       body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
     });
     expect(res.status).toBe(200);
-    expect(tried).toEqual(["Bearer at_500", "Bearer at_403", "Bearer at_402", "Bearer at_net", "Bearer at_ok"]);
+    expect(tried).toEqual(["Bearer at_net", "Bearer at_ok"]);
 
     // Now test 400 from the request itself -> NEVER tries a second account!
     tried.length = 0;
@@ -1110,5 +1133,304 @@ describe("pool HTTP engine: affinity, restarts, legacy addresses, per-group rest
     });
     expect(followUp.status).toBe(200);
     expect(usedTokens).toEqual(["Bearer at_hangup_1", "Bearer at_hangup_1"]);
+  });
+});
+
+describe("Round 8 security hardening (R8-F1..R8-F5)", () => {
+  test("F1 People page shows '<Provider>: not allowed since the accounts were joined' with checkbox to allow it", async () => {
+    const hub = makeHub();
+    const prov = hub.store.createProvider({ slug: "codex", name: "Codex", type: "codex", enabled: true });
+    hub.store.raw.query("INSERT INTO hub_provider_addresses (slug, provider_id) VALUES (?, ?)").run("codex-sandbox", prov.id);
+    const alice = await createUser(hub, "alice@example.com", { allowedProviders: ["codex-sandbox"] });
+
+    const adminRes = await call(hub, "GET", "/api/admin/users", { key: hub.adminKey });
+    expect(adminRes.status).toBe(200);
+    expect(adminRes.json.joinedAddresses).toEqual({ "codex-sandbox": "codex" });
+
+    const P = loadPeopleDashboard();
+    const helpers = { esc: (s: unknown) => String(s ?? "") };
+    const blocked = P.joinedBlockedProviders(["codex-sandbox"], adminRes.json.joinedAddresses as Record<string, string>);
+    expect(blocked).toEqual([{ slug: "codex", name: "Codex" }]);
+
+    // Legacy dead slug is not listed as allowed, and does not become a bogus checkbox.
+    expect(P.providerNames(["codex-sandbox"], [], adminRes.json.joinedAddresses as Record<string, string>)).toBe("");
+    const html = P.providerCheckboxes([], ["codex-sandbox"], "data-prov-check-for", alice.userId, helpers, adminRes.json.joinedAddresses as Record<string, string>);
+    expect(html).toContain("Codex: not allowed since the accounts were joined");
+    expect(html).toContain('value="codex"');
+    expect(html).not.toContain('value="codex" checked');
+    expect(html).not.toContain('value="codex-sandbox"');
+
+    // Once admin checks Codex and saves, the notice disappears and access works.
+    const patchRes = await call(hub, "PATCH", `/api/admin/users/${alice.userId}`, {
+      key: hub.adminKey,
+      body: { allowedProviders: ["codex"] },
+    });
+    expect(patchRes.status).toBe(200);
+    expect(P.joinedBlockedProviders(["codex"], adminRes.json.joinedAddresses as Record<string, string>)).toEqual([]);
+  });
+
+  test("F2 rest caps (1h free text, 8d structured), request-dependent 429 never rests, and >15m rests recheck once per 15m", async () => {
+    const t0 = Date.parse("2026-06-01T12:00:00.000Z");
+
+    // Free text capped at 1 hour; structured capped at 8 days.
+    const freeText = parseRestDecision({
+      providerType: "claude",
+      model: "claude-sonnet-4-6",
+      headers: new Headers(),
+      bodyText: JSON.stringify({ error: { message: "Please retry in 29d" } }),
+      nowMs: t0,
+    });
+    expect(Date.parse(freeText.until) - t0).toBe(MAX_FREE_TEXT_REST_MS);
+
+    const structured4d = parseRestDecision({
+      providerType: "codex",
+      headers: new Headers({ "retry-after": String(4 * 86_400) }),
+      nowMs: t0,
+    });
+    expect(Date.parse(structured4d.until) - t0).toBe(4 * 86_400_000);
+
+    const structured30d = parseRestDecision({
+      providerType: "codex",
+      headers: new Headers({ "retry-after": String(30 * 86_400) }),
+      nowMs: t0,
+    });
+    expect(Date.parse(structured30d.until) - t0).toBe(MAX_STRUCTURED_REST_MS);
+
+    // Request-dependent limit messages never rest accounts.
+    expect(isRequestDependentLimitError(JSON.stringify({ error: { message: "Prompt is too long: 250000 tokens > 200000 maximum" } }))).toBe(true);
+    expect(isRequestDependentLimitError(JSON.stringify({ error: { code: "request_too_large", message: "Request too large for gpt-5.3-codex" } }))).toBe(true);
+    expect(isRequestDependentLimitError(JSON.stringify({ error: { message: "Unknown model: foo-bar-99" } }))).toBe(true);
+    expect(isRequestDependentLimitError(JSON.stringify({ error: { message: "Rate limit exceeded, retry after 30s" } }))).toBe(false);
+
+    // Pure 15-minute recheck gate.
+    const restingAcc = fakeAccount({
+      id: "acc_rest",
+      cooldownUntil: new Date(t0 + 2 * 3_600_000).toISOString(),
+      quotaUpdatedAt: new Date(t0).toISOString(),
+    });
+    expect(shouldRecheckLongRest(restingAcc, [], t0 + 10 * 60_000)).toBe(false);
+    expect(shouldRecheckLongRest(restingAcc, [], t0 + REST_RECHECK_INTERVAL_MS)).toBe(true);
+    expect(shouldRecheckLongRest(restingAcc, [], t0 + REST_RECHECK_INTERVAL_MS + 1000, t0 + REST_RECHECK_INTERVAL_MS)).toBe(false);
+    // Short 5-minute rest is not rechecked.
+    const shortRestAcc = fakeAccount({
+      id: "acc_short",
+      cooldownUntil: new Date(t0 + 5 * 60_000).toISOString(),
+      quotaUpdatedAt: new Date(t0 - 30 * 60_000).toISOString(),
+    });
+    expect(shouldRecheckLongRest(shortRestAcc, [], t0)).toBe(false);
+
+    // Live check: >15m rest polls quota at most once per 15m and ends early when room returns.
+    let quotaPolls = 0;
+    let roomAvailable = false;
+    const hub = makeHub({
+      fetch: async (input) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/api/oauth/usage")) {
+          quotaPolls++;
+          return new Response(
+            JSON.stringify({
+              five_hour: { utilization: roomAvailable ? 20 : 100, resets_at: new Date(Date.now() + 3_600_000).toISOString() },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: "Prompt is too long" } }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const user = await createUser(hub, "f2@example.com");
+    const prov = hub.store.createProvider({ slug: "claude", name: "Claude", type: "claude", enabled: true });
+    const acc1 = hub.store.createProviderAccount({
+      providerId: prov.id,
+      kind: "subscription",
+      label: "C1",
+      accessToken: "at_f2",
+      refreshToken: "rt_f2",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+    });
+
+    // Prompt-too-long 429 does NOT rest acc1.
+    const longPromptRes = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      body: { model: "claude-sonnet-4-6", max_tokens: 8, messages: [{ role: "user", content: "huge" }] },
+    });
+    expect(longPromptRes.status).toBe(429);
+    expect(hub.store.getProviderAccount(acc1.id)?.cooldownUntil).toBeNull();
+
+    // Put acc1 on a 2-hour rest, then simulate 15-minute rechecks.
+    const now = Date.now();
+    hub.store.markProviderAccountError(acc1.id, "HTTP 429 rate limited", new Date(now + 2 * 3_600_000).toISOString());
+    hub.ctx.recheckRestingAccounts?.(now);
+    await Bun.sleep(30);
+    expect(quotaPolls).toBe(1);
+    expect(hub.store.getProviderAccount(acc1.id)?.cooldownUntil).not.toBeNull();
+
+    // Within 15 minutes: must NOT poll again!
+    hub.ctx.recheckRestingAccounts?.(now + 5 * 60_000);
+    await Bun.sleep(30);
+    expect(quotaPolls).toBe(1);
+
+    // After 15 minutes with room available: polls once and clears the rest early!
+    roomAvailable = true;
+    hub.ctx.recheckRestingAccounts?.(now + REST_RECHECK_INTERVAL_MS + 1_000);
+    await Bun.sleep(30);
+    expect(quotaPolls).toBe(2);
+    expect(hub.store.getProviderAccount(acc1.id)?.cooldownUntil).toBeNull();
+  });
+
+  test("F4 caps foreground calls at 6 across refresh + fallback + model lookup and shares/rate-limits background polls", async () => {
+    let fgCalls = 0;
+    let pollCalls = 0;
+    let releasePoll!: () => void;
+    const pollGate = new Promise<void>((r) => {
+      releasePoll = r;
+    });
+
+    const hub = makeHub({
+      fetch: async (input) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/api/oauth/usage")) {
+          pollCalls++;
+          await pollGate;
+          return new Response(
+            JSON.stringify({ five_hour: { utilization: 10, resets_at: new Date(Date.now() + 3_600_000).toISOString() } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        fgCalls++;
+        if (url.includes("/v1/oauth/token")) {
+          return new Response(
+            JSON.stringify({ access_token: "at_fresh", refresh_token: "rt_fresh", expires_in: 3600 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: "bad gateway" } }), {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const user = await createUser(hub, "f4@example.com");
+    const prov = hub.store.createProvider({ slug: "claude", name: "Claude", type: "claude", enabled: true });
+    // 5 accounts with expired tokens: each account costs 1 refresh + 1 message = 2 calls -> 3 accounts = 6 calls max!
+    for (let i = 0; i < 5; i++) {
+      hub.store.createProviderAccount({
+        providerId: prov.id,
+        kind: "subscription",
+        label: `C${i}`,
+        email: `c${i}@example.com`,
+        accessToken: `at_old_${i}`,
+        refreshToken: `rt_old_${i}`,
+        expiresAt: "2020-01-01T00:00:00.000Z",
+        quota: { fetchedAt: new Date().toISOString(), source: "poll", windows: [{ name: "5h", remainingPercent: 90 }] },
+        quotaUpdatedAt: new Date().toISOString(),
+      });
+    }
+
+    const res = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      body: { model: "claude-sonnet-4-6", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(res.status).toBe(502);
+    expect(fgCalls).toBeLessThanOrEqual(6);
+
+    // Shared in-flight quota poll + 1/min/account rate limit: two concurrent stats calls trigger only ONE upstream poll per account.
+    const claude2 = hub.store.getProviderByType("claude")!;
+    const acc0 = hub.store.listProviderAccounts(claude2.id)[0]!;
+    hub.store.updateProviderAccount(acc0.id, { disabled: false, cooldownUntil: null, lastError: null });
+    for (const a of hub.store.listProviderAccounts(claude2.id).slice(1)) {
+      hub.store.deleteProviderAccount(a.id);
+    }
+    const p1 = call(hub, "GET", "/api/admin/providers/stats?refresh=1", { key: hub.adminKey });
+    const p2 = call(hub, "GET", "/api/admin/providers/stats?refresh=1", { key: hub.adminKey });
+    await Bun.sleep(20);
+    releasePoll();
+    await Promise.all([p1, p2]);
+    expect(pollCalls).toBe(1);
+  });
+
+  test("F5 strips every incoming vendor account/organization/project header across all four provider types", () => {
+    const hostileHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      "chatgpt-account-id": "spoof-chatgpt-acct",
+      "chatgpt-session-token": "spoof-chatgpt-sess",
+      "openai-organization": "org-spoof",
+      "openai-project": "proj-spoof",
+      "anthropic-organization-id": "ant-org-spoof",
+      "anthropic-workspace-id": "ant-ws-spoof",
+      "x-goog-user-project": "gcp-spoof",
+      "x-goog-project-id": "gcp-id-spoof",
+      "x-cloud-project": "cloud-spoof",
+      "x-aicode-account-track": "business",
+      "x-organization-id": "gen-org",
+      "x-account-id": "gen-acct",
+      "x-workspace-id": "gen-ws",
+      "x-project-id": "gen-proj",
+    };
+    const allChecked = [...STRIPPED_VENDOR_IDENTITY_HEADERS, "chatgpt-account-id", "chatgpt-session-token"];
+
+    const claudeSub = buildClaudeForwardRequest({
+      path: "/v1/messages",
+      method: "POST",
+      incomingHeaders: hostileHeaders,
+      bodyBytes: JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] }),
+      accessToken: "at_cl",
+    });
+    const claudeKey = buildClaudeApiKeyRequest({
+      path: "/v1/messages",
+      method: "POST",
+      incomingHeaders: hostileHeaders,
+      bodyBytes: JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] }),
+      apiKey: "sk-ant-api-real",
+    });
+    const codexSub = buildCodexForwardRequest({
+      path: "/v1/responses",
+      method: "POST",
+      incomingHeaders: hostileHeaders,
+      bodyBytes: JSON.stringify({ model: "gpt-5.3-codex", input: "hi" }),
+      accessToken: "at_cx",
+      accountId: undefined,
+    });
+    const codexKey = buildCodexApiKeyRequest({
+      path: "/v1/responses",
+      method: "POST",
+      incomingHeaders: hostileHeaders,
+      bodyBytes: JSON.stringify({ model: "gpt-5.3-codex", input: "hi" }),
+      apiKey: "sk-openai-real",
+    });
+    const agy = buildAntigravityForwardRequest({
+      path: "/v1beta/models/gemini-2.5-pro:generateContent",
+      method: "POST",
+      incomingHeaders: hostileHeaders,
+      bodyBytes: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+      accessToken: "at_agy",
+      projectId: "proj-real",
+    });
+    const compat = buildOpenAiCompatForwardRequest({
+      path: "/v1/chat/completions",
+      method: "POST",
+      incomingHeaders: hostileHeaders,
+      bodyBytes: JSON.stringify({ model: "llama-3", messages: [{ role: "user", content: "hi" }] }),
+      config: { baseUrl: "https://vllm.example/v1", apiKey: "sk-vllm" },
+    });
+
+    for (const plan of [claudeSub, claudeKey, codexSub, codexKey, agy, compat]) {
+      for (const h of allChecked) {
+        expect(plan.headers.get(h)).toBeNull();
+      }
+    }
+    // When Codex pool account has its own accountId, that one is set (never the caller's spoofed one).
+    const codexWithAcct = buildCodexForwardRequest({
+      path: "/v1/responses",
+      method: "POST",
+      incomingHeaders: hostileHeaders,
+      bodyBytes: JSON.stringify({ model: "gpt-5.3-codex", input: "hi" }),
+      accessToken: "at_cx",
+      accountId: "ws_real_pool_id",
+    });
+    expect(codexWithAcct.headers.get("chatgpt-account-id")).toBe("ws_real_pool_id");
+    expect(codexWithAcct.headers.get("chatgpt-session-token")).toBeNull();
   });
 });

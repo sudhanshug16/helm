@@ -296,9 +296,13 @@ describe("Migration 23: one pool per provider", () => {
         { id: "usg_5", provider: "custom-vllm", account_id: null, input_tokens: 300 },
       ]);
 
-      // Users' allowedProviders remapped and deduplicated.
-      expect(store.getUser("usr_ana")?.allowedProviders).toEqual(["codex", "p:antigravity", "custom-vllm"]);
-      expect(store.getUser("usr_ben")?.allowedProviders).toEqual(["claude", "llm:antigravity"]);
+      // Users' allowedProviders remapped ONLY when every switched-on account in the merged pool was reachable before:
+      // - Ana had BOTH enabled Codex connections (codex-work + codex-personal; codex-paused was off) -> upgraded to "codex".
+      // - Ana only had p:agy-unified (NOT agy-consumer) -> stays "p:agy-unified" (never widens to agy-consumer).
+      // - Ben had the only Claude connection (claude-team) -> upgraded to "claude".
+      // - Ben only had llm:agy-consumer (NOT agy-unified) -> stays "llm:agy-consumer".
+      expect(store.getUser("usr_ana")?.allowedProviders).toEqual(["codex", "p:agy-unified", "custom-vllm"]);
+      expect(store.getUser("usr_ben")?.allowedProviders).toEqual(["claude", "llm:agy-consumer"]);
 
       // Unique index prevents creating a second pooled provider row.
       expect(() =>
@@ -503,6 +507,50 @@ describe("Migration 23: one pool per provider", () => {
       expect(caraRenewed.account.id).toBe(cara.account.id);
       expect(caraRenewed.account.accessToken).toBe("at_cara_v2");
       expect(store.listProviderAccounts(codex.id)).toHaveLength(5);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("migration 23 allowlists: empty stays all, disabled-only and partial subsets keep old slug unmapped, full coverage upgrades", () => {
+    const dbPath = makeTempDb();
+    const raw = buildDbAtVersion22(dbPath);
+    raw.exec(`
+      INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, created_at, updated_at)
+      VALUES
+        ('usr_all', 'all@example.com', 'All', 'person', 'wt_all', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('usr_partial', 'partial@example.com', 'Partial', 'person', 'wt_part', '["codex-a"]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('usr_both', 'both@example.com', 'Both', 'person', 'wt_both', '["codex-a","codex-b"]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('usr_off_only', 'off@example.com', 'OffOnly', 'person', 'wt_off', '["claude-off"]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('usr_dedup', 'dedup@example.com', 'Dedup', 'person', 'wt_ded', '["agy-1"]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+      INSERT INTO hub_providers (id, slug, name, type, enabled, config_json, created_at, updated_at)
+      VALUES
+        ('prv_cx_a', 'codex-a', 'Codex A', 'codex', 1, '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('prv_cx_b', 'codex-b', 'Codex B', 'codex', 1, '{}', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z'),
+        ('prv_cl_off', 'claude-off', 'Claude Off', 'claude', 0, '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('prv_agy_1', 'agy-1', 'Agy 1', 'antigravity', 1, '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+        ('prv_agy_2', 'agy-2', 'Agy 2', 'antigravity', 1, '{}', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z');
+    `);
+    const ins = raw.query(
+      `INSERT INTO hub_provider_accounts (
+         id, provider_id, kind, label, email, account_id, access_token, refresh_token, metadata_json, disabled, created_at, updated_at
+       ) VALUES (?, ?, 'subscription', ?, ?, ?, ?, ?, '{}', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    );
+    ins.run("acc_cx_a", "prv_cx_a", "A", "a@example.com", "ws_a", "at_a", "rt_a");
+    ins.run("acc_cx_b", "prv_cx_b", "B", "b@example.com", "ws_b", "at_b", "rt_b");
+    ins.run("acc_cl_off", "prv_cl_off", "Off", "off@example.com", "cl_off", "at_off", "rt_off");
+    // Same Google seat duplicated across agy-1 and agy-2: after dedup, usr_dedup could already reach the single enabled seat.
+    ins.run("acc_agy_1", "prv_agy_1", "G", "same@example.com", "gid_same", "at_g1", "rt_g1");
+    ins.run("acc_agy_2", "prv_agy_2", "G", "same@example.com", "gid_same", "at_g2", "rt_g2");
+    raw.close();
+
+    const store = new HubStore(dbPath);
+    try {
+      expect(store.getUser("usr_all")?.allowedProviders).toEqual([]);
+      expect(store.getUser("usr_partial")?.allowedProviders).toEqual(["codex-a"]);
+      expect(store.getUser("usr_both")?.allowedProviders).toEqual(["codex"]);
+      expect(store.getUser("usr_off_only")?.allowedProviders).toEqual(["claude-off"]);
+      expect(store.getUser("usr_dedup")?.allowedProviders).toEqual(["antigravity"]);
     } finally {
       store.close();
     }

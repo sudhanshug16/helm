@@ -201,11 +201,24 @@ describe("Round 8 Hub security review — failing proofs (R8-F1..R8-F5)", () => 
 
     let callNum = 0;
     const hub = makeHub({
-      fetch: async () => {
+      fetch: async (input) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/api/oauth/usage")) {
+          return new Response(
+            JSON.stringify({ five_hour: { utilization: 20, resets_at: new Date(Date.now() + 3600_000).toISOString() } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
         callNum++;
         if (callNum === 1) {
           return new Response(
             JSON.stringify({ error: { message: "Model 'reset in 29d' rate limited" } }),
+            { status: 429, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (callNum === 2) {
+          return new Response(
+            JSON.stringify({ error: { message: "Unknown model 'reset in 29d' does not exist" } }),
             { status: 429, headers: { "content-type": "application/json" } },
           );
         }
@@ -232,14 +245,26 @@ describe("Round 8 Hub security review — failing proofs (R8-F1..R8-F5)", () => 
       body: { model: "claude-sonnet-4-6", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
     });
 
+    const afterCall = Date.now();
     const refreshedAcc = hub.store.getProviderAccount(acc.id)!;
-    const restMs = refreshedAcc.cooldownUntil ? Date.parse(refreshedAcc.cooldownUntil) - t0 : 0;
-    // Free-text error messages without a structured Retry-After / vendor quota reset header must be bounded
-    // (e.g., <= 1 hour, certainly NOT 29 days!).
+    const restMs = refreshedAcc.cooldownUntil ? Date.parse(refreshedAcc.cooldownUntil) - afterCall : 0;
+    // Free-text error messages without a structured Retry-After / vendor quota reset header are bounded at <= 1 hour, never 29 days.
     expect(decisionMs).toBeLessThanOrEqual(60 * 60_000);
     expect(restMs).toBeLessThanOrEqual(60 * 60_000);
 
-    // Confirm Bob is NOT locked out for 29 days by Alice's crafted 429 body.
+    // Background 15-minute quota recheck ends the >15m rest early once quota shows room.
+    hub.ctx.recheckRestingAccounts?.(afterCall + 15 * 60_000 + 1_000);
+    await Bun.sleep(40);
+    expect(hub.store.getProviderAccount(acc.id)?.cooldownUntil).toBeNull();
+
+    // Request-dependent 429 (unknown model) never rests the account, so Bob immediately succeeds.
+    const badModelRes = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: alice.key,
+      body: { model: "reset-in-29d", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(badModelRes.status).toBe(429);
+    expect(hub.store.getProviderAccount(acc.id)?.cooldownUntil).toBeNull();
+
     const bobRes = await call(hub, "POST", "/p/claude/v1/messages", {
       key: bob.key,
       body: { model: "claude-sonnet-4-6", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
@@ -318,17 +343,30 @@ describe("Round 8 Hub security review — failing proofs (R8-F1..R8-F5)", () => 
       body: { model: "claude-sonnet-4-6", max_tokens: 8, messages: [{ role: "user", content: "hello" }] },
     });
 
-    // Also verify Alice cannot insert an unbounded number of rows into hub_chat_accounts.
-    for (let i = 0; i < 250; i++) {
+    // Also verify Alice cannot insert more than 20,000 rows into hub_chat_accounts (oldest out first).
+    const baseMs = Date.now() - 30_000;
+    const ins = hub.store.raw.query(
+      "INSERT INTO hub_chat_accounts (user_id, provider_id, chat, account_id, used_at) VALUES (?, ?, ?, ?, ?)",
+    );
+    hub.store.raw.transaction(() => {
+      for (let i = 0; i < 19_999; i++) {
+        ins.run(alice.userId, prov.id, `pre_${String(i).padStart(5, "0")}`, accA.id, new Date(baseMs + i).toISOString());
+      }
+    })();
+    for (let i = 0; i < 10; i++) {
       const key = extractChatKey(new Headers({ "x-helm-chat": `spam-${i}` }), null, alice.userId, prov.id)!;
-      hub.store.setChatAccount(alice.userId, prov.id, key.chatHash, accA.id);
+      hub.store.setChatAccount(alice.userId, prov.id, key.chatHash, accA.id, new Date(baseMs + 25_000 + i));
     }
     const aliceRowCount = (
       hub.store.raw.query("SELECT COUNT(*) AS n FROM hub_chat_accounts WHERE user_id = ?").get(alice.userId) as { n: number }
     ).n;
+    const oldestStillPresent = hub.store.raw
+      .query("SELECT 1 FROM hub_chat_accounts WHERE user_id = ? AND chat = ?")
+      .get(alice.userId, "pre_00000");
 
     expect(pickedForBob[0]).toBe("Bearer at_a");
-    expect(aliceRowCount).toBeLessThanOrEqual(100);
+    expect(aliceRowCount).toBeLessThanOrEqual(20_000);
+    expect(oldestStillPresent).toBeNull();
   });
 
   test("R8-F4 [HIGH]: 5xx storm must cap upstream failover attempts per single request (not amplify 20 Antigravity accounts into 40+ vendor calls)", async () => {
@@ -458,7 +496,7 @@ describe("Round 8 Hub security review — failing proofs (R8-F1..R8-F5)", () => 
       },
       bodyBytes: new TextEncoder().encode(JSON.stringify({ model: "gpt-5.3-codex", input: "hi" })),
       accessToken: "at_codex_real",
-      accountId: null,
+      accountId: undefined,
     });
     expect(plan.headers.get("chatgpt-account-id")).toBeNull();
     expect(plan.headers.get("chatgpt-session-token")).toBeNull();
