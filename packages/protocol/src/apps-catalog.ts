@@ -2,6 +2,7 @@ import {
   type DefinitionId,
   type ItemId,
   type PageId,
+  type QueryId,
   type StudioComponent,
   type StudioComponentType,
   type StudioDefinition,
@@ -49,6 +50,9 @@ const catalog = {
   }),
   code: entry("Code", "Custom", "Sandboxed HTML/JS view with read-only data in and declared actions out", {
     type: "code", title: "Custom view", html: "<div></div>", fallback: "Custom view unavailable.",
+  }),
+  blocks: entry("Scripted blocks", "Custom", "Live structured blocks rendered by a read-only script source", {
+    type: "blocks", title: "Live page", query: "qry_example" as QueryId,
   }),
   recordHistory: entry("Record history", "Data", "Audit log of changes to a record", {
     type: "recordHistory", label: "History", connection: "default", resource: "records",
@@ -183,7 +187,7 @@ export function studioFieldBindings(c: StudioComponent): [string, string][] {
 export function studioCatalogPrompt(): string {
   const widgets = STUDIO_COMPONENT_CATALOG.filter((e) => e.defaults.type === "widget");
   return [
-    'Parts include table, detail, filters, form, section, tabs, columns, dialog, code, recordHistory, recordComments, media, custom, and {type:"widget",kind,label,...} objects.',
+    'Parts include table, detail, filters, form, section, tabs, columns, dialog, code, blocks, recordHistory, recordComments, media, custom, and {type:"widget",kind,label,...} objects.',
     ...widgets.map(({ defaults, bindings }) => JSON.stringify(defaults) + (bindings.length ? " + query and " + bindings.join(", ") : "")),
     'Containers (section, tabs, columns, dialog) hold child component ids; every part has at most one parent and containers never form cycles.',
     'Bindings read a same-page list, get, tool, or script source. Charts need labelField and numeric valueField. List/cards need labelField, kanban also categoryField. Media src must be HTTPS.',

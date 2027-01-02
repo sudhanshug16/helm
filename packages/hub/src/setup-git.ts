@@ -1505,76 +1505,88 @@ interface LegacyAutomationManifest {
   uiMode?: "structured" | "sandbox";
   entryFile?: string;
   uiEntryFile?: string;
+  requiredMcps?: string[];
   mcpServers?: string[];
 }
 
 function buildMigratedUiAppDoc(
   manifest: LegacyAutomationManifest,
   files: Record<string, string>,
-): AppDoc {
+): { ok: true; doc: AppDoc } | { ok: false; reason: string } {
+  const entryFile = manifest.entryFile ?? "index.ts";
+  const scriptSrc = files[entryFile];
+  if (typeof scriptSrc !== "string" || !scriptSrc.trim()) {
+    return { ok: false, reason: `Missing script entry file "${entryFile}".` };
+  }
+  const scriptSecretIssues = scanRawTextForSecrets(scriptSrc, entryFile);
+  if (scriptSecretIssues.length > 0) {
+    return { ok: false, reason: scriptSecretIssues[0]! };
+  }
+
   const doc = createBlankApp({
-    name: manifest.name || manifest.id,
-    description: manifest.description || `Migrated from shared app "${manifest.id}".`,
+    name: (manifest.name || manifest.id).slice(0, 120),
+    description: (manifest.description || `Migrated from shared app "${manifest.id}".`).slice(0, 500),
   });
   const homePageId = doc.homePageId as PageId;
   const page = doc.pages[homePageId]!;
 
-  // Declare connection slots for any MCP servers referenced in the legacy manifest.
+  // Declare connection slots for every MCP server referenced in the legacy manifest (`requiredMcps` and `mcpServers`).
   doc.connections ??= {};
-  for (const rawSlot of manifest.mcpServers ?? []) {
-    const slot = rawSlot.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+/, "").slice(0, 48);
+  const rawSlots = [...new Set([...(manifest.requiredMcps ?? []), ...(manifest.mcpServers ?? [])])];
+  for (const rawSlot of rawSlots) {
+    const slot = rawSlot.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+/, "").slice(0, 48);
     if (/^[a-z0-9][a-z0-9_-]{0,47}$/.test(slot)) {
       doc.connections[slot] = {
-        name: rawSlot,
+        name: rawSlot.trim(),
         template: slot,
         why: `Used by ${manifest.name || manifest.id}.`,
       };
     }
   }
 
-  const uiHtml = manifest.uiEntryFile ? files[manifest.uiEntryFile] : files["ui.html"];
-  const scriptSrc = files[manifest.entryFile ?? "index.ts"] ?? "";
-  const scrubbedHtml = uiHtml && scanRawTextForSecrets(uiHtml, "ui.html").length === 0 ? uiHtml : undefined;
+  const qid = newStudioId("query") as QueryId;
+  doc.queries[qid] = {
+    kind: "script",
+    pageId: homePageId,
+    automationId: manifest.id,
+    code: scriptSrc.slice(0, 190_000),
+    entryFile,
+  };
 
-  if (scrubbedHtml) {
-    const qid = newStudioId("query") as QueryId;
-    doc.queries[qid] = {
-      kind: "script",
-      pageId: homePageId,
-      automationId: manifest.id,
-    };
+  const uiHtmlName = manifest.uiEntryFile ?? "ui.html";
+  const uiHtml = manifest.uiMode === "sandbox" ? files[uiHtmlName] : undefined;
+  if (uiHtml !== undefined) {
+    const htmlSecretIssues = scanRawTextForSecrets(uiHtml, uiHtmlName);
+    if (htmlSecretIssues.length > 0) {
+      return { ok: false, reason: htmlSecretIssues[0]! };
+    }
     const cid = newStudioId("component") as ComponentId;
     doc.components[cid] = {
       type: "code",
-      title: manifest.name || manifest.id,
-      html: scrubbedHtml.slice(0, 190_000),
+      title: (manifest.name || manifest.id).slice(0, 120),
+      html: uiHtml.slice(0, 190_000),
       sources: { initialData: qid },
-      fallback: manifest.description || `Migrated view for ${manifest.name || manifest.id}.`,
+      fallback: (manifest.description || `Migrated view for ${manifest.name || manifest.id}.`).slice(0, 2000),
     };
     page.components.push(cid);
   } else {
+    // Structured UI page: render live blocks from the script's render(ctx) / onAction(action, payload, ctx).
     const cid = newStudioId("component") as ComponentId;
-    const summary = [
-      `## ${manifest.name || manifest.id}`,
-      manifest.description || "Migrated from the company's shared apps repository.",
-      scriptSrc ? `Legacy entry file: \`${manifest.entryFile ?? "index.ts"}\` (${scriptSrc.split("\n").length} lines).` : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
     doc.components[cid] = {
-      type: "widget",
-      kind: "markdown",
-      label: manifest.name || manifest.id,
-      text: summary.slice(0, 3900),
+      type: "blocks",
+      title: (manifest.name || manifest.id).slice(0, 120),
+      query: qid,
+      emptyText: (manifest.description || `Open "${manifest.name || manifest.id}" to see live data.`).slice(0, 200),
     };
     page.components.push(cid);
   }
 
   const canonical = canonicalAppDoc(doc);
-  if (!staticCheckApp(canonical).ok) {
-    return canonicalAppDoc(createBlankApp({ name: manifest.name || manifest.id, description: manifest.description }));
+  const check = staticCheckApp(canonical);
+  if (!check.ok) {
+    return { ok: false, reason: `App validation failed: ${check.issues.map((i) => i.message).join("; ")}` };
   }
-  return canonical;
+  return { ok: true, doc: canonical };
 }
 
 /**
@@ -1753,7 +1765,16 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
         if (manifest.kind === "ui") {
           const hubAppId = slugifyAppId(manifest.id);
           if (!ctx.store.getHubApp(hubAppId)) {
-            const appDoc = buildMigratedUiAppDoc(manifest, dirFiles);
+            const built = buildMigratedUiAppDoc(manifest, dirFiles);
+            if (!built.ok) {
+              unconverted.push({
+                id: manifest.id,
+                name: manifest.name || manifest.id,
+                reason: built.reason,
+              });
+              continue;
+            }
+            const appDoc = built.doc;
             const repoPath = appRepoPath(ctx, hubAppId);
             ensureHookedBareRepo(repoPath);
             const at = nowIso();

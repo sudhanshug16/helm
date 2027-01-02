@@ -173,7 +173,7 @@ describe("A9: one-time migration of Studio, scripted pages, automations, and Hub
 
       const dailyDoc = apps.store.get(dailyCounts!.id).doc;
       expect(Object.values(dailyDoc.queries)[0]).toMatchObject({ kind: "script", automationId: "daily-counts" });
-      expect(Object.values(dailyDoc.components)[0]?.type).toBe("table");
+      expect(Object.values(dailyDoc.components)[0]?.type).toBe("blocks");
 
       // Shared headless automation preserved in personal/
       expect(existsSync(join(dir, "automations", "personal", "weekly-digest", "automation.json"))).toBe(true);

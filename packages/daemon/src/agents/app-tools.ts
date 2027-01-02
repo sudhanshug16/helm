@@ -1028,6 +1028,9 @@ function summarizeComponent(cid: ComponentId, c: StudioComponent): Record<string
     base.title = c.title;
     base.sources = c.sources;
     base.actions = c.actions;
+  } else if (c.type === "blocks") {
+    base.title = c.title;
+    base.query = c.query;
   } else if (c.type === "recordHistory" || c.type === "recordComments") {
     base.label = c.label;
     base.connection = c.connection;

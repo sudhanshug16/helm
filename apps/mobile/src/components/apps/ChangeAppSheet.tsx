@@ -23,6 +23,7 @@ function partLabel(cid: ComponentId, comp: StudioComponent): string {
   if (comp.type === "tabs") return comp.label || "Tabs";
   if (comp.type === "dialog") return comp.title || "Sheet";
   if (comp.type === "code") return comp.title || "Custom view";
+  if (comp.type === "blocks") return comp.title || "Live page";
   if (comp.type === "recordHistory") return comp.label || "History";
   if (comp.type === "recordComments") return comp.label || "Comments";
   if (comp.type === "media") return comp.label || "Media";
