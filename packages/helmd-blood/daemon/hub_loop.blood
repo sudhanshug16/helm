@@ -11,10 +11,13 @@ pub struct BgEnvSnapshot {
     pub disable_cloud: bool
     pub sync_interval_override_ms: i64
     pub proxy_port: u16
+    pub run_timing_raw: Option<str>
+    pub fake_runner: bool
 }
 
 pub fn capture_bg_env() -> BgEnvSnapshot needs { std.sys.Env } {
     let disable_bg = (std.sys.Env.var("HELM_DISABLE_BACKGROUND_LOOPS") ?? "") == "1"
+        || (std.sys.Env.var("HELM_BLOOD_DISABLE_BG") ?? "") == "1"
     let disable_cloud = (std.sys.Env.var("HELM_DISABLE_CLOUD_SYNC") ?? "") == "1"
     let sync_override: i64 = match std.sys.Env.var("HELM_SYNC_INTERVAL_MS") {
         .Some(es) => {
@@ -31,7 +34,9 @@ pub fn capture_bg_env() -> BgEnvSnapshot needs { std.sys.Env } {
     } else {
         0u16
     }
-    BgEnvSnapshot { disable_bg, disable_cloud, sync_interval_override_ms: sync_override, proxy_port: pport }
+    let run_timing_raw = std.sys.Env.var("HELM_RUN_TIMING")
+    let fake_runner = (std.sys.Env.var("HELM_FAKE_RUNNER") ?? "") == "1"
+    BgEnvSnapshot { disable_bg, disable_cloud, sync_interval_override_ms: sync_override, proxy_port: pport, run_timing_raw, fake_runner }
 }
 
 /// Thread-safe Hub config lookup (uses `secrets.json` only, no `std.sys.Env` needed in bg threads).

@@ -1,0 +1,601 @@
+namespace helmd_blood
+
+// ============================================================================
+// Continuity Checkpoints, Deterministic Source IDs, Earlier-Part Posting,
+// and `<helm-go-on>` Continuation Notes (`<dataDir>/continuity/<runId>.jsonl`)
+// ============================================================================
+
+pub const NOBODY_POD_ID: str = "pod_00000000000000000000000000"
+pub const CLAIM_EPOCHS: i64 = 2i64
+pub const DEFAULT_BEAT_MS: i64 = 2_000i64
+pub const DEFAULT_IDLE_BEAT_MS: i64 = 10_000i64
+pub const DEFAULT_SILENT_MS: i64 = 45_000i64
+pub const DEFAULT_GAP_MS: i64 = 10_000i64
+pub const DEFAULT_LATE_MS: i64 = 7_200_000i64
+pub const UNKNOWN_TOOL_RESULT: str = "Unknown: the computer that ran this stopped before the result was known."
+
+pub struct RunTiming {
+    pub beat_ms: i64
+    pub idle_beat_ms: i64
+    pub silent_ms: i64
+    pub gap_ms: i64
+    pub late_ms: i64
+}
+
+pub fn parse_run_timing_json(raw_opt: Option<str>) -> RunTiming {
+    let t = RunTiming {
+        beat_ms: DEFAULT_BEAT_MS,
+        idle_beat_ms: DEFAULT_IDLE_BEAT_MS,
+        silent_ms: DEFAULT_SILENT_MS,
+        gap_ms: DEFAULT_GAP_MS,
+        late_ms: DEFAULT_LATE_MS,
+    }
+    let .Some(raw) = raw_opt else { return t }
+    if raw.trim().len() < 2u64 { return t }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    if (try c.opt_i64("beatMs")) is .Ok(.Some(v)) { if v > 0i64 { t.beat_ms = v } }
+    if (try c.opt_i64("idleBeatMs")) is .Ok(.Some(v)) { if v > 0i64 { t.idle_beat_ms = v } }
+    if (try c.opt_i64("silentMs")) is .Ok(.Some(v)) { if v > 0i64 { t.silent_ms = v } }
+    if (try c.opt_i64("gapMs")) is .Ok(.Some(v)) { if v > 0i64 { t.gap_ms = v } }
+    if (try c.opt_i64("lateMs")) is .Ok(.Some(v)) { if v > 0i64 { t.late_ms = v } }
+    t
+}
+
+/// Deterministic `sourceId(prefix, key)` matching `packages/core/src/util/canonical.ts`:
+/// `sha256(key)[0..10]` (80 bits) encoded as 16 Crockford Base32 chars after 10 leading zeros.
+pub fn continuity_source_id(prefix: str, key: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    // 10 bytes = 80 bits = 16 groups of 5 bits (big-endian)
+    let alphabet = std.bytes.of_str("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    let av = alphabet.view_of()
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 27u64)
+    out.push_str(prefix)
+    out.push_str("_0000000000")
+    // Read 5 bits at a time from bit offset 0..80
+    for idx in 0u64..16u64 {
+        let bit_off = idx * 5u64
+        let byte_idx = bit_off / 8u64
+        let bit_in_byte = bit_off % 8u64
+        let b0 = digest[byte_idx].to_u32()
+        let b1 = if byte_idx + 1u64 < 10u64 { digest[byte_idx + 1u64].to_u32() } else { 0u32 }
+        let two = (b0 << 8u32) | b1
+        let shift = 11u32 - bit_in_byte.to_u32()
+        let val = ((two >> shift) & 31u32).to_u64()
+        out.push_byte(av[val])
+    }
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub fn continuity_due_key(trigger_id: str, due_at_iso: str) -> str {
+    "${trigger_id}@${due_at_iso}"
+}
+
+pub fn continuity_event_key(trigger_id: str, ev_key: str) -> str {
+    "${trigger_id}:${ev_key}"
+}
+
+pub fn continuity_hold_key(run_id: str, epoch: i64, pod_id: str) -> str {
+    "${run_id}:${std.text.show(epoch)}:${pod_id}"
+}
+
+// ============================================================================
+// RunCheckpoint + RunStep Data Model & JSON Codec
+// ============================================================================
+
+pub struct CpToolCall {
+    pub id: str
+    pub tool: str
+    pub status: str
+    pub input_json: str
+    pub output_json: Option<str>
+    pub error: Option<str>
+    pub started_at: str
+    pub finished_at: Option<str>
+}
+
+pub struct CpStep {
+    pub kind: str          // "text" | "tool"
+    pub id: str
+    pub message_id: str
+    pub rev: i64
+    pub text: str          // when kind == "text"
+    pub call: Option<CpToolCall> // when kind == "tool"
+}
+
+pub struct RunCheckpointData {
+    pub run_id: str
+    pub thread_id: str
+    pub pod_id: str
+    pub epoch: i64
+    pub rev: i64
+    pub base: i64
+    pub after: i64
+    pub steps: Vec<CpStep>
+}
+
+pub fn encode_tool_call_json(call: CpToolCall) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "id", call.id, true)
+    json_push_kv_str(mut b, "tool", call.tool, false)
+    json_push_kv_str(mut b, "status", call.status, false)
+    json_push_kv_raw(mut b, "input", if call.input_json.len() > 0u64 { call.input_json } else { "{}" }, false)
+    if call.output_json is .Some(o) { json_push_kv_raw(mut b, "output", o, false) }
+    if call.error is .Some(e) { json_push_kv_str(mut b, "error", e, false) }
+    json_push_kv_str(mut b, "startedAt", call.started_at, false)
+    if call.finished_at is .Some(f) { json_push_kv_str(mut b, "finishedAt", f, false) }
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+pub fn encode_checkpoint_json(cp: RunCheckpointData) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "runId", cp.run_id, true)
+    json_push_kv_str(mut b, "threadId", cp.thread_id, false)
+    json_push_kv_str(mut b, "podId", cp.pod_id, false)
+    json_push_kv_i64(mut b, "epoch", cp.epoch, false)
+    json_push_kv_i64(mut b, "rev", cp.rev, false)
+    json_push_kv_i64(mut b, "base", cp.base, false)
+    json_push_kv_i64(mut b, "after", cp.after, false)
+    b.push_str(",\"steps\":[")
+    for i in 0u64..cp.steps.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let s = cp.steps[i].clone()
+        b.push_byte(123u8)
+        json_push_kv_str(mut b, "kind", s.kind.clone(), true)
+        json_push_kv_str(mut b, "id", s.id, false)
+        json_push_kv_str(mut b, "messageId", s.message_id, false)
+        json_push_kv_i64(mut b, "rev", s.rev, false)
+        if s.kind == "text" {
+            json_push_kv_str(mut b, "text", s.text, false)
+        } else if s.call is .Some(tc) {
+            json_push_kv_raw(mut b, "call", encode_tool_call_json(tc), false)
+        }
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    helmd_oplog.bytes_to_str(b)
+}
+
+pub fn decode_checkpoint_cursor(c: std.json.Cursor) -> Option<RunCheckpointData> {
+    let run_id = match (try c.opt_str("runId")) { .Ok(.Some(v)) => v, _ => return .None }
+    let thread_id = match (try c.opt_str("threadId")) { .Ok(.Some(v)) => v, _ => return .None }
+    let pod_id = match (try c.opt_str("podId")) { .Ok(.Some(v)) => v, _ => return .None }
+    let epoch = match (try c.opt_i64("epoch")) { .Ok(.Some(v)) => v, _ => 1i64 }
+    let rev = match (try c.opt_i64("rev")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let base = match (try c.opt_i64("base")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let after = match (try c.opt_i64("after")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let steps: Vec<CpStep> = []
+    if (try c.opt_field("steps")) is .Ok(.Some(sc)) {
+        let scur = sc
+        while true {
+            match (try scur.next_elem()) {
+                .Ok(.Some(el)) => {
+                    let kind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => continue }
+                    let sid = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => continue }
+                    let mid = match (try el.opt_str("messageId")) { .Ok(.Some(v)) => v, _ => continue }
+                    let srev = match (try el.opt_i64("rev")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                    if kind == "text" {
+                        let txt = match (try el.opt_str("text")) { .Ok(.Some(v)) => v, _ => "" }
+                        steps.push(CpStep { kind: "text", id: sid, message_id: mid, rev: srev, text: txt, call: .None })
+                    } else if kind == "tool" {
+                        if (try el.opt_field("call")) is .Ok(.Some(cc)) {
+                            let cid = match (try cc.opt_str("id")) { .Ok(.Some(v)) => v, _ => sid.clone() }
+                            let tool = match (try cc.opt_str("tool")) { .Ok(.Some(v)) => v, _ => "Bash" }
+                            let st = match (try cc.opt_str("status")) { .Ok(.Some(v)) => v, _ => "running" }
+                            let inp = match (try cc.opt_field("input")) {
+                                .Ok(.Some(ic)) => {
+                                    let ib = std.bytes.Bytes.with_capacity(64u64)
+                                    if helmd_oplog.write_canonical_cursor(ic, mut ib) { helmd_oplog.bytes_to_str(ib) } else { "{}" }
+                                },
+                                _ => "{}",
+                            }
+                            let out_opt: Option<str> = match (try cc.opt_field("output")) {
+                                .Ok(.Some(oc)) => {
+                                    let ob = std.bytes.Bytes.with_capacity(64u64)
+                                    if helmd_oplog.write_canonical_cursor(oc, mut ob) { .Some(helmd_oplog.bytes_to_str(ob)) } else { .None }
+                                },
+                                _ => .None,
+                            }
+                            let err_opt: Option<str> = match (try cc.opt_str("error")) { .Ok(v) => v, _ => .None }
+                            let sat = match (try cc.opt_str("startedAt")) { .Ok(.Some(v)) => v, _ => "" }
+                            let fat: Option<str> = match (try cc.opt_str("finishedAt")) { .Ok(v) => v, _ => .None }
+                            steps.push(CpStep {
+                                kind: "tool",
+                                id: sid,
+                                message_id: mid,
+                                rev: srev,
+                                text: "",
+                                call: .Some(CpToolCall {
+                                    id: cid, tool, status: st, input_json: inp, output_json: out_opt, error: err_opt, started_at: sat, finished_at: fat,
+                                }),
+                            })
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+    .Some(RunCheckpointData { run_id, thread_id, pod_id, epoch, rev, base, after, steps })
+}
+
+pub fn decode_checkpoint_json(raw: str) -> Option<RunCheckpointData> {
+    if raw.trim().len() < 2u64 { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    decode_checkpoint_cursor(c)
+}
+
+pub fn checkpoint_after(cp: RunCheckpointData, rev_opt: Option<i64>) -> RunCheckpointData {
+    let .Some(rev) = rev_opt else { return cp.clone() }
+    if rev < cp.base || rev == 0i64 { return cp.clone() }
+    let filtered: Vec<CpStep> = []
+    for i in 0u64..cp.steps.len() {
+        if cp.steps[i].rev > rev { filtered.push(cp.steps[i].clone()) }
+    }
+    RunCheckpointData {
+        run_id: cp.run_id.clone(), thread_id: cp.thread_id.clone(), pod_id: cp.pod_id.clone(),
+        epoch: cp.epoch, rev: cp.rev, base: cp.base, after: rev, steps: filtered,
+    }
+}
+
+pub fn merge_checkpoint(known_opt: Option<RunCheckpointData>, inc: RunCheckpointData) -> Option<RunCheckpointData> {
+    let same_opt: Option<RunCheckpointData> = match known_opt.clone() {
+        .Some(k) => if k.epoch == inc.epoch && k.pod_id == inc.pod_id { .Some(k.clone()) } else { .None },
+        .None => .None,
+    }
+    if same_opt.clone() is .Some(sk) {
+        if sk.rev >= inc.rev { return .None }
+    }
+    if inc.after == 0i64 {
+        return .Some(inc.clone())
+    }
+    let .Some(base_cp) = same_opt else { return .None }
+    if base_cp.rev < inc.after { return .None }
+
+    let merged: Vec<CpStep> = base_cp.steps.clone()
+    for i in 0u64..inc.steps.len() {
+        let ns = inc.steps[i].clone()
+        let replaced = false
+        for j in 0u64..merged.len() {
+            if merged[j].id == ns.id {
+                merged[j] = ns.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced { merged.push(ns) }
+    }
+    .Some(RunCheckpointData {
+        run_id: inc.run_id.clone(), thread_id: inc.thread_id.clone(), pod_id: inc.pod_id.clone(),
+        epoch: inc.epoch, rev: inc.rev, base: inc.base, after: 0i64, steps: merged,
+    })
+}
+
+// ============================================================================
+// Disk Persistence: `<dataDir>/continuity/<runId>.jsonl`, `theirs/`, `lost/`
+// ============================================================================
+
+pub fn cp_ensure_dirs(data_dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("${data_dir}/continuity/lost")
+    let _ = try std.sys.Fs.make_dir_all("${data_dir}/continuity/theirs")
+}
+
+pub fn cp_save_own(data_dir: str, cp: RunCheckpointData) needs { std.sys.Fs, std.sys.Random } {
+    cp_ensure_dirs(data_dir.clone())
+    let path = "${data_dir}/continuity/${cp.run_id}.jsonl"
+    let line = "${encode_checkpoint_json(cp)}\n"
+    let _ = write_private_atomic(path, line)
+}
+
+pub fn cp_load_jsonl(path: str) -> Option<RunCheckpointData> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return .None }
+    let out: Option<RunCheckpointData> = .None
+    let rem = raw
+    while rem.len() > 0u64 {
+        let (line, rest) = match (try rem.find("\n")) {
+            .Ok(nl) => {
+                let rb = std.bytes.of_str(rem)
+                (
+                    std.text.from_utf8_slice(rb.view_of()[0u64..nl]) ?? "",
+                    std.text.from_utf8_slice(rb.view_of()[(nl + 1u64)..rb.len()]) ?? "",
+                )
+            },
+            .Err(_) => (rem.clone(), ""),
+        }
+        rem = rest
+        let t = line.trim().clone()
+        if t.len() == 0u64 { continue }
+        if decode_checkpoint_json(t) is .Some(parsed) {
+            if merge_checkpoint(out.clone(), parsed) is .Some(m) {
+                out = .Some(m)
+            }
+        }
+    }
+    out
+}
+
+pub fn cp_load_own(data_dir: str, run_id: str) -> Option<RunCheckpointData> needs { std.sys.Fs } {
+    cp_load_jsonl("${data_dir}/continuity/${run_id}.jsonl")
+}
+
+pub fn cp_drop_own(data_dir: str, run_id: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("${data_dir}/continuity/${run_id}.jsonl")
+}
+
+pub fn cp_move_lost(data_dir: str, cp: RunCheckpointData) needs { std.sys.Fs, std.sys.Random } {
+    cp_save_own(data_dir.clone(), cp.clone())
+    let src = "${data_dir}/continuity/${cp.run_id}.jsonl"
+    let dst = "${data_dir}/continuity/lost/${cp.run_id}-${std.text.show(cp.epoch)}.jsonl"
+    let _ = try std.sys.Fs.rename(src, dst)
+}
+
+pub fn cp_save_theirs(data_dir: str, cp: RunCheckpointData) needs { std.sys.Fs, std.sys.Random } {
+    cp_ensure_dirs(data_dir.clone())
+    let path = "${data_dir}/continuity/theirs/${cp.run_id}.jsonl"
+    let existing = cp_load_jsonl(path.clone())
+    let next = match merge_checkpoint(existing, cp.clone()) {
+        .Some(m) => m,
+        .None => return,
+    }
+    let _ = write_private_atomic(path, "${encode_checkpoint_json(next)}\n")
+}
+
+pub fn cp_load_theirs(data_dir: str, run_id: str) -> Option<RunCheckpointData> needs { std.sys.Fs } {
+    cp_load_jsonl("${data_dir}/continuity/theirs/${run_id}.jsonl")
+}
+
+// ============================================================================
+// Post Earlier Part (`post_earlier_part`) & Build `<helm-go-on>` Prompt Note
+// ============================================================================
+
+/// Commits what a run did before it moved or restarted into `thread_messages` (or `task_messages`),
+/// settling any still-running tool calls to `status = "failed", error = UNKNOWN_TOOL_RESULT`.
+/// Idempotent by `messageId` and skips tool call IDs already stored for this run.
+pub fn continuity_post_earlier_part(
+    mut st: AloneState,
+    run_id: str,
+    thread_id: str,
+    agent_id: str,
+    cp_opt: Option<RunCheckpointData>,
+) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let .Some(cp) = cp_opt else { return }
+    if cp.steps.len() == 0u64 { return }
+
+    // Look up agent name and thread kind/task_id
+    let agent_name = "Helm"
+    if st.eng.db.query_rows_bin("SELECT name FROM agent_roles WHERE id = ? LIMIT 1", "[${std.json.encode(agent_id.clone())}]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (nm, _) = helmd_oplog.bin_str(rv, 8u64)
+            agent_name = nm
+        }
+    }
+    let is_task_msg = false
+    let task_id_opt: Option<str> = .None
+    if st.eng.db.query_rows_bin("SELECT kind, task_id FROM threads WHERE id = ? LIMIT 1", "[${std.json.encode(thread_id.clone())}]") is .Some(trb) {
+        let trv = trb.view_of()
+        if trv.len() >= 8u64 && helmd_oplog.bin_u32(trv, 0u64) > 0u32 {
+            let (tk, p1) = helmd_oplog.bin_str(trv, 8u64)
+            let (tid_o, _) = helmd_oplog.bin_opt_str(trv, p1)
+            if tk == "task_thread" && (tid_o is .Some(_)) {
+                is_task_msg = true
+                task_id_opt = tid_o
+            }
+        }
+    }
+    let tbl = if is_task_msg { "task_messages" } else { "thread_messages" }
+
+    // Collect already-stored tool call IDs for this run so we never duplicate a tool call
+    let stored_calls: Map<str, bool> = Map.new()
+    if st.eng.db.query_rows_bin("SELECT tool_calls_json FROM ${tbl} WHERE run_id = ? AND author_type = 'agent'", "[${std.json.encode(run_id.clone())}]") is .Some(srb) {
+        let srv = srb.view_of()
+        if srv.len() >= 8u64 {
+            let nrows = helmd_oplog.bin_u32(srv, 0u64).to_u64()
+            let pos: u64 = 8u64
+            for _r in 0u64..nrows {
+                let (tcj, np) = helmd_oplog.bin_str(srv, pos)
+                pos = np
+                let c = std.json.Cursor.new(std.bytes.of_str(tcj).view_of())
+                while true {
+                    match (try c.next_elem()) {
+                        .Ok(.Some(el)) => {
+                            if (try el.opt_str("id")) is .Ok(.Some(cid)) { stored_calls.insert(cid, true) }
+                        },
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
+    // Group steps by `message_id` in arrival order
+    let msg_ids: Vec<str> = []
+    let msg_texts: Map<str, str> = Map.new()
+    let msg_calls: Map<str, Vec<CpToolCall>> = Map.new()
+    let now = alone_now_iso()
+
+    for i in 0u64..cp.steps.len() {
+        let s = cp.steps[i].clone()
+        let seen_mid = false
+        for k in 0u64..msg_ids.len() {
+            if msg_ids[k] == s.message_id { seen_mid = true; break }
+        }
+        if !seen_mid { msg_ids.push(s.message_id.clone()) }
+        if s.kind == "text" {
+            let prev = match (try msg_texts.get(s.message_id.clone())) { .Ok(v) => v, .Err(_) => "" }
+            msg_texts.insert(s.message_id.clone(), "${prev}${s.text}")
+        } else if s.kind == "tool" {
+            if s.call is .Some(tc) {
+                if !stored_calls.contains(tc.id.clone()) {
+                    let settled = if tc.status == "pending" || tc.status == "running" {
+                        CpToolCall {
+                            id: tc.id, tool: tc.tool, status: "failed", input_json: tc.input_json,
+                            output_json: tc.output_json, error: .Some(UNKNOWN_TOOL_RESULT),
+                            started_at: tc.started_at, finished_at: .Some(now.clone()),
+                        }
+                    } else {
+                        tc
+                    }
+                    let list = match (try msg_calls.get(s.message_id.clone())) { .Ok(v) => v, .Err(_) => [] }
+                    list.push(settled)
+                    msg_calls.insert(s.message_id.clone(), list)
+                }
+            }
+        }
+    }
+
+    let carried: Vec<CpToolCall> = []
+    for i in 0u64..msg_ids.len() {
+        let mid = msg_ids[i].clone()
+        let txt_raw = match (try msg_texts.get(mid.clone())) { .Ok(v) => v, .Err(_) => "" }
+        let txt = txt_raw.trim().clone()
+        let own_calls = match (try msg_calls.get(mid.clone())) { .Ok(v) => v, .Err(_) => [] }
+        let combined: Vec<CpToolCall> = carried.clone()
+        for j in 0u64..own_calls.len() { combined.push(own_calls[j].clone()) }
+        let already_exists = helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM ${tbl} WHERE id = ? LIMIT 1", "[${std.json.encode(mid.clone())}]")
+        if already_exists || txt.len() == 0u64 {
+            carried = combined
+            continue
+        }
+        commit_agent_part_msg(mut st, tbl.clone(), task_id_opt.clone(), mid, thread_id.clone(), agent_id.clone(), agent_name.clone(), run_id.clone(), cp.pod_id.clone(), txt, combined, now.clone())
+        carried = []
+    }
+    if carried.len() > 0u64 {
+        let extra_mid = alone_new_id("msg")
+        commit_agent_part_msg(mut st, tbl, task_id_opt, extra_mid, thread_id, agent_id, agent_name, run_id, cp.pod_id, "", carried, now)
+    }
+}
+
+priv fn commit_agent_part_msg(
+    mut st: AloneState,
+    tbl: str,
+    task_id_opt: Option<str>,
+    mid: str,
+    thread_id: str,
+    agent_id: str,
+    agent_name: str,
+    run_id: str,
+    pod_id: str,
+    content: str,
+    calls: Vec<CpToolCall>,
+    now: str,
+) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let tcb = std.bytes.Bytes.with_capacity(256u64)
+    tcb.push_byte(91u8)
+    for i in 0u64..calls.len() {
+        if i > 0u64 { tcb.push_byte(44u8) }
+        tcb.push_str(encode_tool_call_json(calls[i].clone()))
+    }
+    tcb.push_byte(93u8)
+    let tc_json = helmd_oplog.bytes_to_str(tcb)
+
+    let mf = std.bytes.Bytes.with_capacity(content.len() + tc_json.len() + 256u64)
+    mf.push_byte(123u8)
+    json_push_kv_str(mut mf, "id", mid.clone(), true)
+    if task_id_opt is .Some(tk) { json_push_kv_str(mut mf, "task_id", tk, false) }
+    json_push_kv_str(mut mf, "thread_id", thread_id.clone(), false)
+    json_push_kv_str(mut mf, "author_type", "agent", false)
+    json_push_kv_str(mut mf, "author_id", agent_id, false)
+    json_push_kv_str(mut mf, "author_name", agent_name, false)
+    json_push_kv_str(mut mf, "content", content, false)
+    json_push_kv_str(mut mf, "attachments_json", "[]", false)
+    json_push_kv_str(mut mf, "tool_calls_json", tc_json, false)
+    json_push_kv_str(mut mf, "run_id", run_id, false)
+    json_push_kv_str(mut mf, "pod_id", pod_id, false)
+    json_push_kv_str(mut mf, "created_at", now.clone(), false)
+    mf.push_byte(125u8)
+    let _ = st.eng.commit(tbl, mid, "upsert", helmd_oplog.bytes_to_str(mf), false, .None, .None)
+    let _ = st.eng.commit("threads", thread_id, "patch", "{\"updated_at\":${std.json.encode(now)}}", false, .None, .None)
+}
+
+/// Build the `<helm-go-on>` continuation prompt note from stored earlier parts of `run_id`.
+/// Returns `.None` when `epoch <= 1` or there are no earlier agent messages for `run_id`.
+pub fn continuity_build_go_on_note(
+    db: helmd_sqlite.Db,
+    own_pod_id: str,
+    run_id: str,
+    thread_id: str,
+    epoch: i64,
+) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    if epoch <= 1i64 { return .None }
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT id, pod_id, content, tool_calls_json FROM thread_messages WHERE thread_id = ? AND run_id = ? AND author_type = 'agent' ORDER BY created_at ASC, id ASC",
+        "[${std.json.encode(thread_id)},${std.json.encode(run_id)}]",
+    ) else { return .None }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 { return .None }
+    let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+    if nrows == 0u64 { return .None }
+
+    let finished_lines: Vec<str> = []
+    let unknown_lines: Vec<str> = []
+    let written_ids: Vec<str> = []
+    let moved = false
+    let pos: u64 = 8u64
+    for _r in 0u64..nrows {
+        let (mid, p1) = helmd_oplog.bin_str(rv, pos)
+        let (mpod_opt, p2) = helmd_oplog.bin_opt_str(rv, p1)
+        let (content, p3) = helmd_oplog.bin_str(rv, p2)
+        let (tcj, p4) = helmd_oplog.bin_str(rv, p3)
+        pos = p4
+        if content.trim().len() > 0u64 { written_ids.push("[${mid}]") }
+        let mpod = mpod_opt ?? own_pod_id.clone()
+        if mpod != own_pod_id { moved = true }
+
+        let c = std.json.Cursor.new(std.bytes.of_str(tcj).view_of())
+        while true {
+            match (try c.next_elem()) {
+                .Ok(.Some(el)) => {
+                    let tool = match (try el.opt_str("tool")) { .Ok(.Some(v)) => v, _ => "Bash" }
+                    let st = match (try el.opt_str("status")) { .Ok(.Some(v)) => v, _ => "" }
+                    let err = match (try el.opt_str("error")) { .Ok(.Some(v)) => v, _ => "" }
+                    let cmd_s = match (try el.opt_field("input")) {
+                        .Ok(.Some(ic)) => match (try ic.opt_str("command")) {
+                            .Ok(.Some(v)) => v,
+                            _ => {
+                                let ib = std.bytes.Bytes.with_capacity(64u64)
+                                if helmd_oplog.write_canonical_cursor(ic, mut ib) { helmd_oplog.bytes_to_str(ib) } else { "" }
+                            },
+                        },
+                        _ => "",
+                    }
+                    let line = "- ${tool} ${cmd_s}"
+                    if err == UNKNOWN_TOOL_RESULT || st == "running" || st == "pending" {
+                        unknown_lines.push(line)
+                    } else {
+                        finished_lines.push("${line}\n  ${st}")
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("[system] <helm-go-on>\n")
+    if moved {
+        b.push_str("You started this turn on another computer. That computer went to sleep or lost its connection, so you go on with the turn here.\n")
+    } else {
+        b.push_str("You started this turn, and Helm was restarted in the middle of it. Go on with it now.\n")
+    }
+    b.push_str("The owner already sees what you wrote so far: go on after it and do not write it again.\n")
+    if finished_lines.len() > 0u64 {
+        b.push_str("\nSteps that are finished. Do not do them again.\n")
+        for i in 0u64..finished_lines.len() {
+            b.push_str(finished_lines[i].clone())
+            b.push_byte(10u8)
+        }
+    }
+    if unknown_lines.len() > 0u64 {
+        b.push_str("\nSteps with an UNKNOWN result: they had started, and nobody knows whether they took effect:\n")
+        for i in 0u64..unknown_lines.len() {
+            b.push_str(unknown_lines[i].clone())
+            b.push_byte(10u8)
+        }
+    }
+    b.push_str("\nRules:\n- Before you repeat a step with an unknown result, check the real state first.\n</helm-go-on>")
+    .Some(helmd_oplog.bytes_to_str(b))
+}

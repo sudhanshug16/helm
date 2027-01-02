@@ -214,54 +214,5 @@ pub fn alone_try_readonly_http(
 
 /// Read-only version of `alone_agents_list` running directly against an RO `helmd_sqlite.Db`.
 priv fn alone_agents_list_ro(db: helmd_sqlite.Db, id: str) -> (u16, str) needs { helmd_sqlite.Sqlite } {
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"roles\":[")
-    if db.query_rows_bin(
-        "SELECT id, slug, name, description, kind, default_domain, system_instructions, model_config_json, allowed_tools_json, allowed_mcp_servers_json, policy_profile_json, auto_archive_side_chats, is_default_pack, created_at, updated_at FROM agent_roles ORDER BY created_at ASC, id ASC",
-        "[]",
-    ) is .Some(rb) {
-        let rv = rb.view_of()
-        if rv.len() >= 8u64 {
-            let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
-            let pos: u64 = 8u64
-            for r in 0u64..nrows {
-                let (rid, p1) = helmd_oplog.bin_str(rv, pos)
-                let (slug, p2) = helmd_oplog.bin_str(rv, p1)
-                let (nm, p3) = helmd_oplog.bin_str(rv, p2)
-                let (desc, p4) = helmd_oplog.bin_str(rv, p3)
-                let (kind, p5) = helmd_oplog.bin_str(rv, p4)
-                let (dom, p6) = helmd_oplog.bin_str(rv, p5)
-                let (sys_i, p7) = helmd_oplog.bin_str(rv, p6)
-                let (mcj, p8) = helmd_oplog.bin_str(rv, p7)
-                let (atj, p9) = helmd_oplog.bin_str(rv, p8)
-                let (amj, p10) = helmd_oplog.bin_str(rv, p9)
-                let (ppj, p11) = helmd_oplog.bin_str(rv, p10)
-                let (aa, p12) = helmd_oplog.bin_i64(rv, p11)
-                let (dp, p13) = helmd_oplog.bin_i64(rv, p12)
-                let (cre, p14) = helmd_oplog.bin_str(rv, p13)
-                let (upd, p15) = helmd_oplog.bin_str(rv, p14)
-                pos = p15
-                if r > 0u64 { out.push_byte(44u8) }
-                out.push_byte(123u8)
-                json_push_kv_str(mut out, "id", rid, true)
-                json_push_kv_str(mut out, "slug", slug, false)
-                json_push_kv_str(mut out, "name", nm, false)
-                json_push_kv_str(mut out, "description", desc, false)
-                json_push_kv_str(mut out, "kind", kind, false)
-                json_push_kv_str(mut out, "defaultDomain", dom, false)
-                json_push_kv_str(mut out, "systemInstructions", sys_i, false)
-                json_push_kv_raw(mut out, "modelConfig", if mcj.len() > 0u64 { mcj } else { "{}" }, false)
-                json_push_kv_raw(mut out, "allowedTools", if atj.len() > 0u64 { atj } else { "[]" }, false)
-                json_push_kv_raw(mut out, "allowedMcpServers", if amj.len() > 0u64 { amj } else { "[]" }, false)
-                json_push_kv_raw(mut out, "policyProfile", if ppj.len() > 0u64 { ppj } else { "{}" }, false)
-                json_push_kv_bool(mut out, "autoArchiveSideChats", aa != 0i64, false)
-                json_push_kv_bool(mut out, "isDefaultPack", dp != 0i64, false)
-                json_push_kv_str(mut out, "createdAt", cre, false)
-                json_push_kv_str(mut out, "updatedAt", upd, false)
-                out.push_byte(125u8)
-            }
-        }
-    }
-    out.push_str("]}")
-    (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)))
+    continuity_agents_list_json(db, id)
 }
