@@ -373,8 +373,35 @@ function claudeApiPath(path: string, method: string): string {
   return full;
 }
 
-/** The key has no credit left, or is at the limit set for it: HTTP 402, or 400 with "Your credit balance is too low" or "You have reached your specified API usage limits". */
-export const isOutOfCreditError = (status: number, text: string): boolean => status === 402 || /credit balance is too low|reached your specified API usage limits/i.test(text);
+const OUT_OF_CREDIT_ERROR_CODES = new Set([
+  "insufficient_quota",
+  "billing_hard_limit_reached",
+  "billing_not_active",
+  "credit_balance_too_low",
+  "out_of_credit",
+  "payment_required",
+]);
+
+/**
+ * True when a vendor's structured billing status/type/code says an API-key account is out of credit:
+ * HTTP 402, or a non-400 JSON error whose structured `type`/`code` is a known billing/quota code.
+ * Never inspects free-text `message` (which may echo caller input) and never triggers on HTTP 400.
+ */
+export function isOutOfCreditError(status: number, text: string): boolean {
+  if (status === 402) return true;
+  if (status === 400) return false;
+  if (!text || !text.trim()) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isRecord(parsed)) return false;
+  const errObj = isRecord(parsed.error) ? parsed.error : undefined;
+  const candidates = [parsed.type, parsed.code, errObj?.type, errObj?.code];
+  return candidates.some((v) => typeof v === "string" && OUT_OF_CREDIT_ERROR_CODES.has(v.trim().toLowerCase()));
+}
 
 /** Anthropic refused a thinking block signature from another account/org after a conversation moved. */
 export const isForeignThinkingError = (text: string): boolean =>

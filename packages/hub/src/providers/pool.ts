@@ -128,7 +128,6 @@ export function shouldRecheckLongRest(
   knownLongRestUntilMs?: number,
 ): boolean {
   if (account.disabled || account.kind !== "subscription") return false;
-  if (account.lastError === "Out of credit") return false;
   const restEndMs = maxActiveRestEndMs(account, limits, nowMs);
   if (restEndMs <= nowMs) return false;
   const isLongRest =
@@ -644,20 +643,25 @@ export interface ExtractedChatKey {
 }
 
 /**
- * Derive a stable, per-(user, provider) SHA-256 chat key in priority order:
+ * Derive a stable, per-(user, provider, modelGroup) SHA-256 chat key in priority order:
  * 1. `x-helm-chat` header (validated printable ASCII <= 200 chars)
  * 2. Claude Code / Codex session headers (`x-claude-code-session-id`, `session-id`, `session_id`, `conversation_id`)
  * 3. Body conversation / session / `prompt_cache_key` field
  * 4. Hash of the first user message + system text
+ *
+ * Scoped per model group (when `modelGroup !== "all"`) so auxiliary side calls (e.g. flash-lite or
+ * haiku title generation) never evict the main model's warm-cached account.
  */
 export function extractChatKey(
   headers: Headers,
   bodyBytes: Uint8Array | null,
   userId: string,
   providerId: string,
+  modelGroup = "all",
 ): ExtractedChatKey | undefined {
+  const groupPrefix = modelGroup && modelGroup !== "all" ? `${modelGroup}\0` : "";
   const hash = (tag: ExtractedChatKey["source"], raw: string): ExtractedChatKey => ({
-    chatHash: sha256Hex(`${userId}\0${providerId}\0${tag}\0${raw}`),
+    chatHash: sha256Hex(`${userId}\0${providerId}\0${groupPrefix}${tag}\0${raw}`),
     source: tag,
   });
 
@@ -923,10 +927,13 @@ export function parseRestDecision(params: {
 // Live in-memory pool load tracker (inUse, recent new-chat assignments, turn cursor)
 // ---------------------------------------------------------------------------
 
+/** Max recent new-chat balance penalties one user can contribute per account within the 60s window. */
+const MAX_RECENT_PER_USER_ACCOUNT = 3;
+
 /** Per-Hub in-memory tracker for live request concurrency, recent new-chat assignments, in-flight chat reservations, and turn rotation. */
 export class PoolRuntimeTracker {
   private readonly inUse = new Map<string, number>();
-  private readonly recent = new Map<string, number[]>();
+  private readonly recent = new Map<string, { at: number; userId?: string }[]>();
   private readonly cursors = new Map<string, number>();
   private readonly chatReservations = new Map<string, { accountId: string; count: number }>();
 
@@ -987,11 +994,18 @@ export class PoolRuntimeTracker {
   }
 
   /** Record that a new chat was just assigned to `accountId` at `nowMs`, and advance the provider's turn cursor. */
-  recordNewAssignment(providerId: string, accountId: string, nowMs: number): void {
+  recordNewAssignment(providerId: string, accountId: string, nowMs: number, userId?: string): void {
     const list = this.recent.get(accountId) ?? [];
     const cutoff = nowMs - RECENT_ASSIGN_WINDOW_MS;
-    const pruned = list.filter((t) => t > cutoff);
-    pruned.push(nowMs);
+    const pruned = list.filter((e) => e.at > cutoff);
+    if (userId) {
+      const userCount = pruned.filter((e) => e.userId === userId).length;
+      if (userCount < MAX_RECENT_PER_USER_ACCOUNT) {
+        pruned.push({ at: nowMs, userId });
+      }
+    } else {
+      pruned.push({ at: nowMs });
+    }
     this.recent.set(accountId, pruned);
     this.cursors.set(providerId, (this.cursors.get(providerId) ?? 0) + 1);
   }
@@ -1007,12 +1021,17 @@ export class PoolRuntimeTracker {
 
   recentSnapshot(nowMs: number): ReadonlyMap<string, readonly number[]> {
     const cutoff = nowMs - RECENT_ASSIGN_WINDOW_MS;
+    const out = new Map<string, number[]>();
     for (const [id, list] of this.recent) {
-      const pruned = list.filter((t) => t > cutoff);
-      if (pruned.length === 0) this.recent.delete(id);
-      else this.recent.set(id, pruned);
+      const pruned = list.filter((e) => e.at > cutoff);
+      if (pruned.length === 0) {
+        this.recent.delete(id);
+      } else {
+        this.recent.set(id, pruned);
+        out.set(id, pruned.map((e) => e.at));
+      }
     }
-    return this.recent;
+    return out;
   }
 
   /** Clear state for a deleted account. */

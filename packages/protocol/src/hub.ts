@@ -1286,8 +1286,8 @@ export const HubProviderSummarySchema = z.object({
   protocol: HubProviderProtocolSchema,
   models: z.array(z.string()).optional(),
   configSummary: HubProviderConfigSummarySchema.optional(),
-  accountCount: tokenCount,
-  activeAccountCount: tokenCount,
+  accountCount: tokenCount.optional(),
+  activeAccountCount: tokenCount.optional(),
   accounts: z.array(HubProviderAccountSummarySchema).optional(),
   /** For the user who asks; absent for the admin key. */
   access: HubProviderAccessSchema.optional(),

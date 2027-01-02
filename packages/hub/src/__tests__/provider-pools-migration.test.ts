@@ -555,4 +555,185 @@ describe("Migration 23: one pool per provider", () => {
       store.close();
     }
   });
+
+  test("F4 table test: all slug-collision combinations and p:<type>, p/<type>, /p/<type>, llm:<type>, bare allowlist forms", () => {
+    interface Case {
+      name: string;
+      type: "claude" | "codex" | "antigravity";
+      existingCustomSlugs: string[];
+      pooledRows: Array<{ id: string; slug: string; enabled: number; withAccount: boolean }>;
+      userAllowed: string[];
+      expectedCompatSlug: string;
+      expectedUserAllowed: string[];
+      mayReachPooled: boolean;
+      mayReachCompat: boolean;
+    }
+
+    const cases: Case[] = [
+      {
+        name: "p:claude on colliding compat -> rewritten to p:claude-custom, blocked from pooled claude",
+        type: "claude",
+        existingCustomSlugs: [],
+        pooledRows: [{ id: "prv_p1", slug: "claude-corp", enabled: 1, withAccount: true }],
+        userAllowed: ["p:claude"],
+        expectedCompatSlug: "claude-custom",
+        expectedUserAllowed: ["p:claude-custom"],
+        mayReachPooled: false,
+        mayReachCompat: true,
+      },
+      {
+        name: "p/codex on colliding compat -> rewritten to p/codex-custom, blocked from pooled codex",
+        type: "codex",
+        existingCustomSlugs: [],
+        pooledRows: [{ id: "prv_p1", slug: "codex-team", enabled: 1, withAccount: true }],
+        userAllowed: ["p/codex"],
+        expectedCompatSlug: "codex-custom",
+        expectedUserAllowed: ["p/codex-custom"],
+        mayReachPooled: false,
+        mayReachCompat: true,
+      },
+      {
+        name: "/p/antigravity with existing antigravity-custom -> rewritten to /p/antigravity-custom-2",
+        type: "antigravity",
+        existingCustomSlugs: ["antigravity-custom"],
+        pooledRows: [{ id: "prv_p1", slug: "agy-corp", enabled: 1, withAccount: true }],
+        userAllowed: ["/p/antigravity"],
+        expectedCompatSlug: "antigravity-custom-2",
+        expectedUserAllowed: ["/p/antigravity-custom-2"],
+        mayReachPooled: false,
+        mayReachCompat: true,
+      },
+      {
+        name: "p:claude with both claude-custom and claude-custom-2 taken -> rewritten to p:claude-custom-3",
+        type: "claude",
+        existingCustomSlugs: ["claude-custom", "claude-custom-2"],
+        pooledRows: [{ id: "prv_p1", slug: "claude-corp", enabled: 1, withAccount: true }],
+        userAllowed: ["p:claude"],
+        expectedCompatSlug: "claude-custom-3",
+        expectedUserAllowed: ["p:claude-custom-3"],
+        mayReachPooled: false,
+        mayReachCompat: true,
+      },
+      {
+        name: "bare 'claude' when pooled claude was disabled -> rewritten to claude-custom only (no pooled escalation)",
+        type: "claude",
+        existingCustomSlugs: [],
+        pooledRows: [{ id: "prv_p1", slug: "claude-off", enabled: 0, withAccount: true }],
+        userAllowed: ["claude"],
+        expectedCompatSlug: "claude-custom",
+        expectedUserAllowed: ["claude-custom"],
+        mayReachPooled: false,
+        mayReachCompat: true,
+      },
+      {
+        name: "bare 'claude' when pooled claude was enabled -> keeps claude AND adds claude-custom",
+        type: "claude",
+        existingCustomSlugs: [],
+        pooledRows: [{ id: "prv_p1", slug: "claude-corp", enabled: 1, withAccount: true }],
+        userAllowed: ["claude"],
+        expectedCompatSlug: "claude-custom",
+        expectedUserAllowed: ["claude", "claude-custom"],
+        mayReachPooled: true,
+        mayReachCompat: true,
+      },
+      {
+        name: "llm:codex when pooled codex was disabled -> rewritten to llm:codex-custom only",
+        type: "codex",
+        existingCustomSlugs: [],
+        pooledRows: [{ id: "prv_p1", slug: "codex-off", enabled: 0, withAccount: true }],
+        userAllowed: ["llm:codex"],
+        expectedCompatSlug: "codex-custom",
+        expectedUserAllowed: ["llm:codex-custom"],
+        mayReachPooled: false,
+        mayReachCompat: true,
+      },
+      {
+        name: "0-account vacuous case: two enabled 0-account codex connections, user allowed only codex-a -> stays codex-a",
+        type: "codex",
+        existingCustomSlugs: [],
+        pooledRows: [
+          { id: "prv_p1", slug: "codex-a", enabled: 1, withAccount: false },
+          { id: "prv_p2", slug: "codex-b", enabled: 1, withAccount: false },
+        ],
+        userAllowed: ["codex-a"],
+        expectedCompatSlug: "codex-custom",
+        expectedUserAllowed: ["codex-a"],
+        mayReachPooled: false,
+        mayReachCompat: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const dbPath = makeTempDb();
+      const raw = buildDbAtVersion22(dbPath);
+      raw
+        .query(
+          `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, created_at, updated_at)
+           VALUES ('usr_1', 'u@example.com', 'U', 'person', 'wt_1', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+        )
+        .run(JSON.stringify(tc.userAllowed));
+      raw
+        .query(
+          `INSERT INTO hub_providers (id, slug, name, type, enabled, config_json, created_at, updated_at)
+           VALUES ('prv_compat', ?, 'Compat', 'openai_compatible', 1, '{"baseUrl":"https://local.test/v1","apiKey":"sk-1"}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+        )
+        .run(tc.type);
+      for (let i = 0; i < tc.existingCustomSlugs.length; i++) {
+        raw
+          .query(
+            `INSERT INTO hub_providers (id, slug, name, type, enabled, config_json, created_at, updated_at)
+             VALUES (?, ?, 'Existing', 'openai_compatible', 1, '{}', '2026-01-01T00:01:00.000Z', '2026-01-01T00:01:00.000Z')`,
+          )
+          .run(`prv_ex_${i}`, tc.existingCustomSlugs[i]!);
+      }
+      for (let i = 0; i < tc.pooledRows.length; i++) {
+        const pr = tc.pooledRows[i]!;
+        raw
+          .query(
+            `INSERT INTO hub_providers (id, slug, name, type, enabled, config_json, created_at, updated_at)
+             VALUES (?, ?, 'Pooled', ?, ?, '{}', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`,
+          )
+          .run(pr.id, pr.slug, tc.type, pr.enabled);
+        if (pr.withAccount) {
+          raw
+            .query(
+              `INSERT INTO hub_provider_accounts (
+                 id, provider_id, kind, label, email, account_id, access_token, metadata_json, disabled, created_at, updated_at
+               ) VALUES (?, ?, 'subscription', 'Acct', ?, ?, 'at_1', '{}', 0, '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`,
+            )
+            .run(`acc_${i}`, pr.id, `p${i}@example.com`, `aid_${i}`);
+        }
+      }
+      raw.close();
+
+      const store = new HubStore(dbPath);
+      try {
+        const compat = store.getProvider("prv_compat")!;
+        const pooled = store.getProviderByType(tc.type)!;
+        const user = store.getUser("usr_1")!;
+        expect([tc.name, compat.slug]).toEqual([tc.name, tc.expectedCompatSlug]);
+        expect([tc.name, user.allowedProviders]).toEqual([tc.name, tc.expectedUserAllowed]);
+
+        const allowed = (p: { slug: string; type: string }) => {
+          const accepted = new Set([
+            "*",
+            p.slug,
+            p.type,
+            `llm:${p.slug}`,
+            `llm/${p.slug}`,
+            `llm:${p.type}`,
+            `llm/${p.type}`,
+            `p:${p.slug}`,
+            `p/${p.slug}`,
+            `/p/${p.slug}`,
+          ]);
+          return user.allowedProviders.length === 0 || user.allowedProviders.some((e) => accepted.has(e));
+        };
+        expect([tc.name, allowed(pooled)]).toEqual([tc.name, tc.mayReachPooled]);
+        expect([tc.name, allowed(compat)]).toEqual([tc.name, tc.mayReachCompat]);
+      } finally {
+        store.close();
+      }
+    }
+  });
 });

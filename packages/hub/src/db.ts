@@ -918,6 +918,7 @@ function migrateProviderPools(db: Database): void {
     .all() as ProviderRow[];
 
   const oldSlugToCanonical = new Map<string, HubPooledProviderType>();
+  const renamedCompatSlugs = new Map<HubPooledProviderType, string>();
   const enabledSlugsByType = new Map<HubPooledProviderType, string[]>();
   const enabledAccountSourcesByType = new Map<HubPooledProviderType, Set<string>[]>();
   const nowMs = Date.now();
@@ -945,10 +946,14 @@ function migrateProviderPools(db: Database): void {
     if (slugBlocker) {
       let candidate = `${type}-custom`;
       let suffix = 2;
-      while (db.query("SELECT 1 FROM hub_providers WHERE slug = ?").get(candidate)) {
+      while (
+        db.query("SELECT 1 FROM hub_providers WHERE slug = ?").get(candidate) ||
+        db.query("SELECT 1 FROM hub_provider_addresses WHERE slug = ?").get(candidate)
+      ) {
         candidate = `${type}-custom-${suffix++}`;
       }
       db.query("UPDATE hub_providers SET slug = ? WHERE id = ?").run(candidate, slugBlocker.id);
+      renamedCompatSlugs.set(type, candidate);
     }
 
     interface MigratingAccount {
@@ -1188,14 +1193,17 @@ function migrateProviderPools(db: Database): void {
     db.query("UPDATE hub_usage_logs SET provider = ? WHERE provider = ?").run(canonical, oldSlug);
   }
 
-  // Remap user allowed_providers_json entries from old pooled slugs to canonical types ONLY when
-  // doing so never grants wider access than before:
+  // Remap user allowed_providers_json entries safely without ever granting wider access:
   // - Empty list (`[]`) stays `[]` ("all").
+  // - If a colliding non-pooled server at `<type>` was renamed to `<candidate>`, rewrite `p:<type>`,
+  //   `p/<type>`, and `/p/<type>` to `<candidate>` so a limited user keeps access to that server
+  //   and never gains access to the pooled `<type>` provider.
   // - A limited list gets the pooled type only when the user had at least one enabled connection
-  //   of that type AND every switched-on account now in the pool was reachable for them before.
+  //   of that type AND every switched-on account now in the pool was reachable for them before
+  //   (or, when no enabled accounts exist yet, every enabled connection of that type was allowed).
   // - Otherwise the old slug stays as-is (it matches nothing, so they have no access and the list
   //   never becomes empty).
-  if (oldSlugToCanonical.size > 0) {
+  if (oldSlugToCanonical.size > 0 || renamedCompatSlugs.size > 0) {
     const users = db.query("SELECT id, allowed_providers_json FROM hub_users").all() as {
       id: string;
       allowed_providers_json: string;
@@ -1215,6 +1223,7 @@ function migrateProviderPools(db: Database): void {
           `llm/${type}`,
           `p:${slug}`,
           `p/${slug}`,
+          `/p/${slug}`,
         ]);
         return list.some((entry) => accepted.has(entry));
       };
@@ -1222,11 +1231,19 @@ function migrateProviderPools(db: Database): void {
       const canUpgradeType = new Map<HubPooledProviderType, boolean>();
       for (const type of HUB_POOLED_PROVIDER_TYPES) {
         const enabledSlugs = enabledSlugsByType.get(type) ?? [];
-        if (!enabledSlugs.some((slug) => userAllowedPreMigration(slug, type))) {
+        if (enabledSlugs.length === 0 || !enabledSlugs.some((slug) => userAllowedPreMigration(slug, type))) {
           canUpgradeType.set(type, false);
           continue;
         }
         const enabledSources = enabledAccountSourcesByType.get(type) ?? [];
+        if (enabledSources.length === 0) {
+          // No switched-on accounts yet: only upgrade if every enabled connection of this type was allowed.
+          canUpgradeType.set(
+            type,
+            enabledSlugs.every((slug) => userAllowedPreMigration(slug, type)),
+          );
+          continue;
+        }
         const everyEnabledAccountReachable = enabledSources.every((sourceSlugs) =>
           [...sourceSlugs].some((slug) => userAllowedPreMigration(slug, type)),
         );
@@ -1236,25 +1253,60 @@ function migrateProviderPools(db: Database): void {
       let changed = false;
       const next: string[] = [];
       const seen = new Set<string>();
+      const pushUnique = (val: string) => {
+        if (!seen.has(val)) {
+          seen.add(val);
+          next.push(val);
+        } else {
+          changed = true;
+        }
+      };
+
       for (const raw of list) {
+        // 1. Check `p:<type>`, `p/<type>`, `/p/<type>` pointing to a renamed colliding custom server.
+        const pathMatch = /^(\/?p)([:/])(.+)$/.exec(raw);
+        if (pathMatch) {
+          const targetSlug = pathMatch[3]!;
+          const renamedCompat = isPooledProviderType(targetSlug) ? renamedCompatSlugs.get(targetSlug) : undefined;
+          if (renamedCompat) {
+            const mapped = `${pathMatch[1]}${pathMatch[2]}${renamedCompat}`;
+            if (mapped !== raw) changed = true;
+            pushUnique(mapped);
+            continue;
+          }
+        }
+
+        // 2. Check bare `<type>` or `llm:<type>` / `llm/<type>` when a colliding custom server was renamed.
+        const llmMatch = /^(llm)([:/])(.+)$/.exec(raw);
+        const directOrLlmTarget = llmMatch ? llmMatch[3]! : raw;
+        if (isPooledProviderType(directOrLlmTarget) && renamedCompatSlugs.has(directOrLlmTarget)) {
+          const renamedCompat = renamedCompatSlugs.get(directOrLlmTarget)!;
+          const compatEntry = llmMatch ? `${llmMatch[1]}${llmMatch[2]}${renamedCompat}` : renamedCompat;
+          if (canUpgradeType.get(directOrLlmTarget)) {
+            pushUnique(raw);
+            changed = true;
+            pushUnique(compatEntry);
+          } else {
+            changed = true;
+            pushUnique(compatEntry);
+          }
+          continue;
+        }
+
+        // 3. Old pooled provider slug -> canonical type (only when every switched-on account was reachable).
         let mapped = raw;
         const direct = oldSlugToCanonical.get(raw);
         if (direct) {
           if (canUpgradeType.get(direct)) mapped = direct;
         } else {
-          const m = /^(p|llm)([:/])(.+)$/.exec(raw);
+          const m = /^(\/?p|llm)([:/])(.+)$/.exec(raw);
           const canonical = m ? oldSlugToCanonical.get(m[3]!) : undefined;
           if (m && canonical && canUpgradeType.get(canonical)) {
             mapped = `${m[1]}${m[2]}${canonical}`;
           }
         }
         if (mapped !== raw) changed = true;
-        if (!seen.has(mapped)) {
-          seen.add(mapped);
-          next.push(mapped);
-        } else {
-          changed = true;
-        }
+        pushUnique(mapped);
       }
       if (changed) {
         db.query("UPDATE hub_users SET allowed_providers_json = ? WHERE id = ?").run(JSON.stringify(next), u.id);
@@ -3427,6 +3479,13 @@ export class HubStore {
     now: Date = new Date(),
     maxPerUser: number = MAX_CHATS_PER_USER,
   ): boolean {
+    if (
+      !this.raw.query("SELECT 1 FROM hub_provider_accounts WHERE id = ?").get(accountId) ||
+      !this.raw.query("SELECT 1 FROM hub_providers WHERE id = ?").get(providerId) ||
+      !this.raw.query("SELECT 1 FROM hub_users WHERE id = ?").get(userId)
+    ) {
+      return false;
+    }
     const nowMs = now.getTime();
     const existing = this.raw
       .query("SELECT account_id, used_at FROM hub_chat_accounts WHERE user_id = ? AND provider_id = ? AND chat = ?")
@@ -3516,7 +3575,10 @@ export class HubStore {
     return map;
   }
 
-  setAccountLimit(accountId: string, modelGroup: string, until: string, reason = ""): void {
+  setAccountLimit(accountId: string, modelGroup: string, until: string, reason = ""): boolean {
+    if (!this.raw.query("SELECT 1 FROM hub_provider_accounts WHERE id = ?").get(accountId)) {
+      return false;
+    }
     this.raw
       .query(
         `INSERT INTO hub_account_limits (account_id, model_group, until, reason)
@@ -3524,6 +3586,7 @@ export class HubStore {
          ON CONFLICT(account_id, model_group) DO UPDATE SET until = excluded.until, reason = excluded.reason`,
       )
       .run({ accountId, group: modelGroup, until, reason });
+    return true;
   }
 
   clearAccountLimit(accountId: string, modelGroup: string): void {

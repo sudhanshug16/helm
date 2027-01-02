@@ -711,7 +711,7 @@ describe("pool HTTP engine: affinity, restarts, legacy addresses, per-group rest
       });
     const a500 = mk("at_500", 95);
     const a403 = mk("at_403", 90);
-    mk("at_402", 85);
+    const a402 = mk("at_402", 85);
     mk("at_net", 80);
     mk("at_ok", 75);
 
@@ -723,10 +723,11 @@ describe("pool HTTP engine: affinity, restarts, legacy addresses, per-group rest
     expect(capped.status).toBe(502);
     expect(tried).toEqual(["Bearer at_500", "Bearer at_403", "Bearer at_402"]);
 
-    // With at_500 and at_403 paused (and at_402 now resting from Out of credit), failover across network error -> at_ok succeeds within 3 accounts.
+    // With at_500, at_403, and at_402 paused, failover across network error -> at_ok succeeds within 3 accounts.
     tried.length = 0;
     hub.store.updateProviderAccount(a500.id, { disabled: true });
     hub.store.updateProviderAccount(a403.id, { disabled: true });
+    hub.store.updateProviderAccount(a402.id, { disabled: true });
     const res = await call(hub, "POST", "/p/claude/v1/messages", {
       key: user.key,
       body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
@@ -1432,5 +1433,530 @@ describe("Round 8 security hardening (R8-F1..R8-F5)", () => {
     });
     expect(codexWithAcct.headers.get("chatgpt-account-id")).toBe("ws_real_pool_id");
     expect(codexWithAcct.headers.get("chatgpt-session-token")).toBeNull();
+  });
+});
+
+describe("Round 11 class-level security & resilience hardening (R11-F1..F10)", () => {
+  test("F1 automatic GET route crawler: NO member-reachable GET route leaks planted account ids, labels, emails, or pool counts", async () => {
+    const hub = makeHub({
+      fetch: async () =>
+        Response.json({
+          id: "msg_1",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "text", text: "ok" }],
+          usage: { input_tokens: 15, output_tokens: 10 },
+        }),
+    });
+    const { provider: claude } = hub.store.ensurePooledProvider("claude");
+    const acc1 = hub.store.createProviderAccount({
+      providerId: claude.id,
+      kind: "subscription",
+      label: "SENTINEL_LABEL_ALPHA",
+      email: "sentinel-alpha@secret.corp.test",
+      accountId: "org_sentinel_alpha_77",
+      projectId: "proj_sentinel_alpha_88",
+      accessToken: "at_sentinel_alpha",
+      refreshToken: "rt_sentinel_alpha",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+    });
+    const acc2 = hub.store.createProviderAccount({
+      providerId: claude.id,
+      kind: "subscription",
+      label: "SENTINEL_LABEL_BETA",
+      email: "sentinel-beta@secret.corp.test",
+      accountId: "org_sentinel_beta_99",
+      accessToken: "at_sentinel_beta",
+      refreshToken: "rt_sentinel_beta",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+    });
+    hub.store.markProviderAccountError(acc2.id, "SENTINEL_ERR_ORG_991");
+
+    const member = await createUser(hub, "member@example.com");
+    // Generate usage & chat affinity so usage/logs/analytics have real rows pointing to acc1.
+    const chatRes = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: member.key,
+      headers: { "x-helm-chat": "thr_crawl_1" },
+      body: { model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(chatRes.status).toBe(200);
+
+    const sentinels = [
+      acc1.id,
+      acc2.id,
+      "SENTINEL_LABEL_ALPHA",
+      "SENTINEL_LABEL_BETA",
+      "sentinel-alpha@secret.corp.test",
+      "sentinel-beta@secret.corp.test",
+      "org_sentinel_alpha_77",
+      "org_sentinel_beta_99",
+      "proj_sentinel_alpha_88",
+      "SENTINEL_ERR_ORG_991",
+      "at_sentinel_alpha",
+      "rt_sentinel_alpha",
+    ];
+
+    // Dynamically discover EVERY GET route registered on the Hub so new routes are covered automatically.
+    const getPaths = new Set<string>();
+    for (const r of hub.app.routes) {
+      if (r.method !== "GET" && r.method !== "ALL") continue;
+      if (r.path.startsWith("/p/") || r.path.startsWith("/proxy/") || r.path.startsWith("/download/")) continue;
+      if (r.path.includes("*")) continue;
+      const concrete = r.path
+        .replace(/:id\b/g, claude.id)
+        .replace(/:accountId\b/g, acc1.id)
+        .replace(/:keyId\b/g, "key_none")
+        .replace(/:number\b/g, "1")
+        .replace(/:ref\b/g, "1")
+        .replace(/:hash\b/g, "0000")
+        .replace(/:token\b/g, "tok_none")
+        .replace(/:[a-zA-Z0-9_]+/g, "sample");
+      getPaths.add(concrete);
+    }
+    expect(getPaths.size).toBeGreaterThanOrEqual(20);
+
+    for (const path of getPaths) {
+      const res = await hub.fetch(
+        new Request(`https://hub.test${path}`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${member.key}` },
+        }),
+      );
+      const text = await res.text();
+      for (const s of sentinels) {
+        expect(text.includes(s), `GET ${path} (HTTP ${res.status}) leaked sentinel ${s}`).toBe(false);
+      }
+      // Member responses must never expose pool account counts or per-account breakdowns.
+      if (path === "/api/providers" || path === "/api/usage" || path === "/api/usage/analytics" || path === "/api/usage/logs") {
+        expect(res.status).toBe(200);
+        expect(text).not.toContain("accountCount");
+        expect(text).not.toContain("activeAccountCount");
+        expect(text).not.toContain("byAccount");
+        expect(text).not.toContain("accountId");
+      }
+    }
+  });
+
+  test("F2 single vendor error exit: preserves Claude/Codex/Antigravity/OpenAI-compat shapes, Retry-After, keeps original on admin page, and never leaks raw body (including post-400-retry)", async () => {
+    const rawSecret = "ORG_SECRET_BILLING_8831 project=corp-prod-secret";
+    let claudeCalls = 0;
+    const hub = makeHub({
+      fetch: async (req) => {
+        const url = req.url;
+        if (url.includes("anthropic.com")) {
+          claudeCalls++;
+          if (claudeCalls === 1) {
+            // Foreign thinking signature on 400 -> triggers strip+retry, and retry returns 401 with secret org text!
+            return Response.json(
+              { type: "error", error: { type: "invalid_request_error", message: `Invalid signature in thinking block (${rawSecret})` } },
+              { status: 400 },
+            );
+          }
+          return Response.json(
+            { type: "error", error: { type: "authentication_error", message: `Auth denied: ${rawSecret}` } },
+            { status: 401 },
+          );
+        }
+        if (url.includes("chatgpt.com")) {
+          return new Response(
+            JSON.stringify({ error: { type: "rate_limit_error", message: `Codex limit: ${rawSecret}` } }),
+            { status: 429, headers: { "content-type": "application/json", "retry-after": "90" } },
+          );
+        }
+        if (url.includes("cloudcode-pa")) {
+          return Response.json(
+            { error: { code: 503, status: "UNAVAILABLE", message: `GCP backend ${rawSecret}` } },
+            { status: 503, headers: { "retry-after": "45" } },
+          );
+        }
+        return Response.json(
+          { error: { type: "server_error", message: `Compat upstream ${rawSecret}` } },
+          { status: 500 },
+        );
+      },
+    });
+    const claude = hub.store.ensurePooledProvider("claude").provider;
+    const clAcc = hub.store.createProviderAccount({
+      providerId: claude.id,
+      kind: "subscription",
+      label: "CL",
+      accessToken: "at_cl",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+    });
+    const codex = hub.store.ensurePooledProvider("codex").provider;
+    const cxAcc = hub.store.createProviderAccount({
+      providerId: codex.id,
+      kind: "subscription",
+      label: "CX",
+      accessToken: "at_cx",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+    });
+    const agy = hub.store.ensurePooledProvider("antigravity").provider;
+    const agAcc = hub.store.createProviderAccount({
+      providerId: agy.id,
+      kind: "subscription",
+      label: "AG",
+      projectId: "proj-1",
+      accessToken: "at_ag",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+    });
+    hub.store.createProvider({
+      slug: "my-vllm",
+      name: "My vLLM",
+      type: "openai_compatible",
+      enabled: true,
+      config: { baseUrl: "https://vllm.example/v1", apiKey: "sk-vllm" },
+    });
+
+    const user = await createUser(hub, "member@example.com");
+
+    // 1. Claude post-400-retry -> 401 -> 502 with Anthropic shape, no raw body, original stored for admin.
+    const clRes = await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      body: {
+        model: "claude-sonnet-4-6",
+        messages: [
+          { role: "assistant", content: [{ type: "thinking", thinking: "t", signature: "foreign" }, { type: "text", text: "a" }] },
+          { role: "user", content: "next" },
+        ],
+      },
+    });
+    expect(clRes.status).toBe(502);
+    expect(clRes.json).toMatchObject({ type: "error", error: { type: "hub_account_refused" } });
+    expect(clRes.text).not.toContain(rawSecret);
+    expect(hub.store.getProviderAccount(clAcc.id)?.lastError).toContain("ORG_SECRET_BILLING_8831");
+
+    // 2. Codex 429 -> Codex `usage_limit_reached` shape + Retry-After, no raw body, original stored for admin.
+    const cxRes = await call(hub, "POST", "/p/codex/v1/responses", {
+      key: user.key,
+      body: { model: "gpt-5.3-codex", input: "hi" },
+    });
+    expect(cxRes.status).toBe(429);
+    expect(cxRes.json).toMatchObject({ error: { type: "usage_limit_reached" } });
+    expect(Number(cxRes.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect(cxRes.text).not.toContain(rawSecret);
+    expect(hub.store.getProviderAccount(cxAcc.id)?.lastError).toContain("ORG_SECRET_BILLING_8831");
+
+    // 3. Antigravity 503 -> Google `{ error: { code, status, message } }` shape + Retry-After, no raw body, original on admin.
+    const agRes = await call(hub, "POST", "/p/antigravity/v1beta/models/gemini-2.5-pro:generateContent", {
+      key: user.key,
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    });
+    expect(agRes.status).toBe(503);
+    expect(agRes.json).toMatchObject({ error: { code: 503, status: "UNAVAILABLE" } });
+    expect(agRes.headers.get("retry-after")).toBe("45");
+    expect(agRes.text).not.toContain(rawSecret);
+    expect(hub.store.getProviderAccount(agAcc.id)?.lastError).toContain("ORG_SECRET_BILLING_8831");
+
+    // 4. OpenAI-compatible 500 -> OpenAI `{ error: { type, code, message } }` shape, no raw body.
+    const coRes = await call(hub, "POST", "/p/my-vllm/v1/chat/completions", {
+      key: user.key,
+      body: { model: "llama", messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(coRes.status).toBe(500);
+    expect(coRes.json).toMatchObject({ error: { type: "api_error", code: "api_error" } });
+    expect(coRes.text).not.toContain(rawSecret);
+  });
+
+  test("F5 & F7: background quota polls run only on the Hub timer (never on requests), and count_tokens/input_tokens/models never touch chat affinity or balance", async () => {
+    let usagePollCalls = 0;
+    let inferenceCalls = 0;
+    const hub = makeHub({
+      fetch: async (req) => {
+        if (req.url.includes("/api/oauth/usage")) {
+          usagePollCalls++;
+          return Response.json({ five_hour: { utilization: 10, resets_at: new Date(Date.now() + 3_600_000).toISOString() } });
+        }
+        inferenceCalls++;
+        if (req.url.includes("/count_tokens")) return Response.json({ input_tokens: 5 });
+        if (req.url.includes("/v1/models")) return Response.json({ data: [{ id: "claude-sonnet-4-6" }] });
+        return Response.json({ id: "m1", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } });
+      },
+    });
+    const claude = hub.store.ensurePooledProvider("claude").provider;
+    for (let i = 0; i < 2; i++) {
+      hub.store.createProviderAccount({
+        providerId: claude.id,
+        kind: "subscription",
+        label: `S${i}`,
+        email: `s${i}@example.com`,
+        accessToken: `at_s${i}`,
+        expiresAt: "2028-01-01T00:00:00.000Z",
+      });
+    }
+    const user = await createUser(hub, "u@example.com");
+
+    // 1. Utility requests (count_tokens & GET /models) trigger ZERO background polls and write ZERO chat affinity rows.
+    await call(hub, "POST", "/p/claude/v1/messages/count_tokens", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_util_1" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
+    });
+    await call(hub, "GET", "/p/claude/v1/models", { key: user.key });
+    await Bun.sleep(30);
+    expect(usagePollCalls).toBe(0);
+    expect(
+      (hub.store.raw.query("SELECT COUNT(*) AS n FROM hub_chat_accounts WHERE user_id = ?").get(user.userId) as { n: number }).n,
+    ).toBe(0);
+
+    // 2. Normal request also triggers ZERO background polls directly.
+    await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_real_1" },
+      body: { model: "claude-sonnet-4-6", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+    });
+    await Bun.sleep(30);
+    expect(usagePollCalls).toBe(0);
+    expect(inferenceCalls).toBe(3);
+
+    // 3. Hub's own timer (`runBackgroundPoolChecks`) refreshes both stale accounts once (and rate-limits repeats within 1 min).
+    const now = Date.now();
+    hub.ctx.runBackgroundPoolChecks?.(now);
+    await Bun.sleep(40);
+    expect(usagePollCalls).toBe(2);
+    hub.ctx.runBackgroundPoolChecks?.(now + 10_000);
+    await Bun.sleep(30);
+    expect(usagePollCalls).toBe(2);
+  });
+
+  test("F8 & F9: deleting or disabling an account at EVERY await in the request path fails over or returns a plain error and logs usage exactly once", async () => {
+    type Phase =
+      | "proactive_refresh"
+      | "agy_project_discovery"
+      | "upstream_500"
+      | "upstream_200"
+      | "retry_401_refresh"
+      | "retry_400_strip"
+      | "last_candidate_disabled"
+      | "mid_sse_stream";
+
+    const phases: Phase[] = [
+      "proactive_refresh",
+      "agy_project_discovery",
+      "upstream_500",
+      "upstream_200",
+      "retry_401_refresh",
+      "retry_400_strip",
+      "last_candidate_disabled",
+      "mid_sse_stream",
+    ];
+
+    for (const phase of phases) {
+      let hubRef!: HubServer;
+      let acc1Id = "";
+      let acc2Id = "";
+      let step = 0;
+
+      const hub = makeHub({
+        fetch: async (req) => {
+          step++;
+          const url = req.url;
+          const auth = req.headers.get("authorization") ?? "";
+
+          if (phase === "proactive_refresh") {
+            if (url.includes("/v1/oauth/token")) {
+              hubRef.store.updateProviderAccount(acc1Id, { disabled: true });
+              return Response.json({ access_token: "at_new", refresh_token: "rt_new", expires_in: 3600 });
+            }
+            return Response.json({ id: "ok", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 5, output_tokens: 5 } });
+          }
+
+          if (phase === "agy_project_discovery") {
+            if (url.includes("loadCodeAssist")) {
+              hubRef.store.deleteProviderAccount(acc1Id);
+              return Response.json({ cloudaicompanionProject: "proj_disc" });
+            }
+            return Response.json({
+              response: { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] } }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 5 } },
+            });
+          }
+
+          if (phase === "upstream_500") {
+            if (auth === "Bearer at_1") {
+              hubRef.store.deleteProviderAccount(acc1Id);
+              return new Response("boom", { status: 500 });
+            }
+            return Response.json({ id: "ok", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 5, output_tokens: 5 } });
+          }
+
+          if (phase === "upstream_200") {
+            hubRef.store.deleteProviderAccount(acc1Id);
+            return Response.json({ id: "ok", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 5, output_tokens: 5 } });
+          }
+
+          if (phase === "retry_401_refresh") {
+            if (auth === "Bearer at_1" && step === 1) return new Response("unauth", { status: 401 });
+            if (url.includes("/v1/oauth/token")) {
+              hubRef.store.deleteProviderAccount(acc1Id);
+              return Response.json({ access_token: "at_new", refresh_token: "rt_new", expires_in: 3600 });
+            }
+            return Response.json({ id: "ok", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 5, output_tokens: 5 } });
+          }
+
+          if (phase === "retry_400_strip") {
+            if (auth === "Bearer at_1") {
+              hubRef.store.updateProviderAccount(acc1Id, { disabled: true });
+              return Response.json(
+                { type: "error", error: { type: "invalid_request_error", message: "Invalid `signature` in `thinking` block" } },
+                { status: 400 },
+              );
+            }
+            return Response.json({ id: "ok", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 5, output_tokens: 5 } });
+          }
+
+          if (phase === "last_candidate_disabled") {
+            hubRef.store.deleteProviderAccount(acc2Id);
+            return new Response("boom", { status: 502 });
+          }
+
+          // mid_sse_stream
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const enc = new TextEncoder();
+              controller.enqueue(enc.encode('data: {"type":"message_start","message":{"usage":{"input_tokens":5}}}\n\n'));
+              hubRef.store.deleteProviderAccount(acc1Id);
+              controller.enqueue(enc.encode('data: {"type":"message_delta","usage":{"output_tokens":3}}\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      hubRef = hub;
+
+      const isAgy = phase === "agy_project_discovery";
+      const prov = hub.store.ensurePooledProvider(isAgy ? "antigravity" : "claude").provider;
+      const nowIso = new Date().toISOString();
+      const a1 = hub.store.createProviderAccount({
+        providerId: prov.id,
+        kind: "subscription",
+        label: "A1",
+        email: "a1@example.com",
+        projectId: isAgy ? null : undefined,
+        accessToken: "at_1",
+        refreshToken: "rt_1",
+        expiresAt: phase === "proactive_refresh" ? "2020-01-01T00:00:00.000Z" : "2028-01-01T00:00:00.000Z",
+        quota: { fetchedAt: nowIso, source: "poll", windows: [{ name: isAgy ? "gemini-2.5-pro" : "5h", remainingPercent: 95 }] },
+        quotaUpdatedAt: nowIso,
+      });
+      const a2 = hub.store.createProviderAccount({
+        providerId: prov.id,
+        kind: "subscription",
+        label: "A2",
+        email: "a2@example.com",
+        projectId: isAgy ? "proj_2" : undefined,
+        accessToken: "at_2",
+        refreshToken: "rt_2",
+        expiresAt: "2028-01-01T00:00:00.000Z",
+        quota: { fetchedAt: nowIso, source: "poll", windows: [{ name: isAgy ? "gemini-2.5-pro" : "5h", remainingPercent: 60 }] },
+        quotaUpdatedAt: nowIso,
+      });
+      acc1Id = a1.id;
+      acc2Id = a2.id;
+
+      const user = await createUser(hub, `race-${phase}@example.com`);
+      const res = isAgy
+        ? await call(hub, "POST", "/p/antigravity/v1beta/models/gemini-2.5-pro:generateContent", {
+            key: user.key,
+            headers: { "x-helm-chat": `thr_${phase}` },
+            body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          })
+        : await call(hub, "POST", "/p/claude/v1/messages", {
+            key: user.key,
+            headers: { "x-helm-chat": `thr_${phase}` },
+            body: {
+              model: "claude-sonnet-4-6",
+              stream: phase === "mid_sse_stream",
+              messages:
+                phase === "retry_400_strip"
+                  ? [
+                      { role: "assistant", content: [{ type: "thinking", thinking: "t", signature: "bad" }, { type: "text", text: "a" }] },
+                      { role: "user", content: "next" },
+                    ]
+                  : [{ role: "user", content: "hi" }],
+            },
+          });
+
+      if (phase === "last_candidate_disabled") {
+        expect([phase, res.status]).toEqual([phase, 502]);
+        expect(res.json?.error?.message).toBeTruthy();
+      } else {
+        expect([phase, res.status]).toEqual([phase, 200]);
+      }
+
+      const usageCount = (
+        hub.store.raw.query("SELECT COUNT(*) AS n FROM hub_usage_logs WHERE user_id = ?").get(user.userId) as { n: number }
+      ).n;
+      expect([phase, usageCount]).toEqual([phase, 1]);
+    }
+  });
+
+  test("F10: Claude remembers chat affinity per model group so a haiku side call never moves sonnet off its warm account", async () => {
+    const seen: Array<{ model: string; auth: string }> = [];
+    const hub = makeHub({
+      fetch: async (req) => {
+        const body = (await req.json()) as { model: string };
+        const auth = req.headers.get("authorization") ?? "";
+        if (body.model.includes("haiku") && auth === "Bearer at_1") {
+          return new Response(JSON.stringify({ error: { type: "rate_limit_error" } }), {
+            status: 429,
+            headers: {
+              "content-type": "application/json",
+              "retry-after": "300",
+              "anthropic-ratelimit-unified-5h-utilization": "0.1",
+              "anthropic-ratelimit-unified-5h-status": "allowed",
+              "anthropic-ratelimit-unified-7d_haiku-utilization": "1.0",
+              "anthropic-ratelimit-unified-7d_haiku-status": "rejected",
+            },
+          });
+        }
+        seen.push({ model: body.model, auth });
+        return Response.json({ id: "m1", model: body.model, content: [{ type: "text", text: "ok" }], usage: { input_tokens: 5, output_tokens: 5 } });
+      },
+    });
+    const claude = hub.store.ensurePooledProvider("claude").provider;
+    const nowIso = new Date().toISOString();
+    hub.store.createProviderAccount({
+      providerId: claude.id,
+      kind: "subscription",
+      label: "A1",
+      email: "a1@example.com",
+      accessToken: "at_1",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+      quota: { fetchedAt: nowIso, source: "poll", windows: [{ name: "5h", remainingPercent: 90 }] },
+      quotaUpdatedAt: nowIso,
+    });
+    hub.store.createProviderAccount({
+      providerId: claude.id,
+      kind: "subscription",
+      label: "A2",
+      email: "a2@example.com",
+      accessToken: "at_2",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+      quota: { fetchedAt: nowIso, source: "poll", windows: [{ name: "5h", remainingPercent: 50 }] },
+      quotaUpdatedAt: nowIso,
+    });
+    const user = await createUser(hub, "cl@example.com");
+
+    await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_cl_groups" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "turn 1" }] },
+    });
+    await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_cl_groups" },
+      body: { model: "claude-haiku-4-5", messages: [{ role: "user", content: "title" }] },
+    });
+    await call(hub, "POST", "/p/claude/v1/messages", {
+      key: user.key,
+      headers: { "x-helm-chat": "thr_cl_groups" },
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "turn 2" }] },
+    });
+
+    expect(seen).toEqual([
+      { model: "claude-sonnet-4-6", auth: "Bearer at_1" },
+      { model: "claude-haiku-4-5", auth: "Bearer at_2" },
+      { model: "claude-sonnet-4-6", auth: "Bearer at_1" },
+    ]);
   });
 });
