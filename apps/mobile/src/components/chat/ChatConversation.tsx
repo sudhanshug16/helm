@@ -21,7 +21,7 @@ import { useDraft } from "../../lib/drafts";
 import { hapticSelection } from "../../lib/haptics";
 import {
   chats, chatSync, errorText, outbox, streamStore,
-  useActiveRuns, useHelm, useOutbox, usePendingSecrets, usePodNames, useRunPause, useThreadList, useThreadLive, useThreadRunOn,
+  useActiveRuns, useHelm, useOutbox, usePendingSecrets, usePodNames, useRunPause, useThreadList, useThreadRunOn,
 } from "../../lib/helm";
 import type { LocalFile, OutboxEntry } from "../../lib/outbox";
 import { resolveMobilePodLabel } from "../../lib/stream-store";
@@ -46,6 +46,7 @@ import {
   type ChatReflowAnchor,
   type HistoryAutoLoadState,
 } from "./feed-scroll";
+import { useThreadMetaLive } from "./live-selectors";
 import { appendDraftFromView } from "./sandbox-gate";
 import { PinnedSecretsDock } from "./SecretRequestCard";
 import { TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
@@ -128,7 +129,7 @@ export function ThreadConversation({
   const pauseFor = useRunPause();
   const machineLabelFor = useCallback((podId?: string) => resolveMobilePodLabel(podId, podNamesById, pods), [podNamesById, pods]);
   const online = connection.state === "online";
-  const threadLive = useThreadLive(threadId);
+  const threadLive = useThreadMetaLive(threadId);
   const allActiveThreads = useThreadList("active").items ?? EMPTY_THREADS;
   const activeRunsMap = useActiveRuns();
   const allPendingSecrets = usePendingSecrets();
@@ -336,7 +337,7 @@ export function ThreadConversation({
     return () => clearTimeout(timer);
   }, [online, newestId, pod, threadId]);
 
-  const { live: liveStream, activeRun, queuedRuns, lastRun } = threadLive;
+  const { liveMeta, activeRun, queuedRuns, lastRun } = threadLive;
   activeRunRef.current = activeRun;
 
   const loadOlder = useCallback(async () => {
@@ -493,13 +494,14 @@ export function ThreadConversation({
     }
   }, [pod, retrying, threadId]);
 
-  const commandsRunning = runningCommands(liveStream?.toolCalls ?? []).length > 0;
+  const liveToolCalls = useMemo(() => liveMeta?.tools.map((t) => t.call) ?? [], [liveMeta?.tools]);
+  const commandsRunning = runningCommands(liveToolCalls).length > 0;
   const waits = useMemo(() => {
-    if (activeRun?.status !== "running" || !queuedRuns?.length || !liveStream || liveStream.runId !== activeRun.id) return undefined;
+    if (activeRun?.status !== "running" || !queuedRuns?.length || !liveMeta || liveMeta.runId !== activeRun.id) return undefined;
     const who = whoWaits(queuedRuns, threadId, messages);
-    const what = who && callsInTheWay(liveStream.toolCalls).map(toolCallName).join(", ");
+    const what = who && callsInTheWay(liveToolCalls).map(toolCallName).join(", ");
     return who && what ? { who, what } : undefined;
-  }, [activeRun, liveStream, messages, queuedRuns, threadId]);
+  }, [activeRun, liveMeta, liveToolCalls, messages, queuedRuns, threadId]);
 
   // Keep references stable during streaming so `timeline()` hits its WeakMap history cache on every delta.
   const knownRuns = useMemo(
@@ -519,17 +521,18 @@ export function ThreadConversation({
     [storedUis, threadLive.uis],
   );
   const liveList = useMemo<LiveMessage[] | undefined>(() => {
-    if (!liveStream || messages.some((message) => message.id === liveStream.messageId)) return undefined;
+    if (!liveMeta || messages.some((message) => message.id === liveMeta.messageId)) return undefined;
+    // Keep text empty here: `LiveMessageRow` subscribes directly to the throttled stream text so
+    // `timeline()` and `ChatConversation` never re-run on text deltas.
     return [{
       threadId,
-      runId: liveStream.runId as LiveMessage["runId"],
-      messageId: liveStream.messageId as MessageId,
-      text: liveStream.text,
-      tools: liveStream.tools,
-      ...(liveStream.order?.length && { order: liveStream.order }),
-      ...(liveStream.uis?.length && { uis: liveStream.uis }),
+      runId: liveMeta.runId as LiveMessage["runId"],
+      messageId: liveMeta.messageId as MessageId,
+      text: "",
+      tools: liveMeta.tools,
+      ...(liveMeta.uis?.length && { uis: liveMeta.uis }),
     }];
-  }, [liveStream, messages, threadId]);
+  }, [liveMeta, messages, threadId]);
 
   const timelineRows = useMemo(
     () => timeline({
@@ -859,6 +862,7 @@ export function ThreadConversation({
     commandsRunning,
     retrying,
     dismissedRunId,
+    uis: mergedUis,
     machineLabelFor,
     retryLabelFor,
     onLoadDetails: loadDetails,
@@ -873,7 +877,7 @@ export function ThreadConversation({
     onDraftMessage: draftFromView,
   }), [
     commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, loadDetails,
-    machineLabelFor, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
+    machineLabelFor, mergedUis, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
   ]);
 
   const renderItem = useCallback(

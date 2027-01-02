@@ -90,6 +90,15 @@ mock.module("react-native", () => ({
   View: host("View"), Text: host("Text"), Image: host("Image"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
   KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), Switch: host("Switch"), FlatList: host("FlatList"),
+  Animated: {
+    Value: class { constructor(public value = 0) {} setValue(v: number) { this.value = v; } },
+    View: host("Animated.View"),
+    Text: host("Animated.Text"),
+    timing: () => ({ start: (cb?: () => void) => cb?.(), stop: () => undefined }),
+    delay: () => ({ start: () => undefined, stop: () => undefined }),
+    sequence: () => ({ start: () => undefined, stop: () => undefined }),
+    loop: () => ({ start: () => undefined, stop: () => undefined }),
+  },
 }));
 mock.module("react-native-svg", () => {
   const Svg = host("Svg");

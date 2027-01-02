@@ -1,16 +1,17 @@
-import { memo, useEffect, useState } from "react";
-import { Linking, Pressable, Text, View } from "react-native";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Animated, Linking, Pressable, Text, View } from "react-native";
 import {
-  isTerminalRunStatus, plainText, runningCommands, runMovedText,
-  type AgentRun, type MessageBlock, type MessageId, type MessagePart, type ThreadId, type TimelineRow,
+  groupMessageParts, isTerminalRunStatus, liveParts, plainText, runningCommands, runMovedText,
+  type AgentRun, type ChatUi, type MessageBlock, type MessageId, type MessagePart, type ThreadId, type TimelineRow,
 } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
 import type { OutboxEntry } from "../../lib/outbox";
-import { useThemeColors } from "../../lib/theme";
+import { useReducedMotion, useThemeColors } from "../../lib/theme";
 import { Button, StatusDot } from "../ui";
 import { RunFailedBanner, RunMissedBanner } from "./ActiveRunBar";
 import { AttachmentList, CitationCard, ContextChips } from "./ContextParts";
 import { formatTime, formatTokenCount, runTokenUsage } from "./format";
+import { useThrottledLiveStream } from "./live-selectors";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
 import { ToolGroup } from "./ToolGroup";
 import { UiPart } from "./UiPart";
@@ -19,17 +20,31 @@ export type TranscriptItem = TimelineRow | { kind: "unsent"; key: string; entry:
 
 function TypingDots() {
   const c = useThemeColors();
-  const [step, setStep] = useState(0);
+  const reducedMotion = useReducedMotion();
+  const dot0 = useRef(new Animated.Value(0.35)).current;
+  const dot1 = useRef(new Animated.Value(0.35)).current;
+  const dot2 = useRef(new Animated.Value(0.35)).current;
   useEffect(() => {
-    const timer = setInterval(() => setStep((s) => (s + 1) % 3), 400);
-    return () => clearInterval(timer);
-  }, []);
+    if (reducedMotion || typeof Animated.loop !== "function" || typeof Animated.sequence !== "function") return;
+    const pulse = (val: Animated.Value, delay: number) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.delay(delay),
+          Animated.timing(val, { toValue: 1, duration: 280, useNativeDriver: true }),
+          Animated.timing(val, { toValue: 0.35, duration: 280, useNativeDriver: true }),
+          Animated.delay(Math.max(0, 560 - delay)),
+        ]),
+      );
+    const anims = [pulse(dot0, 0), pulse(dot1, 180), pulse(dot2, 360)];
+    anims.forEach((a) => a.start());
+    return () => anims.forEach((a) => a.stop());
+  }, [dot0, dot1, dot2, reducedMotion]);
   return (
-    <View accessibilityLabel="Working" style={{ flexDirection: "row", gap: 4, paddingVertical: 6 }}>
-      {[0, 1, 2].map((dot) => (
-        <View
+    <View accessibilityLabel="Working" style={{ flexDirection: "row", gap: 5, paddingVertical: 8 }}>
+      {[dot0, dot1, dot2].map((opacity, dot) => (
+        <Animated.View
           key={dot}
-          style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.muted, opacity: dot === step ? 1 : 0.35 }}
+          style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.muted, opacity: reducedMotion ? 0.65 : opacity }}
         />
       ))}
     </View>
@@ -116,6 +131,7 @@ function RunUsagePill({ run, toolCount }: { run: AgentRun; toolCount: number }) 
 function RenderMessageBlocks({
   blocks,
   cached,
+  streaming = false,
   rowKey,
   onLoadDetails,
   onPreservePosition,
@@ -125,6 +141,7 @@ function RenderMessageBlocks({
 }: {
   blocks: readonly MessageBlock[];
   cached: boolean;
+  streaming?: boolean;
   rowKey?: string;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
@@ -162,7 +179,15 @@ function RenderMessageBlocks({
     const { part } = block;
     switch (part.kind) {
       case "text":
-        elements.push(<MarkdownText key={`text-${index}`} text={part.markdown} cached={cached} onOpenLink={onOpenLink} />);
+        elements.push(
+          <MarkdownText
+            key={`text-${index}`}
+            text={part.markdown}
+            cached={cached}
+            streaming={streaming && index === blocks.length - 1}
+            onOpenLink={onOpenLink}
+          />,
+        );
         break;
       case "ui":
         elements.push(<UiPart key={`ui-${part.ui.id}`} ui={part.ui} call={part.call} onOpenLink={onOpenLink} onDraftMessage={onDraftMessage} />);
@@ -354,6 +379,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
 const LiveMessageRow = memo(function LiveMessageRow({
   row,
   roleName,
+  uis,
   onPreservePosition,
   onOpenLink,
   onJumpToMessage,
@@ -361,23 +387,49 @@ const LiveMessageRow = memo(function LiveMessageRow({
 }: {
   row: Extract<TimelineRow, { kind: "live" }>;
   roleName?: string;
+  uis?: readonly ChatUi[];
   onPreservePosition?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
 }) {
   const c = useThemeColors();
-  const hasBlocks = row.blocks.length > 0;
-  const activeCommands = runningCommands(row.stream.tools.map((item) => item.call));
-  const hasText = row.parts.some((part) => part.kind === "text");
+  // Subscribe ONLY inside this leaf row (~50 ms throttle) so streaming text deltas
+  // never re-render ChatConversation, LegendList, Composer, or settled message rows.
+  const live = useThrottledLiveStream(row.stream.threadId, row.stream.messageId);
+  const { blocks, parts, tools } = useMemo(() => {
+    if (!live) {
+      return { blocks: row.blocks, parts: row.parts, tools: row.stream.tools };
+    }
+    const mergedUis = live.uis?.length && uis?.length ? [...uis, ...live.uis] : (live.uis ?? uis);
+    const nextParts = liveParts(
+      {
+        text: live.text,
+        tools: live.tools,
+        ...(live.order?.length ? { order: live.order } : {}),
+        ...(live.uis?.length ? { uis: live.uis } : {}),
+      },
+      mergedUis ? { uis: mergedUis } : undefined,
+    );
+    const nextBlocks = groupMessageParts(row.key, nextParts, {
+      messageId: row.stream.messageId,
+      live: true,
+    });
+    return { blocks: nextBlocks, parts: nextParts, tools: live.tools };
+  }, [live, row.blocks, row.key, row.parts, row.stream.messageId, row.stream.tools, uis]);
+
+  const hasBlocks = blocks.length > 0;
+  const activeCommands = runningCommands(tools.map((item) => item.call));
+  const hasText = parts.some((part) => part.kind === "text");
 
   return (
     <View style={{ alignSelf: "stretch", gap: 8 }}>
       {!row.continued ? <AgentHeader name={roleName ?? "Helm"} live /> : null}
       {hasBlocks ? (
         <RenderMessageBlocks
-          blocks={row.blocks}
+          blocks={blocks}
           cached={false}
+          streaming
           rowKey={row.key}
           onPreservePosition={onPreservePosition}
           onOpenLink={onOpenLink}
@@ -387,9 +439,6 @@ const LiveMessageRow = memo(function LiveMessageRow({
       ) : (
         <TypingDots />
       )}
-      {hasText && !activeCommands.length ? (
-        <Text style={{ color: c.accent, fontSize: 14, marginTop: -4 }}>▍</Text>
-      ) : null}
       {activeCommands.length > 0 && hasText ? (
         <Text style={{ color: c.muted, fontSize: 12 }}>
           {activeCommands.length === 1 ? "1 command running" : `${activeCommands.length} commands running`}
@@ -621,6 +670,7 @@ export interface TranscriptRowCallbacks {
   commandsRunning: boolean;
   retrying: boolean;
   dismissedRunId?: string;
+  uis?: readonly ChatUi[];
   machineLabelFor: (podId?: string) => string | undefined;
   retryLabelFor: (entry: OutboxEntry) => string | undefined;
   onLoadDetails: (messageId: MessageId) => Promise<void>;
@@ -661,6 +711,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
         <LiveMessageRow
           row={item}
           roleName={callbacks.roleName}
+          uis={callbacks.uis}
           onPreservePosition={callbacks.onPreservePosition}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
