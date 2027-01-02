@@ -231,61 +231,6 @@ export function DictationStrip({ state }: { state: ReturnType<typeof useInlineDi
   return null;
 }
 
-export function OfflineStrip({
-  computerName,
-  whatWorks,
-  onRetry,
-  retrying = false,
-  onSavedChats,
-  onSwitchComputer,
-}: {
-  computerName?: string;
-  whatWorks: string;
-  onRetry?: () => void;
-  retrying?: boolean;
-  onSavedChats?: () => void;
-  onSwitchComputer?: () => void;
-}) {
-  const c = useThemeColors();
-  const name = computerName?.trim() || "Your computer";
-  return (
-    <View style={[styles.offline, { backgroundColor: c.warnSoft, borderRadius: radius.sm }]}>
-      <View style={styles.offlineHead}>
-        <Icon name="wifi-off" size={15} color={c.warn} />
-        <Text variant="meta" weight="medium" style={{ color: c.warn, flex: 1 }}>
-          {name} isn&apos;t answering
-        </Text>
-      </View>
-      <Text variant="meta" tone="muted">
-        {whatWorks}
-      </Text>
-      <View style={styles.offlineActions}>
-        {onRetry ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Try again" disabled={retrying} hitSlop={8} onPress={onRetry}>
-            <Text variant="meta" weight="medium" tone="accent">
-              {retrying ? "Trying…" : "Try again"}
-            </Text>
-          </Pressable>
-        ) : null}
-        {onSavedChats ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Saved chats" hitSlop={8} onPress={onSavedChats}>
-            <Text variant="meta" tone="muted">
-              Saved chats
-            </Text>
-          </Pressable>
-        ) : null}
-        {onSwitchComputer ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Switch computer" hitSlop={8} onPress={onSwitchComputer}>
-            <Text variant="meta" tone="muted">
-              Switch computer
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
-    </View>
-  );
-}
-
 export { ErrorLine };
 
 const styles = StyleSheet.create({
@@ -333,22 +278,5 @@ const styles = StyleSheet.create({
   },
   errorActions: {
     flexDirection: "row",
-  },
-  offline: {
-    marginHorizontal: space.gutter,
-    paddingHorizontal: space.md,
-    paddingVertical: 10,
-    gap: space.xs,
-  },
-  offlineHead: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: space.xs,
-  },
-  offlineActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: space.gutter,
-    paddingTop: 2,
   },
 });

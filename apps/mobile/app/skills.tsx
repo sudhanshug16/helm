@@ -5,9 +5,8 @@ import { useRouter } from "expo-router";
 import { SkillEffort, SkillSlug, slugifySkillName, type Skill } from "@helm/protocol";
 import { MarkdownText } from "../src/components/chat";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, IconButton, Menu, Row, ScreenHeader, Section, Sheet, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, IconButton, Menu, OfflineBanner, Row, ScreenHeader, Section, Sheet, Text,
 } from "../src/components/kit";
-import { OfflineStrip } from "../src/components/TaskPrimitives";
 import { useHelm } from "../src/lib/helm";
 import { layout, monoFont, space, useThemeColors } from "../src/lib/theme";
 
@@ -195,7 +194,7 @@ export default function SkillsScreen() {
               onAction={() => router.push("/join")}
             />
           ) : !online ? (
-            <OfflineStrip
+            <OfflineBanner
               computerName={pods.find((saved) => saved.url === connection.url)?.name}
               whatWorks="Skills load when your computer reconnects. Saved chats stay readable."
               onRetry={() => {
@@ -203,7 +202,7 @@ export default function SkillsScreen() {
                 void pod.refreshHealth().then(() => load()).finally(() => setRefreshing(false));
               }}
               retrying={refreshing}
-              onSavedChats={() => router.push("/chat")}
+              showSavedChats
             />
           ) : (
             <>

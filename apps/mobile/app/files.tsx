@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Share, StyleSheet, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
 import type { HubFleetSyncStatus, WorkspaceFileEntry } from "@helm/protocol";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, Icon, IconButton, Menu, Row, ScreenHeader, Section, Sheet, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, Icon, IconButton, Menu, OfflineBanner, Row, ScreenHeader, Section, Sheet, Text,
   type MenuItem,
 } from "../src/components/kit";
-import { OfflineStrip } from "../src/components/TaskPrimitives";
 import { canUseFiles, pickFiles, saveToPhone, uploadToCloud } from "../src/lib/device-files";
 import { freeName, mimeTypeOf } from "../src/lib/file-names";
 import { pod, useConnection, useSavedPods } from "../src/lib/helm";
@@ -32,7 +30,6 @@ async function listFolder(pod: PodClient, dir: string): Promise<WorkspaceFileEnt
 }
 
 export default function CloudFilesScreen() {
-  const router = useRouter();
   const c = useThemeColors();
   const connection = useConnection();
   const pods = useSavedPods();
@@ -304,7 +301,7 @@ export default function CloudFilesScreen() {
           ) : null}
 
           {!online ? (
-            <OfflineStrip
+            <OfflineBanner
               computerName={pods.find((saved) => saved.url === connection.url)?.name}
               whatWorks="Cloud files load when your computer reconnects. Your saved chats stay readable."
               onRetry={() => {
@@ -312,7 +309,7 @@ export default function CloudFilesScreen() {
                 void pod.refreshHealth().then(() => loadDir(dir)).finally(() => setRefreshing(false));
               }}
               retrying={refreshing}
-              onSavedChats={() => router.push("/chat")}
+              showSavedChats
             />
           ) : (
             <>

@@ -4,9 +4,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import type { DiagnosticIssue, Matter, MatterDetail } from "@helm/protocol";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, Icon, IconButton, Menu, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, Icon, IconButton, Menu, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
 } from "../src/components/kit";
-import { OfflineStrip } from "../src/components/TaskPrimitives";
 import { useHelm, useToday } from "../src/lib/helm";
 import { layout, radius, space, useThemeColors } from "../src/lib/theme";
 
@@ -195,7 +194,7 @@ export default function MemoryScreen() {
                 onAction={() => router.push("/join")}
               />
             ) : !online ? (
-              <OfflineStrip
+              <OfflineBanner
                 computerName={pods.find((saved) => saved.url === connection.url)?.name}
                 whatWorks="Memory lives on your computer and loads when it reconnects. Your saved chats stay readable."
                 onRetry={() => {
@@ -203,7 +202,7 @@ export default function MemoryScreen() {
                   void pod.refreshHealth().then(() => load()).finally(() => setRefreshing(false));
                 }}
                 retrying={refreshing}
-                onSavedChats={() => router.push("/chat")}
+                showSavedChats
               />
             ) : (
               <>

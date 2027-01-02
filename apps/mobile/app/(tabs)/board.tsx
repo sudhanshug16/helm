@@ -6,11 +6,11 @@ import {
   PendingId, PROJECT_COLORS, type Project, type ProjectId, type RpcInput, type Task, type TaskPriority, type TaskStatus,
 } from "@helm/protocol";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, IconButton, Menu, ScreenHeader, Section, Sheet, StatusDot, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, IconButton, Menu, OfflineBanner, ScreenHeader, Section, Sheet, StatusDot, Text,
   type MenuItem,
 } from "../../src/components/kit";
 import {
-  DictationStrip, MicButton, OfflineStrip, TASK_STATUS_LABEL, TaskRow, useInlineDictation,
+  DictationStrip, MicButton, TASK_STATUS_LABEL, TaskRow, useInlineDictation,
 } from "../../src/components/TaskPrimitives";
 import { joinDictatedText } from "../../src/lib/dictation";
 import { useHelm } from "../../src/lib/helm";
@@ -279,7 +279,7 @@ export default function Board() {
       >
         <View style={styles.inner}>
           {!live ? (
-            <OfflineStrip
+            <OfflineBanner
               computerName={activeComputerName}
               whatWorks="Saved tasks stay readable and new tasks queue until your computer reconnects."
               onRetry={() => {
@@ -287,8 +287,8 @@ export default function Board() {
                 void pod.refreshHealth().then(() => load()).finally(() => setRetryingConnection(false));
               }}
               retrying={retryingConnection}
-              onSavedChats={() => router.push("/chat")}
-              onSwitchComputer={() => router.push("/pods")}
+              showSavedChats
+              showSwitchComputer
             />
           ) : null}
 

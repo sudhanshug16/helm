@@ -7,10 +7,9 @@ import {
   type AgentRole, type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
   type StatusTone,
 } from "../../src/components/kit";
-import { OfflineStrip } from "../../src/components/TaskPrimitives";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
 import { isRealUpdateWords, shortClockTime, timeAgo } from "../../src/components/apps/types";
@@ -482,19 +481,16 @@ export default function AppsScreen() {
       >
         <View style={styles.inner}>
           {!online ? (
-            <OfflineStrip
+            <OfflineBanner
               computerName={pods.find((saved) => saved.url === connection.url)?.name}
-              whatWorks={
-                savedAt
-                  ? `Showing what was saved at ${shortClockTime(savedAt)}. Creating or getting apps waits until your computer reconnects.`
-                  : "Saved apps stay readable. Creating or getting apps waits until your computer reconnects."
-              }
+              savedAt={savedAt ? shortClockTime(savedAt) : undefined}
+              whatWorks="Saved apps stay readable. Creating or getting apps waits until your computer reconnects."
               onRetry={() => {
                 setRefreshing(true);
                 void pod.refreshHealth().then(() => load(tab)).finally(() => setRefreshing(false));
               }}
               retrying={refreshing}
-              onSavedChats={() => router.push("/chat")}
+              showSavedChats
             />
           ) : null}
 

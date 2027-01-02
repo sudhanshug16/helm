@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Image, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
 import {
   safeImageSrc,
   toPlainError,
@@ -11,9 +10,8 @@ import { QuestionsCard } from "../src/components/apps/NewsAndConflicts";
 import { loadCompanyStatusCache, saveCompanyStatusCache } from "../src/components/apps/offline-cache";
 import { formatUpdateDate, isRealUpdateWords, shortClockTime, timeAgo } from "../src/components/apps/types";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Icon, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Icon, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
 } from "../src/components/kit";
-import { OfflineStrip } from "../src/components/TaskPrimitives";
 import { purgeCompanyDataOnPhone, useHelm } from "../src/lib/helm";
 import { layout, radius, space, useThemeColors } from "../src/lib/theme";
 
@@ -100,7 +98,6 @@ function canItemGoBack(item: CompanySetupItemStatus): boolean {
 }
 
 export default function CompanySettingsScreen() {
-  const router = useRouter();
   const c = useThemeColors();
   const { connection, pod, pods, refresh: streamRefresh } = useHelm("hub");
   const online = connection.state === "online";
@@ -304,19 +301,16 @@ export default function CompanySettingsScreen() {
       >
         <View style={styles.inner}>
           {!online ? (
-            <OfflineStrip
+            <OfflineBanner
               computerName={pods.find((saved) => saved.url === connection.url)?.name}
-              whatWorks={
-                savedAt
-                  ? `Showing what was synced at ${shortClockTime(savedAt)}. Checking for updates waits until your computer reconnects.`
-                  : "Checking for updates waits until your computer reconnects. Saved chats stay readable."
-              }
+              savedAt={savedAt ? shortClockTime(savedAt) : undefined}
+              whatWorks="Showing what was synced last. Checking for updates waits until your computer reconnects."
               onRetry={() => {
                 setRefreshing(true);
                 void pod.refreshHealth().then(() => load()).finally(() => setRefreshing(false));
               }}
               retrying={refreshing}
-              onSavedChats={() => router.push("/chat")}
+              showSavedChats
             />
           ) : null}
 
