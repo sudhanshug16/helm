@@ -622,7 +622,8 @@ test("summary refresh learns pod names from mesh.pods.list and resolves machine 
   const pauseFor = (podId: string, id = "run_01TEST" as RunId) => runPause({ id, podId: podId as PodId }, store.getSnapshot());
   expect(pauseFor("pod_01MAC")).toEqual({ checking: false, text: "Waiting for studio.local" });
   expect(pauseFor("pod_01CLOUD")).toBeUndefined();
-  expect(pauseFor(NOBODY)).toEqual({ checking: false, text: "Waits for a computer that can do this" });
+  expect(pauseFor(NOBODY)).toEqual({ checking: false, text: "Waits for a computer with a signed-in AI" });
+  expect(runPause({ id: "run_01TEST" as RunId, podId: NOBODY }, store.getSnapshot(), { provider: "acp", acpPreset: "antigravity-acp" })).toEqual({ checking: false, text: "Waits for a computer with Antigravity" });
   store.handle({ type: "run.computers", computers: [{ podId: "pod_01MAC" as PodId, online: true }] });
   expect(pauseFor("pod_01MAC")).toBeUndefined();
   store.stop();

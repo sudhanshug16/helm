@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable, Switch, Text, TextInput, View } from "rea
 import { useFocusEffect, useRouter, type Href } from "expo-router";
 import {
   isTerminalRunStatus, NOBODY,
-  type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
+  type AgentRole, type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, OfflineBanner, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
@@ -56,10 +56,13 @@ function isPastSchedule(item: TriggerView): boolean {
   return !item.enabled || (Number.isFinite(at) && at <= Date.now());
 }
 
-function scheduleLastSummary(item: TriggerView): { label: string; tone: Tone; detail?: string } | undefined {
+function scheduleLastSummary(
+  item: TriggerView,
+  modelConfig?: Pick<AgentRole["modelConfig"], "provider" | "acpPreset" | "acpCommand" | "acpCwd">,
+): { label: string; tone: Tone; detail?: string } | undefined {
   const run = item.lastRun;
   if (!run) return undefined;
-  const label = runStatusLabel(run);
+  const label = runStatusLabel(run, { modelConfig });
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
     return item.waits ? undefined : { label, tone: "gold" };
   }
@@ -385,7 +388,9 @@ export default function AppsScreen() {
   const scheduleCard = (item: TriggerView, past = false) => {
     const tz = item.when.kind === "event" ? undefined : item.when.timezone;
     const computer = item.runOn ? resolveMobilePodLabel(item.runOn.podId, podNamesById, pods) : undefined;
-    const last = scheduleLastSummary(item);
+    const cachedRoles = pod.cached("agents.list", {})?.roles;
+    const lastRole = item.lastRun ? cachedRoles?.find((r) => r.id === item.lastRun!.agentId) ?? cachedRoles?.[0] : undefined;
+    const last = scheduleLastSummary(item, lastRole?.modelConfig);
     return (
       <Pressable
         key={item.id}

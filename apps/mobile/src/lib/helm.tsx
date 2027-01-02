@@ -305,11 +305,15 @@ export function usePodNames(): Record<string, string> {
 }
 
 /** Says why a run waits right now: for the Hub (`run.checking`), or for a computer that is away. */
-export function useRunPause(): (run: Pick<AgentRun, "id" | "podId">) => { checking: boolean; text: string } | undefined {
+export function useRunPause(): (run: Pick<AgentRun, "id" | "podId"> & Partial<Pick<AgentRun, "status" | "agentId">>) => { checking: boolean; text: string } | undefined {
   const away = useSyncExternalStore(streamStore.subscribe, getAwayPods, getAwayPods);
   const checkingRunIds = useSyncExternalStore(streamStore.subscribe, getCheckingRuns, getCheckingRuns);
   const podNamesById = usePodNames();
-  return useCallback((run) => runPause(run, { awayPods: away, checkingRunIds, podNamesById }), [away, checkingRunIds, podNamesById]);
+  const roles = pod.cached("agents.list", {})?.roles;
+  return useCallback((run) => {
+    const role = run.agentId ? roles?.find((r) => r.id === run.agentId) : roles?.[0];
+    return runPause(run, { awayPods: away, checkingRunIds, podNamesById }, role?.modelConfig);
+  }, [away, checkingRunIds, podNamesById, roles]);
 }
 
 export function useBadges(): Badges {

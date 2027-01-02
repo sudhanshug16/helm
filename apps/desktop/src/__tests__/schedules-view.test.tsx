@@ -105,7 +105,8 @@ describe("schedule helpers", () => {
   });
 
   test("triggerRunStatus describes NOBODY, missed, called off, failed and completed turns", () => {
-    expect(triggerRunStatus(makeRun({ status: "queued", podId: NOBODY }))).toMatchObject({ label: "Waiting", tone: "warn", detail: "Waits for a computer that can do this" });
+    expect(triggerRunStatus(makeRun({ status: "queued", podId: NOBODY }))).toMatchObject({ label: "Waiting", tone: "warn", detail: "Waits for a computer with a signed-in AI" });
+    expect(triggerRunStatus(makeRun({ status: "queued", podId: NOBODY }), { provider: "acp", acpPreset: "antigravity-acp" })).toMatchObject({ label: "Waiting", tone: "warn", detail: "Waits for a computer with Antigravity" });
     expect(triggerRunStatus(makeRun({ status: "skipped", error: "Missed: no computer was online." }))).toMatchObject({ label: "Missed", tone: "warn", detail: "Missed: no computer was online." });
     expect(triggerRunStatus(makeRun({ status: "skipped", summary: "Called off", error: undefined }))).toMatchObject({ label: "Called off", tone: "quiet", detail: undefined });
     expect(triggerRunStatus(makeRun({ status: "skipped", summary: "Superseded by newer turn", error: undefined }))).toMatchObject({ label: "Called off", tone: "quiet", detail: "Superseded by newer turn" });
@@ -154,7 +155,7 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
     expect(html).toContain("Waits for Helm Hub, which does not answer.");
     expect(html).toContain("studio-server");
     expect(html).toContain("Missed 2 times since Fri 1 January, 9:00: no computer was there.");
-    expect(html).toContain("Waits for a computer that can do this");
+    expect(html).toContain("Waits for a computer with Anthropic");
     expect(html).not.toContain("Waiting for a computer");
     expect(html).toContain("data-past-schedules");
     expect(html).toContain("Past");

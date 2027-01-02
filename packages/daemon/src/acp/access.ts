@@ -7,7 +7,7 @@
  *
  * What `helm hub setup` or a Cloud Pod wrote there for terminals is the Hub's, not a login of the computer's own.
  */
-import { isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
+import { HARNESS_LABEL, isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,14 +25,7 @@ import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
 export type Harness = Exclude<AcpPreset, "custom">;
 export type HubAgentType = "claude" | "codex" | "antigravity";
 
-/** Plain-English name of each local harness for chat notices and error messages. */
-export const HARNESS_LABEL: Record<Harness, string> = {
-  "claude-acp": "Claude Code",
-  "codex-acp": "Codex",
-  "gemini-acp": "Gemini CLI",
-  "antigravity-acp": "Antigravity",
-  opencode: "OpenCode",
-};
+export { HARNESS_LABEL };
 
 /** How a person installs or signs in to each local AI app on this computer. */
 export const HARNESS_SETUP: Record<Harness, { signInCommand: string; installUrl: string }> = {

@@ -549,10 +549,10 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 }
 
 export function AgentsView() {
-  const { role, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
+  const { role, roles, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
     filter, setFilter, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat, connecting,
     listPage, computers, pods, podNames, podConfig, origin, connectedPodId, checkingRuns } = useHelmStore(useShallow((state) => ({
-    role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
+    role: defaultRoleOf(state), roles: state.roles, threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, projects: state.projects, matters: state.matters, openProjectModal: state.openProjectModal, session: state.session,
     secretRequests: state.secretRequests, runs: state.runs, t3Watches: state.t3Watches,
@@ -706,7 +706,7 @@ export function AgentsView() {
   const activeTotal = listed.filter(t => t.status !== "archived").length;
   const unreadTotal = listed.filter(t => t.status !== "archived" && t.unreadCount > 0).length;
   const archivedTotal = listed.filter(t => t.status === "archived").length;
-  const pauseCtx = { computers, connectedPodId, checkingRuns, threads, pods, podNames, podConfig, origin };
+  const pauseCtx = { computers, connectedPodId, checkingRuns, threads, roles, pods, podNames, podConfig, origin };
   const activeProjectsList = projects.filter((p) => !p.archivedAt).sort((a, b) => a.name.localeCompare(b.name));
   const computerOptions = computers.map((c) => ({ podId: c.podId, label: computerName(c.podId, pauseCtx) }))
     .sort((a, b) => a.label.localeCompare(b.label));

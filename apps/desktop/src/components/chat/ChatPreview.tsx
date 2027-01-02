@@ -1,7 +1,7 @@
 import { ArrowUpRight, FolderOpen, GitBranch, ListTodo, MessageSquare } from "lucide-react";
 import {
-  chatPreview, isTerminalRunStatus, NOBODY, runStatusLabel,
-  type AgentRun, type ChatPreview as ChatPreviewModel, type Project, type SecretRequest, type Task, type Thread, type ThreadMessage,
+  chatPreview, isTerminalRunStatus, NOBODY, runStatusLabel, runWaitingForComputer,
+  type AgentRun, type ChatPreview as ChatPreviewModel, type ModelConfig, type Project, type SecretRequest, type Task, type Thread, type ThreadMessage,
 } from "@helm/protocol";
 import { dateTime, shortTime } from "../../lib/presentation";
 import { cx, Dot, Pill, Spinner, type Tone } from "../ui";
@@ -25,13 +25,16 @@ export function runStatusTone(run: Pick<AgentRun, "status" | "podId" | "error" |
  * Canonical plain-English status badge (`label`, `tone`, `detail`) for a turn in Schedules, Live rail, and lists.
  * Uses `runStatusLabel` from `@helm/protocol` so desktop, mobile, and lists never diverge.
  */
-export function describeRunStatus(run: Pick<AgentRun, "status" | "podId" | "error" | "summary">): {
+export function describeRunStatus(
+  run: Pick<AgentRun, "status" | "podId" | "error" | "summary">,
+  modelConfig?: Pick<ModelConfig, "provider" | "acpPreset" | "acpCommand" | "acpCwd">,
+): {
   label: string;
   tone: Tone;
   detail?: string;
 } {
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
-    return { label: "Waiting", tone: "warn", detail: "Waits for a computer that can do this" };
+    return { label: "Waiting", tone: "warn", detail: runWaitingForComputer(modelConfig).text };
   }
   const label = runStatusLabel(run);
   const tone = runStatusTone(run);

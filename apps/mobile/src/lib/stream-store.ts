@@ -1,7 +1,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, runningCallsText, runWaitingText,
-  type AgentRun, type ChatUi, type HelmStreamEvent, type MessageOrder, type PodId, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
+  isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, runningCallsText, runWaitingForComputer, runWaitingText,
+  type AgentRun, type ChatUi, type HelmStreamEvent, type MessageOrder, type ModelConfig, type PodId, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
 import type { PodClient } from "./pod-client";
 import { localTimezone } from "./timezone";
@@ -804,10 +804,11 @@ function withComputers(state: StreamSnapshot, computers: readonly RunComputer[])
 export function runPause(
   run: Pick<AgentRun, "id" | "podId"> & Partial<Pick<AgentRun, "status">>,
   { awayPods, checkingRunIds, podNamesById }: Pick<StreamSnapshot, "awayPods" | "checkingRunIds" | "podNamesById">,
+  modelConfig?: Pick<ModelConfig, "provider" | "acpPreset" | "acpCommand" | "acpCwd">,
 ): { checking: boolean; text: string } | undefined {
   if (checkingRunIds.includes(run.id)) return { checking: true, text: RUN_CHECKING_TEXT };
   if (run.podId === NOBODY && (!run.status || !isTerminalRunStatus(run.status))) {
-    return { checking: false, text: "Waits for a computer that can do this" };
+    return { checking: false, text: runWaitingForComputer(modelConfig).text };
   }
   const computer = awayPods.includes(run.podId) ? resolveMobilePodLabel(run.podId, podNamesById) : undefined;
   return computer ? { checking: false, text: runWaitingText(computer) } : undefined;
