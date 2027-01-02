@@ -447,7 +447,7 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
 
         // 2. Poll up to 100 ms
         events.clear()
-        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000u64))
 
         for ei in 0u64..events.len() {
             let ev = events[ei]
@@ -676,6 +676,70 @@ pub fn AloneWsHub.disconnect_device(hub: view AloneWsHub, device_id: str, code: 
     if hub.tx.send(WsHubCmd.DisconnectDevice { device_id: device_id.clone(), code, reason: reason.clone() }) is .Ok(_) {
         hub.waker.wake()
     }
+}
+
+/// Owned, thread-movable handle for publishing `/ws` events and revoking WS sessions from ANY
+/// thread (HTTP handlers, background Hub sync loop, Continuity/TriggerClock, AgentRuntime, Wasm).
+/// Obtain one via `ws_hub.publisher()` and release it cleanly with `AloneEventPublisher.release(move p)`.
+pub linear struct AloneEventPublisher {
+    pub tx: std.sync.Sink<WsHubCmd>
+    pub bus: std.sync.Shared<std.sync.Mutex<EventBusCore>>
+}
+
+pub fn AloneWsHub.publisher(hub: view AloneWsHub) -> AloneEventPublisher {
+    AloneEventPublisher {
+        tx: hub.ch.sink(),
+        bus: std.sync.Shared.share(hub.bus),
+    }
+}
+
+pub fn AloneEventPublisher.publish(pub_h: view AloneEventPublisher, topic: str, event_type: str, event_json: str) -> i64 needs { std.sys.Clock } {
+    let at_iso = alone_now_iso()
+    let (seq, wire_json) = std.sync.Shared.with(pub_h.bus, |m| {
+        std.sync.Mutex.with(m) { mut bc =>
+            bc.seq += 1i64
+            let s = bc.seq
+            let wj = "{\"kind\":\"event\",\"seq\":${std.text.show(s)},\"at\":${std.json.encode(at_iso)},\"event\":${event_json}}"
+            let is_ephemeral = event_type == "message.delta" || event_type == "message.tool_call" || event_type == "heartbeat"
+            if !is_ephemeral {
+                bc.ring.push(EventRingEntry {
+                    seq: s,
+                    topic: topic.clone(),
+                    event_type: event_type.clone(),
+                    wire_json: wj.clone(),
+                })
+                if bc.ring.len() > ALONE_WS_RING_CAP {
+                    let drop = bc.ring.len() - ALONE_WS_RING_CAP
+                    let trimmed: Vec<EventRingEntry> = []
+                    for i in drop..bc.ring.len() { trimmed.push(bc.ring[i].clone()) }
+                    bc.ring = trimmed
+                }
+            }
+            (s, wj)
+        }
+    })
+    let _ = pub_h.tx.send(WsHubCmd.Broadcast { topic: topic.clone(), event_type: event_type.clone(), wire_json })
+    seq
+}
+
+pub fn AloneEventPublisher.last_seq(pub_h: view AloneEventPublisher) -> i64 {
+    std.sync.Shared.with(pub_h.bus, |m| {
+        std.sync.Mutex.with(m) { bc => bc.seq }
+    })
+}
+
+pub fn AloneEventPublisher.disconnect_token(pub_h: view AloneEventPublisher, token: str, code: u16, reason: str) {
+    let _ = pub_h.tx.send(WsHubCmd.DisconnectToken { token: token.clone(), code, reason: reason.clone() })
+}
+
+pub fn AloneEventPublisher.disconnect_device(pub_h: view AloneEventPublisher, device_id: str, code: u16, reason: str) {
+    let _ = pub_h.tx.send(WsHubCmd.DisconnectDevice { device_id: device_id.clone(), code, reason: reason.clone() })
+}
+
+pub fn AloneEventPublisher.release(move pub_h: AloneEventPublisher) {
+    let AloneEventPublisher { tx, bus } = move pub_h
+    std.sync.Shared.release_mutex(move bus)
+    std.sync.Sink.release(move tx)
 }
 
 pub fn AloneWsHub.shutdown(move hub: AloneWsHub) {
