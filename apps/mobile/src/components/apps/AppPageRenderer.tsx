@@ -475,13 +475,13 @@ function DraftInput({
   const c = useThemeColors();
   const [text, setText] = useState(value);
   useEffect(() => setText(value), [value]);
-  const commit = () => { if (text !== value) onCommit(text); };
+  const commit = (typed: string) => { if (typed !== value) onCommit(typed); };
   return (
     <TextInput
       value={text}
       onChangeText={setText}
-      onSubmitEditing={commit}
-      onBlur={commit}
+      onSubmitEditing={(e) => commit(e.nativeEvent.text)}
+      onBlur={() => commit(text)}
       placeholder={placeholder}
       placeholderTextColor={c.muted}
       keyboardType={keyboardType}

@@ -107,8 +107,8 @@ describe("Phone real-stack press-everything harness (real AppInUseScreen + real 
     // 3. FILTER (search input + submit) -> real filtered result!
     const searchInput = screen.labelled("Search orders")[0] ?? screen.labelled("Search Search orders")[0];
     expect(searchInput).toBeTruthy();
+    // "Search" pressed right after the last letter, before the screen is drawn again.
     searchInput!.type!("LD-100004");
-    await new Promise((r) => setTimeout(r, 10));
     searchInput!.submit?.();
     await waitFor(
       () => screen!.text().includes("LD-100004") && !screen!.text().includes("LD-100001"),
