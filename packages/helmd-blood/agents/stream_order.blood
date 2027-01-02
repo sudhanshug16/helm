@@ -457,14 +457,18 @@ pub struct CoalescedDelta {
 
 pub struct DeltaCoalescer {
     pub window_ns: u64
+    pub last_emit_ns: u64
     pub pending: Option<CoalescedDelta>
 }
 
 pub fn DeltaCoalescer.new(window_ns: u64) -> DeltaCoalescer {
-    DeltaCoalescer { window_ns, pending: .None }
+    DeltaCoalescer { window_ns, last_emit_ns: 0u64, pending: .None }
 }
 
-/// Push a text delta; returns a flushed batch if part/message changed or window expired.
+/// Push a text delta (leading-edge + 50 ms trailing coalescing):
+/// - First word after >= `window_ns` quiet emits IMMEDIATELY (0 ms hold).
+/// - Subsequent rapid words arriving within `window_ns` of the last emission coalesce into one
+///   `message.delta` preserving exact UTF-16 `offset` and `partIndex`, and flush at `window_ns`.
 pub fn DeltaCoalescer.push(
     mut c: DeltaCoalescer,
     message_id: str,
@@ -475,6 +479,7 @@ pub fn DeltaCoalescer.push(
 ) -> Option<CoalescedDelta> {
     if delta.len() == 0u64 { return .None }
     if c.window_ns == 0u64 {
+        c.last_emit_ns = now_ns
         return .Some(CoalescedDelta {
             message_id: message_id.clone(),
             delta: delta.clone(),
@@ -493,6 +498,7 @@ pub fn DeltaCoalescer.push(
                 return .None
             }
             // Flush previous batch and start new one
+            c.last_emit_ns = now_ns
             c.pending = .Some(CoalescedDelta {
                 message_id: message_id.clone(),
                 delta: delta.clone(),
@@ -503,6 +509,17 @@ pub fn DeltaCoalescer.push(
             .Some(prev)
         },
         .None => {
+            // Leading-edge: emit immediately when idle for >= window_ns
+            if c.last_emit_ns == 0u64 || now_ns >= c.last_emit_ns + c.window_ns {
+                c.last_emit_ns = now_ns
+                return .Some(CoalescedDelta {
+                    message_id: message_id.clone(),
+                    delta: delta.clone(),
+                    offset,
+                    part_index,
+                    first_arrived_ns: now_ns,
+                })
+            }
             c.pending = .Some(CoalescedDelta {
                 message_id: message_id.clone(),
                 delta: delta.clone(),
@@ -520,6 +537,7 @@ pub fn DeltaCoalescer.flush_if_due(mut c: DeltaCoalescer, now_ns: u64) -> Option
         .Some(prev) => {
             if now_ns >= prev.first_arrived_ns + c.window_ns {
                 c.pending = .None
+                c.last_emit_ns = now_ns
                 return .Some(prev)
             }
             .None

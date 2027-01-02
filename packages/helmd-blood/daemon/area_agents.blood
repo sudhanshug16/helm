@@ -414,15 +414,21 @@ pub fn area_agents_rpc(
         }
         return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"cancelled\":true}"), event: .None }
     }
+    if ctx.method == "tools.list" || ctx.method == "tools.call" {
+        return handle_tools_rpc(mut st, ctx, ws_hub)
+    }
     AloneRpcDispatch.Unhandled
 }
 
 pub fn area_agents_http(
-    mut _st: AloneState,
-    _ctx: AloneHttpCtx,
-    _req: http.Request,
-    _ws_hub: view AloneWsHub,
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+    ws_hub: view AloneWsHub,
 ) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    if ctx.path == "/mcp" || ctx.path.starts_with("/mcp/") {
+        return AloneHttpDispatch.Reply(handle_mcp_http(mut st, ctx, req, ws_hub))
+    }
     AloneHttpDispatch.Unhandled
 }
 

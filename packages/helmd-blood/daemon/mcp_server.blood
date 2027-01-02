@@ -1,0 +1,820 @@
+namespace helmd_blood
+
+// ============================================================================
+// Helm's Native Streamable HTTP MCP Server (`/mcp`) & Canonical Core Tools
+// Shared by external/harness MCP clients (`POST`/`GET`/`DELETE /mcp`) and
+// direct RPCs (`tools.list`, `tools.call`).
+// Mirrors `packages/daemon/src/mcp/server.ts` & `packages/daemon/src/agents/tools.ts`.
+// ============================================================================
+
+priv const MCP_LATEST_VERSION: str = "2025-06-18"
+priv const MCP_STRUCTURED_MAX_CHARS: u64 = 1500u64
+
+pub struct CoreToolMeta {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub input_schema_json: str
+    pub read_only: bool
+    pub owner_only: bool
+    pub open_world: bool
+}
+
+pub fn core_helm_tools() -> Vec<CoreToolMeta> {
+    [
+        CoreToolMeta {
+            name: "helm_task_list",
+            title: "List tasks",
+            description: "List tasks in Work (optionally filtered by status or projectId).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"projectId\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}}}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_task_get",
+            title: "Get task",
+            description: "Fetch a single task by id or key (e.g. T-1).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"taskId\":{\"type\":\"string\"}},\"required\":[\"task\"]}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_task_create",
+            title: "Create task",
+            description: "Create a new task in Work.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"projectId\":{\"type\":\"string\"}},\"required\":[\"title\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_task_update",
+            title: "Update task",
+            description: "Update fields (title, description, priority, status) of an existing task.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}},\"required\":[\"task\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_task_move",
+            title: "Move task status",
+            description: "Move a task to a new status column (inbox, ready, in_progress, needs_decision, review, shipped, archived).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}},\"required\":[\"task\",\"status\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_task_comment",
+            title: "Comment on task",
+            description: "Add a progress note or comment to a task.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"task\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_thread_list",
+            title: "List threads",
+            description: "List active chat threads.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"number\"}}}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_thread_read",
+            title: "Read thread",
+            description: "Read a thread's status and latest messages.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"threadId\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"threadId\"]}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_thread_create",
+            title: "Create thread",
+            description: "Create a new chat thread.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"taskId\":{\"type\":\"string\"},\"projectId\":{\"type\":\"string\"}}}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_thread_reply",
+            title: "Reply in thread",
+            description: "Post a reply message in a thread.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"threadId\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"threadId\",\"content\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_thread_send",
+            title: "Send to thread",
+            description: "Send a message to another thread, optionally waking or interrupting its agent.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"threadId\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"},\"interrupt\":{\"type\":\"boolean\"}},\"required\":[\"threadId\",\"content\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "memory_search",
+            title: "Search memory",
+            description: "Search unified memory Matters by query.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"query\"]}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "memory_remember",
+            title: "Remember fact",
+            description: "Store a new Matter in unified memory.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"title\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_habit_list",
+            title: "List habits",
+            description: "List the owner's standing Habits & Preferences.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_habit_save",
+            title: "Save habit",
+            description: "Create or update an owner Habit / Preference.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"}},\"required\":[\"title\",\"body\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "skill_list",
+            title: "List skills",
+            description: "List available Helm skills.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "skill_read",
+            title: "Read skill",
+            description: "Read a skill's full runbook body by slug.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"}},\"required\":[\"slug\"]}",
+            read_only: true, owner_only: false, open_world: false,
+        },
+        CoreToolMeta {
+            name: "helm_request_secret",
+            title: "Request secret",
+            description: "Ask the owner for a secret/credential (stores safely without printing the value).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+            read_only: false, owner_only: false, open_world: false,
+        },
+    ]
+}
+
+pub fn find_core_tool(name: str) -> Option<CoreToolMeta> {
+    let tools = core_helm_tools()
+    for i in 0u64..tools.len() {
+        if tools[i].name == name { return .Some(tools[i].clone()) }
+    }
+    .None
+}
+
+priv fn resolve_task_id_ref(db: helmd_sqlite.Db, task_ref: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    let t = task_ref.trim().clone()
+    if t.len() == 0u64 { return .None }
+    if t.starts_with("T-") || t.starts_with("t-") {
+        let tb = std.bytes.of_str(t.clone())
+        let num_s = std.text.from_utf8_slice(tb.view_of()[2u64..tb.len()]) ?? ""
+        let no: Option<u64> = try std.num.parse_u64(num_s)
+        if no is .Some(n) {
+            if db.query_rows_bin("SELECT id FROM tasks WHERE key_num = ? LIMIT 1", "[${std.text.show(n)}]") is .Some(rb) {
+                let rv = rb.view_of()
+                if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                    let (id, _) = helmd_oplog.bin_str(rv, 8u64)
+                    return .Some(id)
+                }
+            }
+        }
+    }
+    if db.query_rows_bin("SELECT id FROM tasks WHERE id = ? LIMIT 1", "[${std.json.encode(t)}]") is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (id, _) = helmd_oplog.bin_str(rv, 8u64)
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub enum ToolExecOutcome {
+    Ok { output_json: str },
+    Err { message: str },
+    Denied { reason: str },
+}
+
+/// Execute one canonical Helm core tool against `AloneState` + `AloneWsHub`.
+/// Every mutation commits through `st.eng.commit(...)` (op-log) and broadcasts on `/ws`!
+pub fn execute_core_tool(
+    mut st: AloneState,
+    ws_hub: view AloneWsHub,
+    name: str,
+    args_json: str,
+    thread_ref: Option<str>,
+) -> ToolExecOutcome needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let ab = std.bytes.of_str(if args_json.len() > 0u64 { args_json } else { "{}" })
+    let ac = std.json.Cursor.new(ab.view_of())
+
+    // ---- Tasks ----
+    if name == "helm_task_list" {
+        let status_opt: Option<str> = match (try ac.opt_str("status")) { .Ok(v) => v, _ => .None }
+        let lim = match (try ac.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 && v <= 200i64 { v } else { 50i64 }, _ => 50i64 }
+        let (sql, sp) = match status_opt {
+            .Some(sv) => ("SELECT id, key_num, title, status, priority, domain, description, updated_at FROM tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?", "[${std.json.encode(sv)},${std.text.show(lim)}]"),
+            .None => ("SELECT id, key_num, title, status, priority, domain, description, updated_at FROM tasks WHERE archived_at IS NULL ORDER BY updated_at DESC LIMIT ?", "[${std.text.show(lim)}]"),
+        }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"tasks\":[")
+        if st.eng.db.query_rows_bin(sql, sp) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (tid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (knum, p2) = helmd_oplog.bin_i64(rv, p1)
+                    let (ttl, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (sts, p4) = helmd_oplog.bin_str(rv, p3)
+                    let (pri, p5) = helmd_oplog.bin_str(rv, p4)
+                    let (dom, p6) = helmd_oplog.bin_str(rv, p5)
+                    let (dsc, p7) = helmd_oplog.bin_str(rv, p6)
+                    let (upd, p8) = helmd_oplog.bin_str(rv, p7)
+                    pos = p8
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_str("{\"id\":${std.json.encode(tid)},\"key\":${std.json.encode("T-${knum}")},\"title\":${std.json.encode(ttl)},\"status\":${std.json.encode(sts)},\"priority\":${std.json.encode(pri)},\"domain\":${std.json.encode(dom)},\"description\":${std.json.encode(dsc)},\"updatedAt\":${std.json.encode(upd)}}")
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Ok { output_json: helmd_oplog.bytes_to_str(out) }
+    }
+
+    if name == "helm_task_get" {
+        let tref = match (try ac.opt_str("task")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try ac.opt_str("taskId")) { .Ok(.Some(v)) => v, _ => return .Err { message: "task is required" } },
+        }
+        let .Some(tid) = resolve_task_id_ref(st.eng.db, tref.clone()) else {
+            return .Err { message: "Task not found: ${tref}" }
+        }
+        let .Some(rb) = st.eng.db.query_rows_bin(
+            "SELECT id, key_num, title, status, priority, domain, description, created_at, updated_at FROM tasks WHERE id = ? LIMIT 1",
+            "[${std.json.encode(tid)}]",
+        ) else { return .Err { message: "Task not found" } }
+        let rv = rb.view_of()
+        if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .Err { message: "Task not found" } }
+        let (id, p1) = helmd_oplog.bin_str(rv, 8u64)
+        let (knum, p2) = helmd_oplog.bin_i64(rv, p1)
+        let (ttl, p3) = helmd_oplog.bin_str(rv, p2)
+        let (sts, p4) = helmd_oplog.bin_str(rv, p3)
+        let (pri, p5) = helmd_oplog.bin_str(rv, p4)
+        let (dom, p6) = helmd_oplog.bin_str(rv, p5)
+        let (dsc, p7) = helmd_oplog.bin_str(rv, p6)
+        let (cre, p8) = helmd_oplog.bin_str(rv, p7)
+        let (upd, _) = helmd_oplog.bin_str(rv, p8)
+        let tj = "{\"task\":{\"id\":${std.json.encode(id)},\"key\":${std.json.encode("T-${knum}")},\"title\":${std.json.encode(ttl)},\"status\":${std.json.encode(sts)},\"priority\":${std.json.encode(pri)},\"domain\":${std.json.encode(dom)},\"description\":${std.json.encode(dsc)},\"createdAt\":${std.json.encode(cre)},\"updatedAt\":${std.json.encode(upd)}}}"
+        return .Ok { output_json: tj }
+    }
+
+    if name == "helm_task_create" {
+        let title = match (try ac.opt_str("title")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        if title.len() == 0u64 { return .Err { message: "title is required" } }
+        let desc = match (try ac.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+        let status = match (try ac.opt_str("status")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "backlog" }, _ => "backlog" }
+        let priority = match (try ac.opt_str("priority")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "p2" }, _ => "p2" }
+        let domain = match (try ac.opt_str("domain")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "engineering" }, _ => "engineering" }
+        let proj_opt: Option<str> = match (try ac.opt_str("projectId")) { .Ok(v) => v, _ => .None }
+
+        let next_key: i64 = 1i64
+        if st.eng.db.query_rows_bin("SELECT COALESCE(MAX(key_num), 0) + 1 FROM tasks", "[]") is .Some(krb) {
+            let krv = krb.view_of()
+            if krv.len() >= 8u64 && helmd_oplog.bin_u32(krv, 0u64) > 0u32 {
+                let (nk, _) = helmd_oplog.bin_i64(krv, 8u64)
+                if nk > 0i64 { next_key = nk }
+            }
+        }
+        let tid = alone_new_id("tsk")
+        let now = alone_now_iso()
+        let proj_j = match proj_opt { .Some(p) => std.json.encode(p), .None => "null" }
+        let f = "{\"id\":${std.json.encode(tid.clone())},\"key_num\":${std.text.show(next_key)},\"title\":${std.json.encode(title.clone())},\"description\":${std.json.encode(desc.clone())},\"status\":${std.json.encode(status.clone())},\"domain\":${std.json.encode(domain.clone())},\"priority\":${std.json.encode(priority.clone())},\"source\":\"helm\",\"reporter\":\"\",\"created_by\":\"agent\",\"project_id\":${proj_j},\"assignee_role_ids_json\":\"[]\",\"labels_json\":\"[]\",\"unread_count\":0,\"needs_attention\":0,\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}"
+        match st.eng.commit("tasks", tid.clone(), "upsert", f, false, .None, .None) {
+            .Ok(_) => {
+                let task_obj = "{\"id\":${std.json.encode(tid)},\"key\":${std.json.encode("T-${next_key}")},\"title\":${std.json.encode(title)},\"description\":${std.json.encode(desc)},\"status\":${std.json.encode(status)},\"priority\":${std.json.encode(priority)},\"domain\":${std.json.encode(domain)},\"createdAt\":${std.json.encode(now.clone())},\"updatedAt\":${std.json.encode(now)}}"
+                let _ = ws_hub.publish("tasks", "task.created", "{\"type\":\"task.created\",\"task\":${task_obj.clone()}}")
+                return .Ok { output_json: "{\"ok\":true,\"task\":${task_obj}}" }
+            },
+            .Err(e) => return .Err { message: e },
+        }
+    }
+
+    if name == "helm_task_update" || name == "helm_task_move" {
+        let tref = match (try ac.opt_str("task")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try ac.opt_str("taskId")) { .Ok(.Some(v)) => v, _ => return .Err { message: "task is required" } },
+        }
+        let .Some(tid) = resolve_task_id_ref(st.eng.db, tref.clone()) else {
+            return .Err { message: "Task not found: ${tref}" }
+        }
+        let now = alone_now_iso()
+        let pf = std.bytes.Bytes.with_capacity(256u64)
+        pf.push_str("{\"updated_at\":${std.json.encode(now.clone())}")
+        if (try ac.opt_str("title")) is .Ok(.Some(v)) { pf.push_str(",\"title\":${std.json.encode(v)}") }
+        if (try ac.opt_str("description")) is .Ok(.Some(v)) { pf.push_str(",\"description\":${std.json.encode(v)}") }
+        if (try ac.opt_str("priority")) is .Ok(.Some(v)) { pf.push_str(",\"priority\":${std.json.encode(v)}") }
+        if (try ac.opt_str("status")) is .Ok(.Some(v)) {
+            pf.push_str(",\"status\":${std.json.encode(v.clone())}")
+            if v == "shipped" { pf.push_str(",\"shipped_at\":${std.json.encode(now.clone())}") }
+            if v == "archived" { pf.push_str(",\"archived_at\":${std.json.encode(now.clone())}") }
+        }
+        pf.push_byte(125u8)
+        match st.eng.commit("tasks", tid.clone(), "patch", helmd_oplog.bytes_to_str(pf), false, .None, .None) {
+            .Ok(_) => return .Ok { output_json: "{\"ok\":true,\"taskId\":${std.json.encode(tid)}}" },
+            .Err(e) => return .Err { message: e },
+        }
+    }
+
+    if name == "helm_task_comment" {
+        let tref = match (try ac.opt_str("task")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try ac.opt_str("taskId")) { .Ok(.Some(v)) => v, _ => return .Err { message: "task is required" } },
+        }
+        let .Some(tid) = resolve_task_id_ref(st.eng.db, tref.clone()) else {
+            return .Err { message: "Task not found: ${tref}" }
+        }
+        let body = match (try ac.opt_str("content")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try ac.opt_str("body")) { .Ok(.Some(v)) => v, _ => "" },
+        }
+        if body.trim().len() == 0u64 { return .Err { message: "content is required" } }
+        let bid = alone_new_id("brc")
+        let now = alone_now_iso()
+        let f = "{\"id\":${std.json.encode(bid.clone())},\"task_id\":${std.json.encode(tid.clone())},\"kind\":\"note\",\"label\":${std.json.encode(helmd_agents.truncate_utf8(body.clone(), 160u64))},\"actor_id\":\"agent\",\"payload_json\":${std.json.encode("{\"body\":${std.json.encode(body)}}")},\"created_at\":${std.json.encode(now)}}"
+        match st.eng.commit("task_breadcrumbs", bid.clone(), "upsert", f, false, .None, .None) {
+            .Ok(_) => return .Ok { output_json: "{\"ok\":true,\"id\":${std.json.encode(bid)},\"taskId\":${std.json.encode(tid)}}" },
+            .Err(e) => return .Err { message: e },
+        }
+    }
+
+    // ---- Threads ----
+    if name == "helm_thread_list" {
+        let lim = match (try ac.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 && v <= 100i64 { v } else { 30i64 }, _ => 30i64 }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"threads\":[")
+        if st.eng.db.query_rows_bin(
+            "SELECT id, title, kind, status, updated_at FROM threads WHERE status = 'active' ORDER BY updated_at DESC LIMIT ?",
+            "[${std.text.show(lim)}]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (tid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (ttl, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (knd, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (sts, p4) = helmd_oplog.bin_str(rv, p3)
+                    let (upd, p5) = helmd_oplog.bin_str(rv, p4)
+                    pos = p5
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_str("{\"id\":${std.json.encode(tid)},\"title\":${std.json.encode(ttl)},\"kind\":${std.json.encode(knd)},\"status\":${std.json.encode(sts)},\"updatedAt\":${std.json.encode(upd)}}")
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Ok { output_json: helmd_oplog.bytes_to_str(out) }
+    }
+
+    if name == "helm_thread_read" {
+        let tid = match (try ac.opt_str("threadId")) {
+            .Ok(.Some(v)) => v,
+            _ => match thread_ref.clone() { .Some(t) => t, .None => return .Err { message: "threadId is required" } },
+        }
+        let lim = match (try ac.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 && v <= 50i64 { v } else { 10i64 }, _ => 10i64 }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"threadId\":${std.json.encode(tid.clone())},\"messages\":[")
+        if st.eng.db.query_rows_bin(
+            "SELECT id, author_type, author_name, content, created_at FROM thread_messages WHERE thread_id = ? ORDER BY created_at DESC LIMIT ?",
+            "[${std.json.encode(tid)},${std.text.show(lim)}]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (mid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (at, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (anm, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (cnt, p4) = helmd_oplog.bin_str(rv, p3)
+                    let (cre, p5) = helmd_oplog.bin_str(rv, p4)
+                    pos = p5
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_str("{\"id\":${std.json.encode(mid)},\"authorType\":${std.json.encode(at)},\"authorName\":${std.json.encode(anm)},\"content\":${std.json.encode(cnt)},\"createdAt\":${std.json.encode(cre)}}")
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Ok { output_json: helmd_oplog.bytes_to_str(out) }
+    }
+
+    if name == "helm_thread_create" {
+        let ttl = match (try ac.opt_str("title")) { .Ok(.Some(v)) => v, _ => "" }
+        let tid = alone_new_id("thr")
+        let role_id = resolve_default_role_id(st.eng.db)
+        let now = alone_now_iso()
+        let f = "{\"id\":${std.json.encode(tid.clone())},\"role_id\":${std.json.encode(role_id)},\"title\":${std.json.encode(ttl.clone())},\"kind\":\"side_chat\",\"status\":\"active\",\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}"
+        match st.eng.commit("threads", tid.clone(), "upsert", f, false, .None, .None) {
+            .Ok(_) => return .Ok { output_json: "{\"ok\":true,\"threadId\":${std.json.encode(tid)},\"title\":${std.json.encode(ttl)}}" },
+            .Err(e) => return .Err { message: e },
+        }
+    }
+
+    if name == "helm_thread_reply" || name == "helm_thread_send" {
+        let tid = match (try ac.opt_str("threadId")) {
+            .Ok(.Some(v)) => v,
+            _ => match thread_ref.clone() { .Some(t) => t, .None => return .Err { message: "threadId is required" } },
+        }
+        let cnt = match (try ac.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
+        if cnt.len() == 0u64 { return .Err { message: "content is required" } }
+        let mid = alone_new_id("msg")
+        let now = alone_now_iso()
+        let role_id = resolve_default_role_id(st.eng.db)
+        let mf = "{\"id\":${std.json.encode(mid.clone())},\"thread_id\":${std.json.encode(tid.clone())},\"author_type\":\"agent\",\"author_id\":${std.json.encode(role_id.clone())},\"author_name\":\"Helm\",\"content\":${std.json.encode(cnt.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":\"[]\",\"from_outside\":0,\"pod_id\":${std.json.encode(st.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}"
+        match st.eng.commit("thread_messages", mid.clone(), "upsert", mf, false, .None, .None) {
+            .Ok(_) => {
+                let mj = format_thread_msg_json(mid.clone(), tid.clone(), "agent", role_id.clone(), "Helm", cnt.clone(), "[]", "[]", .None, .None, now, st.pod_id.clone())
+                let _ = ws_hub.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
+                let wake = match (try ac.opt_bool("wake")) { .Ok(.Some(b)) => b, _ => false }
+                if name == "helm_thread_send" && wake {
+                    let _ = start_queued_run_in_state(mut st, ws_hub, role_id, tid.clone(), .None, .None, .Some(mid.clone()))
+                }
+                return .Ok { output_json: "{\"ok\":true,\"messageId\":${std.json.encode(mid)},\"threadId\":${std.json.encode(tid)}}" }
+            },
+            .Err(e) => return .Err { message: e },
+        }
+    }
+
+    // ---- Memory ----
+    if name == "memory_search" {
+        let q = match (try ac.opt_str("query")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        let lim = match (try ac.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 && v <= 50i64 { v } else { 15i64 }, _ => 15i64 }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"matters\":[")
+        let like_p = "%${q}%"
+        if st.eng.db.query_rows_bin(
+            "SELECT id, title, summary, updated_at FROM matters WHERE archived_at IS NULL AND (title LIKE ? OR summary LIKE ?) ORDER BY updated_at DESC LIMIT ?",
+            "[${std.json.encode(like_p.clone())},${std.json.encode(like_p)},${std.text.show(lim)}]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (id, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (ttl, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (sum, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (upd, p4) = helmd_oplog.bin_str(rv, p3)
+                    pos = p4
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_str("{\"id\":${std.json.encode(id)},\"title\":${std.json.encode(ttl)},\"summary\":${std.json.encode(sum)},\"updatedAt\":${std.json.encode(upd)}}")
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Ok { output_json: helmd_oplog.bytes_to_str(out) }
+    }
+
+    if name == "memory_remember" {
+        let ttl = match (try ac.opt_str("title")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        if ttl.len() == 0u64 { return .Err { message: "title is required" } }
+        let sum = match (try ac.opt_str("summary")) { .Ok(.Some(v)) => v, _ => "" }
+        let id = alone_new_id("mtr")
+        let now = alone_now_iso()
+        let f = "{\"id\":${std.json.encode(id.clone())},\"title\":${std.json.encode(ttl.clone())},\"summary\":${std.json.encode(sum.clone())},\"first_occurred_at\":${std.json.encode(now.clone())},\"last_occurred_at\":${std.json.encode(now.clone())},\"lock_version\":0,\"search_revision\":0,\"archived_at\":null,\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}"
+        match st.eng.commit("matters", id.clone(), "upsert", f, false, .None, .None) {
+            .Ok(_) => return .Ok { output_json: "{\"ok\":true,\"id\":${std.json.encode(id)},\"title\":${std.json.encode(ttl)}}" },
+            .Err(e) => return .Err { message: e },
+        }
+    }
+
+    // ---- Habits ----
+    if name == "helm_habit_list" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"habits\":[")
+        if st.eng.db.query_rows_bin("SELECT id, context_summary, stance, evidence_count, updated_at FROM user_habits WHERE archived_at IS NULL ORDER BY updated_at DESC LIMIT 50", "[]") is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (id, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (cs, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (st_s, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (ec, p4) = helmd_oplog.bin_i64(rv, p3)
+                    let (upd, p5) = helmd_oplog.bin_str(rv, p4)
+                    pos = p5
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_str("{\"id\":${std.json.encode(id)},\"contextSummary\":${std.json.encode(cs)},\"stance\":${std.json.encode(st_s)},\"evidenceCount\":${std.text.show(ec)},\"updatedAt\":${std.json.encode(upd)}}")
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Ok { output_json: helmd_oplog.bytes_to_str(out) }
+    }
+
+    if name == "helm_habit_save" {
+        let cs = match (try ac.opt_str("contextSummary")) {
+            .Ok(.Some(v)) => v.trim().clone(),
+            _ => {
+                let ttl = match (try ac.opt_str("title")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+                let bdy = match (try ac.opt_str("body")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+                if ttl.len() > 0u64 && bdy.len() > 0u64 { "${ttl}: ${bdy}" } else if bdy.len() > 0u64 { bdy } else { ttl }
+            },
+        }
+        if cs.len() == 0u64 { return .Err { message: "contextSummary or title/body is required" } }
+        let stance = match (try ac.opt_str("stance")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "allow" }, _ => "allow" }
+        let id = alone_new_id("hab")
+        let now = alone_now_iso()
+        let f = "{\"id\":${std.json.encode(id.clone())},\"action_key\":\"context\",\"target_pattern\":\"*\",\"context_summary\":${std.json.encode(cs.clone())},\"stance\":${std.json.encode(stance.clone())},\"evidence_count\":1,\"evidence_refs_json\":\"[]\",\"last_confirmed_at\":${std.json.encode(now.clone())},\"archived_at\":null,\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}"
+        match st.eng.commit("user_habits", id.clone(), "upsert", f, false, .None, .None) {
+            .Ok(_) => return .Ok { output_json: "{\"ok\":true,\"id\":${std.json.encode(id)},\"contextSummary\":${std.json.encode(cs)},\"stance\":${std.json.encode(stance)}}" },
+            .Err(e) => return .Err { message: e },
+        }
+    }
+
+    // ---- Skills ----
+    if name == "skill_list" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"skills\":[")
+        if st.eng.db.query_rows_bin("SELECT id, slug, title, description FROM skills WHERE archived_at IS NULL ORDER BY slug ASC LIMIT 100", "[]") is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (id, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (slg, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (ttl, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (dsc, p4) = helmd_oplog.bin_str(rv, p3)
+                    pos = p4
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_str("{\"id\":${std.json.encode(id)},\"slug\":${std.json.encode(slg)},\"title\":${std.json.encode(ttl)},\"description\":${std.json.encode(dsc)}}")
+                }
+            }
+        }
+        out.push_str("]}")
+        return .Ok { output_json: helmd_oplog.bytes_to_str(out) }
+    }
+
+    if name == "skill_read" {
+        let slg = match (try ac.opt_str("slug")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        if slg.len() == 0u64 { return .Err { message: "slug is required" } }
+        let .Some(rb) = st.eng.db.query_rows_bin(
+            "SELECT id, slug, title, description, body FROM skills WHERE slug = ? AND archived_at IS NULL LIMIT 1",
+            "[${std.json.encode(slg.clone())}]",
+        ) else { return .Err { message: "Skill not found: ${slg}" } }
+        let rv = rb.view_of()
+        if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .Err { message: "Skill not found: ${slg}" } }
+        let (id, p1) = helmd_oplog.bin_str(rv, 8u64)
+        let (s, p2) = helmd_oplog.bin_str(rv, p1)
+        let (ttl, p3) = helmd_oplog.bin_str(rv, p2)
+        let (dsc, p4) = helmd_oplog.bin_str(rv, p3)
+        let (bdy, _) = helmd_oplog.bin_str(rv, p4)
+        return .Ok { output_json: "{\"id\":${std.json.encode(id)},\"slug\":${std.json.encode(s)},\"title\":${std.json.encode(ttl)},\"description\":${std.json.encode(dsc)},\"body\":${std.json.encode(bdy)}}" }
+    }
+
+    // ---- Secret Request ----
+    if name == "helm_request_secret" {
+        let sname = match (try ac.opt_str("name")) { .Ok(.Some(v)) => v.trim().clone(), _ => "" }
+        if sname.len() == 0u64 { return .Err { message: "name is required" } }
+        let label = match (try ac.opt_str("label")) { .Ok(.Some(v)) => v, _ => sname.clone() }
+        let reason = match (try ac.opt_str("reason")) { .Ok(.Some(v)) => v, _ => "" }
+        let req_id = alone_new_id("srq")
+        let tid = thread_ref.clone() ?? ""
+        let ev = "{\"type\":\"secret_request.created\",\"request\":{\"id\":${std.json.encode(req_id.clone())},\"name\":${std.json.encode(sname.clone())},\"label\":${std.json.encode(label)},\"reason\":${std.json.encode(reason)},\"threadId\":${std.json.encode(tid)},\"status\":\"pending\"}}"
+        let _ = ws_hub.publish("runs", "secret_request.created", ev)
+        return .Ok { output_json: "{\"ok\":true,\"requestId\":${std.json.encode(req_id)},\"name\":${std.json.encode(sname)},\"status\":\"pending\"}" }
+    }
+
+    .Err { message: "Unknown tool: ${name}" }
+}
+
+// ============================================================================
+// Streamable HTTP `/mcp` JSON-RPC 2.0 Handler
+// ============================================================================
+
+priv fn mcp_rpc_err(id_raw: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${std.text.show(code)},\"message\":${std.json.encode(msg)}}}"
+}
+
+priv fn mcp_ok_result_json(output_json: str) -> str {
+    // Check if output_json has `"ok":false`
+    let ob = std.bytes.of_str(output_json.clone())
+    let oc = std.json.Cursor.new(ob.view_of())
+    let is_err = match (try oc.opt_bool("ok")) { .Ok(.Some(false)) => true, _ => false }
+    let out = std.bytes.Bytes.with_capacity(output_json.len() * 2u64 + 128u64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(output_json.clone())}}]")
+    if output_json.len() <= MCP_STRUCTURED_MAX_CHARS {
+        let trimmed = output_json.trim().clone()
+        if trimmed.starts_with("{") {
+            out.push_str(",\"structuredContent\":${trimmed}")
+        } else {
+            out.push_str(",\"structuredContent\":{\"result\":${output_json}}")
+        }
+    }
+    out.push_str(",\"isError\":${if is_err { "true" } else { "false" }}}")
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn mcp_format_tools_list() -> str {
+    let tools = core_helm_tools()
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"tools\":[")
+    for i in 0u64..tools.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let t = tools[i].clone()
+        out.push_str("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema_json},\"annotations\":{\"readOnlyHint\":${if t.read_only { "true" } else { "false" }},\"destructiveHint\":false,\"openWorldHint\":${if t.open_world { "true" } else { "false" }}}}")
+    }
+    out.push_str("]}")
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn mcp_dispatch_one(
+    mut st: AloneState,
+    ws_hub: view AloneWsHub,
+    msg_cur: std.json.Cursor,
+    thread_ref: Option<str>,
+    mut out_session_id: Option<str>,
+) -> Option<str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let id_raw_opt = helmd_agents.extract_raw_json_field(msg_cur, "id")
+    let is_notif = id_raw_opt is .None
+    let id_raw = id_raw_opt ?? "null"
+    let method = match (try msg_cur.opt_str("method")) {
+        .Ok(.Some(m)) => m,
+        _ => return if is_notif { .None } else { .Some(mcp_rpc_err(id_raw, -32600i64, "Invalid request")) },
+    }
+
+    if method == "initialize" {
+        let req_ver = match (try msg_cur.opt_field("params")) {
+            .Ok(.Some(pc)) => match (try pc.opt_str("protocolVersion")) { .Ok(.Some(v)) => v, _ => MCP_LATEST_VERSION },
+            _ => MCP_LATEST_VERSION,
+        }
+        let ver = if req_ver == "2025-11-25" || req_ver == "2025-06-18" || req_ver == "2025-03-26" || req_ver == "2024-11-05" {
+            req_ver
+        } else {
+            MCP_LATEST_VERSION
+        }
+        out_session_id = .Some(helmd_agents.agents_random_uuid())
+        let instr = "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*), memory (memory_search, memory_remember), habits (helm_habit_*), skills (skill_list, skill_read), secrets (helm_request_secret). Send X-Helm-Thread to act as Helm."
+        let res = "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":${std.json.encode(ver)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"helmd\",\"title\":\"Helm\",\"version\":\"0.1.0\"},\"instructions\":${std.json.encode(instr)}}}"
+        return .Some(res)
+    }
+
+    if method == "ping" {
+        return if is_notif { .None } else { .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{}}") }
+    }
+
+    if method.starts_with("notifications/") {
+        return .None
+    }
+
+    if method == "tools/list" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${mcp_format_tools_list()}}")
+    }
+
+    if method == "tools/call" {
+        let (tname, args_j) = match (try msg_cur.opt_field("params")) {
+            .Ok(.Some(pc)) => {
+                let nm = match (try pc.opt_str("name")) { .Ok(.Some(v)) => v, _ => "" }
+                let aj = helmd_agents.extract_raw_json_field(pc, "arguments") ?? "{}"
+                (nm, aj)
+            },
+            _ => ("", "{}"),
+        }
+        if find_core_tool(tname.clone()) is .None {
+            return .Some(mcp_rpc_err(id_raw, -32602i64, "Unknown tool: ${tname}"))
+        }
+        if thread_ref.clone() is .Some(tr) {
+            if !helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM threads WHERE id = ?", "[${std.json.encode(tr.clone())}]") {
+                return .Some(mcp_rpc_err(id_raw, -32602i64, "Unknown Helm thread: ${tr}"))
+            }
+        }
+        let res_j = match execute_core_tool(mut st, ws_hub, tname, args_j, thread_ref) {
+            .Ok { output_json } => mcp_ok_result_json(output_json),
+            .Denied { reason } => "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode("Denied: ${reason}")}}],\"isError\":true}",
+            .Err { message } => "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}],\"isError\":true}",
+        }
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${res_j}}")
+    }
+
+    if is_notif { .None } else { .Some(mcp_rpc_err(id_raw, -32601i64, "Method not found: ${method}")) }
+}
+
+/// Handle `ALL /mcp` HTTP requests (Streamable HTTP JSON-RPC 2.0).
+pub fn handle_mcp_http(
+    mut st: AloneState,
+    ctx: AloneHttpCtx,
+    req: http.Request,
+    ws_hub: view AloneWsHub,
+) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), ctx.auth_header, ctx.host_header, ctx.origin_header, ctx.sec_fetch_site) else {
+        return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+    }
+    if caller is .Phone {
+        return json_resp(403u16, r#"{"error":"forbidden"}"#)
+    }
+
+    if req.method() is .Get {
+        return http.Response.text(405u16, "SSE stream not offered; use POST").with_header("allow", "POST, DELETE")
+    }
+    if req.method() is .Delete {
+        return http.Response.empty(204u16)
+    }
+    if !(req.method() is .Post) {
+        return http.Response.text(405u16, "Method not allowed")
+    }
+
+    let body = req.body_bytes()
+    if body.len() == 0u64 {
+        return json_resp(400u16, mcp_rpc_err("null", -32700i64, "Parse error"))
+    }
+    let val_cur = std.json.Cursor.new(body)
+    let val_scratch = std.bytes.Bytes.with_capacity(64u64)
+    if !helmd_oplog.write_canonical_cursor(val_cur, mut val_scratch) {
+        return json_resp(400u16, mcp_rpc_err("null", -32700i64, "Parse error"))
+    }
+    let thread_ref = req.header("x-helm-thread")
+    let cur = std.json.Cursor.new(body)
+    let session_id_opt: Option<str> = .None
+
+    // Detect JSON-RPC batch (`[...]`) vs single message (`{...}`)
+    let trimmed_b = body
+    let first_non_ws: u8 = 0u8
+    for i in 0u64..trimmed_b.len() {
+        let b = trimmed_b[i]
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            first_non_ws = b
+            break
+        }
+    }
+
+    if first_non_ws == 91u8 {
+        let replies: Vec<str> = []
+        let it = cur
+        while true {
+            match (try it.next_elem()) {
+                .Ok(.Some(el)) => {
+                    if mcp_dispatch_one(mut st, ws_hub, el, thread_ref.clone(), mut session_id_opt) is .Some(r) {
+                        replies.push(r)
+                    }
+                },
+                _ => break,
+            }
+        }
+        if replies.len() == 0u64 {
+            let resp = http.Response.empty(202u16).with_header("content-type", "application/json")
+            return match session_id_opt { .Some(sid) => resp.with_header("mcp-session-id", sid), .None => resp }
+        }
+        let resp = json_resp(200u16, "[${std.text.join(replies, ",")}]")
+        return match session_id_opt { .Some(sid) => resp.with_header("mcp-session-id", sid), .None => resp }
+    }
+
+    if first_non_ws != 123u8 {
+        return json_resp(400u16, mcp_rpc_err("null", -32700i64, "Parse error"))
+    }
+
+    match mcp_dispatch_one(mut st, ws_hub, cur, thread_ref, mut session_id_opt) {
+        .Some(reply) => {
+            let resp = json_resp(200u16, reply)
+            match session_id_opt { .Some(sid) => resp.with_header("mcp-session-id", sid), .None => resp }
+        },
+        .None => {
+            let resp = http.Response.empty(202u16).with_header("content-type", "application/json")
+            match session_id_opt { .Some(sid) => resp.with_header("mcp-session-id", sid), .None => resp }
+        },
+    }
+}
+
+/// Handle `tools.list` and `tools.call` RPC methods using the exact same canonical tool registry.
+pub fn handle_tools_rpc(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if ctx.method == "tools.list" {
+        let tools = core_helm_tools()
+        let out = std.bytes.Bytes.with_capacity(2048u64)
+        out.push_str("{\"tools\":[")
+        for i in 0u64..tools.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let t = tools[i].clone()
+            out.push_str("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema_json},\"readOnly\":${if t.read_only { "true" } else { "false" }},\"ownerOnly\":${if t.owner_only { "true" } else { "false" }}}")
+        }
+        out.push_str("]}")
+        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, helmd_oplog.bytes_to_str(out)), event: .None }
+    }
+    if ctx.method == "tools.call" {
+        let pb = std.bytes.of_str(ctx.params_raw)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let name = match (try pc.opt_str("name")) {
+            .Ok(.Some(v)) => v,
+            _ => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "name is required"), event: .None },
+        }
+        let args_j = helmd_agents.extract_raw_json_field(pc, "arguments") ?? "{}"
+        let body = match execute_core_tool(mut st, ws_hub, name, args_j, .None) {
+            .Ok { output_json } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"ok\",\"output\":${output_json}}"),
+            .Denied { reason } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"denied\",\"reason\":${std.json.encode(reason)}}"),
+            .Err { message } => helmd_protocol.rpc_ok_raw(ctx.id, "{\"status\":\"error\",\"error\":${std.json.encode(message)}}"),
+        }
+        return .Reply { status: 200u16, body, event: .None }
+    }
+    AloneRpcDispatch.Unhandled
+}

@@ -265,8 +265,9 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
         }
         if !running { break }
 
-        // Check due coalesced deltas (50 ms window)
+        // Check due coalesced deltas (50 ms window) & track whether any coalescer still holds buffered text
         let now_ns = std.sys.Clock.now()
+        let has_pending = false
         let ks = coalescers.keys_view()
         let klist: Vec<str> = []
         for i in 0u64..ks.len() { klist.push(ks[i].clone()) }
@@ -278,11 +279,93 @@ priv fn run_live_flusher(move args: FlusherArgs) -> u64 needs { helmd_sqlite.Sql
                     let tid = run_threads.lookup(rid.clone()) ?? ""
                     publish_coalesced_delta(events, tid, rid.clone(), d)
                 }
+                if c.pending is .Some(_) { has_pending = true }
                 coalescers.insert(rid, c)
             }
         }
         if processed == 0u64 {
-            std.sys.Clock.sleep(std.time.millis(5i64))
+            if has_pending {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            } else {
+                // Zero-polling wakeup: block until next event arrives (< 0.05 ms wakeup!)
+                match (try rx.recv()) {
+                    .Ok(cmd) => {
+                        match cmd {
+                            .Shutdown => { running = false },
+                            .FlushRun { run_id } => {
+                                flush_run_coalescer(mut coalescers, run_threads, events, run_id.clone())
+                                let _ = coalescers.remove(run_id.clone())
+                                let _ = run_threads.remove(run_id.clone())
+                                let _ = last_summary_text.remove(run_id)
+                            },
+                            .Event(item) => {
+                                run_threads.insert(item.run_id.clone(), item.thread_id.clone())
+                                match item.ev {
+                                    .Delta { message_id, delta, offset, part_index, arrived_ns } => {
+                                        let c = coalescers.lookup(item.run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
+                                        if c.push(message_id, delta, offset, part_index, arrived_ns) is .Some(d) {
+                                            publish_coalesced_delta(events, item.thread_id.clone(), item.run_id.clone(), d)
+                                        }
+                                        coalescers.insert(item.run_id.clone(), c)
+                                    },
+                                    .ToolCall { message_id, tool_call, at, part_index } => {
+                                        flush_run_coalescer(mut coalescers, run_threads, events, item.run_id.clone())
+                                        let ev = std.bytes.Bytes.with_capacity(512u64)
+                                        ev.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
+                                        ev.push_str(std.json.encode(item.thread_id.clone()))
+                                        ev.push_str(",\"runId\":")
+                                        ev.push_str(std.json.encode(item.run_id.clone()))
+                                        ev.push_str(",\"messageId\":")
+                                        ev.push_str(std.json.encode(message_id))
+                                        ev.push_str(",\"toolCall\":")
+                                        ev.push_str(tool_call.to_json(true))
+                                        ev.push_str(",\"at\":")
+                                        ev.push_u64(at)
+                                        ev.push_str(",\"partIndex\":")
+                                        ev.push_u64(part_index)
+                                        ev.push_byte(125u8)
+                                        let _ = events.publish("threads", "message.tool_call", helmd_oplog.bytes_to_str(ev))
+                                    },
+                                    .Summary(sum_raw) => {
+                                        let sum = helmd_agents.truncate_utf8(sum_raw, 280u64)
+                                        let prev = last_summary_text.lookup(item.run_id.clone()) ?? ""
+                                        if sum.len() > 0u64 && sum != prev {
+                                            last_summary_text.insert(item.run_id.clone(), sum.clone())
+                                            let pf = "{\"status\":\"running\",\"pod_id\":${std.json.encode(item.pod_id.clone())},\"epoch\":${std.text.show(item.epoch)},\"summary\":${std.json.encode(sum)}}"
+                                            if writer.commit("agent_runs", item.run_id.clone(), "patch", pf, false, .None, .None) is .Ok(_) {
+                                                if writer.open_readonly_db() is .Ok(ro) {
+                                                    if format_full_run_row_by_id(ro, item.run_id.clone()) is .Some(rj) {
+                                                        let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
+                                                    }
+                                                    helmd_sqlite.Db.close(ro)
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .ReplyCut { message_id, text, tool_calls, order_json } => {
+                                        flush_run_coalescer(mut coalescers, run_threads, events, item.run_id.clone())
+                                        let now = alone_now_iso()
+                                        let tc_json = helmd_agents.tool_calls_to_json(tool_calls)
+                                        let f = std.bytes.Bytes.with_capacity(text.len() + tc_json.len() + 256u64)
+                                        f.push_str("{\"id\":${std.json.encode(message_id.clone())},\"thread_id\":${std.json.encode(item.thread_id.clone())},\"author_type\":\"agent\",\"author_id\":${std.json.encode(item.role_id.clone())},\"author_name\":${std.json.encode(item.role_name.clone())},\"content\":${std.json.encode(text.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":${std.json.encode(tc_json.clone())}")
+                                        if order_json.len() > 2u64 && order_json != "[]" {
+                                            f.push_str(",\"order_json\":${std.json.encode(order_json.clone())}")
+                                        }
+                                        f.push_str(",\"run_id\":${std.json.encode(item.run_id.clone())},\"from_outside\":0,\"pod_id\":${std.json.encode(item.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}")
+                                        if writer.commit("thread_messages", message_id.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) is .Ok(_) {
+                                            let mj = format_thread_msg_json(message_id, item.thread_id.clone(), "agent", item.role_id.clone(), item.role_name.clone(), text, "[]", tc_json, .Some(order_json), .Some(item.run_id.clone()), now, item.pod_id.clone())
+                                            let _ = events.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
+                                        }
+                                    },
+                                    .Tokens { .. } => (),
+                                    .Waits => (),
+                                }
+                            },
+                        }
+                    },
+                    .Err(_) => { running = false },
+                }
+            }
         }
     }
 

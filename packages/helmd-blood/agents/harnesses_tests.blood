@@ -83,15 +83,18 @@ test "OrderTracker and 50ms DeltaCoalescer preserve exact offsets and partIndex"
     assert(txt == "Checking files.\n\nAll clear.")
     assert(ord == "[{\"text\":15},{\"tool\":\"tc_1\"},{\"text\":12}]")
 
-    // 50 ms coalescer batches same partIndex within 50ms, flushes on part change or timeout
+    // Leading-edge + 50 ms trailing coalescer: first word emits immediately, rapid follow-ups batch within 50 ms
     let coal = DeltaCoalescer.new(DELTA_BATCH_NS)
-    assert(coal.push("m1", "Hello", 0u64, 0u64, 1_000_000u64) is .None)
-    assert(coal.push("m1", " world", 5u64, 0u64, 20_000_000u64) is .None)
+    let lead = coal.push("m1", "Hi", 0u64, 0u64, 1_000_000u64)
+    assert(lead is .Some(_))
+    if lead is .Some(d) { assert(d.delta == "Hi" && d.offset == 0u64 && d.part_index == 0u64) }
+    assert(coal.push("m1", " Hello", 2u64, 0u64, 10_000_000u64) is .None)
+    assert(coal.push("m1", " world", 8u64, 0u64, 25_000_000u64) is .None)
     assert(coal.flush_if_due(40_000_000u64) is .None)
-    let flushed = coal.flush_if_due(55_000_000u64)
+    let flushed = coal.flush_if_due(65_000_000u64)
     assert(flushed is .Some(_))
     if flushed is .Some(d) {
-        assert(d.delta == "Hello world" && d.offset == 0u64 && d.part_index == 0u64)
+        assert(d.delta == " Hello world" && d.offset == 2u64 && d.part_index == 0u64)
     }
 }
 
