@@ -634,6 +634,7 @@ export default function ChatScreen() {
         group={item.group}
         roleName={primaryRoleName}
         timeTick={timeStampTick}
+        fontScale={fontScale}
         online={live}
         onPress={handleOpenRow}
         onPressIn={handlePressInRow}
@@ -645,6 +646,7 @@ export default function ChatScreen() {
       />
     );
   }, [
+    fontScale,
     handleArchiveToggle,
     handleOpenRow,
     handlePressInRow,

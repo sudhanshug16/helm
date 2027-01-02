@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, StyleSheet, View, useWindowDimensions } from "react-native";
+import { Platform, Pressable, StyleSheet, View } from "react-native";
 import ReanimatedSwipeable, {
   type SwipeableMethods,
 } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -97,6 +97,7 @@ export interface ChatSwipeRowProps {
   readonly group: ChatGroupKey;
   readonly roleName?: string;
   readonly timeTick: string;
+  readonly fontScale: number;
   readonly online: boolean;
   readonly onPress: (thread: Thread) => void;
   readonly onPressIn: (threadId: ThreadId) => void;
@@ -109,18 +110,19 @@ export interface ChatSwipeRowProps {
 
 function RowBody({
   row,
+  fontScale,
   onPress,
   onPressIn,
   onLongPress,
 }: {
   row: ChatRowModel;
+  fontScale: number;
   onPress: () => void;
   onPressIn: () => void;
   onLongPress: () => void;
 }) {
   const c = useThemeColors();
-  const { fontScale } = useWindowDimensions();
-  const scale = Math.max(1, fontScale);
+  const scale = fontScale > 1 ? fontScale : 1;
   const largeText = scale >= 1.2;
 
   const stateTone =
@@ -208,6 +210,7 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
   group,
   roleName,
   timeTick,
+  fontScale,
   online,
   onPress,
   onPressIn,
@@ -288,6 +291,7 @@ export const ChatSwipeRow = memo(function ChatSwipeRow({
   const body = (
     <RowBody
       row={row}
+      fontScale={fontScale}
       onPress={handlePress}
       onPressIn={handlePressIn}
       onLongPress={handleLongPress}
