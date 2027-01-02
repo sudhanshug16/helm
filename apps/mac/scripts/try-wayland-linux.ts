@@ -118,7 +118,10 @@ Bun.serve({
     if (p === "/health") return Response.json({ service: "helmd", podId: "pod_wl" });
     if (p === "/app/") return new Response("<!doctype html>");
     if (p === "/ws/desktop") return server.upgrade(req, { data: "link" }) ? undefined : new Response("no", { status: 400 });
-    if (p === "/ws/events") return server.upgrade(req, { data: "events" }) ? undefined : new Response("no", { status: 400 });
+    if (p === "/ws/events") {
+      if (req.headers.get("authorization") !== "Bearer tok-wl") return new Response("unauthorized", { status: 401 });
+      return server.upgrade(req, { data: "events" }) ? undefined : new Response("no", { status: 400 });
+    }
     if (p === "/call") {
       if (!desktopWs) return new Response("not ready", { status: 503 });
       const body = await req.text();
@@ -130,6 +133,7 @@ Bun.serve({
       return callResults.has(id) ? Response.json(callResults.get(id)) : new Response("pending", { status: 404 });
     }
     if (p === "/api/rpc") {
+      if (req.headers.get("authorization") !== "Bearer tok-wl") return new Response("unauthorized", { status: 401 });
       const body = await req.json();
       if (body.method === "dictation.get") return Response.json({ id: body.id, result: { config: { enabled: true, shortcut: "Control+Shift+Space", autoPaste: true, restoreClipboard: true } } });
       return Response.json({ id: body.id, result: { items: [], projects: [], clips: [], config: { enabled: false } } });
