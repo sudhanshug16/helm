@@ -141,7 +141,7 @@ export async function launchChromium(
 
 /** A browser that already runs somewhere else, behind a token. */
 export async function connectCdp({ url, token }: RemoteCdp): Promise<CdpTransport> {
-  const socket = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } });
+  const socket = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } } as unknown as string[]);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await new Promise<void>((resolve, reject) => {

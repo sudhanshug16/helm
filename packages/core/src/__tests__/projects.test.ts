@@ -65,6 +65,9 @@ function downgradeToV1(path: string): void {
     ALTER TABLE task_messages DROP COLUMN previous_versions_json;
     ALTER TABLE thread_messages DROP COLUMN edited_at;
     ALTER TABLE thread_messages DROP COLUMN previous_versions_json;
+    ALTER TABLE tasks DROP COLUMN from_outside;
+    ALTER TABLE thread_messages DROP COLUMN from_outside;
+    ALTER TABLE task_messages DROP COLUMN from_outside;
     DROP TABLE IF EXISTS chat_uis;
     ALTER TABLE task_messages DROP COLUMN pod_id;
     ALTER TABLE thread_messages DROP COLUMN pod_id;
