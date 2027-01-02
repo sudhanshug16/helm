@@ -66,8 +66,8 @@ function buildMarkdownStyle(c: ThemeColors, dark: boolean, fontScale: number): M
     fontWeight: "bold",
     fontSize,
     lineHeight,
-    marginTop: 6,
-    marginBottom: 6,
+    marginTop: 0,
+    marginBottom: 0,
   });
 
   return {
@@ -107,8 +107,8 @@ function buildMarkdownStyle(c: ThemeColors, dark: boolean, fontScale: number): M
       fontFamily: monoFont,
       fontSize: 13,
       lineHeight: 19,
-      marginTop: 2,
-      marginBottom: 10,
+      marginTop: 0,
+      marginBottom: 0,
       borderRadius: radius.sm,
       borderWidth: 0,
       borderColor: "transparent",
@@ -165,8 +165,8 @@ function buildMarkdownStyle(c: ThemeColors, dark: boolean, fontScale: number): M
       color: c.text,
       fontSize: 13,
       lineHeight: 18,
-      marginTop: 2,
-      marginBottom: 10,
+      marginTop: 0,
+      marginBottom: 0,
       borderRadius: radius.sm,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.line,

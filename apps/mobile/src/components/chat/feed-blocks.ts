@@ -36,6 +36,10 @@ export interface FeedMarkdownChunk {
   readonly kind: MarkdownBlockKind;
   readonly markdown: string;
   readonly settled: boolean;
+  /** True when this chunk continues a split block (table, code, list, quote, paragraph) above. */
+  readonly continuedFromPrev?: boolean;
+  /** True when another chunk of the same split block continues directly below (0 px seam). */
+  readonly continuedBelow?: boolean;
 }
 
 /**
@@ -62,6 +66,10 @@ export type FeedRow =
       readonly markdown: string;
       /** True when another block of the same assistant message follows directly below. */
       readonly sameMessageBelow: boolean;
+      /** True when this row is a continuation chunk of a split block directly above. */
+      readonly continuedFromPrev?: boolean;
+      /** True when another chunk of the same split block continues directly below (0 px seam). */
+      readonly continuedBelow?: boolean;
       readonly meta: AssistantMessageMeta;
     }
   | {
@@ -73,6 +81,8 @@ export type FeedRow =
       readonly chunkIndex: number;
       readonly blockKind: MarkdownBlockKind | "typing";
       readonly sameMessageBelow: boolean;
+      readonly continuedFromPrev?: boolean;
+      readonly continuedBelow?: boolean;
       readonly fallbackMarkdown?: string;
       readonly uis?: readonly ChatUi[];
       readonly runningCommandCount?: number;
@@ -105,9 +115,9 @@ export type FeedRow =
 /* Deterministic, prefix-stable Markdown block splitter (bounded row height)*/
 /* ------------------------------------------------------------------------ */
 
-/** Caps keep every single LegendList row well under one phone screen height (~500 px). */
+/** Caps keep every single LegendList row bounded to ~1 phone screen; 18 table rows (~1 viewport) ensures any repeated table header only appears after the first header has scrolled off-screen. */
 export const MAX_CODE_CHUNK_LINES = 22;
-export const MAX_TABLE_CHUNK_ROWS = 12;
+export const MAX_TABLE_CHUNK_ROWS = 18;
 export const MAX_LIST_CHUNK_ITEMS = 8;
 export const MAX_QUOTE_CHUNK_LINES = 10;
 export const MAX_PARAGRAPH_CHARS = 720;
@@ -263,7 +273,13 @@ export function splitMarkdownIntoFeedBlocks(
 
   const normalized = source.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
-  const rawChunks: { kind: MarkdownBlockKind; markdown: string; openFence?: boolean }[] = [];
+  const rawChunks: {
+    kind: MarkdownBlockKind;
+    markdown: string;
+    openFence?: boolean;
+    continuedFromPrev?: boolean;
+    continuedBelow?: boolean;
+  }[] = [];
   let index = 0;
 
   while (index < lines.length) {
@@ -305,13 +321,19 @@ export function splitMarkdownIntoFeedBlocks(
           const md = isOpen
             ? `${opener}\n${slice.join("\n")}`
             : `${opener}\n${slice.join("\n")}\n${marker}`;
-          rawChunks.push({ kind: "code", markdown: md, openFence: isOpen });
+          rawChunks.push({
+            kind: "code",
+            markdown: md,
+            openFence: isOpen,
+            ...(start > 0 ? { continuedFromPrev: true } : {}),
+            ...(!isLastSlice ? { continuedBelow: true } : {}),
+          });
         }
       }
       continue;
     }
 
-    // 2. GFM table (split into <= MAX_TABLE_CHUNK_ROWS chunks, repeating header + separator).
+    // 2. GFM table (split into <= MAX_TABLE_CHUNK_ROWS chunks, repeating header only once the first header scrolls off-screen).
     if (isTableStart(lines, index)) {
       const headerLine = lines[index]!;
       const sepLine = lines[index + 1]!;
@@ -337,9 +359,12 @@ export function splitMarkdownIntoFeedBlocks(
       } else {
         for (let start = 0; start < dataLines.length; start += MAX_TABLE_CHUNK_ROWS) {
           const slice = dataLines.slice(start, start + MAX_TABLE_CHUNK_ROWS);
+          const isLastSlice = start + MAX_TABLE_CHUNK_ROWS >= dataLines.length;
           rawChunks.push({
             kind: "table",
             markdown: `${headerLine}\n${sepLine}\n${slice.join("\n")}`,
+            ...(start > 0 ? { continuedFromPrev: true } : {}),
+            ...(!isLastSlice ? { continuedBelow: true } : {}),
           });
         }
       }
@@ -375,9 +400,12 @@ export function splitMarkdownIntoFeedBlocks(
         index++;
       }
       for (let start = 0; start < quoteLines.length; start += MAX_QUOTE_CHUNK_LINES) {
+        const isLastSlice = start + MAX_QUOTE_CHUNK_LINES >= quoteLines.length;
         rawChunks.push({
           kind: "quote",
           markdown: quoteLines.slice(start, start + MAX_QUOTE_CHUNK_LINES).join("\n"),
+          ...(start > 0 ? { continuedFromPrev: true } : {}),
+          ...(!isLastSlice ? { continuedBelow: true } : {}),
         });
       }
       continue;
@@ -408,7 +436,13 @@ export function splitMarkdownIntoFeedBlocks(
           .slice(start, start + MAX_LIST_CHUNK_ITEMS)
           .map((g) => g.join("\n"))
           .join("\n");
-        rawChunks.push({ kind: "list", markdown: slice });
+        const isLastSlice = start + MAX_LIST_CHUNK_ITEMS >= itemGroups.length;
+        rawChunks.push({
+          kind: "list",
+          markdown: slice,
+          ...(start > 0 ? { continuedFromPrev: true } : {}),
+          ...(!isLastSlice ? { continuedBelow: true } : {}),
+        });
       }
       continue;
     }
@@ -420,9 +454,15 @@ export function splitMarkdownIntoFeedBlocks(
       index++;
     }
     const paraText = paraLines.join("\n");
-    for (const part of splitLongParagraph(paraText)) {
-      rawChunks.push({ kind: "paragraph", markdown: part });
-    }
+    const paraParts = splitLongParagraph(paraText);
+    paraParts.forEach((part, partIdx) => {
+      rawChunks.push({
+        kind: "paragraph",
+        markdown: part,
+        ...(partIdx > 0 ? { continuedFromPrev: true } : {}),
+        ...(partIdx < paraParts.length - 1 ? { continuedBelow: true } : {}),
+      });
+    });
   }
 
   const endsWithBlankLine = /\n[ \t]*\n[ \t]*$/.test(normalized);
@@ -434,6 +474,8 @@ export function splitMarkdownIntoFeedBlocks(
     kind: chunk.kind,
     markdown: chunk.markdown,
     settled: chunkIdx < rawChunks.length - 1 ? true : lastSettled,
+    ...(chunk.continuedFromPrev ? { continuedFromPrev: true } : {}),
+    ...(chunk.continuedBelow ? { continuedBelow: true } : {}),
   }));
 
   if (!streaming) {
@@ -461,12 +503,15 @@ export interface LiveCommittedTextBlock {
   readonly chunkIndex: number;
   readonly kind: MarkdownBlockKind;
   readonly markdown: string;
+  readonly continuedFromPrev?: boolean;
+  readonly continuedBelow?: boolean;
 }
 
 export interface LiveTailDescriptor {
   readonly partIndex: number;
   readonly chunkIndex: number;
   readonly blockKind: MarkdownBlockKind | "typing";
+  readonly continuedFromPrev?: boolean;
 }
 
 export interface LiveCommittedLayout {
@@ -539,12 +584,21 @@ export function computeLiveCommittedLayout(
               chunkIndex: chunk.index,
               kind: chunk.kind,
               markdown: chunk.markdown,
+              ...(chunk.continuedFromPrev ? { continuedFromPrev: true } : {}),
+              ...(chunk.continuedBelow ? { continuedBelow: true } : {}),
             },
           });
-          sigParts.push(`t:${blockIndex}:${chunk.index}:${chunk.kind}:${chunk.markdown.length}`);
+          sigParts.push(
+            `t:${blockIndex}:${chunk.index}:${chunk.kind}:${chunk.markdown.length}:${chunk.continuedBelow ? 1 : 0}`,
+          );
         } else {
-          tail = { partIndex: blockIndex, chunkIndex: chunk.index, blockKind: chunk.kind };
-          sigParts.push(`live:${blockIndex}:${chunk.index}:${chunk.kind}`);
+          tail = {
+            partIndex: blockIndex,
+            chunkIndex: chunk.index,
+            blockKind: chunk.kind,
+            ...(chunk.continuedFromPrev ? { continuedFromPrev: true } : {}),
+          };
+          sigParts.push(`live:${blockIndex}:${chunk.index}:${chunk.kind}:${chunk.continuedFromPrev ? 1 : 0}`);
         }
       }
       return;
@@ -685,6 +739,8 @@ export function expandTranscriptRows(
               blockKind: chunk.kind,
               markdown: chunk.markdown,
               sameMessageBelow: true,
+              ...(chunk.continuedFromPrev ? { continuedFromPrev: true } : {}),
+              ...(chunk.continuedBelow ? { continuedBelow: true } : {}),
               meta,
             });
           }
@@ -749,6 +805,8 @@ export function expandTranscriptRows(
               blockKind: entry.chunk.kind,
               markdown: entry.chunk.markdown,
               sameMessageBelow,
+              ...(entry.chunk.continuedFromPrev ? { continuedFromPrev: true } : {}),
+              ...(entry.chunk.continuedBelow ? { continuedBelow: true } : {}),
               meta,
             });
           } else {
@@ -784,6 +842,7 @@ export function expandTranscriptRows(
             // Match the settled last block's gap (above ActiveRunBar while streaming, above AssistantFooterRow when settled)
             // so the trailing block's height changes by 0 px when the stream ends.
             sameMessageBelow: layout.tail.blockKind !== "typing",
+            ...(layout.tail.continuedFromPrev ? { continuedFromPrev: true } : {}),
             uis: options.uis,
             ...(layout.runningCommandCount > 0 ? { runningCommandCount: layout.runningCommandCount } : {}),
           });

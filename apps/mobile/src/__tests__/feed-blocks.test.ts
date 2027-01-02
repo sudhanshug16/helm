@@ -19,6 +19,7 @@ import {
   FIXED_ROW_HEIGHTS,
   resolveChatFixedItemSize,
   resolveClampedEndOffset,
+  resolveFeedRowSpacing,
 } from "../components/chat/feed-scroll";
 import type { LiveStream } from "../lib/stream-store";
 import { messageFixture } from "./helpers/fixtures";
@@ -100,7 +101,7 @@ describe("block-split feed rows (bounded height & zero-move streaming -> settled
       "",
       "| Order | City | State |",
       "|---|---|---|",
-      ...Array.from({ length: 16 }, (_, i) => `| ${1000 + i} | Porto | sent |`),
+      ...Array.from({ length: 22 }, (_, i) => `| ${1000 + i} | Porto | sent |`),
       "",
       "```ts",
       ...Array.from({ length: 28 }, (_, i) => `const step${i} = ${i};`),
@@ -110,7 +111,14 @@ describe("block-split feed rows (bounded height & zero-move streaming -> settled
     ].join("\n");
 
     const finalChunks = splitMarkdownIntoFeedBlocks(fullText, false);
-    expect(finalChunks.length).toBe(7); // heading, para, table(12), table(4), code(22), code(6), final para
+    expect(finalChunks.length).toBe(7); // heading, para, table(18), table(4), code(22), code(6), final para
+    // Cut pieces of one table or code block mark continuedBelow / continuedFromPrev so they join with 0 px seam.
+    expect(finalChunks[2]?.continuedBelow).toBe(true);
+    expect(finalChunks[3]?.continuedFromPrev).toBe(true);
+    expect(finalChunks[3]?.continuedBelow).toBeUndefined();
+    expect(finalChunks[4]?.continuedBelow).toBe(true);
+    expect(finalChunks[5]?.continuedFromPrev).toBe(true);
+    expect(finalChunks[5]?.continuedBelow).toBeUndefined();
 
     // Stream progressively across 40 cut points: every settled chunk must already match its final key & markdown verbatim.
     for (let step = 1; step <= 40; step++) {
@@ -244,5 +252,28 @@ describe("block-split feed rows (bounded height & zero-move streaming -> settled
     expect(
       resolveClampedEndOffset({ scroll: 1400, contentLength: 500, scrollLength: 740 }),
     ).toBe(0);
+  });
+
+  test("resolveFeedRowSpacing keeps 12px between blocks, 18px above / 6px below headings, 0px on cut pieces, and 0px shift on stream end", () => {
+    // First heading in a message: 0px top, 6px below.
+    expect(
+      resolveFeedRowSpacing({ kind: "assistant_block", partIndex: 0, chunkIndex: 0, blockKind: "heading", sameMessageBelow: true }),
+    ).toEqual({ paddingTop: 0, paddingBottom: 6 });
+    // Later heading: 6px top + 12px bottom of preceding block = 18px above, 6px below.
+    expect(
+      resolveFeedRowSpacing({ kind: "assistant_block", partIndex: 0, chunkIndex: 2, blockKind: "heading", sameMessageBelow: true }),
+    ).toEqual({ paddingTop: 6, paddingBottom: 6 });
+    // Paragraph, list, quote, table: 12px gap between blocks, identical while live_tail and after settling.
+    const livePara = resolveFeedRowSpacing({ kind: "live_tail", partIndex: 0, chunkIndex: 3, blockKind: "paragraph", sameMessageBelow: true });
+    const settledPara = resolveFeedRowSpacing({ kind: "assistant_block", partIndex: 0, chunkIndex: 3, blockKind: "paragraph", sameMessageBelow: true });
+    expect(livePara).toEqual({ paddingTop: 0, paddingBottom: 12 });
+    expect(settledPara).toEqual(livePara);
+    // Cut pieces of one table or code block join with 0 px seam.
+    expect(
+      resolveFeedRowSpacing({ kind: "assistant_block", partIndex: 0, chunkIndex: 4, blockKind: "table", sameMessageBelow: true, continuedBelow: true }),
+    ).toEqual({ paddingTop: 0, paddingBottom: 0 });
+    expect(
+      resolveFeedRowSpacing({ kind: "assistant_block", partIndex: 0, chunkIndex: 5, blockKind: "code", sameMessageBelow: true, continuedBelow: true }),
+    ).toEqual({ paddingTop: 0, paddingBottom: 0 });
   });
 });

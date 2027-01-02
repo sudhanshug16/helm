@@ -6,8 +6,8 @@ import {
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { KeyboardAwareLegendList, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
 import type { LegendListRef } from "@legendapp/list/react-native";
-import { KeyboardController, KeyboardStickyView } from "react-native-keyboard-controller";
-import Animated, { measure, runOnUI, useAnimatedRef, useSharedValue } from "react-native-reanimated";
+import { KeyboardController, KeyboardStickyView, useKeyboardHandler } from "react-native-keyboard-controller";
+import Animated, { measure, runOnJS, runOnUI, useAnimatedRef, useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import {
@@ -44,11 +44,13 @@ import {
   CHAT_MAINTAIN_SCROLL_AT_END,
   CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD,
   getThreadScrollPosition,
+  INITIAL_FEED_TRANSCRIPT_ITEMS,
   INITIAL_HISTORY_AUTO_LOAD_STATE,
   resolveAnchoredEndSpace,
   resolveChatFixedItemSize,
   resolveChatReflowAnchor,
   resolveClampedEndOffset,
+  resolveFeedRowSpacing,
   resolveSubmissionAnchor,
   resolveThreadInitialScroll,
   saveThreadScrollPosition,
@@ -126,9 +128,24 @@ const COMPOSER_FADE_HEIGHT = 20;
 const JUMP_LATEST_DISTANCE_PX = 48;
 
 const feedStyles = StyleSheet.create({
-  rowGap: { paddingBottom: 14 },
-  blockGap: { paddingBottom: 2 },
+  gap0: { paddingTop: 0, paddingBottom: 0 },
+  gap6: { paddingTop: 0, paddingBottom: 6 },
+  gap12: { paddingTop: 0, paddingBottom: 12 },
+  gap14: { paddingTop: 0, paddingBottom: 14 },
+  headingGap6: { paddingTop: 6, paddingBottom: 6 },
+  headingGap14: { paddingTop: 6, paddingBottom: 14 },
 });
+
+function rowSpacingStyle(item: FeedRow) {
+  const { paddingTop, paddingBottom } = resolveFeedRowSpacing(item);
+  if (paddingTop === 6) {
+    return paddingBottom === 6 ? feedStyles.headingGap6 : feedStyles.headingGap14;
+  }
+  if (paddingBottom === 0) return feedStyles.gap0;
+  if (paddingBottom === 6) return feedStyles.gap6;
+  if (paddingBottom === 12) return feedStyles.gap12;
+  return feedStyles.gap14;
+}
 
 /**
  * Unified mobile conversation view backed by `@helm/protocol`'s `timeline()` and `xd/phone-data`'s
@@ -258,6 +275,8 @@ export function ThreadConversation({
   activeRunRef.current = activeRun;
   const landingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDraggingRef = useRef(false);
+  const isAtEndRef = useRef(true);
+  const suppressJumpUntilRef = useRef(0);
   const historyAutoLoadRef = useRef<HistoryAutoLoadState>(INITIAL_HISTORY_AUTO_LOAD_STATE);
   const autoLoadThreadRef = useRef<string>(threadId);
   const autoLoadSettleFrameRef = useRef<number | null>(null);
@@ -580,14 +599,29 @@ export function ThreadConversation({
     return undefined;
   }, [activeRun, transcriptItems]);
 
+  // On native route transitions opening at the end, expand & mount only the newest first-screen window
+  // on frame 1 (avoids splitting & inflating all 40 cached messages during the slide-in transition);
+  // remaining cached rows expand and prepend cleanly with MVCP once the transition settles.
+  const canStageHistory = Platform.OS !== "web" && typeof InteractionManager?.runAfterInteractions === "function";
+  const openingAtEnd = !savedScrollForThread.saved || savedScrollForThread.saved.atEnd;
+  const fullHistoryReady = !canStageHistory || fullHistoryReadyKey === threadId || !openingAtEnd;
+
+  const stagedTranscriptItems = useMemo(
+    () =>
+      !fullHistoryReady && transcriptItems.length > INITIAL_FEED_TRANSCRIPT_ITEMS
+        ? transcriptItems.slice(transcriptItems.length - INITIAL_FEED_TRANSCRIPT_ITEMS)
+        : transcriptItems,
+    [fullHistoryReady, transcriptItems],
+  );
+
   const rows = useMemo<FeedRow[]>(
     () =>
-      expandTranscriptRows(transcriptItems, {
+      expandTranscriptRows(stagedTranscriptItems, {
         lastAssistantMessageId,
         liveLayout: liveCommittedLayout,
         uis: storedUis,
       }),
-    [lastAssistantMessageId, liveCommittedLayout, storedUis, transcriptItems],
+    [lastAssistantMessageId, liveCommittedLayout, stagedTranscriptItems, storedUis],
   );
   rowsRef.current = rows;
 
@@ -602,10 +636,6 @@ export function ThreadConversation({
     [feedDataKey, savedScrollForThread],
   );
 
-  // On native route transitions opening at the end, mount only the newest first-screen window on frame 1
-  // so the slide transition stays smooth; prepend remaining cached rows right after the transition settles.
-  const canStageHistory = Platform.OS !== "web" && typeof InteractionManager?.runAfterInteractions === "function";
-  const fullHistoryReady = !canStageHistory || fullHistoryReadyKey === threadId || !initialScroll.initialScrollAtEnd;
   const visibleRows = useMemo(
     () => sliceInitialFeedRows(rows, fullHistoryReady, initialScroll.initialScrollAtEnd),
     [fullHistoryReady, initialScroll.initialScrollAtEnd, rows],
@@ -644,8 +674,11 @@ export function ThreadConversation({
       }
     }
     const nextAtEnd = settling || state.isAtEnd || state.isFollowingEnd;
+    isAtEndRef.current = nextAtEnd;
     setIsAtEnd((prev) => (prev === nextAtEnd ? prev : nextAtEnd));
-    const nextShowJump = !settling && !state.isAtEnd && !state.isFollowingEnd && state.distanceFromEnd > JUMP_LATEST_DISTANCE_PX;
+    const suppressJump = !isDraggingRef.current && Date.now() < suppressJumpUntilRef.current;
+    const nextShowJump =
+      !settling && !suppressJump && !state.isAtEnd && !state.isFollowingEnd && state.distanceFromEnd > JUMP_LATEST_DISTANCE_PX;
     setShowJumpButton((prev) => (prev === nextShowJump ? prev : nextShowJump));
   }, [feedDataKey, initialScroll.initialScrollAtEnd, settling]);
 
@@ -762,7 +795,43 @@ export function ThreadConversation({
     }
   }, []);
 
-  // Re-clamp on foreground resume and keyboard hide on Android so ScrollView/LegendList never drift past real end.
+  // Suppress the transient "↓" button flash while the keyboard opens from the end of the chat,
+  // and settle any leftover gap from Android IME suggestion bars once the keyboard finishes opening.
+  const handleKeyboardOpening = useCallback(() => {
+    if (isDraggingRef.current || settlingRef.current) return;
+    const state = listRef.current?.getState();
+    const atEndNow = isAtEndRef.current || Boolean(state?.isAtEnd || state?.isFollowingEnd);
+    if (!atEndNow) return;
+    suppressJumpUntilRef.current = Date.now() + 550;
+    setShowJumpButton(false);
+  }, []);
+
+  const handleKeyboardOpened = useCallback(() => {
+    if (isDraggingRef.current || settlingRef.current) return;
+    if (Date.now() > suppressJumpUntilRef.current) return;
+    const list = listRef.current;
+    const state = list?.getState();
+    if (list && state && state.distanceFromEnd > 2) {
+      void list.scrollToEnd({ animated: false });
+    }
+    setShowJumpButton(false);
+  }, []);
+
+  useKeyboardHandler(
+    {
+      onStart: (event) => {
+        "worklet";
+        if (event.height > 0) runOnJS(handleKeyboardOpening)();
+      },
+      onEnd: (event) => {
+        "worklet";
+        if (event.height > 0) runOnJS(handleKeyboardOpened)();
+      },
+    },
+    [handleKeyboardOpened, handleKeyboardOpening],
+  );
+
+  // Re-clamp on foreground resume and keyboard show/hide on Android so ScrollView/LegendList never drift past real end.
   useEffect(() => {
     if (Platform.OS !== "android") return;
     const onForeground = AppState?.addEventListener?.("change", (next) => {
@@ -778,14 +847,18 @@ export function ThreadConversation({
         });
       }
     });
+    const onKeyboardShow = Keyboard?.addListener?.("keyboardDidShow", () => {
+      requestAnimationFrame(handleKeyboardOpened);
+    });
     const onKeyboardHide = Keyboard?.addListener?.("keyboardDidHide", () => {
       requestAnimationFrame(clampAndroidEndOvershoot);
     });
     return () => {
       onForeground?.remove();
+      onKeyboardShow?.remove();
       onKeyboardHide?.remove();
     };
-  }, [clampAndroidEndOvershoot]);
+  }, [clampAndroidEndOvershoot, handleKeyboardOpened]);
 
   // Subscribe to LegendList's end state and size updates to report metrics and settle history loads.
   useLayoutEffect(() => {
@@ -1023,16 +1096,11 @@ export function ThreadConversation({
   ]);
 
   const renderItem = useCallback(
-    ({ item }: { item: FeedRow }) => {
-      const tight =
-        (item.kind === "assistant_block" || item.kind === "assistant_part" || item.kind === "live_tail") &&
-        item.sameMessageBelow;
-      return (
-        <View style={tight ? feedStyles.blockGap : feedStyles.rowGap}>
-          <FeedRowView row={item} callbacks={callbacks} />
-        </View>
-      );
-    },
+    ({ item }: { item: FeedRow }) => (
+      <View style={rowSpacingStyle(item)}>
+        <FeedRowView row={item} callbacks={callbacks} />
+      </View>
+    ),
     [callbacks],
   );
 
@@ -1105,15 +1173,11 @@ export function ThreadConversation({
   }, [contentInsetEndAdjustment]);
 
   const activePause = activeRun ? pauseFor(activeRun) : undefined;
-  const composerPlaceholder = activeRun && !activePause && !readOnly
-    ? commandsRunning
-      ? "Message Helm… commands go on"
-      : "Steer Helm…"
-    : commandsRunning
-      ? "Message Helm… commands go on"
-      : readOnly
-        ? "This chat is archived"
-        : "Message Helm…";
+  const composerPlaceholder = commandsRunning
+    ? "Message Helm… commands go on"
+    : readOnly
+      ? "This chat is archived"
+      : "Message Helm…";
 
   const showJumpLatest = showJumpButton && !settling && rows.length > 0;
   const showSecretJumpBar = !isAtEnd && !settling && pendingSecrets.length > 0;
@@ -1176,6 +1240,7 @@ export function ThreadConversation({
           onScroll={handleScroll}
           onScrollBeginDrag={() => {
             isDraggingRef.current = true;
+            suppressJumpUntilRef.current = 0;
             // Cancel any in-flight programmatic scroll immediately on touch so end-following never fights the finger.
             listRef.current?.cancelScroll();
             reflowAnchorRef.current = null;

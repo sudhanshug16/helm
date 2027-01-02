@@ -54,7 +54,8 @@ export interface ThreadInitialScrollProps {
   readonly initialScrollOffset?: number;
 }
 
-export const INITIAL_FEED_WINDOW_ROWS = 14;
+export const INITIAL_FEED_WINDOW_ROWS = 8;
+export const INITIAL_FEED_TRANSCRIPT_ITEMS = 4;
 
 /**
  * Slices a feed to its newest `windowSize` rows during the initial route transition so
@@ -76,15 +77,59 @@ export function sliceInitialFeedRows<Row>(
 /** Deterministic row heights (including bottom row gap) for one-line & folded rows. */
 export const FIXED_ROW_HEIGHTS = {
   foldedTools: 44,
-  foldedToolsInMessage: 32,
+  foldedToolsInMessage: 42,
   settledHandoff: 44,
   settledT3: 40,
   moved: 34,
   waitingNote: 34,
   assistantFooter: 48,
-  ruleInMessage: 15,
+  ruleInMessage: 25,
   ruleEnd: 27,
 } as const;
+
+export interface FeedRowSpacing {
+  readonly paddingTop: number;
+  readonly paddingBottom: number;
+}
+
+/**
+ * Computes prefix-stable vertical spacing between split blocks of an assistant answer:
+ * - 12 px between paragraphs, lists, quotes, tables, code blocks, images, rules, and parts.
+ * - 18 px above a heading (12 px bottom on the block above + 6 px top on the heading itself so
+ *   the preceding finished block never changes height when a heading begins streaming below it).
+ * - 6 px below a heading.
+ * - 0 px between pieces of a single cut table, code block, list, quote, or paragraph.
+ * - 14 px between distinct messages / timeline rows.
+ *
+ * Identical for `live_tail` and settled `assistant_block` so stream end moves 0 px.
+ */
+export function resolveFeedRowSpacing(row: {
+  readonly kind: string;
+  readonly partIndex?: number;
+  readonly chunkIndex?: number;
+  readonly blockKind?: string;
+  readonly sameMessageBelow?: boolean;
+  readonly continuedBelow?: boolean;
+}): FeedRowSpacing {
+  if (row.kind === "assistant_block" || row.kind === "live_tail") {
+    const isFirstInMessage = (row.partIndex ?? 0) === 0 && (row.chunkIndex ?? 0) === 0;
+    const paddingTop = row.blockKind === "heading" && !isFirstInMessage ? 6 : 0;
+    if (row.continuedBelow) {
+      return { paddingTop, paddingBottom: 0 };
+    }
+    if (!row.sameMessageBelow) {
+      return { paddingTop, paddingBottom: 14 };
+    }
+    return {
+      paddingTop,
+      paddingBottom: row.blockKind === "heading" ? 6 : 12,
+    };
+  }
+  if (row.kind === "assistant_part") {
+    return { paddingTop: 0, paddingBottom: row.sameMessageBelow ? 12 : 14 };
+  }
+  return { paddingTop: 0, paddingBottom: 14 };
+}
 
 export function resolveChatFixedItemSize(
   item: { readonly kind: string; readonly key: string; readonly [k: string]: unknown },
