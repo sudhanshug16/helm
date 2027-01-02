@@ -522,9 +522,6 @@ pub fn area_agents_rpc(
         }
         return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(ctx.id, "{\"cancelled\":true}"), event: .None }
     }
-    if ctx.method == "secrets.requests.list" || ctx.method == "secrets.requests.submit" || ctx.method == "secrets.requests.cancel" {
-        return handle_agent_secret_requests_rpc(mut st, ctx, ws_hub)
-    }
     if ctx.method == "tools.list" || ctx.method == "tools.call" {
         return handle_tools_rpc(mut st, ctx, ws_hub)
     }
@@ -602,72 +599,4 @@ pub fn run_executor_cancel(_run_id: str) -> bool {
 
 pub fn run_executor_active_runs() -> Vec<ActiveRunSummary> {
     []
-}
-
-/// Agent-owned `secrets.requests.*` RPCs so waiting runs pause/resume when secrets are submitted/cancelled.
-priv fn handle_agent_secret_requests_rpc(
-    mut st: AloneState,
-    ctx: AloneRpcCtx,
-    ws_hub: view AloneWsHub,
-) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host } {
-    let m = ctx.method
-    let id = ctx.id
-    let pb = std.bytes.of_str(ctx.params_raw)
-    let pc = std.json.Cursor.new(pb.view_of())
-    let _ = st.eng.db.exec("CREATE TABLE IF NOT EXISTS local_secret_requests (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
-
-    if m == "secrets.requests.list" {
-        let out = std.bytes.Bytes.with_capacity(256u64)
-        out.push_str("{\"requests\":[")
-        if st.eng.db.query_rows_bin("SELECT payload_json FROM local_secret_requests WHERE status = 'pending' ORDER BY created_at ASC", "[]") is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 {
-                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
-                let pos: u64 = 8u64
-                for r in 0u64..nrows {
-                    let (pj, np) = helmd_oplog.bin_str(rv, pos)
-                    pos = np
-                    if r > 0u64 { out.push_byte(44u8) }
-                    out.push_str(pj)
-                }
-            }
-        }
-        out.push_str("]}")
-        return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)), event: .None }
-    }
-
-    let req_id = match (try pc.opt_str("requestId")) {
-        .Ok(.Some(v)) => v,
-        _ => return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(id, "bad_request", "requestId is required"), event: .None },
-    }
-    if m == "secrets.requests.submit" {
-        if st.eng.db.query_rows_bin("SELECT run_id, thread_id FROM local_secret_requests WHERE id = ? AND status = 'pending' LIMIT 1", "[${std.json.encode(req_id.clone())}]") is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                let (rid, p1) = helmd_oplog.bin_str(rv, 8u64)
-                let (tid, _) = helmd_oplog.bin_str(rv, p1)
-                let _ = st.eng.db.exec_params("UPDATE local_secret_requests SET status = 'submitted' WHERE id = ?", "[${std.json.encode(req_id.clone())}]")
-                enqueue_agent_signal(st.eng.db, "secret_submitted", rid, tid, ctx.params_raw.clone())
-                let _ = ws_hub.publish("secrets", "secret.request.resolved", "{\"type\":\"secret.request.resolved\",\"requestId\":${std.json.encode(req_id)},\"status\":\"submitted\"}")
-                return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}"), event: .None }
-            }
-        }
-        return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(id, "not_found", "secret request not found"), event: .None }
-    }
-
-    if m == "secrets.requests.cancel" {
-        if st.eng.db.query_rows_bin("SELECT run_id, thread_id FROM local_secret_requests WHERE id = ? AND status = 'pending' LIMIT 1", "[${std.json.encode(req_id.clone())}]") is .Some(rb) {
-            let rv = rb.view_of()
-            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
-                let (rid, p1) = helmd_oplog.bin_str(rv, 8u64)
-                let (tid, _) = helmd_oplog.bin_str(rv, p1)
-                let _ = st.eng.db.exec_params("UPDATE local_secret_requests SET status = 'cancelled' WHERE id = ?", "[${std.json.encode(req_id.clone())}]")
-                enqueue_agent_signal(st.eng.db, "secret_cancelled", rid, tid, "{\"requestId\":${std.json.encode(req_id.clone())}}")
-                let _ = ws_hub.publish("secrets", "secret.request.resolved", "{\"type\":\"secret.request.resolved\",\"requestId\":${std.json.encode(req_id)},\"status\":\"cancelled\"}")
-                return .Reply { status: 200u16, body: helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}"), event: .None }
-            }
-        }
-        return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(id, "not_found", "secret request not found"), event: .None }
-    }
-    AloneRpcDispatch.Unhandled
 }

@@ -1019,7 +1019,7 @@ priv fn execute_direct_api_tool_loop(
                     ("content-type", "application/json"),
                     ("authorization", "Bearer ${owner_tok_w}"),
                 ]
-                match helmd_agents.agents_http_fetch(.Post, "http://127.0.0.1:${writer.public_port}/rpc", hdrs, .Some(rpc_body), "") {
+                match helmd_agents.agents_http_fetch(.Post, "http://127.0.0.1:${writer.public_port}/api/rpc", hdrs, .Some(rpc_body), "") {
                     .Ok((200u16, rbody, _, _)) => {
                         let rb = std.bytes.of_str(rbody.clone())
                         let rc = std.json.Cursor.new(rb.view_of())

@@ -765,6 +765,15 @@ pub fn handle_mcp_http(
     req: http.Request,
     ws_hub: view AloneWsHub,
 ) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls } {
+    // Reject cross-origin browser requests on `/mcp` (even with a Bearer token!)
+    if ctx.origin_header.clone() is .Some(orig) {
+        let low_o = std.text.ascii_lower_str(orig.trim().clone())
+        let p_str = std.text.show(st.cfg.public_port)
+        let allowed_o = low_o == "http://127.0.0.1:${p_str}" || low_o == "http://localhost:${p_str}" || low_o == "http://[::1]:${p_str}"
+        if !allowed_o {
+            return json_resp(403u16, r#"{"error":"forbidden origin"}"#)
+        }
+    }
     let .Some(caller) = authenticate_allow_query_token(st.cfg.clone(), st.eng.db, req.query(), ctx.auth_header, ctx.host_header, ctx.origin_header, ctx.sec_fetch_site) else {
         return json_resp(401u16, r#"{"error":"unauthorized"}"#)
     }

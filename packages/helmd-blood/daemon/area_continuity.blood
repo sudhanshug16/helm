@@ -227,7 +227,7 @@ pub fn area_continuity_rpc(
         return rpc_reply_opt_ev(r)
     }
     if m == "power.sleeping" || m == "power.woke" || m == "runs.continue_here"
-        || m == "board.dispatch" || m == "threads.create" || m == "mesh.pods.list"
+        || m == "threads.create" || m == "mesh.pods.list"
     {
         return continuity_desk_rpc(mut st, ctx, ws_hub)
     }
