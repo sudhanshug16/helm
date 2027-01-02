@@ -726,21 +726,141 @@ var HelmUsage = (function () {
     ) + "</div>";
   }
 
+  function windowUsedPercent(w, now) {
+    if (!w) return 0;
+    var t = now == null ? Date.now() : now;
+    if (w.resetAt && Date.parse(w.resetAt) <= t) return 0;
+    if (w.usedPercent != null && isFinite(Number(w.usedPercent))) {
+      return Math.min(100, Math.max(0, Math.round(Number(w.usedPercent))));
+    }
+    if (w.remainingPercent != null && isFinite(Number(w.remainingPercent))) {
+      return Math.min(100, Math.max(0, Math.round(100 - Number(w.remainingPercent))));
+    }
+    return 0;
+  }
+  function resetBucketMinute(iso) {
+    if (!iso) return "";
+    var ms = Date.parse(iso);
+    if (!isFinite(ms)) return String(iso);
+    return String(Math.round(ms / 60000));
+  }
+  function antigravityModelGroup(name) {
+    var m = String(name || "").trim().toLowerCase();
+    if (!m) return "other";
+    if (m.indexOf("claude") >= 0) return "claude";
+    if (m.indexOf("flash") >= 0) return "gemini-flash";
+    if (m.indexOf("gemini") >= 0) return "gemini";
+    if (m.indexOf("gpt") >= 0 || m.indexOf("codex") >= 0 || /^o[1-9]\b/.test(m)) return "gpt";
+    return "other";
+  }
+  function modelGroupTitle(group) {
+    var raw = String(group || "").trim();
+    var g = raw.toLowerCase();
+    if (!g || g === "*" || g === "all" || g === "account") return "";
+    if (g === "claude") return "Claude models";
+    if (g === "gemini") return "Gemini models";
+    if (g === "gemini-flash" || g === "gemini_flash") return "Gemini Flash models";
+    if (g === "gemini-pro" || g === "gemini_pro") return "Gemini Pro models";
+    if (g === "gpt") return "GPT models";
+    if (g === "codex" || g === "openai") return "Codex models";
+    if (g === "opus") return "Opus models";
+    if (g === "sonnet") return "Sonnet models";
+    if (g === "haiku") return "Haiku models";
+    if (g === "other") return "Other models";
+    var clean = raw.replace(/[_-]+/g, " ").trim();
+    clean = clean.charAt(0).toUpperCase() + clean.slice(1);
+    return /\bmodels?$/i.test(clean) ? clean : clean + " models";
+  }
+  function groupQuotaWindows(windows, providerType, now) {
+    var wins = Array.isArray(windows) ? windows : [];
+    var t = now == null ? Date.now() : now;
+    if (providerType !== "antigravity") {
+      return wins.map(function (w) {
+        return {
+          key: w.name || "",
+          label: w.label || w.name || "Window",
+          usedPercent: windowUsedPercent(w, t),
+          resetAt: w.resetAt || null,
+          status: w.status || "",
+          differs: false,
+          count: 1,
+          models: []
+        };
+      });
+    }
+    var buckets = {};
+    wins.forEach(function (w) {
+      var grp = antigravityModelGroup(w.name || w.label);
+      if (!buckets[grp]) buckets[grp] = [];
+      buckets[grp].push({
+        name: w.name || "",
+        label: w.label || w.name || "Model",
+        usedPercent: windowUsedPercent(w, t),
+        resetAt: w.resetAt || null,
+        resetMin: resetBucketMinute(w.resetAt),
+        status: w.status || ""
+      });
+    });
+    // Fold Gemini Flash into Gemini models when every window across both shares the same usage and reset time.
+    if (buckets.gemini && buckets["gemini-flash"]) {
+      var combined = buckets.gemini.concat(buckets["gemini-flash"]);
+      var ref = combined[0];
+      var allSame = combined.every(function (m) {
+        return m.usedPercent === ref.usedPercent && m.resetMin === ref.resetMin;
+      });
+      if (allSame) {
+        buckets.gemini = combined;
+        delete buckets["gemini-flash"];
+      }
+    }
+    var order = ["gemini", "gemini-flash", "claude", "gpt", "other"];
+    var out = [];
+    order.forEach(function (grp) {
+      var list = buckets[grp];
+      if (!list || !list.length) return;
+      var sorted = list.slice().sort(function (a, b) {
+        if (b.usedPercent !== a.usedPercent) return b.usedPercent - a.usedPercent;
+        var ta = a.resetAt ? Date.parse(a.resetAt) : 0;
+        var tb = b.resetAt ? Date.parse(b.resetAt) : 0;
+        if (tb !== ta) return tb - ta;
+        return a.label.localeCompare(b.label);
+      });
+      var first = sorted[0];
+      var differs = sorted.some(function (m) {
+        return m.usedPercent !== first.usedPercent || m.resetMin !== first.resetMin;
+      });
+      out.push({
+        key: grp,
+        label: modelGroupTitle(grp),
+        usedPercent: first.usedPercent,
+        resetAt: first.resetAt,
+        status: first.status,
+        differs: differs,
+        count: sorted.length,
+        models: sorted
+      });
+    });
+    return out;
+  }
+
   function quotaWindowMini(w, providerType, now) {
-    var isAntigravity = providerType === "antigravity" && w.remainingPercent != null;
-    var pctNum = isAntigravity
-      ? Number(w.remainingPercent)
-      : (w.usedPercent != null ? Number(w.usedPercent) : (w.remainingPercent != null ? Math.max(0, 100 - Number(w.remainingPercent)) : 0));
-    var clamped = Math.min(100, Math.max(0, Math.round(pctNum)));
-    var barCol = isAntigravity
-      ? (clamped <= 0 ? COLORS.error : clamped <= 20 ? COLORS.write : COLORS.read)
-      : budgetColor(pctNum);
-    var suffix = isAntigravity ? clamped + "% left" : clamped + "% used";
+    var clamped = w.usedPercent != null ? Math.min(100, Math.max(0, Math.round(Number(w.usedPercent)))) : windowUsedPercent(w, now);
+    var barCol = budgetColor(clamped);
+    var suffix = clamped + "% used";
     var reset = resetIn(w.resetAt, now);
+    var moreHtml = w.differs && Array.isArray(w.models) && w.models.length > 1
+      ? '<details class="u-qmodels"><summary>Show each model (' + w.models.length + ')</summary><div class="u-qmodels-list">' +
+          w.models.map(function (m) {
+            var mr = resetIn(m.resetAt, now);
+            return '<div class="u-qmodel-row"><span class="mono">' + esc(m.label) + '</span><span><b>' + m.usedPercent + '% used</b>' + (mr ? ' <span class="muted">(' + esc(mr) + ')</span>' : "") + "</span></div>";
+          }).join("") +
+        "</div></details>"
+      : "";
     return '<div class="u-qwin">' +
       '<div class="u-qwin-top"><span>' + esc(w.label || w.name) + '</span><span class="u-qwin-val">' + esc(suffix) + "</span></div>" +
       '<div class="u-bar"><span style="width:' + Math.max(clamped > 0 ? 2 : 0, clamped) + "%;background:" + barCol + '"></span></div>' +
-      (reset ? '<div class="muted u-small">resets in ' + esc(reset) + "</div>" : "") + "</div>";
+      (reset ? '<div class="muted u-small">resets in ' + esc(reset) + "</div>" : "") +
+      moreHtml + "</div>";
   }
 
   function quotaHealthStrip(providerStats, now) {
@@ -768,11 +888,12 @@ var HelmUsage = (function () {
           : badge("active", "ok");
         var plan = a.planType || (a.quota && a.quota.planType) || "";
         var isKey = a.kind === "api_key";
-        var wins = (a.quota && Array.isArray(a.quota.windows)) ? a.quota.windows : [];
+        var rawWins = (a.quota && Array.isArray(a.quota.windows)) ? a.quota.windows : [];
+        var wins = groupQuotaWindows(rawWins, p.type, nowMs);
         var winHtml = isKey
           ? '<div class="muted u-small">Company API key</div>' + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
           : wins.length
-            ? '<div class="u-qwins">' + wins.slice(0, 4).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
+            ? '<div class="u-qwins">' + wins.slice(0, 5).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
             : (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : '<div class="muted u-small">No quota snapshot yet</div>');
         var actMeta = (a.inUse || a.chats)
           ? '<div class="muted u-small">' + int(a.inUse || 0) + " running now" + DOT + int(a.chats || 0) + (Number(a.chats || 0) === 1 ? " chat in 24 h" : " chats in 24 h") + "</div>"
@@ -885,6 +1006,7 @@ var HelmUsage = (function () {
   return {
     COLORS: COLORS, RANGES: RANGES, FILTERS: FILTERS,
     esc: esc, int: int, compact: compact, usd: usd, ago: ago, resetIn: resetIn, pct: pct, msLabel: msLabel, hitTone: hitTone, statusTone: statusTone, upstreamLabel: upstreamLabel,
+    windowUsedPercent: windowUsedPercent, modelGroupTitle: modelGroupTitle, groupQuotaWindows: groupQuotaWindows,
     rangeBounds: rangeBounds, buildQuery: buildQuery, stateToHash: stateToHash, hashToState: hashToState,
     timeOfDay: timeOfDay, csvCell: csvCell, logsCsv: logsCsv, CSV_COLUMNS: CSV_COLUMNS,
     timeseriesSvg: timeseriesSvg, timeOfDaySvg: timeOfDaySvg,
@@ -970,6 +1092,10 @@ export const USAGE_DASHBOARD_STYLE = `
 .u-qwin { display: grid; gap: 3px; }
 .u-qwin-top { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-2); }
 .u-qwin-val { font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
+.u-qmodels { margin-top: 2px; }
+.u-qmodels summary { font-size: 11px; color: var(--accent); cursor: pointer; min-height: 22px; margin-top: 0; }
+.u-qmodels-list { display: grid; gap: 3px; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); font-size: 11px; }
+.u-qmodel-row { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
 .u-mb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 12px; padding: 14px 16px; }
 .u-mb-box { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; }
 .u-mb-lbl { color: var(--text-3); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
@@ -1011,6 +1137,18 @@ export interface UsageDashboardApi {
   pct(rate: number | null, digits?: number): string;
   statusTone(code: number): string;
   upstreamLabel(u: string): string;
+  windowUsedPercent(w: unknown, now?: number): number;
+  modelGroupTitle(group: string): string;
+  groupQuotaWindows(windows: unknown[], providerType: string, now?: number): Array<{
+    key: string;
+    label: string;
+    usedPercent: number;
+    resetAt: string | null;
+    status: string;
+    differs: boolean;
+    count: number;
+    models: Array<{ name: string; label: string; usedPercent: number; resetAt: string | null }>;
+  }>;
   buildQuery(range: string, filters: Record<string, string>, extra?: Record<string, string | number>, now?: number): string;
   stateToHash(range: string, filters: Record<string, string>): string;
   hashToState(hash: string): { range: string; filters: Record<string, string> };

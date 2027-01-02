@@ -259,15 +259,33 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .prov-acct-name { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
 .prov-acct-email { font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
 .prov-acct-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.prov-acct-actions-full { display: inline-flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.prov-acct-more { display: none; position: relative; }
+.prov-acct-more > summary { list-style: none; margin: 0; }
+.prov-acct-more > summary::-webkit-details-marker { display: none; }
+.prov-acct-menu { position: absolute; right: 0; top: calc(100% + 4px); min-width: 156px; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 10px; padding: 5px; box-shadow: 0 10px 28px rgba(0,0,0,0.34); z-index: 20; display: grid; gap: 2px; }
+.prov-acct-menu button { text-align: left; width: 100%; background: none; border: 0; border-radius: 7px; padding: 8px 10px; color: var(--text); cursor: pointer; font-size: 13px; min-height: 40px; }
+.prov-acct-menu button:hover { background: var(--panel-2); }
+.prov-acct-menu button.danger { color: var(--danger); }
+.prov-acct-menu button:disabled { opacity: 0.5; cursor: default; }
 .prov-acct-activity { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .prov-live-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--ok); display: inline-block; flex-shrink: 0; }
-.prov-acct-err { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--danger); font-size: 12.5px; background: var(--danger-soft); border-radius: 8px; padding: 7px 10px; overflow-wrap: anywhere; }
+.prov-acct-err { display: grid; gap: 4px; color: var(--danger); font-size: 12.5px; background: var(--danger-soft); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere; }
+.prov-err-details { margin-top: 2px; }
+.prov-err-details summary { font-size: 12px; color: var(--text-2); margin: 0; min-height: 24px; }
+.prov-err-details .mono { margin-top: 4px; color: var(--text-2); font-size: 11.5px; overflow-wrap: anywhere; }
 .prov-confirm { display: grid; gap: 8px; background: var(--danger-soft); border: 1px solid var(--danger); border-radius: 9px; padding: 10px 12px; font-size: 13px; }
 .prov-confirm strong { color: var(--danger); }
 .prov-quotas { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; }
-.prov-qbar { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; }
+.prov-qbar { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; align-content: start; }
 .prov-qbar-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-2); }
 .prov-qbar-val { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); }
+.prov-qmodels { margin-top: 4px; }
+.prov-qmodels > summary { font-size: 12px; color: var(--accent); margin: 0; min-height: 24px; }
+.prov-qmodels-list { display: grid; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.prov-qmodel-item { display: grid; gap: 2px; font-size: 11.5px; }
+.prov-qmodel-top { display: flex; justify-content: space-between; gap: 8px; color: var(--text-2); }
+.prov-qmodel-top .mono { font-size: 11.5px; overflow-wrap: anywhere; }
 .prov-qmeta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--text-3); }
 .prov-add-panel { margin-top: 12px; background: var(--bg-raised); border: 1px solid var(--accent); border-radius: 10px; padding: 12px 14px; display: grid; gap: 10px; }
 .prov-add-panel h4 { margin: 0; font-size: 13.5px; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -307,8 +325,11 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   th, td { padding: 8px 10px; }
   .who .who-email { display: none; }
   .brand, .btn, .btn.small, nav.tabs > button, nav.tabs .more-btn, .st-pill, .prov-switch, .prov-subchoice button, input.field, select.field, details summary { min-height: 44px; }
-  .prov-acct-actions { width: 100%; }
+  .prov-acct-actions-full { display: none; }
+  .prov-acct-more { display: inline-block; }
+  .prov-acct-actions { margin-left: auto; }
   .prov-card-actions { margin-left: auto; }
+  .prov-err-details summary, .prov-qmodels > summary { min-height: 36px; }
   .btn.small { padding: 8px 12px; font-size: 13px; }
   .theme-btn { min-width: 44px; min-height: 44px; padding: 8px; }
 }
@@ -838,17 +859,7 @@ const SCRIPT = `
     return days + " d" + (remH ? " " + remH + " h" : "");
   }
   function modelGroupLabel(group) {
-    var raw = String(group || "").trim();
-    var g = raw.toLowerCase();
-    if (!g || g === "*" || g === "all" || g === "account") return "";
-    if (g === "claude") return "Claude models";
-    if (g === "gemini") return "Gemini models";
-    if (g === "gemini_pro" || g === "gemini-pro") return "Gemini Pro models";
-    if (g === "gemini_flash" || g === "gemini-flash") return "Gemini Flash models";
-    if (g === "codex" || g === "openai" || g === "gpt") return "Codex models";
-    var clean = raw.replace(/[_-]+/g, " ").trim();
-    clean = clean.charAt(0).toUpperCase() + clean.slice(1);
-    return /\\bmodels?$/i.test(clean) ? clean : clean + " models";
+    return HU.modelGroupTitle(group);
   }
   function isExpiredSignInError(msg) {
     if (!msg) return false;
@@ -907,8 +918,7 @@ const SCRIPT = `
     if (!s) return "";
     return s.charAt(0).toUpperCase() + s.slice(1);
   }
-  function quotaBarColor(pctVal, inverted) {
-    if (inverted) return pctVal <= 0 ? "var(--danger)" : pctVal <= 20 ? "var(--warn)" : "var(--ok)";
+  function quotaBarColor(pctVal) {
     return pctVal >= 100 ? "var(--danger)" : pctVal >= 80 ? "var(--warn)" : "var(--ok)";
   }
   function renderQuotaBars(quota, providerType) {
@@ -916,24 +926,31 @@ const SCRIPT = `
     var html = "";
     var nowMs = Date.now();
     var wins = Array.isArray(quota.windows) ? quota.windows : [];
-    if (wins.length) {
-      html += '<div class="prov-quotas">' + wins.map(function (w) {
-        var isAntigravity = providerType === "antigravity" && w.remainingPercent != null;
-        var expired = w.resetAt && Date.parse(w.resetAt) <= nowMs;
-        var pctVal = expired
-          ? (isAntigravity ? 100 : 0)
-          : (isAntigravity
-            ? Number(w.remainingPercent)
-            : (w.usedPercent != null ? Number(w.usedPercent) : (w.remainingPercent != null ? Math.max(0, 100 - Number(w.remainingPercent)) : 0)));
-        var clamped = Math.min(100, Math.max(0, Math.round(pctVal)));
+    var grouped = HU.groupQuotaWindows(wins, providerType, nowMs);
+    if (grouped.length) {
+      html += '<div class="prov-quotas">' + grouped.map(function (w) {
+        var clamped = Math.min(100, Math.max(0, Math.round(Number(w.usedPercent || 0))));
         var barW = Math.max(clamped > 0 ? 2 : 0, clamped);
-        var valText = isAntigravity ? clamped + "% left" : clamped + "% used";
+        var valText = clamped + "% used";
         var reset = resetInPlain(w.resetAt, nowMs);
-        var wLabel = w.label || w.name;
+        var wLabel = w.label || w.key || "Window";
+        var eachHtml = w.differs && Array.isArray(w.models) && w.models.length > 1
+          ? '<details class="prov-qmodels"><summary>Show each model (' + num(w.models.length) + ')</summary><div class="prov-qmodels-list">' +
+              w.models.map(function (m) {
+                var mc = Math.min(100, Math.max(0, Math.round(Number(m.usedPercent || 0))));
+                var mw = Math.max(mc > 0 ? 2 : 0, mc);
+                var mr = resetInPlain(m.resetAt, nowMs);
+                return '<div class="prov-qmodel-item">' +
+                  '<div class="prov-qmodel-top"><span class="mono">' + esc(m.label) + '</span><span><strong>' + mc + '% used</strong>' + (mr === "now" ? " \u00b7 resets now" : mr ? " \u00b7 resets in " + esc(mr) : "") + "</span></div>" +
+                  '<div class="u-bar"><span style="width:' + mw + "%;background:" + quotaBarColor(mc) + '"></span></div></div>';
+              }).join("") +
+            "</div></details>"
+          : "";
         return '<div class="prov-qbar">' +
           '<div class="prov-qbar-top"><span>' + esc(wLabel) + '</span><span class="prov-qbar-val">' + esc(valText) + "</span></div>" +
-          '<div class="u-bar" role="progressbar" aria-label="' + esc(wLabel) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + clamped + '" aria-valuetext="' + esc(valText) + '"><span style="width:' + barW + "%;background:" + quotaBarColor(pctVal, isAntigravity) + '"></span></div>' +
-          '<div class="muted" style="font-size:11.5px">' + (reset === "now" ? "resets now" : reset ? "resets in " + esc(reset) : (w.status ? esc(w.status) : "&nbsp;")) + "</div></div>";
+          '<div class="u-bar" role="progressbar" aria-label="' + esc(wLabel) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + clamped + '" aria-valuetext="' + esc(valText) + '"><span style="width:' + barW + "%;background:" + quotaBarColor(clamped) + '"></span></div>' +
+          '<div class="muted" style="font-size:11.5px">' + (reset === "now" ? "resets now" : reset ? "resets in " + esc(reset) : (w.status ? esc(w.status) : "&nbsp;")) + "</div>" +
+          eachHtml + "</div>";
       }).join("") + "</div>";
     }
     var meta = [];
@@ -946,7 +963,10 @@ const SCRIPT = `
     }
     if (quota.fetchedAt) meta.push("checked " + ago(quota.fetchedAt));
     if (meta.length) html += '<div class="prov-qmeta">' + meta.join(" \u00b7 ") + "</div>";
-    if (quota.error) html += '<div class="prov-acct-err">Could not check room: ' + esc(quota.error) + "</div>";
+    if (quota.error) {
+      html += '<div class="prov-acct-err" role="alert"><span>Could not check room right now.</span>' +
+        '<details class="prov-err-details"><summary>Details</summary><div class="mono">' + esc(quota.error) + "</div></details></div>";
+    }
     return html;
   }
   function takesKeys(type) { return type === "claude" || type === "codex"; }
@@ -1003,22 +1023,37 @@ const SCRIPT = `
       '<span>' + num(chats) + (chats === 1 ? " chat in 24 h" : " chats in 24 h") + "</span>" +
     "</div>";
 
+    var primaryBtn = st.needsSignIn
+      ? '<button type="button" class="btn small primary" data-act="acct-reauth" data-type="' + esc(p.type) + '" data-prov="' + esc(p.id || "") + '" data-label="' + esc(title) + '">Sign in again</button>'
+      : st.resting
+        ? '<button type="button" class="btn small" data-act="acct-clear-cooldown" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" aria-label="Try again now for ' + esc(title) + '">Try again now</button>'
+        : "";
+    var refreshBtn = isKey ? "" : '<button type="button" class="btn small" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" aria-label="Refresh ' + esc(title) + '"' + (busyRefresh ? " disabled" : "") + ">" + (busyRefresh ? "Refreshing\u2026" : "Refresh") + "</button>";
+    var toggleBtn = '<button type="button" class="btn small" data-act="acct-toggle" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-disabled="' + (a.disabled ? "1" : "0") + '" aria-label="' + (a.disabled ? "Turn on " : "Turn off ") + esc(title) + '">' + (a.disabled ? "Turn on" : "Turn off") + "</button>";
+    var removeBtn = '<button type="button" class="btn small danger ghost" data-act="acct-remove-ask" data-key="' + esc(confirmKey) + '" aria-label="Remove ' + esc(title) + '">Remove</button>';
+    var moreMenu = '<details class="prov-acct-more">' +
+      '<summary class="btn small" aria-label="More actions for ' + esc(title) + '">More <span aria-hidden="true">\u25be</span></summary>' +
+      '<div class="prov-acct-menu" role="menu">' +
+        (isKey ? "" : '<button type="button" role="menuitem" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '"' + (busyRefresh ? " disabled" : "") + ">" + (busyRefresh ? "Refreshing\u2026" : "Refresh") + "</button>") +
+        '<button type="button" role="menuitem" data-act="acct-toggle" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-disabled="' + (a.disabled ? "1" : "0") + '">' + (a.disabled ? "Turn on" : "Turn off") + "</button>" +
+        '<button type="button" role="menuitem" class="danger" data-act="acct-remove-ask" data-key="' + esc(confirmKey) + '">Remove</button>' +
+      "</div></details>";
     var actionsHtml = '<div class="prov-acct-actions">' +
-      (st.needsSignIn ? '<button type="button" class="btn small primary" data-act="acct-reauth" data-type="' + esc(p.type) + '" data-prov="' + esc(p.id || "") + '" data-label="' + esc(title) + '">Sign in again</button>' : "") +
-      (st.resting ? '<button type="button" class="btn small" data-act="acct-clear-cooldown" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" aria-label="Clear rest for ' + esc(title) + '">Clear rest</button>' : "") +
-      (isKey ? "" : '<button type="button" class="btn small" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" aria-label="Refresh ' + esc(title) + '"' + (busyRefresh ? " disabled" : "") + ">" + (busyRefresh ? "Refreshing\u2026" : "Refresh") + "</button>") +
-      '<button type="button" class="btn small" data-act="acct-toggle" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-disabled="' + (a.disabled ? "1" : "0") + '" aria-label="' + (a.disabled ? "Turn on " : "Turn off ") + esc(title) + '">' + (a.disabled ? "Turn on" : "Turn off") + "</button>" +
-      '<button type="button" class="btn small danger ghost" data-act="acct-remove-ask" data-key="' + esc(confirmKey) + '" aria-label="Remove ' + esc(title) + '">Remove</button>' +
+      primaryBtn +
+      '<span class="prov-acct-actions-full">' + refreshBtn + toggleBtn + removeBtn + "</span>" +
+      moreMenu +
     "</div>";
 
     var errHtml = "";
     if (st.needsSignIn) {
       errHtml = '<div class="prov-acct-err" role="alert"><span>This sign-in expired or stopped working. Sign in again to keep using this account.</span>' +
-        (a.lastError ? ' <span class="muted">(' + esc(a.lastError) + ")</span>" : "") + "</div>";
+        (a.lastError ? '<details class="prov-err-details"><summary>Details</summary><div class="mono">' + esc(a.lastError) + "</div></details>" : "") + "</div>";
     } else if (st.keyRefused) {
-      errHtml = '<div class="prov-acct-err" role="alert"><span>This API key was refused by the vendor. Add a working key or remove this one.</span></div>';
+      errHtml = '<div class="prov-acct-err" role="alert"><span>This API key was refused by the vendor. Add a working key or remove this one.</span>' +
+        (a.lastError ? '<details class="prov-err-details"><summary>Details</summary><div class="mono">' + esc(a.lastError) + "</div></details>" : "") + "</div>";
     } else if (!st.resting && a.lastError) {
-      errHtml = '<div class="prov-acct-err" role="alert">' + esc(a.lastError) + "</div>";
+      errHtml = '<div class="prov-acct-err" role="alert"><span>This account ran into a problem.</span>' +
+        '<details class="prov-err-details"><summary>Details</summary><div class="mono">' + esc(a.lastError) + "</div></details></div>";
     }
 
     var confirmHtml = confirmOpen
@@ -1165,8 +1200,7 @@ const SCRIPT = `
         switchBtn +
       "</div></h3>";
 
-    var body = '<div class="body">' +
-      '<p class="prov-pool-note">New chats go to the account with the most room. A chat stays with its account.</p>';
+    var body = '<div class="body">';
 
     if (!p.enabled) {
       body += '<div class="prov-card-notice warn" role="status"><span>' + esc(p.name) + ' is paused. People on this Hub cannot use it until you turn it back on.</span></div>';
@@ -1280,9 +1314,14 @@ const SCRIPT = `
     var pooled = POOLED_TYPES.map(function (t) { return pooledCardModel(t, list); });
     var others = list.filter(function (p) { return !isPooledType(p.type); });
     var hasAnyAccounts = pooled.some(function (p) { return mergedProviderAccounts(p).length > 0; });
+    var hasMultiAccount = pooled.some(function (p) { return mergedProviderAccounts(p).length >= 2; });
 
     var html = '<div class="prov-head">' +
-      '<div style="flex:1 1 280px"><h2>AI providers</h2><p>Add one or more accounts to each provider. Helm shares them across everyone on this Hub.</p></div>' +
+      '<div style="flex:1 1 280px"><h2>AI providers</h2><p>' +
+        (hasMultiAccount
+          ? "New chats go to the account with the most room. A chat stays with its account."
+          : "Add one or more accounts to each provider. Helm shares them across everyone on this Hub.") +
+      "</p></div>" +
       (hasAnyAccounts ? '<button type="button" class="btn small" data-act="prov-stats-all"' + (prov.loadingAllStats ? " disabled" : "") + ">" + (prov.loadingAllStats ? "Refreshing\u2026" : "Refresh all") + "</button>" : "") +
     "</div>";
     html += '<div class="prov-list">' + pooled.map(renderPooledProviderCard).join("") + "</div>";
@@ -2434,6 +2473,9 @@ const SCRIPT = `
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape") {
+      if (typeof document.querySelectorAll === "function") {
+        document.querySelectorAll("details.prov-acct-more[open]").forEach(function (d) { d.open = false; });
+      }
       if (state.moreOpen) { state.moreOpen = false; shell(); return; }
       if (appsSt.lightbox) { appsSt.lightbox = null; paintApps(); return; }
       if (setup.pickerOpen || setup.reviewOpen || setup.previewOpen) {
@@ -2793,6 +2835,13 @@ const SCRIPT = `
   window.addEventListener("resize", function () { clearTimeout(resizeTimer); resizeTimer = setTimeout(paintUsageCharts, 150); });
 
   document.addEventListener("click", async function (ev) {
+    if (typeof document.querySelectorAll === "function") {
+      document.querySelectorAll("details.prov-acct-more[open]").forEach(function (d) {
+        if (!ev.target || !ev.target.closest || !ev.target.closest("details.prov-acct-more") || ev.target.closest("details.prov-acct-more") !== d) {
+          d.open = false;
+        }
+      });
+    }
     if (state.moreOpen && !(ev.target && ev.target.closest && ev.target.closest(".more-wrap"))) {
       state.moreOpen = false;
       var m = document.querySelector(".more-menu");
@@ -3030,7 +3079,7 @@ const SCRIPT = `
       }
       if (act === "acct-clear-cooldown") {
         await api("PATCH", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct), { clearCooldown: true });
-        toast("Rest cleared");
+        toast("Ready to try again");
         return render();
       }
       if (act === "acct-refresh") {
