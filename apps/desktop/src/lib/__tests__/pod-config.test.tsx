@@ -153,13 +153,16 @@ describe("ConnectPodScreen", () => {
     useHelmStore.setState({ origin: "http://127.0.0.1:9", mode: "offline", retryNow: () => { retries++; },
       podConfig: { ...emptyPodConfig(), pods: [{ name: "jalebi", baseUrl: "http://100.75.158.99:4242" }] } });
     const { container } = await dom.mount(<ConnectPodScreen />);
-    expect(container.textContent).toContain("Connect to your Helm pod");
-    expect(container.textContent).toContain("No pod at 127.0.0.1:9");
-    expect(container.textContent).toContain("bun run dev:daemon");
+    expect(container.textContent).toContain("Helm isn’t running on this computer");
+    expect(container.textContent).toContain("Open the Helm app");
     expect(container.textContent).not.toContain("jalebi");
     expect(container.querySelector("input")).toBeNull();
-    button(container, "Retry").click();
+    button(container, "Try now").click();
     expect(retries).toBe(1);
+    const detailsToggle = container.querySelector("[data-connect-details-toggle]") as HTMLElement | null;
+    expect(detailsToggle).not.toBeNull();
+    await act(async () => { detailsToggle!.click(); });
+    expect(container.textContent).toContain("127.0.0.1:9");
   });
 
   test("a pod that wants a token: the page signs in to the same pod with it", async () => {
@@ -167,8 +170,9 @@ describe("ConnectPodScreen", () => {
     useHelmStore.setState({ origin: "http://100.75.158.99:4242", mode: "offline", issueCode: "unauthorized", issue: "This pod requires a pairing token.",
       connect: (...args) => { connected.push(args); } });
     const { container } = await dom.mount(<ConnectPodScreen />);
-    expect(container.textContent).toContain("This pod requires a pairing token.");
-    expect(container.textContent).not.toContain("Retry");
+    expect(container.textContent).toContain("Sign in to this computer");
+    expect(container.textContent).toContain("This computer requires a pairing code.");
+    expect(container.textContent).not.toContain("Try now");
     const input = container.querySelector("input")!;
     expect(input.type).toBe("password");
     await type(input, "pair-123");

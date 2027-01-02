@@ -42,12 +42,13 @@ function findPageGetQuery(
   preferredQueryId?: AppRecordHistoryComponent["query"],
 ) {
   if (preferredQueryId) return { queryId: preferredQueryId, source: ctx.getSource(preferredQueryId) };
-  for (const [qid, q] of Object.entries(ctx.doc.queries)) {
+  const queries = ctx.doc?.queries ?? {};
+  for (const [qid, q] of Object.entries(queries)) {
     if (q.pageId === ctx.pageId && q.kind === "get" && q.connection === connection && q.resource === resource) {
       return { queryId: qid as AppRecordHistoryComponent["query"], source: ctx.getSource(qid as NonNullable<AppRecordHistoryComponent["query"]>) };
     }
   }
-  for (const [qid, q] of Object.entries(ctx.doc.queries)) {
+  for (const [qid, q] of Object.entries(queries)) {
     if (q.pageId === ctx.pageId && q.kind === "get") {
       return { queryId: qid as AppRecordHistoryComponent["query"], source: ctx.getSource(qid as NonNullable<AppRecordHistoryComponent["query"]>) };
     }
@@ -55,7 +56,8 @@ function findPageGetQuery(
   return undefined;
 }
 
-function readParamFallback(params: Record<string, string | number | boolean>): string | undefined {
+function readParamFallback(params: Record<string, string | number | boolean> | undefined): string | undefined {
+  if (!params) return undefined;
   const direct = params.id ?? params.recordId ?? params.record_id;
   if (direct !== undefined && direct !== "") return String(direct);
   const entries = Object.entries(params).filter(([, v]) => v !== undefined && v !== "");

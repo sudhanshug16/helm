@@ -192,7 +192,8 @@ describe("chat debug: Hub publishing", () => {
     const offline = await t.rpcRaw("debug.publishChat", { ref: threadId });
     expect(offline.body.ok).toBe(false);
     expect(offline.body.error.code).toBe("precondition_failed");
-    expect(offline.body.error.message).toContain("not configured");
+    expect(offline.body.error.message).toContain("isn't connected");
+    expect(offline.body.error.message).toContain("Settings › Company");
 
     await t.rpc("hub.configure", { config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true } });
     const published = await t.rpc("debug.publishChat", { ref: `helm://chat/thread/${threadId}` });

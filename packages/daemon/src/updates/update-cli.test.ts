@@ -359,7 +359,7 @@ describe("helm update CLI", () => {
     let exited = false;
     const fakeReleases = {
       downloadVerified: async (_r: Release, _a: unknown, _s: unknown, dest: string) => {
-        await writeFile(dest, "new-win-exe");
+        await writeFile(dest, "MZ-new-win-exe");
       },
     } as unknown as ReleaseClient;
     const installer = new UpdateInstaller(fakeReleases, {
@@ -367,7 +367,15 @@ describe("helm update CLI", () => {
       arch: "x64",
       home: root,
       execPath: targetExe,
-      env: {},
+      env: { SystemRoot: "C:\\Windows" },
+      run: async () => JSON.stringify({
+        curSigned: true,
+        curStatus: "Valid",
+        curSubject: "CN=Helm",
+        nextSigned: true,
+        nextStatus: "Valid",
+        nextSubject: "CN=Helm",
+      }),
       detached: async (cmd, args) => {
         spawned.push({ cmd, args });
       },
@@ -387,7 +395,7 @@ describe("helm update CLI", () => {
 
     expect(exited).toBe(false);
     expect(spawned).toHaveLength(1);
-    expect(spawned[0]!.cmd).toBe("powershell.exe");
+    expect(spawned[0]!.cmd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
     const encodedIdx = spawned[0]!.args.indexOf("-EncodedCommand");
     expect(encodedIdx).toBeGreaterThan(-1);
     const decodedScript = Buffer.from(spawned[0]!.args[encodedIdx + 1]!, "base64").toString("utf16le");

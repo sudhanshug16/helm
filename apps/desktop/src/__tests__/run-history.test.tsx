@@ -242,7 +242,7 @@ describe("opening an old chat", () => {
     await settle(() => chat.querySelector("[data-run-usage]") && chat.querySelector("[role=alert]"), "run details");
     expect(chat.querySelector("[data-run-usage]")!.textContent).toBe("1.2k tok");
     expect(chat.querySelector("[role=alert]")!.textContent).toContain("Synthetic outage");
-    expect(button(chat, "Retry")).toBeDefined();
+    expect(button(chat, "Try again")).toBeDefined();
   });
 
   test("shows messages without waiting for runs", async () => {

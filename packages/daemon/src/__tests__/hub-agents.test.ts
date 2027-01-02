@@ -492,7 +492,7 @@ describe("agents on the Hub's accounts", () => {
     s.hub.store.updateProvider("team-claude", { enabled: true });
     await s.later();
     await s.hub.close();
-    for (const cli of ["claude", "codex"] as const) expect(await fails(cli)).toBe("Helm Hub cannot be reached right now.");
+    for (const cli of ["claude", "codex"] as const) expect(await fails(cli)).toBe("Your company's server isn't answering right now.");
   }, 30_000);
 
   test("the pod tells the others which harnesses it can run, and by whose login", async () => {

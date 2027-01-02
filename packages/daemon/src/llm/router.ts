@@ -130,10 +130,11 @@ export class LlmRouter {
   canServe(config: LlmRequest["config"]): boolean {
     const provider = this.providers.get(config.provider);
     if (!provider || config.provider === "acp") return false;
-    if (provider instanceof MockLlmProvider) return true;
     if (config.provider === "openai-compatible" && config.baseUrl) return true;
     const cred = this.credential(config);
-    return !cred.missing && !!cred.apiKey;
+    if (cred.missing) return false;
+    if (provider instanceof MockLlmProvider) return true;
+    return !!cred.apiKey;
   }
 
   /** Whether `config` is answered now, may be later (the Hub has it, but not at the moment, or did not say yet), or never. */

@@ -16,20 +16,23 @@ function findPageGetState(
   preferredQueryId?: AppRecordHistoryComponent["query"],
 ) {
   if (preferredQueryId) return host.pageData?.sources[preferredQueryId];
-  for (const [qid, q] of Object.entries(host.doc.queries)) {
-    if (q.pageId === host.entry.pageId && q.kind === "get" && q.connection === connection && q.resource === resource) {
+  const queries = host.doc?.queries ?? {};
+  const pageId = host.entry?.pageId;
+  for (const [qid, q] of Object.entries(queries)) {
+    if (q.pageId === pageId && q.kind === "get" && q.connection === connection && q.resource === resource) {
       return host.pageData?.sources[qid];
     }
   }
-  for (const [qid, q] of Object.entries(host.doc.queries)) {
-    if (q.pageId === host.entry.pageId && q.kind === "get") {
+  for (const [qid, q] of Object.entries(queries)) {
+    if (q.pageId === pageId && q.kind === "get") {
       return host.pageData?.sources[qid];
     }
   }
   return undefined;
 }
 
-function readParamFallback(params: Record<string, string | number>): string | undefined {
+function readParamFallback(params: Record<string, string | number> | undefined): string | undefined {
+  if (!params) return undefined;
   const direct = params.id ?? params.recordId ?? params.record_id;
   if (present(direct)) return String(direct);
   const entries = Object.entries(params).filter(([, v]) => present(v));
@@ -63,7 +66,7 @@ function resolveRecordId(
   }
   const fromRow = row ? readField(row, "id") : undefined;
   if (present(fromRow)) return { recordId: String(fromRow), recordErrored };
-  const fromAuto = host.entry.auto?.recordId;
+  const fromAuto = host.entry?.auto?.recordId;
   if (present(fromAuto)) return { recordId: String(fromAuto), recordErrored };
   const fromParam = readParamFallback(host.params);
   return { ...(fromParam ? { recordId: fromParam } : {}), recordErrored };

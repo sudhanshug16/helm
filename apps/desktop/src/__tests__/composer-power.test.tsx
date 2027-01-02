@@ -375,7 +375,7 @@ describe("Inline failed-send recovery strip & shared composer props", () => {
 
     const banner = container.querySelector<HTMLElement>("[data-failed-send]")!;
     expect(banner).not.toBeNull();
-    expect(banner.textContent).toContain("Network timeout");
+    expect(banner.textContent).toContain("took too long");
     expect(textarea.value).toBe("ship it");
     expect(getQuoteDrafts(key)).toHaveLength(1);
 
