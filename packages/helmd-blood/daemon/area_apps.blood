@@ -17,5 +17,19 @@ pub fn area_apps_rpc(
     if m.starts_with("automations.") {
         return automations_rpc_dispatch(mut st, ctx, ws_hub)
     }
+    if m == "apps.list" || m == "apps.get" || m == "apps.create" || m == "apps.edit"
+        || m == "apps.saveDoc" || m == "apps.delete" || m == "apps.history" || m == "apps.version"
+        || m == "apps.undo" || m == "apps.goBack" || m == "apps.bindSlot" || m == "apps.dismissNews"
+        || m == "apps.dismissNotice" || m == "apps.keep"
+    {
+        return apps_store_rpc_dispatch(mut st, ctx, ws_hub)
+    }
+    if m == "mcp.servers.list" || m == "mcp.servers.register" || m == "mcp.servers.remove"
+        || m == "apps.connections" || m == "apps.page" || m == "apps.action" || m == "apps.autoPage"
+        || m == "apps.promoteAutoPage" || m == "apps.check" || m == "apps.recordHistory"
+        || m == "apps.recordComments" || m == "apps.flagIssue"
+    {
+        return apps_runtime_rpc_dispatch(mut st, ctx, ws_hub)
+    }
     AloneRpcDispatch.Unhandled
 }

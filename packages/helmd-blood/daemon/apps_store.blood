@@ -1,0 +1,1431 @@
+namespace helmd_blood
+
+// ============================================================================
+// Unified Apps Storage, Versioning, `StudioOp` Editing, Compression (`gz+b64:`),
+// Static Checking, Company Recalls/Locks, and Store RPCs (`apps.list`, `get`,
+// `create`, `edit`, `saveDoc`, `delete`, `history`, `version`, `undo`, `goBack`,
+// `bindSlot`, `dismissNews`, `dismissNotice`, `keep`).
+// ============================================================================
+
+pub const APP_INLINE_DOC_BYTES: u64 = 16_384u64
+pub const APP_MAX_DOC_BYTES: u64 = 1_048_576u64
+pub const APP_MAX_ENCODED_DOC_BYTES: u64 = 524_288u64
+pub const APP_MAX_VERSIONS: i64 = 200i64
+pub const APP_COMPRESSED_PREFIX: str = "gz+b64:"
+pub const APP_REMOVED_NOTICES_KEY: str = "company.apps.notices"
+
+pub struct ParsedAppDoc {
+    pub schema_version: i64
+    pub id: str
+    pub name: str
+    pub icon: Option<str>
+    pub description: Option<str>
+    pub revision: i64
+    pub home_page_id: str
+    pub connections: Map<str, str>
+    pub pages: Map<str, str>
+    pub components: Map<str, str>
+    pub queries: Map<str, str>
+    pub actions: Map<str, str>
+    pub definitions: Map<str, str>
+    pub has_actions: bool
+    pub has_definitions: bool
+}
+
+pub fn app_sha256_hex(s: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of()))
+}
+
+pub fn app_base_version_id(app_id: str, hub_app_id: str, release: i64) -> str {
+    let h = app_sha256_hex("${app_id}|${hub_app_id}|${std.text.show(release)}")
+    let hb = std.bytes.of_str(h)
+    let pfx = std.text.from_utf8_slice(hb.view_of()[0u64..24u64]) ?? h
+    "ver_base_${pfx}"
+}
+
+pub fn app_hub_local_id(hub_app_id: str) -> str {
+    let h = app_sha256_hex(hub_app_id)
+    let hb = std.bytes.of_str(h)
+    let pfx = std.text.from_utf8_slice(hb.view_of()[0u64..20u64]) ?? h
+    "app_h${pfx}"
+}
+
+pub fn encode_app_doc_for_row(json_s: str) -> Result<str, str> {
+    let raw = std.bytes.of_str(json_s.clone())
+    if raw.len() > APP_MAX_DOC_BYTES {
+        return .Err("This app is too large to save and sync (maximum 1 MB). Trim large code blocks or text and try again.")
+    }
+    if raw.len() <= APP_INLINE_DOC_BYTES {
+        return .Ok(json_s.clone())
+    }
+    let gz = std.compress.gzip.compress(raw.view_of())
+    let b64 = std.enc.base64_str(gz.view_of(), .Standard)
+    let encoded = "${APP_COMPRESSED_PREFIX}${b64}"
+    if encoded.len() > APP_MAX_ENCODED_DOC_BYTES {
+        return .Err("This app is too large to save and sync (maximum 512 KB stored). Trim large code blocks or text and try again.")
+    }
+    .Ok(encoded)
+}
+
+pub fn decode_app_doc_from_row(raw: str) -> Option<str> {
+    if raw.len() == 0u64 { return .None }
+    if raw.starts_with(APP_COMPRESSED_PREFIX) {
+        let rb = std.bytes.of_str(raw)
+        if rb.len() <= 7u64 { return .None }
+        let b64_slice = rb.view_of()[7u64..rb.len()]
+        let dec_res: Option<Vec<u8>> = try std.enc.base64_decode_vec(b64_slice, .Standard)
+        let .Some(gz_bytes) = dec_res else { return .None }
+        let dec = std.compress.gzip.Decoder.new()
+        let out: Vec<u8> = []
+        let r1: Option<(u64, u64)> = try dec.push_bounded(gz_bytes.view_of(), APP_MAX_DOC_BYTES + 65536u64, mut out)
+        if r1 is .None { return .None }
+        let r2: Option<u64> = try dec.finish(mut out)
+        if r2 is .None { return .None }
+        let res_s: Option<str> = try std.text.from_utf8_slice(out.view_of())
+        return res_s
+    }
+    .Some(raw.clone())
+}
+
+pub fn json_cursor_to_canonical(c: std.json.Cursor) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    if helmd_oplog.write_canonical_cursor(c, mut b) {
+        helmd_oplog.bytes_to_str(b)
+    } else {
+        "null"
+    }
+}
+
+priv fn parse_json_obj_map(c: std.json.Cursor) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let cur = c
+    while true {
+        match (try cur.next_field()) {
+            .Ok(.Some(fld)) => {
+                let k = std.text.from_utf8_slice(fld.key_raw) ?? ""
+                if k.len() > 0u64 {
+                    out.insert(k, json_cursor_to_canonical(fld.value))
+                }
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn sorted_keys(m: view Map<str, str>) -> Vec<str> {
+    let ks = m.keys()
+    let n = ks.len()
+    for i in 0u64..n {
+        let j = i + 1u64
+        while j < n {
+            if ks[j] < ks[i] {
+                let t = ks[i].clone()
+                ks[i] = ks[j].clone()
+                ks[j] = t
+            }
+            j += 1u64
+        }
+    }
+    ks
+}
+
+priv fn write_raw_map_json(mut b: std.bytes.Bytes, m: view Map<str, str>) {
+    b.push_byte(123u8)
+    let ks = sorted_keys(m)
+    for i in 0u64..ks.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let k = ks[i].clone()
+        let v = match (try m.get(k.clone())) { .Ok(s) => s, .Err(_) => "null" }
+        b.push_str(std.json.encode(k))
+        b.push_byte(58u8)
+        b.push_str(v)
+    }
+    b.push_byte(125u8)
+}
+
+pub fn create_blank_app_doc(
+    id_opt: Option<str>,
+    name: str,
+    icon_opt: Option<str>,
+    desc_opt: Option<str>,
+    home_opt: Option<str>,
+) -> ParsedAppDoc needs { std.sys.Clock, std.sys.Random } {
+    let id = match id_opt.clone() { .Some(v) => if v.len() > 0u64 { v } else { alone_new_id("app") }, .None => alone_new_id("app") }
+    let home = match home_opt.clone() { .Some(v) => if v.len() > 0u64 { v } else { alone_new_id("pg") }, .None => alone_new_id("pg") }
+    let eff_name = if name.trim().len() > 0u64 { name.trim().clone() } else { "Untitled App" }
+    let pages: Map<str, str> = Map.new()
+    pages.insert(home.clone(), "{\"components\":[],\"name\":\"Home\"}")
+    ParsedAppDoc {
+        schema_version: 1i64,
+        id,
+        name: eff_name,
+        icon: icon_opt.clone(),
+        description: desc_opt.clone(),
+        revision: 0i64,
+        home_page_id: home,
+        connections: Map.new(),
+        pages,
+        components: Map.new(),
+        queries: Map.new(),
+        actions: Map.new(),
+        definitions: Map.new(),
+        has_actions: false,
+        has_definitions: false,
+    }
+}
+
+pub fn parse_app_doc_cursor(c: std.json.Cursor, fallback_id: Option<str>) -> Result<ParsedAppDoc, str> needs { std.sys.Clock, std.sys.Random } {
+    let sv = match (try c.opt_i64("schemaVersion")) { .Ok(.Some(v)) => v, _ => 1i64 }
+    let id = match (try c.opt_str("id")) {
+        .Ok(.Some(v)) => if v.len() > 0u64 { v } else { fallback_id.clone() ?? alone_new_id("app") },
+        _ => fallback_id.clone() ?? alone_new_id("app"),
+    }
+    let name = match (try c.opt_str("name")) {
+        .Ok(.Some(v)) => if v.trim().len() > 0u64 { v.trim().clone() } else { "Untitled App" },
+        _ => "Untitled App",
+    }
+    let icon: Option<str> = match (try c.opt_str("icon")) { .Ok(.Some(v)) => if v.len() > 0u64 { .Some(v) } else { .None }, _ => .None }
+    let description: Option<str> = match (try c.opt_str("description")) { .Ok(.Some(v)) => if v.len() > 0u64 { .Some(v) } else { .None }, _ => .None }
+    let revision = match (try c.opt_i64("revision")) { .Ok(.Some(v)) => if v >= 0i64 { v } else { 0i64 }, _ => 0i64 }
+    let connections = match (try c.opt_field("connections")) { .Ok(.Some(fc)) => parse_json_obj_map(fc), _ => Map.new() }
+    let pages = match (try c.opt_field("pages")) { .Ok(.Some(fc)) => parse_json_obj_map(fc), _ => Map.new() }
+    let components = match (try c.opt_field("components")) { .Ok(.Some(fc)) => parse_json_obj_map(fc), _ => Map.new() }
+    let queries = match (try c.opt_field("queries")) { .Ok(.Some(fc)) => parse_json_obj_map(fc), _ => Map.new() }
+    let (has_actions, actions): (bool, Map<str, str>) = match (try c.opt_field("actions")) {
+        .Ok(.Some(fc)) => { let m = parse_json_obj_map(fc); (m.len() > 0u64, m) },
+        _ => (false, Map.new<str, str>()),
+    }
+    let (has_definitions, definitions): (bool, Map<str, str>) = match (try c.opt_field("definitions")) {
+        .Ok(.Some(fc)) => { let m = parse_json_obj_map(fc); (m.len() > 0u64, m) },
+        _ => (false, Map.new<str, str>()),
+    }
+    let home = match (try c.opt_str("homePageId")) { .Ok(.Some(v)) => v, _ => "" }
+    if home.len() == 0u64 {
+        let pks = sorted_keys(pages)
+        if pks.len() > 0u64 { home = pks[0u64].clone() }
+        else {
+            home = alone_new_id("pg")
+            pages.insert(home.clone(), "{\"components\":[],\"name\":\"Home\"}")
+        }
+    }
+    .Ok(ParsedAppDoc {
+        schema_version: sv, id, name, icon, description, revision, home_page_id: home,
+        connections, pages, components, queries, actions, definitions, has_actions, has_definitions,
+    })
+}
+
+pub fn parse_app_doc_str(raw: str, fallback_id: Option<str>) -> Result<ParsedAppDoc, str> needs { std.sys.Clock, std.sys.Random } {
+    if raw.trim().len() < 2u64 { return .Err("invalid AppDoc JSON") }
+    parse_app_doc_cursor(std.json.Cursor.new(std.bytes.of_str(raw).view_of()), fallback_id)
+}
+
+/// Emit canonical key-sorted JSON matching `canonicalAppJson(doc)` in `@helm/protocol`.
+pub fn encode_canonical_app_doc(d: view ParsedAppDoc) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(123u8)
+    let first = true
+    if d.has_actions && d.actions.len() > 0u64 {
+        b.push_str("\"actions\":")
+        write_raw_map_json(mut b, d.actions)
+        first = false
+    }
+    if !first { b.push_byte(44u8) }
+    b.push_str("\"components\":")
+    write_raw_map_json(mut b, d.components)
+    b.push_str(",\"connections\":")
+    write_raw_map_json(mut b, d.connections)
+    if d.has_definitions && d.definitions.len() > 0u64 {
+        b.push_str(",\"definitions\":")
+        write_raw_map_json(mut b, d.definitions)
+    }
+    if d.description.clone() is .Some(desc) {
+        b.push_str(",\"description\":${std.json.encode(desc)}")
+    }
+    b.push_str(",\"homePageId\":${std.json.encode(d.home_page_id.clone())}")
+    if d.icon.clone() is .Some(ic) {
+        b.push_str(",\"icon\":${std.json.encode(ic)}")
+    }
+    b.push_str(",\"id\":${std.json.encode(d.id.clone())}")
+    b.push_str(",\"name\":${std.json.encode(d.name.clone())}")
+    b.push_str(",\"pages\":")
+    write_raw_map_json(mut b, d.pages)
+    b.push_str(",\"queries\":")
+    write_raw_map_json(mut b, d.queries)
+    b.push_str(",\"revision\":${std.text.show(d.revision)}")
+    b.push_str(",\"schemaVersion\":${std.text.show(d.schema_version)}}")
+    helmd_oplog.bytes_to_str(b)
+}
+
+pub fn hash_app_doc(d: view ParsedAppDoc) -> str {
+    app_sha256_hex(encode_canonical_app_doc(d))
+}
+
+pub fn static_check_app_doc(d: view ParsedAppDoc) -> Vec<str> {
+    let issues: Vec<str> = []
+    if d.name.trim().len() == 0u64 {
+        issues.push("App name cannot be empty.")
+    }
+    if d.pages.len() == 0u64 {
+        issues.push("App must have at least one page.")
+    }
+    if !d.pages.contains(d.home_page_id.clone()) {
+        issues.push("Home page \"${d.home_page_id}\" does not exist.")
+    }
+    // Verify every component referenced on a page exists in `doc.components`
+    let pks = sorted_keys(d.pages)
+    for i in 0u64..pks.len() {
+        let pk = pks[i].clone()
+        if (try d.pages.get(pk.clone())) is .Ok(pj) {
+            let pc = std.json.Cursor.new(std.bytes.of_str(pj).view_of())
+            if (try pc.opt_field("components")) is .Ok(.Some(cc)) {
+                let it = cc
+                while true {
+                    match (try it.next_elem()) {
+                        .Ok(.Some(el)) => {
+                            if (try el.as_str()) is .Ok(cid) {
+                                if !d.components.contains(cid.clone()) {
+                                    issues.push("Page \"${pk}\" references missing component \"${cid}\".")
+                                }
+                            }
+                        },
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    issues
+}
+
+// ============================================================================
+// Company Recalls & Locks Helpers (from `settings` table)
+// ============================================================================
+
+pub fn app_get_whole_recall_reason(db: helmd_sqlite.Db, hub_app_id: str) -> Option<str> needs { helmd_sqlite.Sqlite } {
+    let .Some(vj) = db.get_setting("company.apps.recalledApps") else { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(vj).view_of())
+    let .Ok(.Some(rc)) = (try c.opt_field(hub_app_id)) else { return .None }
+    let reason = match (try rc.opt_str("reason")) { .Ok(.Some(r)) => if r.len() > 0u64 { r } else { "Removed by your company." }, _ => "Removed by your company." }
+    .Some("An admin turned this off: ${reason}")
+}
+
+pub fn app_get_active_locks(db: helmd_sqlite.Db, hub_app_id: str) -> Vec<str> needs { helmd_sqlite.Sqlite } {
+    let out: Vec<str> = []
+    if db.get_setting("company.apps.locks") is .Some(vj) {
+        let c = std.json.Cursor.new(std.bytes.of_str(vj).view_of())
+        if (try c.opt_field(hub_app_id.clone())) is .Ok(.Some(lc)) {
+            let it = lc
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(el)) => if (try el.as_str()) is .Ok(s) { if !str_vec_contains(out, s.clone()) { out.push(s) } },
+                    _ => break,
+                }
+            }
+        }
+    }
+    if db.get_setting("company.setup.state") is .Some(svj) {
+        let sc = std.json.Cursor.new(std.bytes.of_str(svj).view_of())
+        if (try sc.opt_field("itemMeta")) is .Ok(.Some(imc)) {
+            if (try imc.opt_field("app:${hub_app_id}")) is .Ok(.Some(mc)) {
+                if (try mc.opt_field("locked")) is .Ok(.Some(lc)) {
+                    let it = lc
+                    while true {
+                        match (try it.next_elem()) {
+                            .Ok(.Some(el)) => if (try el.as_str()) is .Ok(s) { if !str_vec_contains(out, s.clone()) { out.push(s) } },
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn app_get_part_recalls(db: helmd_sqlite.Db, hub_app_id: str) -> Vec<(str, str, str)> needs { helmd_sqlite.Sqlite } {
+    let out: Vec<(str, str, str)> = []
+    let .Some(vj) = db.get_setting("company.apps.recalls") else { return out }
+    let c = std.json.Cursor.new(std.bytes.of_str(vj).view_of())
+    let .Ok(.Some(rc)) = (try c.opt_field(hub_app_id)) else { return out }
+    let it = rc
+    while true {
+        match (try it.next_elem()) {
+            .Ok(.Some(el)) => {
+                let kind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => continue }
+                let tid = match (try el.opt_str("targetId")) { .Ok(.Some(v)) => v, _ => continue }
+                let reason = match (try el.opt_str("reason")) { .Ok(.Some(v)) => v, _ => "Removed by your company." }
+                out.push((kind, tid, reason))
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+pub fn app_strip_part_recalls(mut doc: ParsedAppDoc, recalls: view Vec<(str, str, str)>) {
+    for i in 0u64..recalls.len() {
+        let (kind, tid, _) = recalls[i].clone()
+        if kind == "component" {
+            let _ = doc.components.remove(tid.clone())
+            let pks = sorted_keys(doc.pages)
+            for pi in 0u64..pks.len() {
+                let pk = pks[pi].clone()
+                if (try doc.pages.get(pk.clone())) is .Ok(pj) {
+                    doc.pages.insert(pk, page_json_remove_component(pj, tid.clone()))
+                }
+            }
+        } else if kind == "action" {
+            let _ = doc.actions.remove(tid)
+        }
+    }
+}
+
+priv fn page_json_get_components(page_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(page_json).view_of())
+    if (try c.opt_field("components")) is .Ok(.Some(cc)) {
+        let it = cc
+        while true {
+            match (try it.next_elem()) {
+                .Ok(.Some(el)) => if (try el.as_str()) is .Ok(s) { out.push(s) },
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+priv fn page_json_with_components(page_json: str, comps: Vec<str>) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(page_json).view_of())
+    let flds = parse_json_obj_map(c)
+    let cb = std.bytes.Bytes.with_capacity(128u64)
+    cb.push_byte(91u8)
+    for i in 0u64..comps.len() {
+        if i > 0u64 { cb.push_byte(44u8) }
+        cb.push_str(std.json.encode(comps[i].clone()))
+    }
+    cb.push_byte(93u8)
+    flds.insert("components", helmd_oplog.bytes_to_str(cb))
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    write_raw_map_json(mut out, flds)
+    helmd_oplog.bytes_to_str(out)
+}
+
+priv fn page_json_remove_component(page_json: str, cid: str) -> str {
+    let cur = page_json_get_components(page_json.clone())
+    let kept: Vec<str> = []
+    let changed = false
+    for i in 0u64..cur.len() {
+        if cur[i] == cid { changed = true }
+        else { kept.push(cur[i].clone()) }
+    }
+    if !changed { return page_json.clone() }
+    page_json_with_components(page_json, kept)
+}
+
+priv fn page_json_insert_component(page_json: str, cid: str, idx_opt: Option<i64>) -> str {
+    let cur = page_json_get_components(page_json.clone())
+    let next: Vec<str> = []
+    let ins_at = match idx_opt {
+        .Some(ix) => if ix < 0i64 { 0u64 } else if ix.to_u64() > cur.len() { cur.len() } else { ix.to_u64() },
+        .None => cur.len(),
+    }
+    let inserted = false
+    for i in 0u64..cur.len() {
+        if i == ins_at {
+            next.push(cid.clone())
+            inserted = true
+        }
+        if cur[i] != cid { next.push(cur[i].clone()) }
+    }
+    if !inserted { next.push(cid.clone()) }
+    page_json_with_components(page_json, next)
+}
+
+/// Apply an array of `StudioOp` objects to `doc` in order.
+pub fn apply_studio_ops_json(mut doc: ParsedAppDoc, ops_cursor: std.json.Cursor) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } {
+    let cur = ops_cursor
+    let summaries: Vec<str> = []
+    let count: u64 = 0u64
+    while true {
+        match (try cur.next_elem()) {
+            .Ok(.Some(op_c)) => {
+                count += 1u64
+                if count > 200u64 { return .Err("Too many operations in one edit (maximum 200).") }
+                let op = match (try op_c.opt_str("op")) { .Ok(.Some(v)) => v, _ => return .Err("op is required") }
+                if op == "setApp" {
+                    if (try op_c.opt_str("name")) is .Ok(.Some(n)) {
+                        let tn = n.trim().clone()
+                        if tn.len() == 0u64 { return .Err("App name cannot be empty.") }
+                        doc.name = tn
+                    }
+                    if (try op_c.opt_field("icon")) is .Ok(.Some(ic)) {
+                        doc.icon = match (try ic.as_str()) { .Ok(s) => if s.len() > 0u64 { .Some(s) } else { .None }, .Err(_) => .None }
+                    }
+                    if (try op_c.opt_field("description")) is .Ok(.Some(dc)) {
+                        doc.description = match (try dc.as_str()) { .Ok(s) => if s.len() > 0u64 { .Some(s) } else { .None }, .Err(_) => .None }
+                    }
+                    summaries.push("Updated app details")
+                } else if op == "upsertConnection" {
+                    let slot = match (try op_c.opt_str("slot")) { .Ok(.Some(v)) => v, _ => return .Err("slot is required") }
+                    let .Ok(.Some(cc)) = (try op_c.opt_field("connection")) else { return .Err("connection is required") }
+                    doc.connections.insert(slot.clone(), json_cursor_to_canonical(cc))
+                    summaries.push("Updated connection ${slot}")
+                } else if op == "removeConnection" {
+                    let slot = match (try op_c.opt_str("slot")) { .Ok(.Some(v)) => v, _ => return .Err("slot is required") }
+                    let _ = doc.connections.remove(slot.clone())
+                    summaries.push("Removed connection ${slot}")
+                } else if op == "addPage" {
+                    let pid = match (try op_c.opt_str("pageId")) { .Ok(.Some(v)) => v, _ => return .Err("pageId is required") }
+                    let pname = match (try op_c.opt_str("name")) { .Ok(.Some(v)) => v, _ => return .Err("page name is required") }
+                    if doc.pages.contains(pid.clone()) { return .Err("Page ${pid} already exists.") }
+                    let pb = std.bytes.Bytes.with_capacity(128u64)
+                    pb.push_str("{\"components\":[],\"name\":${std.json.encode(pname.clone())}")
+                    if (try op_c.opt_field("params")) is .Ok(.Some(prc)) {
+                        pb.push_str(",\"params\":${json_cursor_to_canonical(prc)}")
+                    }
+                    if (try op_c.opt_str("returnTo")) is .Ok(.Some(rt)) {
+                        pb.push_str(",\"returnTo\":${std.json.encode(rt)}")
+                    }
+                    pb.push_byte(125u8)
+                    doc.pages.insert(pid, helmd_oplog.bytes_to_str(pb))
+                    summaries.push("Added page ${pname}")
+                } else if op == "updatePage" {
+                    let pid = match (try op_c.opt_str("pageId")) { .Ok(.Some(v)) => v, _ => return .Err("pageId is required") }
+                    let .Ok(old_p) = (try doc.pages.get(pid.clone())) else { return .Err("Page ${pid} not found.") }
+                    let flds = parse_json_obj_map(std.json.Cursor.new(std.bytes.of_str(old_p).view_of()))
+                    if (try op_c.opt_str("name")) is .Ok(.Some(n)) { flds.insert("name", std.json.encode(n)) }
+                    if (try op_c.opt_field("params")) is .Ok(.Some(prc)) {
+                        let pj = json_cursor_to_canonical(prc)
+                        if pj == "null" { let _ = flds.remove("params") } else { flds.insert("params", pj) }
+                    }
+                    if (try op_c.opt_field("returnTo")) is .Ok(.Some(rtc)) {
+                        let rj = json_cursor_to_canonical(rtc)
+                        if rj == "null" { let _ = flds.remove("returnTo") } else { flds.insert("returnTo", rj) }
+                    }
+                    if (try op_c.opt_field("emptyText")) is .Ok(.Some(ec)) {
+                        let ej = json_cursor_to_canonical(ec)
+                        if ej == "null" { let _ = flds.remove("emptyText") } else { flds.insert("emptyText", ej) }
+                    }
+                    if (try op_c.opt_field("errorText")) is .Ok(.Some(ec)) {
+                        let ej = json_cursor_to_canonical(ec)
+                        if ej == "null" { let _ = flds.remove("errorText") } else { flds.insert("errorText", ej) }
+                    }
+                    let ob = std.bytes.Bytes.with_capacity(256u64)
+                    write_raw_map_json(mut ob, flds)
+                    doc.pages.insert(pid, helmd_oplog.bytes_to_str(ob))
+                    summaries.push("Updated page")
+                } else if op == "removePage" {
+                    let pid = match (try op_c.opt_str("pageId")) { .Ok(.Some(v)) => v, _ => return .Err("pageId is required") }
+                    if pid == doc.home_page_id { return .Err("Cannot remove the home page.") }
+                    if doc.pages.remove(pid.clone()) is .None { return .Err("Page ${pid} not found.") }
+                    summaries.push("Removed page")
+                } else if op == "duplicatePage" {
+                    let spid = match (try op_c.opt_str("sourcePageId")) { .Ok(.Some(v)) => v, _ => return .Err("sourcePageId is required") }
+                    let .Ok(old_p) = (try doc.pages.get(spid)) else { return .Err("Source page not found.") }
+                    let npid = alone_new_id("pg")
+                    let flds = parse_json_obj_map(std.json.Cursor.new(std.bytes.of_str(old_p).view_of()))
+                    if (try op_c.opt_str("name")) is .Ok(.Some(n)) { flds.insert("name", std.json.encode(n)) }
+                    flds.insert("components", "[]")
+                    let ob = std.bytes.Bytes.with_capacity(256u64)
+                    write_raw_map_json(mut ob, flds)
+                    doc.pages.insert(npid, helmd_oplog.bytes_to_str(ob))
+                    summaries.push("Duplicated page")
+                } else if op == "setHome" {
+                    let pid = match (try op_c.opt_str("pageId")) { .Ok(.Some(v)) => v, _ => return .Err("pageId is required") }
+                    if !doc.pages.contains(pid.clone()) { return .Err("Page ${pid} not found.") }
+                    doc.home_page_id = pid
+                    summaries.push("Changed home page")
+                } else if op == "addComponent" {
+                    let pid = match (try op_c.opt_str("pageId")) { .Ok(.Some(v)) => v, _ => return .Err("pageId is required") }
+                    let cid = match (try op_c.opt_str("componentId")) { .Ok(.Some(v)) => v, _ => return .Err("componentId is required") }
+                    let .Ok(.Some(cc)) = (try op_c.opt_field("component")) else { return .Err("component is required") }
+                    let .Ok(pj) = (try doc.pages.get(pid.clone())) else { return .Err("Page ${pid} not found.") }
+                    let idx_opt: Option<i64> = match (try op_c.opt_i64("index")) { .Ok(v) => v, _ => .None }
+                    doc.components.insert(cid.clone(), json_cursor_to_canonical(cc))
+                    doc.pages.insert(pid, page_json_insert_component(pj, cid.clone(), idx_opt))
+                    summaries.push("Added component ${cid}")
+                } else if op == "updateComponent" {
+                    let cid = match (try op_c.opt_str("componentId")) { .Ok(.Some(v)) => v, _ => return .Err("componentId is required") }
+                    let .Ok(.Some(cc)) = (try op_c.opt_field("component")) else { return .Err("component is required") }
+                    if !doc.components.contains(cid.clone()) { return .Err("Component ${cid} not found.") }
+                    doc.components.insert(cid.clone(), json_cursor_to_canonical(cc))
+                    summaries.push("Updated component ${cid}")
+                } else if op == "removeComponent" {
+                    let cid = match (try op_c.opt_str("componentId")) { .Ok(.Some(v)) => v, _ => return .Err("componentId is required") }
+                    if doc.components.remove(cid.clone()) is .None { return .Err("Component ${cid} not found.") }
+                    let pks = sorted_keys(doc.pages)
+                    for pi in 0u64..pks.len() {
+                        let pk = pks[pi].clone()
+                        if (try doc.pages.get(pk.clone())) is .Ok(pj) {
+                            doc.pages.insert(pk, page_json_remove_component(pj, cid.clone()))
+                        }
+                    }
+                    summaries.push("Removed component ${cid}")
+                } else if op == "moveComponent" {
+                    let cid = match (try op_c.opt_str("componentId")) { .Ok(.Some(v)) => v, _ => return .Err("componentId is required") }
+                    let idx = match (try op_c.opt_i64("index")) { .Ok(.Some(v)) => v, _ => 0i64 }
+                    let target_p = match (try op_c.opt_str("targetPageId")) { .Ok(.Some(v)) => v, _ => doc.home_page_id.clone() }
+                    let pks = sorted_keys(doc.pages)
+                    for pi in 0u64..pks.len() {
+                        let pk = pks[pi].clone()
+                        if (try doc.pages.get(pk.clone())) is .Ok(pj) {
+                            doc.pages.insert(pk, page_json_remove_component(pj, cid.clone()))
+                        }
+                    }
+                    if (try doc.pages.get(target_p.clone())) is .Ok(tpj) {
+                        doc.pages.insert(target_p, page_json_insert_component(tpj, cid, .Some(idx)))
+                    }
+                    summaries.push("Moved component")
+                } else if op == "duplicateComponent" {
+                    let scid = match (try op_c.opt_str("sourceComponentId")) { .Ok(.Some(v)) => v, _ => return .Err("sourceComponentId is required") }
+                    let .Ok(cj) = (try doc.components.get(scid)) else { return .Err("Component not found.") }
+                    let ncid = alone_new_id("cmp")
+                    doc.components.insert(ncid.clone(), cj)
+                    if (try doc.pages.get(doc.home_page_id.clone())) is .Ok(hpj) {
+                        doc.pages.insert(doc.home_page_id.clone(), page_json_insert_component(hpj, ncid, .None))
+                    }
+                    summaries.push("Duplicated component")
+                } else if op == "upsertAction" {
+                    let aid = match (try op_c.opt_str("actionId")) { .Ok(.Some(v)) => v, _ => return .Err("actionId is required") }
+                    let .Ok(.Some(ac)) = (try op_c.opt_field("action")) else { return .Err("action is required") }
+                    doc.has_actions = true
+                    doc.actions.insert(aid.clone(), json_cursor_to_canonical(ac))
+                    summaries.push("Updated action ${aid}")
+                } else if op == "removeAction" {
+                    let aid = match (try op_c.opt_str("actionId")) { .Ok(.Some(v)) => v, _ => return .Err("actionId is required") }
+                    let _ = doc.actions.remove(aid.clone())
+                    summaries.push("Removed action ${aid}")
+                } else if op == "upsertDefinition" {
+                    let did = match (try op_c.opt_str("definitionId")) { .Ok(.Some(v)) => v, _ => return .Err("definitionId is required") }
+                    let .Ok(.Some(dc)) = (try op_c.opt_field("definition")) else { return .Err("definition is required") }
+                    doc.has_definitions = true
+                    doc.definitions.insert(did.clone(), json_cursor_to_canonical(dc))
+                    summaries.push("Updated definition ${did}")
+                } else if op == "removeDefinition" {
+                    let did = match (try op_c.opt_str("definitionId")) { .Ok(.Some(v)) => v, _ => return .Err("definitionId is required") }
+                    let _ = doc.definitions.remove(did.clone())
+                    summaries.push("Removed definition ${did}")
+                } else if op == "upsertQuery" {
+                    let qid = match (try op_c.opt_str("queryId")) { .Ok(.Some(v)) => v, _ => return .Err("queryId is required") }
+                    let .Ok(.Some(qc)) = (try op_c.opt_field("query")) else { return .Err("query is required") }
+                    doc.queries.insert(qid.clone(), json_cursor_to_canonical(qc))
+                    summaries.push("Updated query ${qid}")
+                } else if op == "removeQuery" {
+                    let qid = match (try op_c.opt_str("queryId")) { .Ok(.Some(v)) => v, _ => return .Err("queryId is required") }
+                    let _ = doc.queries.remove(qid.clone())
+                    summaries.push("Removed query ${qid}")
+                } else {
+                    return .Err("Unknown edit operation: ${op}")
+                }
+            },
+            _ => break,
+        }
+    }
+    if count == 0u64 { return .Err("ops must contain at least one operation") }
+    .Ok(if summaries.len() > 0u64 { std.text.join(summaries, "; ") } else { "Updated app" })
+}
+
+// ============================================================================
+// Core DB Read/Write Helpers (`apps`, `app_versions`)
+// ============================================================================
+
+pub struct AppRowData {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub about: str
+    pub head_version_id: Option<str>
+    pub published_version_id: Option<str>
+    pub published_at: Option<str>
+    pub origin_json: Option<str>
+    pub conflicts_json: str
+    pub slot_bindings_json: str
+    pub news_json: Option<str>
+    pub created_at: str
+    pub updated_at: str
+    pub deleted_at: Option<str>
+}
+
+pub struct AppVersionRowData {
+    pub id: str
+    pub app_id: str
+    pub parent_id: Option<str>
+    pub parent2_id: Option<str>
+    pub at: str
+    pub by: str
+    pub words: str
+    pub origin_json: Option<str>
+    pub doc_hash: str
+    pub doc_json: Option<str>
+    pub is_base: bool
+}
+
+pub fn app_load_row(db: helmd_sqlite.Db, app_id: str, include_deleted: bool) -> Option<AppRowData> needs { helmd_sqlite.Sqlite } {
+    let sql = if include_deleted {
+        "SELECT id, name, icon, about, head_version_id, published_version_id, published_at, origin_json, conflicts_json, slot_bindings_json, news_json, created_at, updated_at, deleted_at FROM apps WHERE id = ? LIMIT 1"
+    } else {
+        "SELECT id, name, icon, about, head_version_id, published_version_id, published_at, origin_json, conflicts_json, slot_bindings_json, news_json, created_at, updated_at, deleted_at FROM apps WHERE id = ? AND deleted_at IS NULL LIMIT 1"
+    }
+    let .Some(rb) = db.query_rows_bin(sql, "[${std.json.encode(app_id)}]") else { return .None }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .None }
+    let (id, p1) = helmd_oplog.bin_str(rv, 8u64)
+    let (name, p2) = helmd_oplog.bin_str(rv, p1)
+    let (icon, p3) = helmd_oplog.bin_str(rv, p2)
+    let (about, p4) = helmd_oplog.bin_str(rv, p3)
+    let (hvid, p5) = helmd_oplog.bin_opt_str(rv, p4)
+    let (pvid, p6) = helmd_oplog.bin_opt_str(rv, p5)
+    let (pat, p7) = helmd_oplog.bin_opt_str(rv, p6)
+    let (oj, p8) = helmd_oplog.bin_opt_str(rv, p7)
+    let (cj, p9) = helmd_oplog.bin_str(rv, p8)
+    let (sbj, p10) = helmd_oplog.bin_str(rv, p9)
+    let (nj, p11) = helmd_oplog.bin_opt_str(rv, p10)
+    let (cat, p12) = helmd_oplog.bin_str(rv, p11)
+    let (uat, p13) = helmd_oplog.bin_str(rv, p12)
+    let (dat, _) = helmd_oplog.bin_opt_str(rv, p13)
+    .Some(AppRowData {
+        id, name, icon, about, head_version_id: hvid, published_version_id: pvid, published_at: pat,
+        origin_json: oj, conflicts_json: cj, slot_bindings_json: sbj, news_json: nj,
+        created_at: cat, updated_at: uat, deleted_at: dat,
+    })
+}
+
+pub fn app_list_rows(db: helmd_sqlite.Db, include_deleted: bool) -> Vec<AppRowData> needs { helmd_sqlite.Sqlite } {
+    let out: Vec<AppRowData> = []
+    let sql = if include_deleted {
+        "SELECT id, name, icon, about, head_version_id, published_version_id, published_at, origin_json, conflicts_json, slot_bindings_json, news_json, created_at, updated_at, deleted_at FROM apps ORDER BY updated_at DESC, id ASC"
+    } else {
+        "SELECT id, name, icon, about, head_version_id, published_version_id, published_at, origin_json, conflicts_json, slot_bindings_json, news_json, created_at, updated_at, deleted_at FROM apps WHERE deleted_at IS NULL ORDER BY updated_at DESC, id ASC"
+    }
+    let .Some(rb) = db.query_rows_bin(sql, "[]") else { return out }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 { return out }
+    let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+    let pos: u64 = 8u64
+    for _r in 0u64..nrows {
+        let (id, p1) = helmd_oplog.bin_str(rv, pos)
+        let (name, p2) = helmd_oplog.bin_str(rv, p1)
+        let (icon, p3) = helmd_oplog.bin_str(rv, p2)
+        let (about, p4) = helmd_oplog.bin_str(rv, p3)
+        let (hvid, p5) = helmd_oplog.bin_opt_str(rv, p4)
+        let (pvid, p6) = helmd_oplog.bin_opt_str(rv, p5)
+        let (pat, p7) = helmd_oplog.bin_opt_str(rv, p6)
+        let (oj, p8) = helmd_oplog.bin_opt_str(rv, p7)
+        let (cj, p9) = helmd_oplog.bin_str(rv, p8)
+        let (sbj, p10) = helmd_oplog.bin_str(rv, p9)
+        let (nj, p11) = helmd_oplog.bin_opt_str(rv, p10)
+        let (cat, p12) = helmd_oplog.bin_str(rv, p11)
+        let (uat, p13) = helmd_oplog.bin_str(rv, p12)
+        let (dat, p14) = helmd_oplog.bin_opt_str(rv, p13)
+        pos = p14
+        out.push(AppRowData {
+            id, name, icon, about, head_version_id: hvid, published_version_id: pvid, published_at: pat,
+            origin_json: oj, conflicts_json: cj, slot_bindings_json: sbj, news_json: nj,
+            created_at: cat, updated_at: uat, deleted_at: dat,
+        })
+    }
+    out
+}
+
+pub fn app_load_version_row(db: helmd_sqlite.Db, ver_id: str) -> Option<AppVersionRowData> needs { helmd_sqlite.Sqlite } {
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT id, app_id, parent_id, parent2_id, at, by, words, origin_json, doc_hash, doc_json, is_base FROM app_versions WHERE id = ? LIMIT 1",
+        "[${std.json.encode(ver_id)}]",
+    ) else { return .None }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 { return .None }
+    let (id, p1) = helmd_oplog.bin_str(rv, 8u64)
+    let (aid, p2) = helmd_oplog.bin_str(rv, p1)
+    let (pid, p3) = helmd_oplog.bin_opt_str(rv, p2)
+    let (p2id, p4) = helmd_oplog.bin_opt_str(rv, p3)
+    let (at, p5) = helmd_oplog.bin_str(rv, p4)
+    let (by, p6) = helmd_oplog.bin_str(rv, p5)
+    let (words, p7) = helmd_oplog.bin_str(rv, p6)
+    let (oj, p8) = helmd_oplog.bin_opt_str(rv, p7)
+    let (dh, p9) = helmd_oplog.bin_str(rv, p8)
+    let (dj, p10) = helmd_oplog.bin_opt_str(rv, p9)
+    let (ib, _) = helmd_oplog.bin_i64(rv, p10)
+    .Some(AppVersionRowData {
+        id, app_id: aid, parent_id: pid, parent2_id: p2id, at, by, words,
+        origin_json: oj, doc_hash: dh, doc_json: dj, is_base: ib != 0i64,
+    })
+}
+
+pub fn app_load_head_doc(db: helmd_sqlite.Db, app: AppRowData) -> Option<(AppVersionRowData, ParsedAppDoc)> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let .Some(hvid) = app.head_version_id else { return .None }
+    let .Some(vr) = app_load_version_row(db, hvid) else { return .None }
+    let .Some(raw_dj) = vr.doc_json.clone() else { return .None }
+    let .Some(plain) = decode_app_doc_from_row(raw_dj) else { return .None }
+    match parse_app_doc_str(plain, .Some(app.id.clone())) {
+        .Ok(d) => .Some((vr, d)),
+        .Err(_) => .None,
+    }
+}
+
+pub fn app_origin_hub_id(origin_json: Option<str>) -> Option<str> {
+    let .Some(oj) = origin_json else { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(oj).view_of())
+    match (try c.opt_str("hubAppId")) { .Ok(.Some(v)) => if v.len() > 0u64 { .Some(v) } else { .None }, _ => .None }
+}
+
+pub fn encode_version_summary_json(v: AppVersionRowData) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "id", v.id, true)
+    json_push_kv_str(mut b, "appId", v.app_id, false)
+    match v.parent_id { .Some(p) => json_push_kv_str(mut b, "parentId", p, false), .None => b.push_str(",\"parentId\":null") }
+    match v.parent2_id { .Some(p) => json_push_kv_str(mut b, "parent2Id", p, false), .None => b.push_str(",\"parent2Id\":null") }
+    json_push_kv_str(mut b, "at", v.at, false)
+    json_push_kv_str(mut b, "by", v.by, false)
+    json_push_kv_str(mut b, "words", v.words, false)
+    match v.origin_json { .Some(o) => json_push_kv_raw(mut b, "origin", o, false), .None => b.push_str(",\"origin\":null") }
+    json_push_kv_str(mut b, "docHash", v.doc_hash, false)
+    json_push_kv_bool(mut b, "isBase", v.is_base, false)
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+pub fn encode_app_summary_json(app: AppRowData, page_count: u64) -> str {
+    let conflict_count: u64 = 0u64
+    let cc = std.json.Cursor.new(std.bytes.of_str(app.conflicts_json.clone()).view_of())
+    while true {
+        match (try cc.next_elem()) { .Ok(.Some(_)) => conflict_count += 1u64, _ => break }
+    }
+    let has_news = match app.news_json.clone() {
+        .Some(nj) => {
+            if nj.len() <= 2u64 || nj == "null" { false }
+            else {
+                let nc = std.json.Cursor.new(std.bytes.of_str(nj).view_of())
+                match (try nc.opt_str("dismissedAt")) { .Ok(.Some(da)) => da.len() == 0u64, _ => true }
+            }
+        },
+        .None => false,
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "id", app.id, true)
+    json_push_kv_str(mut b, "name", app.name, false)
+    json_push_kv_str(mut b, "icon", app.icon, false)
+    json_push_kv_str(mut b, "about", app.about, false)
+    match app.head_version_id { .Some(v) => json_push_kv_str(mut b, "headVersionId", v, false), .None => b.push_str(",\"headVersionId\":null") }
+    match app.origin_json { .Some(v) => json_push_kv_raw(mut b, "origin", v, false), .None => b.push_str(",\"origin\":null") }
+    json_push_kv_raw(mut b, "conflicts", if app.conflicts_json.len() > 0u64 { app.conflicts_json } else { "[]" }, false)
+    json_push_kv_raw(mut b, "slotBindings", if app.slot_bindings_json.len() > 0u64 { app.slot_bindings_json } else { "{}" }, false)
+    match app.news_json { .Some(v) => json_push_kv_raw(mut b, "news", v, false), .None => b.push_str(",\"news\":null") }
+    json_push_kv_str(mut b, "createdAt", app.created_at, false)
+    json_push_kv_str(mut b, "updatedAt", app.updated_at, false)
+    if app.deleted_at is .Some(da) {
+        if da.len() > 0u64 { json_push_kv_str(mut b, "deletedAt", da, false) }
+    }
+    json_push_kv_bool(mut b, "hasNews", has_news, false)
+    json_push_kv_i64(mut b, "conflictCount", conflict_count.to_i64(), false)
+    json_push_kv_i64(mut b, "pageCount", page_count.to_i64(), false)
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+pub fn app_commit_version_row(
+    mut st: AloneState,
+    ver_id: str,
+    app_id: str,
+    parent_id: Option<str>,
+    parent2_id: Option<str>,
+    at: str,
+    by: str,
+    words: str,
+    origin_json: Option<str>,
+    doc: view ParsedAppDoc,
+    is_base: bool,
+) -> Result<AppVersionRowData, str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let canon = encode_canonical_app_doc(doc)
+    let doc_hash = app_sha256_hex(canon.clone())
+    let encoded_doc = match encode_app_doc_for_row(canon) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let vf = std.bytes.Bytes.with_capacity(encoded_doc.len() + 256u64)
+    vf.push_byte(123u8)
+    json_push_kv_str(mut vf, "id", ver_id.clone(), true)
+    json_push_kv_str(mut vf, "app_id", app_id.clone(), false)
+    match parent_id.clone() { .Some(p) => json_push_kv_str(mut vf, "parent_id", p, false), .None => vf.push_str(",\"parent_id\":null") }
+    match parent2_id.clone() { .Some(p) => json_push_kv_str(mut vf, "parent2_id", p, false), .None => vf.push_str(",\"parent2_id\":null") }
+    json_push_kv_str(mut vf, "at", at.clone(), false)
+    json_push_kv_str(mut vf, "by", by.clone(), false)
+    json_push_kv_str(mut vf, "words", words.clone(), false)
+    match origin_json.clone() { .Some(o) => json_push_kv_str(mut vf, "origin_json", o, false), .None => vf.push_str(",\"origin_json\":null") }
+    json_push_kv_str(mut vf, "doc_hash", doc_hash.clone(), false)
+    json_push_kv_str(mut vf, "doc_json", encoded_doc.clone(), false)
+    json_push_kv_i64(mut vf, "is_base", if is_base { 1i64 } else { 0i64 }, false)
+    vf.push_byte(125u8)
+    match st.eng.commit("app_versions", ver_id.clone(), "upsert", helmd_oplog.bytes_to_str(vf), false, .None, .None) {
+        .Ok(_) => .Ok(AppVersionRowData {
+            id: ver_id.clone(), app_id: app_id.clone(), parent_id: parent_id.clone(), parent2_id: parent2_id.clone(),
+            at: at.clone(), by: by.clone(), words: words.clone(),
+            origin_json: origin_json.clone(), doc_hash, doc_json: .Some(encoded_doc), is_base,
+        }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn app_store_create_internal(
+    mut st: AloneState,
+    doc_in: ParsedAppDoc,
+    by: str,
+    words: str,
+    origin_json: Option<str>,
+) -> Result<(AppRowData, AppVersionRowData, ParsedAppDoc), str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let doc = doc_in.clone()
+    if app_origin_hub_id(origin_json.clone()) is .Some(hid) {
+        if app_get_whole_recall_reason(st.eng.db, hid.clone()) is .Some(r) {
+            return .Err("FORBIDDEN:${r}")
+        }
+        let recalls = app_get_part_recalls(st.eng.db, hid)
+        if recalls.len() > 0u64 { app_strip_part_recalls(mut doc, recalls) }
+    }
+    let issues = static_check_app_doc(doc)
+    if issues.len() > 0u64 { return .Err(issues[0u64].clone()) }
+    let at = alone_now_iso()
+    let vid = alone_new_id("ver")
+    let ver = match app_commit_version_row(mut st, vid.clone(), doc.id.clone(), .None, .None, at.clone(), by, words, origin_json.clone(), doc, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let af = std.bytes.Bytes.with_capacity(512u64)
+    af.push_byte(123u8)
+    json_push_kv_str(mut af, "id", doc.id.clone(), true)
+    json_push_kv_str(mut af, "name", doc.name.clone(), false)
+    json_push_kv_str(mut af, "icon", doc.icon.clone() ?? "", false)
+    json_push_kv_str(mut af, "about", doc.description.clone() ?? "", false)
+    json_push_kv_str(mut af, "head_version_id", vid, false)
+    af.push_str(",\"published_version_id\":null,\"published_at\":null")
+    match origin_json.clone() { .Some(o) => json_push_kv_str(mut af, "origin_json", o, false), .None => af.push_str(",\"origin_json\":null") }
+    json_push_kv_str(mut af, "conflicts_json", "[]", false)
+    json_push_kv_str(mut af, "slot_bindings_json", "{}", false)
+    af.push_str(",\"news_json\":null")
+    json_push_kv_str(mut af, "created_at", at.clone(), false)
+    json_push_kv_str(mut af, "updated_at", at.clone(), false)
+    af.push_str(",\"deleted_at\":null}")
+    if st.eng.commit("apps", doc.id.clone(), "upsert", helmd_oplog.bytes_to_str(af), false, .None, .None) is .Err(e) {
+        return .Err(e)
+    }
+    // Store immutable company release base snapshot when `origin` is present
+    if origin_json.clone() is .Some(oj) {
+        let oc = std.json.Cursor.new(std.bytes.of_str(oj.clone()).view_of())
+        let hid = match (try oc.opt_str("hubAppId")) { .Ok(.Some(v)) => v, _ => "" }
+        let rel = match (try oc.opt_i64("release")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        if hid.len() > 0u64 {
+            let bvid = app_base_version_id(doc.id.clone(), hid, rel)
+            let _ = app_commit_version_row(mut st, bvid, doc.id.clone(), .None, .None, at, "company", "Company release ${std.text.show(rel)}", .Some(oj), doc, true)
+        }
+    }
+    let .Some(app) = app_load_row(st.eng.db, doc.id.clone(), false) else { return .Err("failed to reload created app") }
+    .Ok((app, ver, doc))
+}
+
+pub fn app_store_commit_next(
+    mut st: AloneState,
+    app: AppRowData,
+    doc: ParsedAppDoc,
+    by: str,
+    words: str,
+    origin_opt: Option<str>,
+    conflicts_opt: Option<str>,
+    news_opt: Option<str>,
+) -> Result<(AppRowData, AppVersionRowData, ParsedAppDoc), str> needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let eff_origin: Option<str> = match origin_opt.clone() { .Some(o) => .Some(o), .None => app.origin_json.clone() }
+    let at = alone_now_iso()
+    let vid = alone_new_id("ver")
+    let ver = match app_commit_version_row(mut st, vid.clone(), app.id.clone(), app.head_version_id.clone(), .None, at.clone(), by, words, eff_origin.clone(), doc, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let pf = std.bytes.Bytes.with_capacity(512u64)
+    pf.push_byte(123u8)
+    json_push_kv_str(mut pf, "name", doc.name.clone(), true)
+    json_push_kv_str(mut pf, "icon", doc.icon.clone() ?? app.icon.clone(), false)
+    json_push_kv_str(mut pf, "about", doc.description.clone() ?? app.about.clone(), false)
+    json_push_kv_str(mut pf, "head_version_id", vid, false)
+    match eff_origin { .Some(o) => json_push_kv_str(mut pf, "origin_json", o, false), .None => pf.push_str(",\"origin_json\":null") }
+    if conflicts_opt is .Some(cj) { json_push_kv_str(mut pf, "conflicts_json", cj, false) }
+    if news_opt is .Some(nj) {
+        if nj == "null" { pf.push_str(",\"news_json\":null") }
+        else { json_push_kv_str(mut pf, "news_json", nj, false) }
+    }
+    json_push_kv_str(mut pf, "updated_at", at, false)
+    pf.push_str(",\"deleted_at\":null}")
+    if st.eng.commit("apps", app.id.clone(), "patch", helmd_oplog.bytes_to_str(pf), false, .None, .None) is .Err(e) {
+        return .Err(e)
+    }
+    let .Some(updated) = app_load_row(st.eng.db, app.id, false) else { return .Err("failed to reload app") }
+    .Ok((updated, ver, doc.clone()))
+}
+
+pub fn app_list_removed_notices_json(db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite } {
+    match db.get_setting(APP_REMOVED_NOTICES_KEY) {
+        .Some(vj) => if vj.trim().starts_with("[") { vj } else { "[]" },
+        .None => "[]",
+    }
+}
+
+/// Dispatch all 14 Apps Store RPCs.
+pub fn apps_store_rpc_dispatch(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host } {
+    let m = ctx.method
+    let id = ctx.id
+    let pc = std.json.Cursor.new(std.bytes.of_str(ctx.params_raw.clone()).view_of())
+
+    // 1. `apps.list`
+    if m == "apps.list" {
+        let inc_del = match (try pc.opt_bool("includeDeleted")) { .Ok(.Some(v)) => v, _ => false }
+        let rows = app_list_rows(st.eng.db, inc_del)
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"items\":[")
+        for i in 0u64..rows.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let app = rows[i].clone()
+            let pcnt = match app_load_head_doc(st.eng.db, app.clone()) {
+                .Some((_, d)) => d.pages.len(),
+                .None => 0u64,
+            }
+            out.push_str(encode_app_summary_json(app, pcnt))
+        }
+        out.push_str("],\"notices\":${app_list_removed_notices_json(st.eng.db)}}")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out))))
+    }
+
+    // 2. `apps.get`
+    if m == "apps.get" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        if app_origin_hub_id(app.origin_json.clone()) is .Some(hid) {
+            if app_get_whole_recall_reason(st.eng.db, hid) is .Some(r) {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", r)))
+            }
+        }
+        let .Some((ver, doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let res = "{\"summary\":${encode_app_summary_json(app, doc.pages.len())},\"doc\":${encode_canonical_app_doc(doc)},\"version\":${encode_version_summary_json(ver)}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 3. `apps.create`
+    if m == "apps.create" {
+        let name = match (try pc.opt_str("name")) {
+            .Ok(.Some(v)) => v.trim().clone(),
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name is required"))),
+        }
+        let icon: Option<str> = match (try pc.opt_str("icon")) { .Ok(.Some(v)) => if v.len() > 0u64 { .Some(v) } else { .None }, _ => .None }
+        let desc: Option<str> = match (try pc.opt_str("description")) { .Ok(.Some(v)) => if v.len() > 0u64 { .Some(v) } else { .None }, _ => .None }
+        let words_opt: Option<str> = match (try pc.opt_str("words")) { .Ok(v) => v, _ => .None }
+        let origin_opt: Option<str> = match (try pc.opt_field("origin")) {
+            .Ok(.Some(oc)) => { let j = json_cursor_to_canonical(oc); if j != "null" { .Some(j) } else { .None } },
+            _ => .None,
+        }
+        let doc = match (try pc.opt_field("doc")) {
+            .Ok(.Some(dc)) => {
+                match parse_app_doc_cursor(dc, .None) {
+                    .Ok(d0) => {
+                        let d = d0
+                        if name.len() > 0u64 { d.name = name.clone() }
+                        if icon.clone() is .Some(ic) { d.icon = .Some(ic) }
+                        if desc.clone() is .Some(ds) { d.description = .Some(ds) }
+                        d
+                    },
+                    .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+                }
+            },
+            _ => create_blank_app_doc(.None, name.clone(), icon, desc, .None),
+        }
+        let words = words_opt ?? "Created \"${doc.name}\""
+        match app_store_create_internal(mut st, doc, "me", words, origin_opt) {
+            .Ok((app, ver, d)) => {
+                let sum = encode_app_summary_json(app, d.pages.len())
+                let res = "{\"summary\":${sum.clone()},\"doc\":${encode_canonical_app_doc(d)},\"version\":${encode_version_summary_json(ver)}}"
+                let ev = "{\"type\":\"app.created\",\"summary\":${sum}}"
+                return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, res), .Some(("apps", "app.created", ev))))
+            },
+            .Err(e) => {
+                if e.starts_with("FORBIDDEN:") {
+                    let eb = std.bytes.of_str(e)
+                    let msg = std.text.from_utf8_slice(eb.view_of()[10u64..eb.len()]) ?? "Forbidden"
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", msg)))
+                }
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e)))
+            },
+        }
+    }
+
+    // 4. `apps.edit`
+    if m == "apps.edit" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let base_rev = match (try pc.opt_i64("baseRevision")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "baseRevision is required"))),
+        }
+        let .Ok(.Some(ops_c)) = (try pc.opt_field("ops")) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "ops is required")))
+        }
+        let words_in: Option<str> = match (try pc.opt_str("words")) { .Ok(v) => v, _ => .None }
+        let by = match (try pc.opt_str("by")) { .Ok(.Some(v)) => v, _ => "me" }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"not_found\",\"message\":${std.json.encode("App ${app_id} was not found.")}}")))
+        }
+        let .Some((_, cur_doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"not_found\",\"message\":${std.json.encode("App ${app_id} has no readable version.")}}")))
+        }
+        if cur_doc.revision != base_rev {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"conflict\",\"message\":\"App was updated concurrently.\",\"currentDoc\":${encode_canonical_app_doc(cur_doc)}}")))
+        }
+        let next_doc = cur_doc.clone()
+        let auto_words = match apply_studio_ops_json(mut next_doc, ops_c) {
+            .Ok(w) => w,
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"validation\",\"message\":${std.json.encode(e)},\"issues\":[]}"))),
+        }
+        next_doc.revision = cur_doc.revision + 1i64
+        let issues = static_check_app_doc(next_doc)
+        if issues.len() > 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"validation\",\"message\":${std.json.encode(issues[0u64].clone())},\"issues\":[]}")))
+        }
+        let eff_words = match words_in { .Some(w) => if w.trim().len() > 0u64 { w.trim().clone() } else { auto_words }, .None => auto_words }
+        match app_store_commit_next(mut st, app, next_doc, by, eff_words, .None, .None, .None) {
+            .Ok((uapp, uver, udoc)) => {
+                let sum = encode_app_summary_json(uapp, udoc.pages.len())
+                let res = "{\"ok\":true,\"summary\":${sum.clone()},\"doc\":${encode_canonical_app_doc(udoc)},\"version\":${encode_version_summary_json(uver)}}"
+                let ev = "{\"type\":\"app.updated\",\"summary\":${sum}}"
+                return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, res), .Some(("apps", "app.updated", ev))))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"validation\",\"message\":${std.json.encode(e)}}"))),
+        }
+    }
+
+    // 5. `apps.saveDoc`
+    if m == "apps.saveDoc" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let .Ok(.Some(dc)) = (try pc.opt_field("doc")) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "doc is required")))
+        }
+        let words_in: Option<str> = match (try pc.opt_str("words")) { .Ok(v) => v, _ => .None }
+        let by = match (try pc.opt_str("by")) { .Ok(.Some(v)) => v, _ => "me" }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let .Some((_, cur_doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} has no readable version.")))
+        }
+        let .Ok(next_doc0) = parse_app_doc_cursor(dc, .Some(app_id.clone())) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"validation\",\"message\":\"Invalid app document\",\"issues\":[]}")))
+        }
+        let next_doc = next_doc0
+        next_doc.id = app_id
+        next_doc.revision = cur_doc.revision + 1i64
+        let issues = static_check_app_doc(next_doc)
+        if issues.len() > 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"validation\",\"message\":${std.json.encode(issues[0u64].clone())},\"issues\":[]}")))
+        }
+        let eff_words = match words_in { .Some(w) => if w.trim().len() > 0u64 { w.trim().clone() } else { "Updated app" }, .None => "Updated app" }
+        match app_store_commit_next(mut st, app, next_doc, by, eff_words, .None, .None, .None) {
+            .Ok((uapp, uver, udoc)) => {
+                let sum = encode_app_summary_json(uapp, udoc.pages.len())
+                let res = "{\"ok\":true,\"summary\":${sum.clone()},\"doc\":${encode_canonical_app_doc(udoc)},\"version\":${encode_version_summary_json(uver)}}"
+                let ev = "{\"type\":\"app.updated\",\"summary\":${sum}}"
+                return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, res), .Some(("apps", "app.updated", ev))))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"reason\":\"validation\",\"message\":${std.json.encode(e)},\"issues\":[]}"))),
+        }
+    }
+
+    // 6. `apps.delete`
+    if m == "apps.delete" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let existed = app_load_row(st.eng.db, app_id.clone(), false) is .Some(_)
+        if existed {
+            let now = alone_now_iso()
+            let _ = st.eng.commit("apps", app_id.clone(), "patch", "{\"deleted_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}", false, .None, .None)
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"deleted\":${if existed { "true" } else { "false" }}}")))
+    }
+
+    // 7. `apps.history`
+    if m == "apps.history" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let lim = match (try pc.opt_i64("limit")) { .Ok(.Some(v)) => if v > 0i64 { v } else { 100i64 }, _ => 100i64 }
+        if app_load_row(st.eng.db, app_id.clone(), true) is .None {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"items\":[")
+        if st.eng.db.query_rows_bin(
+            "SELECT id, app_id, parent_id, parent2_id, at, by, words, origin_json, doc_hash, doc_json, is_base FROM app_versions WHERE app_id = ? AND is_base = 0 ORDER BY at DESC, id DESC LIMIT ?",
+            "[${std.json.encode(app_id)},${std.text.show(lim)}]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    if r > 0u64 { out.push_byte(44u8) }
+                    let (vid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (aid, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (pid, p3) = helmd_oplog.bin_opt_str(rv, p2)
+                    let (p2id, p4) = helmd_oplog.bin_opt_str(rv, p3)
+                    let (at, p5) = helmd_oplog.bin_str(rv, p4)
+                    let (by, p6) = helmd_oplog.bin_str(rv, p5)
+                    let (words, p7) = helmd_oplog.bin_str(rv, p6)
+                    let (oj, p8) = helmd_oplog.bin_opt_str(rv, p7)
+                    let (dh, p9) = helmd_oplog.bin_str(rv, p8)
+                    let (dj, p10) = helmd_oplog.bin_opt_str(rv, p9)
+                    let (ib, p11) = helmd_oplog.bin_i64(rv, p10)
+                    pos = p11
+                    out.push_str(encode_version_summary_json(AppVersionRowData {
+                        id: vid, app_id: aid, parent_id: pid, parent2_id: p2id, at, by, words,
+                        origin_json: oj, doc_hash: dh, doc_json: dj, is_base: ib != 0i64,
+                    }))
+                }
+            }
+        }
+        out.push_str("]}")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out))))
+    }
+
+    // 8. `apps.version`
+    if m == "apps.version" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let ver_id = match (try pc.opt_str("versionId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "versionId is required"))),
+        }
+        let .Some(vr) = app_load_version_row(st.eng.db, ver_id.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Version ${ver_id} was not found for app ${app_id}.")))
+        }
+        if vr.app_id != app_id {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Version ${ver_id} was not found for app ${app_id}.")))
+        }
+        let .Some(raw_dj) = vr.doc_json.clone() else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Version ${ver_id} has no document.")))
+        }
+        let .Some(plain) = decode_app_doc_from_row(raw_dj) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "Failed to decode version document.")))
+        }
+        let .Ok(doc) = parse_app_doc_str(plain, .Some(app_id)) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "Invalid version document.")))
+        }
+        let res = "{\"version\":${encode_version_summary_json(vr)},\"doc\":${encode_canonical_app_doc(doc)}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 9. `apps.undo`
+    if m == "apps.undo" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), true) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        if app_origin_hub_id(app.origin_json.clone()) is .Some(hid) {
+            if app_get_whole_recall_reason(st.eng.db, hid) is .Some(r) {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", r)))
+            }
+        }
+        let .Some((cur_ver, cur_doc)) = app_load_head_doc(st.eng.db, app.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Nothing to undo.")))
+        }
+        let .Some(pid) = cur_ver.parent_id else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Nothing to undo.")))
+        }
+        let .Some(pver) = app_load_version_row(st.eng.db, pid) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Previous version is no longer available.")))
+        }
+        let .Some(plain) = decode_app_doc_from_row(pver.doc_json ?? "") else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Previous version has no document.")))
+        }
+        let .Ok(pdoc0) = parse_app_doc_str(plain, .Some(app_id)) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "Previous version is unreadable.")))
+        }
+        let pdoc = pdoc0
+        pdoc.revision = cur_doc.revision + 1i64
+        match app_store_commit_next(mut st, app, pdoc, "me", "Undid last change", .None, .None, .None) {
+            .Ok((uapp, uver, udoc)) => {
+                let res = "{\"summary\":${encode_app_summary_json(uapp, udoc.pages.len())},\"doc\":${encode_canonical_app_doc(udoc)},\"version\":${encode_version_summary_json(uver)}}"
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+        }
+    }
+
+    // 10. `apps.goBack`
+    if m == "apps.goBack" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let ver_id = match (try pc.opt_str("versionId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "versionId is required"))),
+        }
+        let custom_words = match (try pc.opt_str("words")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "Went back to earlier version" }, _ => "Went back to earlier version" }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), true) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        if app_origin_hub_id(app.origin_json.clone()) is .Some(hid) {
+            if app_get_whole_recall_reason(st.eng.db, hid) is .Some(r) {
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "forbidden", r)))
+            }
+        }
+        let cur_rev = match app_load_head_doc(st.eng.db, app.clone()) { .Some((_, d)) => d.revision, .None => 0i64 }
+        let .Some(tver) = app_load_version_row(st.eng.db, ver_id.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Version ${ver_id} was not found.")))
+        }
+        let .Some(plain) = decode_app_doc_from_row(tver.doc_json ?? "") else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Version ${ver_id} has no document.")))
+        }
+        let .Ok(tdoc0) = parse_app_doc_str(plain, .Some(app_id)) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "Version ${ver_id} is unreadable.")))
+        }
+        let tdoc = tdoc0
+        tdoc.revision = cur_rev + 1i64
+        match app_store_commit_next(mut st, app, tdoc, "me", custom_words, .None, .None, .None) {
+            .Ok((uapp, uver, udoc)) => {
+                let res = "{\"summary\":${encode_app_summary_json(uapp, udoc.pages.len())},\"doc\":${encode_canonical_app_doc(udoc)},\"version\":${encode_version_summary_json(uver)}}"
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+        }
+    }
+
+    // 11. `apps.bindSlot`
+    if m == "apps.bindSlot" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let slot = match (try pc.opt_str("slot")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "slot is required"))),
+        }
+        let conn_opt: Option<str> = match (try pc.opt_str("connectionId")) { .Ok(v) => v, _ => .None }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        let bindings = parse_json_obj_map(std.json.Cursor.new(std.bytes.of_str(app.slot_bindings_json).view_of()))
+        match conn_opt {
+            .Some(cid) => if cid.len() > 0u64 { bindings.insert(slot, std.json.encode(cid)) } else { let _ = bindings.remove(slot) },
+            .None => { let _ = bindings.remove(slot) },
+        }
+        let sb = std.bytes.Bytes.with_capacity(128u64)
+        write_raw_map_json(mut sb, bindings)
+        let sb_json = helmd_oplog.bytes_to_str(sb)
+        let now = alone_now_iso()
+        let _ = st.eng.commit("apps", app_id, "patch", "{\"slot_bindings_json\":${std.json.encode(sb_json.clone())},\"updated_at\":${std.json.encode(now)}}", false, .None, .None)
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"slotBindings\":${sb_json}}")))
+    }
+
+    // 12. `apps.dismissNews`
+    if m == "apps.dismissNews" {
+        let app_id = match (try pc.opt_str("appId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))),
+        }
+        let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
+        }
+        if app.news_json is .Some(nj) {
+            if nj.len() > 2u64 && nj != "null" {
+                let flds = parse_json_obj_map(std.json.Cursor.new(std.bytes.of_str(nj).view_of()))
+                let now = alone_now_iso()
+                flds.insert("dismissedAt", std.json.encode(now.clone()))
+                let nb = std.bytes.Bytes.with_capacity(256u64)
+                write_raw_map_json(mut nb, flds)
+                let _ = st.eng.commit("apps", app_id.clone(), "patch", "{\"news_json\":${std.json.encode(helmd_oplog.bytes_to_str(nb))},\"updated_at\":${std.json.encode(now)}}", false, .None, .None)
+            }
+        }
+        let .Some(uapp) = app_load_row(st.eng.db, app_id, false) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", "failed to reload app")))
+        }
+        let pcnt = match app_load_head_doc(st.eng.db, uapp.clone()) { .Some((_, d)) => d.pages.len(), .None => 0u64 }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"summary\":${encode_app_summary_json(uapp, pcnt)}}")))
+    }
+
+    // 13. `apps.dismissNotice`
+    if m == "apps.dismissNotice" {
+        let nid = match (try pc.opt_str("noticeId")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "noticeId is required"))),
+        }
+        let cur_j = app_list_removed_notices_json(st.eng.db)
+        let nc = std.json.Cursor.new(std.bytes.of_str(cur_j).view_of())
+        let kept = std.bytes.Bytes.with_capacity(256u64)
+        kept.push_byte(91u8)
+        let kf = true
+        while true {
+            match (try nc.next_elem()) {
+                .Ok(.Some(el)) => {
+                    let eid = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+                    if eid == nid { continue }
+                    if !kf { kept.push_byte(44u8) }
+                    kf = false
+                    kept.push_str(json_cursor_to_canonical(el))
+                },
+                _ => break,
+            }
+        }
+        kept.push_byte(93u8)
+        let now = alone_now_iso()
+        let sf = "{\"key\":${std.json.encode(APP_REMOVED_NOTICES_KEY)},\"value_json\":${std.json.encode(helmd_oplog.bytes_to_str(kept))},\"updated_at\":${std.json.encode(now)}}"
+        let _ = st.eng.commit("settings", APP_REMOVED_NOTICES_KEY, "upsert", sf, false, .None, .None)
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}")))
+    }
+
+    // 14. `apps.keep`
+    if m == "apps.keep" {
+        let name_in = match (try pc.opt_str("name")) { .Ok(.Some(v)) => v.trim().clone(), _ => "Kept App" }
+        let desc_in: Option<str> = match (try pc.opt_str("description")) { .Ok(.Some(v)) => if v.len() > 0u64 { .Some(v) } else { .None }, _ => .None }
+        let doc = match (try pc.opt_field("doc")) {
+            .Ok(.Some(dc)) => match parse_app_doc_cursor(dc, .None) {
+                .Ok(d0) => {
+                    let d = d0
+                    d.id = alone_new_id("app")
+                    d.name = if name_in.len() > 0u64 { name_in.clone() } else { d.name }
+                    if desc_in.clone() is .Some(ds) { d.description = .Some(ds) }
+                    d.revision = 0i64
+                    d
+                },
+                .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+            },
+            _ => create_blank_app_doc(.None, name_in.clone(), .None, desc_in, .None),
+        }
+        match app_store_create_internal(mut st, doc, "me", "Kept \"${name_in}\" from chat", .None) {
+            .Ok((app, ver, d)) => {
+                let res = "{\"summary\":${encode_app_summary_json(app, d.pages.len())},\"doc\":${encode_canonical_app_doc(d)},\"version\":${encode_version_summary_json(ver)}}"
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+        }
+    }
+
+    let _ = ws_hub
+    AloneRpcDispatch.Unhandled
+}
