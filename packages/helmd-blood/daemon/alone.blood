@@ -356,6 +356,27 @@ pub fn dispatch_alone_rpc_core(
         return alone_runs_rpc(mut st, id, method, params_raw)
     }
 
+    // Memory CRUD RPCs (Matters, Habits, Skills)
+    if method == "memory.matters.create" { return alone_matters_create(mut st, id, params_raw) }
+    if method == "memory.matters.update" { return alone_matters_update(mut st, id, params_raw) }
+    if method == "memory.matters.archive" { return alone_matters_archive(mut st, id, params_raw) }
+    if method == "habits.list" || method == "habits.upsert" || method == "habits.delete" {
+        return alone_habits_rpc(mut st, id, method, params_raw)
+    }
+    if method == "skills.list" || method == "skills.get" || method == "skills.upsert" || method == "skills.archive" {
+        return alone_skills_rpc(mut st, id, method, params_raw)
+    }
+
+    // Triggers write RPCs
+    if method == "triggers.save" { return alone_triggers_save(mut st, id, params_raw) }
+    if method == "triggers.delete" { return alone_triggers_delete(mut st, id, params_raw) }
+
+    // Clips CRUD RPCs
+    if method == "clips.list" || method == "clips.get" || method == "clips.update" || method == "clips.delete" {
+        let (sc, rj) = alone_clips_rpc(st.data_dir.clone(), id, method, params_raw)
+        return (sc, rj, .None)
+    }
+
     // Wave 1 read RPCs run directly on `st.eng.db` (zero proxy hop!)
     if method == "system.health" {
         let now_ns = std.sys.Clock.wall().ns
@@ -482,6 +503,50 @@ priv fn handle_alone_http(
         let bv = pb.view_of()
         let cid = if bv.len() > 13u64 { std.text.from_utf8_slice(bv[7u64..(bv.len() - 6u64)]) ?? "" } else { "" }
         return handle_clip_thumb(st.data_dir.clone(), cid)
+    }
+
+    // 3b. Media HTTP writes + clip watch HTML (native Blood!)
+    if req.method() is .Post && path == "/api/files/mkdir" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        return alone_files_mkdir(st.eng.db, req.body_bytes())
+    }
+    if req.method() is .Put && path == "/api/files/content" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        return alone_files_put(st.eng.db, req.query(), req.body_bytes())
+    }
+    if req.method() is .Delete && path == "/api/files/entry" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        return alone_files_delete(st.eng.db, req.query())
+    }
+    if req.method() is .Post && path == "/api/attachments/upload" {
+        let .Some(_) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        return alone_attachments_upload(st.data_dir.clone(), req.header("content-type"), req.body_bytes())
+    }
+    if req.method() is .Post && path == "/api/clips/upload" {
+        let .Some(caller) = authenticate(st.cfg.clone(), st.eng.db, auth_h, host_h, orig_h, sfs_h) else {
+            return json_resp(401u16, r#"{"error":"unauthorized"}"#)
+        }
+        if caller is .Phone {
+            return json_resp(403u16, r#"{"error":"forbidden"}"#)
+        }
+        return alone_clips_upload(st.data_dir.clone(), req.header("content-type"), req.body_bytes())
+    }
+    if req.method() is .Get && path.starts_with("/clips/") && !path.ends_with("/video") && !path.ends_with("/thumb") {
+        let pb = std.bytes.of_str(path.clone())
+        let bv = pb.view_of()
+        let cid = if bv.len() > 7u64 { std.text.from_utf8_slice(bv[7u64..bv.len()]) ?? "" } else { "" }
+        if verify_clip_access(st.cfg.clone(), st.eng.db, cid.clone(), req.query(), auth_h, host_h, orig_h, sfs_h) is .Some(err_resp) {
+            return err_resp
+        }
+        return alone_clip_watch_html(st.data_dir.clone(), cid)
     }
 
     // 4. Auth/scope enforcement for not-yet-implemented routes before returning `501 not_in_blood_yet`

@@ -1,0 +1,466 @@
+namespace helmd_blood
+
+// ============================================================================
+// Media HTTP Writes & Clips/Attachments CRUD for `helmd-blood --alone`
+// (`POST /api/files/mkdir`, `PUT /api/files/content`, `DELETE /api/files/entry`,
+//  `POST /api/attachments/upload`, `POST /api/clips/upload`, `GET /clips/:id`,
+//  `clips.list`, `clips.get`, `clips.update`, `clips.delete`)
+// ============================================================================
+
+priv struct MultipartPart {
+    name: str
+    filename: str
+    content_type: str
+    data: Vec<u8>
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || start + nlen > hay.len() { return .None }
+    let limit = hay.len() - nlen + 1u64
+    for i in start..limit {
+        let matched = true
+        for j in 0u64..nlen {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn extract_boundary(content_type: str) -> Option<str> {
+    let parts = content_type.split(";")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        let low = std.text.ascii_lower_str(p.clone())
+        if low.starts_with("boundary=") {
+            let pb = std.bytes.of_str(p)
+            let pv = pb.view_of()
+            let raw = std.text.from_utf8_slice(pv[9u64..pv.len()]) ?? ""
+            let t = raw.trim().clone()
+            let tb = std.bytes.of_str(t.clone())
+            let tv = tb.view_of()
+            if tv.len() >= 2u64 && tv[0u64] == 34u8 && tv[tv.len() - 1u64] == 34u8 {
+                return .Some(std.text.from_utf8_slice(tv[1u64..(tv.len() - 1u64)]) ?? "")
+            }
+            if t.len() > 0u64 { return .Some(t) }
+        }
+    }
+    .None
+}
+
+priv fn parse_disp_param(disp: str, param: str) -> str {
+    let key = "${param}=\""
+    let db = std.bytes.of_str(disp)
+    let kb = std.bytes.of_str(key)
+    let .Some(pos) = find_subslice(db.view_of(), kb.view_of(), 0u64) else { return "" }
+    let st = pos + kb.view_of().len()
+    let dv = db.view_of()
+    let i = st
+    while i < dv.len() && dv[i] != 34u8 { i += 1u64 }
+    std.text.from_utf8_slice(dv[st..i]) ?? ""
+}
+
+priv fn parse_multipart(body: [u8], boundary: str) -> Vec<MultipartPart> {
+    let out: Vec<MultipartPart> = []
+    let delim_s = "--${boundary}"
+    let delim_b = std.bytes.of_str(delim_s)
+    let dv = delim_b.view_of()
+    let crlf2: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+    let pos: u64 = 0u64
+    let .Some(first) = find_subslice(body, dv, 0u64) else { return out }
+    pos = first + dv.len()
+
+    while pos < body.len() {
+        // Check closing `--`
+        if pos + 2u64 <= body.len() && body[pos] == 45u8 && body[pos + 1u64] == 45u8 { break }
+        if pos + 2u64 <= body.len() && body[pos] == 13u8 && body[pos + 1u64] == 10u8 { pos += 2u64 }
+        let .Some(hdr_end) = find_subslice(body, crlf2[0u64..4u64], pos) else { break }
+        let hdr_str = std.text.from_utf8_slice(body[pos..hdr_end]) ?? ""
+        let data_start = hdr_end + 4u64
+        let .Some(next_b) = find_subslice(body, dv, data_start) else { break }
+        let data_end = if next_b >= data_start + 2u64 && body[next_b - 2u64] == 13u8 && body[next_b - 1u64] == 10u8 {
+            next_b - 2u64
+        } else {
+            next_b
+        }
+        let name = ""
+        let filename = ""
+        let ctype = "application/octet-stream"
+        let hlines = hdr_str.split("\r\n")
+        for li in 0u64..hlines.len() {
+            let line = hlines[li].clone()
+            let low = std.text.ascii_lower_str(line.clone())
+            if low.starts_with("content-disposition:") {
+                name = parse_disp_param(line.clone(), "name")
+                filename = parse_disp_param(line, "filename")
+            } else if low.starts_with("content-type:") {
+                let lb = std.bytes.of_str(line)
+                ctype = (std.text.from_utf8_slice(lb.view_of()[13u64..lb.view_of().len()]) ?? "").trim().clone()
+            }
+        }
+        let data_vec: Vec<u8> = []
+        for k in data_start..data_end { data_vec.push(body[k]) }
+        out.push(MultipartPart { name, filename, content_type: ctype, data: data_vec })
+        pos = next_b + dv.len()
+    }
+    out
+}
+
+// --- Files HTTP writes ---
+
+pub fn alone_files_mkdir(helm_db: helmd_sqlite.Db, body: [u8]) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env } {
+    let raw_path = match (try std.json.Cursor.new(body).opt_str("path")) {
+        .Ok(.Some(v)) => v,
+        _ => return json_resp(400u16, r#"{"error":"invalid path"}"#),
+    }
+    let .Some(clean) = normalize_rel_posix_path_pub(raw_path) else {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#)
+    }
+    let root = resolve_cloud_folder(helm_db)
+    let _ = try std.sys.Fs.make_dir_all(root.clone())
+    if !check_no_symlink_components_pub(root.clone(), clean.clone()) {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#)
+    }
+    let abs = "${root}/${clean}"
+    if (try std.sys.Fs.make_dir_all(abs)) is .Err(_) {
+        return json_resp(500u16, r#"{"error":"failed to create directory"}"#)
+    }
+    json_resp(201u16, "{\"ok\":true,\"path\":${std.json.encode(clean)}}")
+}
+
+pub fn alone_files_put(helm_db: helmd_sqlite.Db, raw_query: [u8], body: [u8]) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env } {
+    let raw_path = query_param(raw_query, "path") ?? ""
+    let .Some(clean) = normalize_rel_posix_path_pub(raw_path) else {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#)
+    }
+    let root = resolve_cloud_folder(helm_db)
+    let _ = try std.sys.Fs.make_dir_all(root.clone())
+    if !check_no_symlink_components_pub(root.clone(), clean.clone()) {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#)
+    }
+    // Ensure parent directory exists
+    let segs = clean.split("/")
+    if segs.len() > 1u64 {
+        let par = std.bytes.Bytes.with_capacity(root.len() + clean.len())
+        par.push_str(root.clone())
+        for i in 0u64..(segs.len() - 1u64) {
+            par.push_byte(47u8)
+            par.push_str(segs[i].clone())
+        }
+        let _ = try std.sys.Fs.make_dir_all(helmd_oplog.bytes_to_str(par))
+    }
+    let abs = "${root}/${clean}"
+    let data: Vec<u8> = []
+    for i in 0u64..body.len() { data.push(body[i]) }
+    if (try std.sys.Fs.write(abs, data)) is .Err(_) {
+        return json_resp(500u16, r#"{"error":"failed to write file"}"#)
+    }
+    json_resp(200u16, "{\"ok\":true,\"path\":${std.json.encode(clean)},\"sizeBytes\":${std.text.show(body.len())}}")
+}
+
+pub fn alone_files_delete(helm_db: helmd_sqlite.Db, raw_query: [u8]) -> http.Response needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Env } {
+    let raw_path = query_param(raw_query, "path") ?? ""
+    let .Some(clean) = normalize_rel_posix_path_pub(raw_path) else {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#)
+    }
+    let root = resolve_cloud_folder(helm_db)
+    if !check_no_symlink_components_pub(root.clone(), clean.clone()) {
+        return json_resp(400u16, r#"{"error":"invalid file path"}"#)
+    }
+    let abs = "${root}/${clean}"
+    let .Ok(st) = (try std.sys.Fs.stat(abs.clone())) else {
+        return json_resp(404u16, r#"{"error":"file not found"}"#)
+    }
+    let ok = if st.kind is .Dir {
+        (try std.sys.Fs.remove_tree(abs)) is .Ok(_)
+    } else {
+        (try std.sys.Fs.remove(abs)) is .Ok(_)
+    }
+    if !ok { return json_resp(500u16, r#"{"error":"failed to delete entry"}"#) }
+    json_resp(200u16, "{\"deleted\":true,\"path\":${std.json.encode(clean)}}")
+}
+
+// --- Attachments upload ---
+
+pub fn alone_attachments_upload(data_dir: str, ct_opt: Option<str>, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ct = ct_opt ?? ""
+    let .Some(boundary) = extract_boundary(ct) else {
+        return json_resp(400u16, r#"{"error":"multipart/form-data required"}"#)
+    }
+    let parts = parse_multipart(body, boundary)
+    let file_part_opt: Option<MultipartPart> = .None
+    for i in 0u64..parts.len() {
+        if parts[i].name == "file" || parts[i].filename.len() > 0u64 {
+            file_part_opt = .Some(parts[i].clone())
+            break
+        }
+    }
+    let .Some(fp) = file_part_opt else {
+        return json_resp(400u16, r#"{"error":"file field is required"}"#)
+    }
+    let att_dir = "${data_dir}/attachments"
+    let _ = try std.sys.Fs.make_dir_all(att_dir.clone())
+    let att_id = alone_new_id("att")
+    let orig_name = if fp.filename.len() > 0u64 { fp.filename } else { "attachment.bin" }
+    let raw_ct = fp.content_type.trim().clone()
+    let base_ct = match (try raw_ct.find(";")) {
+        .Ok(si) => {
+            let rcb = std.bytes.of_str(raw_ct)
+            match (try std.text.from_utf8_slice(rcb.view_of()[0u64..si])) { .Ok(v) => v.trim().clone(), .Err(_) => "" }
+        },
+        .Err(_) => raw_ct,
+    }
+    let mime = if base_ct.len() > 0u64 && base_ct != "application/octet-stream" {
+        base_ct
+    } else {
+        mime_for_filename_pub(orig_name.clone())
+    }
+    let kind = if mime.starts_with("image/") { "image" } else { "file" }
+    let stored_file = "${att_id}.bin"
+    let size_b = fp.data.len()
+    if (try std.sys.Fs.write("${att_dir}/${stored_file}", fp.data)) is .Err(_) {
+        return json_resp(500u16, r#"{"error":"failed to save attachment"}"#)
+    }
+    let url = "/api/attachments/${att_id}"
+    let meta = "{\"id\":${std.json.encode(att_id.clone())},\"file\":${std.json.encode(stored_file)},\"name\":${std.json.encode(orig_name.clone())},\"mimeType\":${std.json.encode(mime.clone())},\"kind\":${std.json.encode(kind.clone())},\"sizeBytes\":${std.text.show(size_b)},\"url\":${std.json.encode(url.clone())}}"
+    let _ = try std.sys.Fs.write("${att_dir}/${att_id}.meta.json", std.bytes.of_str(meta).view_of().to_vec())
+
+    let resp = "{\"attachment\":{\"id\":${std.json.encode(att_id)},\"kind\":${std.json.encode(kind)},\"name\":${std.json.encode(orig_name)},\"mimeType\":${std.json.encode(mime)},\"sizeBytes\":${std.text.show(size_b)},\"url\":${std.json.encode(url)}}}"
+    json_resp(201u16, move resp)
+}
+
+// --- Clips upload, watch HTML, & CRUD RPCs ---
+
+priv fn format_clip_response_json(raw_meta: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw_meta).view_of())
+    let cid = match (try c.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+    let title = match (try c.opt_str("title")) { .Ok(.Some(v)) => v, _ => "Clip" }
+    let dur = match (try c.opt_i64("durationMs")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let w = match (try c.opt_i64("width")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let h = match (try c.opt_i64("height")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let sz = match (try c.opt_i64("sizeBytes")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let mime = match (try c.opt_str("mimeType")) { .Ok(.Some(v)) => v, _ => "video/webm" }
+    let has_cam = match (try c.opt_bool("hasCamera")) { .Ok(.Some(v)) => v, _ => false }
+    let has_aud = match (try c.opt_bool("hasAudio")) { .Ok(.Some(v)) => v, _ => false }
+    let has_th = match (try c.opt_bool("hasThumbnail")) { .Ok(.Some(v)) => v, _ => false }
+    let src_name = match (try c.opt_str("sourceName")) { .Ok(.Some(v)) => v, _ => "" }
+    let share = match (try c.opt_str("shareSecret")) { .Ok(.Some(v)) => v, _ => "" }
+    let cre = match (try c.opt_str("createdAt")) { .Ok(.Some(v)) => v, _ => "" }
+    let upd = match (try c.opt_str("updatedAt")) { .Ok(.Some(v)) => v, _ => "" }
+    let trim_start = match (try c.opt_i64("trimStartMs")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let tr_stat = match (try c.opt_str("transcriptStatus")) { .Ok(.Some(v)) => v, _ => "none" }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", cid.clone(), true)
+    json_push_kv_str(mut out, "title", title, false)
+    json_push_kv_i64(mut out, "durationMs", dur, false)
+    json_push_kv_i64(mut out, "width", w, false)
+    json_push_kv_i64(mut out, "height", h, false)
+    json_push_kv_i64(mut out, "sizeBytes", sz, false)
+    json_push_kv_str(mut out, "mimeType", mime, false)
+    json_push_kv_bool(mut out, "hasCamera", has_cam, false)
+    json_push_kv_bool(mut out, "hasAudio", has_aud, false)
+    json_push_kv_bool(mut out, "hasThumbnail", has_th, false)
+    if src_name.len() > 0u64 { json_push_kv_str(mut out, "sourceName", src_name, false) }
+    json_push_kv_str(mut out, "shareSecret", share.clone(), false)
+    json_push_kv_str(mut out, "watchPath", "/clips/${cid}", false)
+    json_push_kv_str(mut out, "sharePath", "/clips/${cid}?share=${share}", false)
+    json_push_kv_str(mut out, "videoPath", "/clips/${cid}/video", false)
+    if has_th { json_push_kv_str(mut out, "thumbPath", "/clips/${cid}/thumb", false) }
+    json_push_kv_i64(mut out, "trimStartMs", trim_start, false)
+    json_push_kv_str(mut out, "transcriptStatus", tr_stat, false)
+    json_push_kv_raw(mut out, "chapters", "[]", false)
+    json_push_kv_raw(mut out, "actionItems", "[]", false)
+    json_push_kv_str(mut out, "createdAt", cre, false)
+    json_push_kv_str(mut out, "updatedAt", upd, false)
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+pub fn alone_clips_upload(data_dir: str, ct_opt: Option<str>, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ct = ct_opt ?? ""
+    let .Some(boundary) = extract_boundary(ct) else {
+        return json_resp(400u16, r#"{"error":"multipart/form-data required"}"#)
+    }
+    let parts = parse_multipart(body, boundary)
+    let meta_raw = "{}"
+    let video_data: Option<Vec<u8>> = .None
+    let thumb_data: Option<Vec<u8>> = .None
+    for i in 0u64..parts.len() {
+        if parts[i].name == "meta" {
+            meta_raw = std.text.from_utf8_slice(parts[i].data.view_of()) ?? "{}"
+        } else if parts[i].name == "video" {
+            video_data = .Some(parts[i].data.clone())
+        } else if parts[i].name == "thumb" {
+            thumb_data = .Some(parts[i].data.clone())
+        }
+    }
+    let .Some(vbytes) = video_data else {
+        return json_resp(400u16, r#"{"error":"video field is required"}"#)
+    }
+    let mc = std.json.Cursor.new(std.bytes.of_str(meta_raw).view_of())
+    let title = match (try mc.opt_str("title")) { .Ok(.Some(v)) => v, _ => "Clip" }
+    let dur = match (try mc.opt_i64("durationMs")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let w = match (try mc.opt_i64("width")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let h = match (try mc.opt_i64("height")) { .Ok(.Some(v)) => v, _ => 0i64 }
+    let mime = match (try mc.opt_str("mimeType")) { .Ok(.Some(v)) => v, _ => "video/webm" }
+    let has_cam = match (try mc.opt_bool("hasCamera")) { .Ok(.Some(v)) => v, _ => false }
+    let has_aud = match (try mc.opt_bool("hasAudio")) { .Ok(.Some(v)) => v, _ => false }
+    let src_name = match (try mc.opt_str("sourceName")) { .Ok(.Some(v)) => v, _ => "" }
+
+    let cid = alone_new_id("clp")
+    let share = alone_random_token("")
+    let now = alone_now_iso()
+    let cdir = "${data_dir}/clips/${cid}"
+    let _ = try std.sys.Fs.make_dir_all(cdir.clone())
+
+    let ext = if mime.contains("mp4") { "mp4" } else { "webm" }
+    let sz = vbytes.len().to_i64()
+    if (try std.sys.Fs.write("${cdir}/video.${ext}", vbytes)) is .Err(_) {
+        return json_resp(500u16, r#"{"error":"failed to write clip video"}"#)
+    }
+    let has_th = match thumb_data {
+        .Some(tb) => (try std.sys.Fs.write("${cdir}/thumb.png", tb)) is .Ok(_),
+        .None => false,
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "id", cid.clone(), true)
+    json_push_kv_str(mut out, "title", title, false)
+    json_push_kv_i64(mut out, "durationMs", dur, false)
+    json_push_kv_i64(mut out, "width", w, false)
+    json_push_kv_i64(mut out, "height", h, false)
+    json_push_kv_i64(mut out, "sizeBytes", sz, false)
+    json_push_kv_str(mut out, "mimeType", mime, false)
+    json_push_kv_bool(mut out, "hasCamera", has_cam, false)
+    json_push_kv_bool(mut out, "hasAudio", has_aud, false)
+    json_push_kv_bool(mut out, "hasThumbnail", has_th, false)
+    if src_name.len() > 0u64 { json_push_kv_str(mut out, "sourceName", src_name, false) }
+    json_push_kv_str(mut out, "shareSecret", share, false)
+    json_push_kv_i64(mut out, "trimStartMs", 0i64, false)
+    json_push_kv_str(mut out, "transcriptStatus", "none", false)
+    json_push_kv_str(mut out, "createdAt", now.clone(), false)
+    json_push_kv_str(mut out, "updatedAt", now, false)
+    out.push_byte(125u8)
+    let stored = helmd_oplog.bytes_to_str(out)
+    let _ = try std.sys.Fs.write("${cdir}/meta.json", std.bytes.of_str(stored.clone()).view_of().to_vec())
+
+    let clip_json = format_clip_response_json(stored)
+    json_resp(201u16, "{\"clip\":${clip_json}}")
+}
+
+pub fn alone_clip_watch_html(data_dir: str, clip_id: str) -> http.Response needs { std.sys.Fs } {
+    if !is_safe_id_pub(clip_id.clone(), "clp_") {
+        return http.Response.text(404u16, "Clip not found")
+    }
+    let meta_opt: Option<str> = try std.sys.Fs.read_text("${data_dir}/clips/${clip_id}/meta.json")
+    let .Some(raw_meta) = meta_opt else {
+        return http.Response.text(404u16, "Clip not found")
+    }
+    let title = match (try std.json.Cursor.new(std.bytes.of_str(raw_meta).view_of()).opt_str("title")) {
+        .Ok(.Some(v)) => v,
+        _ => "Clip",
+    }
+    let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>${title}</title></head><body><h1>${title}</h1><video controls src=\"/clips/${clip_id}/video\"></video></body></html>"
+    http.Response.text(200u16, move html).with_content_type("text/html; charset=utf-8").with_header("x-frame-options", "DENY")
+}
+
+pub fn alone_clips_rpc(data_dir: str, id: str, method: str, params_raw: str) -> (u16, str) needs { std.sys.Fs, std.sys.Clock } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let clips_root = "${data_dir}/clips"
+
+    if method == "clips.list" {
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"clips\":[")
+        let first = true
+        if (try std.sys.Fs.list(clips_root.clone())) is .Ok(entries) {
+            for i in 0u64..entries.len() {
+                let nm = entries[i].name.clone()
+                if !is_safe_id_pub(nm.clone(), "clp_") { continue }
+                let m_opt: Option<str> = try std.sys.Fs.read_text("${clips_root}/${nm}/meta.json")
+                if m_opt is .Some(rm) {
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    out.push_str(format_clip_response_json(rm))
+                }
+            }
+        }
+        out.push_str("]}")
+        return (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)))
+    }
+    let cid = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required")),
+    }
+    if !is_safe_id_pub(cid.clone(), "clp_") {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "clip not found"))
+    }
+    let cdir = "${clips_root}/${cid}"
+    let mpath = "${cdir}/meta.json"
+    if method == "clips.get" {
+        let m_opt: Option<str> = try std.sys.Fs.read_text(mpath)
+        let .Some(rm) = m_opt else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "clip not found"))
+        }
+        return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"clip\":${format_clip_response_json(rm)}}"))
+    }
+    if method == "clips.update" {
+        let m_opt: Option<str> = try std.sys.Fs.read_text(mpath.clone())
+        let .Some(rm) = m_opt else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "clip not found"))
+        }
+        let mc = std.json.Cursor.new(std.bytes.of_str(rm).view_of())
+        let title = match (try pc.opt_str("title")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try mc.opt_str("title")) { .Ok(.Some(v)) => v, _ => "Clip" },
+        }
+        let dur = match (try mc.opt_i64("durationMs")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        let w = match (try mc.opt_i64("width")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        let h = match (try mc.opt_i64("height")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        let sz = match (try mc.opt_i64("sizeBytes")) { .Ok(.Some(v)) => v, _ => 0i64 }
+        let mime = match (try mc.opt_str("mimeType")) { .Ok(.Some(v)) => v, _ => "video/webm" }
+        let has_cam = match (try mc.opt_bool("hasCamera")) { .Ok(.Some(v)) => v, _ => false }
+        let has_aud = match (try mc.opt_bool("hasAudio")) { .Ok(.Some(v)) => v, _ => false }
+        let has_th = match (try mc.opt_bool("hasThumbnail")) { .Ok(.Some(v)) => v, _ => false }
+        let src_name = match (try mc.opt_str("sourceName")) { .Ok(.Some(v)) => v, _ => "" }
+        let share = match (try mc.opt_str("shareSecret")) { .Ok(.Some(v)) => v, _ => "" }
+        let cre = match (try mc.opt_str("createdAt")) { .Ok(.Some(v)) => v, _ => "" }
+        let trim_s = match (try pc.opt_i64("trimStartMs")) {
+            .Ok(.Some(v)) => v,
+            _ => match (try mc.opt_i64("trimStartMs")) { .Ok(.Some(v)) => v, _ => 0i64 },
+        }
+        let now = alone_now_iso()
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_byte(123u8)
+        json_push_kv_str(mut out, "id", cid, true)
+        json_push_kv_str(mut out, "title", title, false)
+        json_push_kv_i64(mut out, "durationMs", dur, false)
+        json_push_kv_i64(mut out, "width", w, false)
+        json_push_kv_i64(mut out, "height", h, false)
+        json_push_kv_i64(mut out, "sizeBytes", sz, false)
+        json_push_kv_str(mut out, "mimeType", mime, false)
+        json_push_kv_bool(mut out, "hasCamera", has_cam, false)
+        json_push_kv_bool(mut out, "hasAudio", has_aud, false)
+        json_push_kv_bool(mut out, "hasThumbnail", has_th, false)
+        if src_name.len() > 0u64 { json_push_kv_str(mut out, "sourceName", src_name, false) }
+        json_push_kv_str(mut out, "shareSecret", share, false)
+        json_push_kv_i64(mut out, "trimStartMs", trim_s, false)
+        json_push_kv_str(mut out, "transcriptStatus", "none", false)
+        json_push_kv_str(mut out, "createdAt", cre, false)
+        json_push_kv_str(mut out, "updatedAt", now, false)
+        out.push_byte(125u8)
+        let stored = helmd_oplog.bytes_to_str(out)
+        let _ = try std.sys.Fs.write(mpath, std.bytes.of_str(stored.clone()).view_of().to_vec())
+        return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"clip\":${format_clip_response_json(stored)}}"))
+    }
+    // clips.delete
+    let ok = (try std.sys.Fs.remove_tree(cdir)) is .Ok(_)
+    (200u16, helmd_protocol.rpc_ok_raw(id, "{\"deleted\":${if ok { "true" } else { "false" }}}"))
+}

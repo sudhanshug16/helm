@@ -1725,6 +1725,71 @@ priv struct TriggerItemOut {
     pub json: str
 }
 
+pub fn when_in_words(when_json: str) -> str needs { std.sys.Fs } {
+    let wb = std.bytes.of_str(when_json)
+    let wc = std.json.Cursor.new(wb.view_of())
+    let wkind = match (try wc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
+    let tz_s = match (try wc.opt_str("timezone")) { .Ok(.Some(v)) => v, _ => "UTC" }
+    let cron_s = match (try wc.opt_str("cron")) { .Ok(.Some(v)) => v, _ => "" }
+    let at_s = match (try wc.opt_str("at")) { .Ok(.Some(v)) => v, _ => "" }
+    if wkind == "repeat" {
+        let parsed_c = parse_cron_5(cron_s.clone())
+        let wpart = match parsed_c {
+            .Some(cs) => repeat_in_words(cs) ?? "Cron ${cron_s}",
+            .None => "Cron ${cron_s}",
+        }
+        return "${wpart} (${zone_short_name(tz_s)})"
+    }
+    if wkind == "once" {
+        if parse_iso_ms(at_s) is .Some(at_ms) {
+            let (off_ms, zname): (i64, str) = match load_tz(tz_s.clone()) {
+                .Some(tz) => (tz_offset_ms(at_ms, tz), zone_short_name(tz_s)),
+                .None => (0i64, "UTC"),
+            }
+            let loc_ms = at_ms + off_ms
+            let day_ms: i64 = 86_400_000i64
+            let d = if loc_ms >= 0i64 { loc_ms / day_ms } else { (loc_ms - day_ms + 1i64) / day_ms }
+            let rem = loc_ms - d * day_ms
+            let (yr, mo, da) = civil_from_days(d)
+            let wd = weekday_from_days(d)
+            let mins = rem / 60_000i64
+            return "Once, ${weekday_short(wd)} ${da} ${month_name(mo)} ${yr} at ${clock_time_str(mins)} (${zname})"
+        }
+        return "Once"
+    }
+    if wkind == "event" {
+        let topic = match (try wc.opt_str("topic")) { .Ok(.Some(v)) => v, _ => "" }
+        let from_globs: Vec<str> = []
+        let not_globs: Vec<str> = []
+        if (try wc.opt_field("about")) is .Ok(.Some(ab)) {
+            let ab_cur = ab
+            while true {
+                match (try ab_cur.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        if (try el.as_str()) is .Ok(g) {
+                            if g.starts_with("!") {
+                                let gb = std.bytes.of_str(g)
+                                if (try std.text.from_utf8_slice(gb.view_of()[1u64..gb.len()])) is .Ok(rest) {
+                                    not_globs.push(rest)
+                                }
+                            } else {
+                                from_globs.push(g)
+                            }
+                        }
+                    },
+                    _ => break,
+                }
+            }
+        }
+        let from_part = if from_globs.len() > 0u64 { " from ${listed_words(from_globs, "or")}" } else { "" }
+        let not_part = if not_globs.len() > 0u64 {
+            "${if from_part.len() > 0u64 { "," } else { "" }} except ${listed_words(not_globs, "or")}"
+        } else { "" }
+        return "When ${event_topic_words(topic)}${from_part}${not_part}"
+    }
+    ""
+}
+
 pub fn rpc_triggers_list(
     db: helmd_sqlite.Db,
     own_pod_id: str,

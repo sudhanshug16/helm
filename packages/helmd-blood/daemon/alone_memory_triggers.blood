@@ -1,0 +1,369 @@
+namespace helmd_blood
+
+// ============================================================================
+// Memory (Matters, Habits, Skills) & Triggers CRUD for `helmd-blood --alone`
+// ============================================================================
+
+pub fn alone_matters_create(mut st: AloneState, id: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let title = match (try pc.opt_str("title")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "title is required"), .None),
+    }
+    if title.len() == 0u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "title is required"), .None)
+    }
+    let summary = match (try pc.opt_str("summary")) { .Ok(.Some(v)) => v, _ => "" }
+    let body = match (try pc.opt_str("body")) { .Ok(.Some(v)) => v, _ => summary.clone() }
+    let mid = alone_new_id("mtr")
+    let now = alone_now_iso()
+
+    let mf = std.bytes.Bytes.with_capacity(title.len() + summary.len() + 256u64)
+    mf.push_byte(123u8)
+    json_push_kv_str(mut mf, "id", mid.clone(), true)
+    json_push_kv_str(mut mf, "title", title.clone(), false)
+    json_push_kv_str(mut mf, "summary", summary.clone(), false)
+    json_push_kv_str(mut mf, "first_occurred_at", now.clone(), false)
+    json_push_kv_str(mut mf, "last_occurred_at", now.clone(), false)
+    json_push_kv_i64(mut mf, "lock_version", 0i64, false)
+    json_push_kv_i64(mut mf, "search_revision", 0i64, false)
+    json_push_kv_raw(mut mf, "archived_at", "null", false)
+    json_push_kv_str(mut mf, "created_at", now.clone(), false)
+    json_push_kv_str(mut mf, "updated_at", now.clone(), false)
+    mf.push_byte(125u8)
+    if st.eng.commit("matters", mid.clone(), "upsert", helmd_oplog.bytes_to_str(mf), false, .None, .None) is .Err(e) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None)
+    }
+
+    // Create primary evidence event + link matching `memory_matter_create.json` snapshot!
+    let ev_id = alone_new_id("mev")
+    let ef = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    ef.push_byte(123u8)
+    json_push_kv_str(mut ef, "id", ev_id.clone(), true)
+    json_push_kv_str(mut ef, "source_kind", "user_ui", false)
+    json_push_kv_str(mut ef, "source_key", "owner", false)
+    json_push_kv_str(mut ef, "body", body, false)
+    json_push_kv_str(mut ef, "metadata_json", "{\"by\":\"owner\"}", false)
+    json_push_kv_str(mut ef, "occurred_at", now.clone(), false)
+    json_push_kv_str(mut ef, "decision", "remember", false)
+    json_push_kv_str(mut ef, "created_at", now.clone(), false)
+    ef.push_byte(125u8)
+    let _ = st.eng.commit("matter_events", ev_id.clone(), "upsert", helmd_oplog.bytes_to_str(ef), false, .None, .None)
+
+    let lnk_id = alone_new_id("mel")
+    let lf = "{\"id\":${std.json.encode(lnk_id.clone())},\"matter_id\":${std.json.encode(mid.clone())},\"event_id\":${std.json.encode(ev_id)},\"action\":\"create\",\"role\":\"primary\",\"justification\":\"\",\"created_at\":${std.json.encode(now)}}"
+    let _ = st.eng.commit("matter_event_links", lnk_id, "upsert", lf, false, .None, .None)
+
+    let (_, resp) = rpc_matters_get(st.eng.db, id, "{\"id\":${std.json.encode(mid)}}")
+    (200u16, resp, .None)
+}
+
+pub fn alone_matters_update(mut st: AloneState, id: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let mid = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"), .None),
+    }
+    let .Some(rb) = st.eng.db.query_rows_bin("SELECT lock_version, search_revision FROM matters WHERE id = ? LIMIT 1", "[${std.json.encode(mid.clone())}]") else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "matter not found"), .None)
+    }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 || helmd_oplog.bin_u32(rv, 0u64) == 0u32 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "matter not found"), .None)
+    }
+    let (cur_lock, p1) = helmd_oplog.bin_i64(rv, 8u64)
+    let (cur_srev, _) = helmd_oplog.bin_i64(rv, p1)
+    if (try pc.opt_i64("expectedLockVersion")) is .Ok(.Some(exp_lv)) {
+        if exp_lv != cur_lock {
+            return (200u16, helmd_protocol.rpc_error_json(id, "conflict", "lockVersion mismatch"), .None)
+        }
+    }
+    let now = alone_now_iso()
+    let pf = std.bytes.Bytes.with_capacity(256u64)
+    pf.push_byte(123u8)
+    json_push_kv_i64(mut pf, "lock_version", cur_lock + 1i64, true)
+    json_push_kv_i64(mut pf, "search_revision", cur_srev + 1i64, false)
+    json_push_kv_str(mut pf, "updated_at", now.clone(), false)
+    json_push_kv_str(mut pf, "last_occurred_at", now, false)
+    if (try pc.opt_str("title")) is .Ok(.Some(t)) { json_push_kv_str(mut pf, "title", t, false) }
+    if (try pc.opt_str("summary")) is .Ok(.Some(s)) { json_push_kv_str(mut pf, "summary", s, false) }
+    pf.push_byte(125u8)
+    if st.eng.commit("matters", mid.clone(), "patch", helmd_oplog.bytes_to_str(pf), false, .None, .None) is .Err(e) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None)
+    }
+    let (_, resp) = rpc_matters_get(st.eng.db, id, "{\"id\":${std.json.encode(mid)}}")
+    (200u16, resp, .None)
+}
+
+pub fn alone_matters_archive(mut st: AloneState, id: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let mid = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"), .None),
+    }
+    if !helmd_oplog.db_exists_row(st.eng.db, "SELECT 1 FROM matters WHERE id = ?", "[${std.json.encode(mid.clone())}]") {
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "matter not found"), .None)
+    }
+    let archived = match (try pc.opt_bool("archived")) { .Ok(.Some(v)) => v, _ => true }
+    let now = alone_now_iso()
+    let pf = if archived {
+        "{\"archived_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}"
+    } else {
+        "{\"archived_at\":null,\"updated_at\":${std.json.encode(now)}}"
+    }
+    if st.eng.commit("matters", mid.clone(), "patch", pf, false, .None, .None) is .Err(e) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None)
+    }
+    let (_, resp) = rpc_matters_get(st.eng.db, id, "{\"id\":${std.json.encode(mid)}}")
+    (200u16, resp, .None)
+}
+
+// ============================================================================
+// HABITS & SKILLS CRUD
+// ============================================================================
+
+pub fn alone_habits_rpc(mut st: AloneState, id: str, method: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    if method == "habits.list" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"habits\":[")
+        if st.eng.db.query_rows_bin(
+            "SELECT id, context_summary, stance, evidence_count, created_at, updated_at FROM user_habits WHERE archived_at IS NULL ORDER BY updated_at DESC, id",
+            "[]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (hid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (cs, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (st_s, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (ec, p4) = helmd_oplog.bin_i64(rv, p3)
+                    let (cre, p5) = helmd_oplog.bin_str(rv, p4)
+                    let (upd, p6) = helmd_oplog.bin_str(rv, p5)
+                    pos = p6
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_byte(123u8)
+                    json_push_kv_str(mut out, "id", hid, true)
+                    json_push_kv_str(mut out, "contextSummary", cs, false)
+                    json_push_kv_str(mut out, "stance", st_s, false)
+                    json_push_kv_i64(mut out, "evidenceCount", ec, false)
+                    json_push_kv_str(mut out, "createdAt", cre, false)
+                    json_push_kv_str(mut out, "updatedAt", upd, false)
+                    out.push_byte(125u8)
+                }
+            }
+        }
+        out.push_str("]}")
+        return (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)), .None)
+    }
+    if method == "habits.upsert" {
+        let cs = match (try pc.opt_str("contextSummary")) {
+            .Ok(.Some(v)) => v.trim().clone(),
+            _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "contextSummary is required"), .None),
+        }
+        if cs.len() == 0u64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "contextSummary is required"), .None) }
+        let hid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { alone_new_id("hab") }, _ => alone_new_id("hab") }
+        let stance = match (try pc.opt_str("stance")) { .Ok(.Some(v)) => v, _ => "allow" }
+        let now = alone_now_iso()
+        let f = "{\"id\":${std.json.encode(hid.clone())},\"action_key\":\"context\",\"target_pattern\":\"*\",\"context_summary\":${std.json.encode(cs.clone())},\"stance\":${std.json.encode(stance.clone())},\"evidence_count\":1,\"evidence_refs_json\":\"[]\",\"last_confirmed_at\":${std.json.encode(now.clone())},\"archived_at\":null,\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}"
+        match st.eng.commit("user_habits", hid.clone(), "upsert", f, false, .None, .None) {
+            .Ok(_) => {
+                let hj = "{\"id\":${std.json.encode(hid)},\"contextSummary\":${std.json.encode(cs)},\"stance\":${std.json.encode(stance)},\"evidenceCount\":1,\"createdAt\":${std.json.encode(now.clone())},\"updatedAt\":${std.json.encode(now)}}"
+                return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"habit\":${hj}}"), .Some(("habits", "habit.updated", "{\"type\":\"habit.updated\",\"habit\":${hj}}")))
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None),
+        }
+    }
+    // habits.delete
+    let hid = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"), .None),
+    }
+    let now = alone_now_iso()
+    match st.eng.commit("user_habits", hid.clone(), "patch", "{\"archived_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}", false, .None, .None) {
+        .Ok(_) => (200u16, helmd_protocol.rpc_ok_raw(id, "{\"deleted\":true}"), .Some(("habits", "habit.deleted", "{\"type\":\"habit.deleted\",\"habitId\":${std.json.encode(hid)}}"))),
+        .Err(e) => (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None),
+    }
+}
+
+pub fn alone_skills_rpc(mut st: AloneState, id: str, method: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    if method == "skills.list" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"skills\":[")
+        if st.eng.db.query_rows_bin(
+            "SELECT id, slug, name, description, body, origin, archived_at, created_at, updated_at FROM skills WHERE archived_at IS NULL ORDER BY name, id",
+            "[]",
+        ) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    let (sid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (slug, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (nm, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (ds, p4) = helmd_oplog.bin_str(rv, p3)
+                    let (bd, p5) = helmd_oplog.bin_str(rv, p4)
+                    let (orig, p6) = helmd_oplog.bin_str(rv, p5)
+                    let (_arch, p7) = helmd_oplog.bin_opt_str(rv, p6)
+                    let (cre, p8) = helmd_oplog.bin_str(rv, p7)
+                    let (upd, p9) = helmd_oplog.bin_str(rv, p8)
+                    pos = p9
+                    if r > 0u64 { out.push_byte(44u8) }
+                    out.push_byte(123u8)
+                    json_push_kv_str(mut out, "id", sid, true)
+                    json_push_kv_str(mut out, "slug", slug, false)
+                    json_push_kv_str(mut out, "name", nm, false)
+                    json_push_kv_str(mut out, "description", ds, false)
+                    json_push_kv_str(mut out, "body", bd, false)
+                    json_push_kv_str(mut out, "origin", orig, false)
+                    json_push_kv_str(mut out, "createdAt", cre, false)
+                    json_push_kv_str(mut out, "updatedAt", upd, false)
+                    out.push_byte(125u8)
+                }
+            }
+        }
+        out.push_str("]}")
+        return (200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out)), .None)
+    }
+    if method == "skills.get" {
+        let sid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required"), .None) }
+        if st.eng.db.query_rows_bin("SELECT id, slug, name, description, body, origin, created_at, updated_at FROM skills WHERE id = ? OR slug = ? LIMIT 1", "[${std.json.encode(sid.clone())},${std.json.encode(sid)}]") is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+                let (s_id, p1) = helmd_oplog.bin_str(rv, 8u64)
+                let (slug, p2) = helmd_oplog.bin_str(rv, p1)
+                let (nm, p3) = helmd_oplog.bin_str(rv, p2)
+                let (ds, p4) = helmd_oplog.bin_str(rv, p3)
+                let (bd, p5) = helmd_oplog.bin_str(rv, p4)
+                let (orig, p6) = helmd_oplog.bin_str(rv, p5)
+                let (cre, p7) = helmd_oplog.bin_str(rv, p6)
+                let (upd, _) = helmd_oplog.bin_str(rv, p7)
+                let sj = "{\"id\":${std.json.encode(s_id)},\"slug\":${std.json.encode(slug)},\"name\":${std.json.encode(nm)},\"description\":${std.json.encode(ds)},\"body\":${std.json.encode(bd)},\"origin\":${std.json.encode(orig)},\"createdAt\":${std.json.encode(cre)},\"updatedAt\":${std.json.encode(upd)}}"
+                return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"skill\":${sj}}"), .None)
+            }
+        }
+        return (200u16, helmd_protocol.rpc_error_json(id, "not_found", "skill not found"), .None)
+    }
+    if method == "skills.upsert" {
+        let name = match (try pc.opt_str("name")) { .Ok(.Some(v)) => v.trim().clone(), _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name required"), .None) }
+        if name.len() == 0u64 { return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name required"), .None) }
+        let sid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { alone_new_id("skl") }, _ => alone_new_id("skl") }
+        let slug = match (try pc.opt_str("slug")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { slugify_project_name(name.clone()) }, _ => slugify_project_name(name.clone()) }
+        let desc = match (try pc.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+        let body = match (try pc.opt_str("body")) { .Ok(.Some(v)) => v, _ => "" }
+        let now = alone_now_iso()
+        let f = "{\"id\":${std.json.encode(sid.clone())},\"slug\":${std.json.encode(slug.clone())},\"name\":${std.json.encode(name.clone())},\"description\":${std.json.encode(desc.clone())},\"body\":${std.json.encode(body.clone())},\"origin\":\"user\",\"archived_at\":null,\"created_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now.clone())}}"
+        match st.eng.commit("skills", sid.clone(), "upsert", f, false, .None, .None) {
+            .Ok(_) => {
+                let sj = "{\"id\":${std.json.encode(sid)},\"slug\":${std.json.encode(slug)},\"name\":${std.json.encode(name)},\"description\":${std.json.encode(desc)},\"body\":${std.json.encode(body)},\"origin\":\"user\",\"createdAt\":${std.json.encode(now.clone())},\"updatedAt\":${std.json.encode(now)}}"
+                return (200u16, helmd_protocol.rpc_ok_raw(id, "{\"skill\":${sj}}"), .Some(("skills", "skill.updated", "{\"type\":\"skill.updated\",\"skill\":${sj}}")))
+            },
+            .Err(e) => return (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None),
+        }
+    }
+    // skills.archive
+    let sid = match (try pc.opt_str("id")) { .Ok(.Some(v)) => v, _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id required"), .None) }
+    let now = alone_now_iso()
+    match st.eng.commit("skills", sid, "patch", "{\"archived_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}", false, .None, .None) {
+        .Ok(_) => (200u16, helmd_protocol.rpc_ok_raw(id, "{\"archived\":true}"), .None),
+        .Err(e) => (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None),
+    }
+}
+
+// ============================================================================
+// TRIGGERS WRITE RPCs (`triggers.save`, `triggers.delete`)
+// ============================================================================
+
+pub fn alone_triggers_save(mut st: AloneState, id: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let name = match (try pc.opt_str("name")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name is required"), .None),
+    }
+    if name.len() == 0u64 {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "name is required"), .None)
+    }
+    let say = match (try pc.opt_str("say")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "say is required"), .None),
+    }
+    let .Ok(.Some(wc)) = (try pc.opt_field("when")) else {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "when is required"), .None)
+    }
+    let wb = std.bytes.Bytes.with_capacity(128u64)
+    if !helmd_oplog.write_canonical_cursor(wc, mut wb) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid when"), .None)
+    }
+    let when_json = helmd_oplog.bytes_to_str(wb)
+    let enabled = match (try pc.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => true }
+    let tid_opt: Option<str> = match (try pc.opt_str("threadId")) { .Ok(v) => v, _ => .None }
+    let home_pod = match (try pc.opt_str("homePodId")) {
+        .Ok(.Some(v)) => if v.len() > 0u64 { v } else { st.pod_id.clone() },
+        _ => st.pod_id.clone(),
+    }
+    let trg_id = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => if v.len() > 0u64 { v } else { alone_new_id("trg") },
+        _ => alone_new_id("trg"),
+    }
+    let now = alone_now_iso()
+
+    let f = std.bytes.Bytes.with_capacity(384u64)
+    f.push_byte(123u8)
+    json_push_kv_str(mut f, "id", trg_id.clone(), true)
+    json_push_kv_str(mut f, "name", name.clone(), false)
+    json_push_kv_str(mut f, "when_json", when_json.clone(), false)
+    json_push_kv_str(mut f, "say", say.clone(), false)
+    if tid_opt is .Some(th) { json_push_kv_str(mut f, "thread_id", th, false) }
+    json_push_kv_str(mut f, "home_pod_id", home_pod.clone(), false)
+    json_push_kv_i64(mut f, "enabled", if enabled { 1i64 } else { 0i64 }, false)
+    json_push_kv_str(mut f, "since", now.clone(), false)
+    json_push_kv_str(mut f, "created_at", now.clone(), false)
+    json_push_kv_str(mut f, "updated_at", now.clone(), false)
+    json_push_kv_raw(mut f, "deleted_at", "null", false)
+    f.push_byte(125u8)
+
+    if st.eng.commit("triggers", trg_id.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) is .Err(e) {
+        return (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None)
+    }
+
+    let in_words = when_in_words(when_json.clone())
+    let item = std.bytes.Bytes.with_capacity(384u64)
+    item.push_byte(123u8)
+    json_push_kv_str(mut item, "id", trg_id, true)
+    json_push_kv_str(mut item, "name", name, false)
+    json_push_kv_raw(mut item, "when", when_json, false)
+    json_push_kv_str(mut item, "inWords", in_words, false)
+    json_push_kv_str(mut item, "say", say, false)
+    if tid_opt is .Some(th) { json_push_kv_str(mut item, "threadId", th, false) }
+    json_push_kv_str(mut item, "homePodId", home_pod, false)
+    json_push_kv_bool(mut item, "enabled", enabled, false)
+    json_push_kv_str(mut item, "since", now.clone(), false)
+    json_push_kv_str(mut item, "createdAt", now.clone(), false)
+    json_push_kv_str(mut item, "updatedAt", now, false)
+    item.push_byte(125u8)
+    (200u16, helmd_protocol.rpc_ok_raw(id, "{\"item\":${helmd_oplog.bytes_to_str(item)}}"), .None)
+}
+
+pub fn alone_triggers_delete(mut st: AloneState, id: str, params_raw: str) -> (u16, str, Option<(str, str, str)>) needs { helmd_sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let trg_id = match (try pc.opt_str("id")) {
+        .Ok(.Some(v)) => v,
+        _ => return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"), .None),
+    }
+    let now = alone_now_iso()
+    match st.eng.commit("triggers", trg_id, "patch", "{\"deleted_at\":${std.json.encode(now.clone())},\"updated_at\":${std.json.encode(now)}}", false, .None, .None) {
+        .Ok(_) => (200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true}"), .None),
+        .Err(e) => (200u16, helmd_protocol.rpc_error_json(id, "internal", e), .None),
+    }
+}
