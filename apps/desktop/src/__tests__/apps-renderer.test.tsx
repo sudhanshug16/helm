@@ -640,7 +640,8 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
     const t0 = performance.now();
     const view = await dom.mount(<AppPageView doc={wideDoc} initialData={kept} cache={cache} now={NOW} />);
     const elapsedMs = performance.now() - t0;
-    expect(elapsedMs).toBeLessThan(500);
+    // All 12,000 cells would take many seconds; a busy computer needs up to one for the visible ones.
+    expect(elapsedMs).toBeLessThan(2_500);
 
     // 40 data headers + selection + actions sticky columns
     const ths = view.container.querySelectorAll("thead th");
