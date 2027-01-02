@@ -27,9 +27,9 @@ import { space, useTheme, useThemeColors, type ThemeMode } from "../src/lib/them
 type ToggleKey = keyof Pick<BridgePreferences, "notifications" | "sms" | "accessibility">;
 
 const THEME_LABELS: Record<ThemeMode, string> = {
+  system: "Like the phone",
   dark: "Dark",
   light: "Light",
-  system: "System",
 };
 
 export default function SettingsScreen() {
@@ -144,9 +144,9 @@ export default function SettingsScreen() {
     pods.find((item) => item.url === connection.url)?.name ||
     connection.url.replace(/^https?:\/\//, "");
 
-  const lookValue = theme.mode === "system" ? `System (${theme.scheme})` : THEME_LABELS[theme.mode];
+  const lookValue = THEME_LABELS[theme.mode];
 
-  const lookItems: MenuItem[] = (["dark", "light", "system"] as const).map((mode) => ({
+  const lookItems: MenuItem[] = (["system", "dark", "light"] as const).map((mode) => ({
     key: mode,
     label: THEME_LABELS[mode],
     icon: mode === "dark" ? "moon" : mode === "light" ? "sun" : "palette",

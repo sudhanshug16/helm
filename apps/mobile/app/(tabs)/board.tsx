@@ -314,7 +314,7 @@ export default function Board() {
             </View>
           ) : null}
 
-          {loadError ? (
+          {live && loadError ? (
             <View style={styles.gutterPad}>
               <ErrorLine error={loadError} onRetry={() => void load()} onDismiss={() => setLoadError(undefined)} />
             </View>

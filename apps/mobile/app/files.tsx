@@ -286,7 +286,7 @@ export default function CloudFilesScreen() {
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.subtle} colors={[c.accent]} />}
       >
         <View style={styles.inner}>
-          {error ? (
+          {online && error ? (
             <View style={styles.gutterPad}>
               <ErrorLine error={error} onRetry={() => void loadDir(dir)} onDismiss={() => setError(undefined)} />
             </View>

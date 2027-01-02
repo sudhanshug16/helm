@@ -370,12 +370,19 @@ export default function AppsScreen() {
     const whenText = item.next ? formatNextTime(item.next, tz) : !item.enabled && !past ? "Paused" : item.inWords;
     const metaParts = [whenText, computer ? `${computer}${item.runOn?.only ? "" : " first"}` : undefined].filter(Boolean);
 
+    const dotTone =
+      item.lastRun?.status === "running"
+        ? "accent"
+        : item.lastRun?.status === "failed"
+          ? "danger"
+          : undefined;
+
     return (
       <Row
         key={item.id}
         title={item.name}
         accessibilityLabel={item.name}
-        leading={<StatusDot tone={last?.tone ?? (item.enabled && !past ? "accent" : "neutral")} size={8} />}
+        leading={dotTone ? <StatusDot tone={dotTone} size={8} /> : undefined}
         subtitle={
           <View style={styles.subStack}>
             <Text variant="meta" tone="muted" numberOfLines={1}>
@@ -491,7 +498,7 @@ export default function AppsScreen() {
             />
           ) : null}
 
-          {error ? (
+          {online && error ? (
             <View style={styles.gutterPad}>
               <ErrorLine error={error} onRetry={() => void refresh()} />
             </View>

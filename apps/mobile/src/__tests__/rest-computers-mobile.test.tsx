@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { encodePhonePairUri, parsePhonePairInput, toPlainError } from "@helm/protocol";
 
 const appDir = join(import.meta.dir, "..", "..", "app");
-const uiFile = join(import.meta.dir, "..", "components", "ui.tsx");
+const offlineBannerFile = join(import.meta.dir, "..", "components", "kit", "OfflineBanner.tsx");
 
 describe("Mobile pairing and offline UX (Findings 5, 6, 9, 28)", () => {
   test("no mobile screen tells the user to run `helm d --print-token` or says `Pair your pod` / `Not connected to a Helm pod`", () => {
     const files = [
-      uiFile,
+      offlineBannerFile,
       join(appDir, "settings.tsx"),
       join(appDir, "(tabs)", "chat.tsx"),
       join(appDir, "(tabs)", "board.tsx"),

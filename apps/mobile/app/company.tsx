@@ -313,9 +313,9 @@ export default function CompanySettingsScreen() {
             />
           ) : null}
 
-          {error ? (
+          {online && error ? (
             <View style={styles.gutterPad}>
-              <ErrorLine error={error} isHub onRetry={online ? () => void refresh() : undefined} />
+              <ErrorLine error={error} isHub onRetry={() => void refresh()} />
             </View>
           ) : null}
           {actionError ? (

@@ -211,7 +211,7 @@ export interface ThemeValue {
 const isMode = (value: unknown): value is ThemeMode => value === "dark" || value === "light" || value === "system";
 
 const ThemeContext = createContext<ThemeValue>({
-  mode: "dark",
+  mode: "system",
   scheme: "dark",
   colors: darkColors,
   reducedMotion: false,
@@ -225,7 +225,7 @@ export function resolveScheme(mode: ThemeMode, system: string | null | undefined
 
 export function ThemeProvider({ children }: PropsWithChildren) {
   const system = useColorScheme();
-  const [mode, setModeState] = useState<ThemeMode>("dark");
+  const [mode, setModeState] = useState<ThemeMode>("system");
   const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
