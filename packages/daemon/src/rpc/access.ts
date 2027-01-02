@@ -305,7 +305,8 @@ export type RouteAccessPolicy =
   | { kind: "public" }
   | { kind: "ticket" }
   | { kind: "oauth_state" }
-  | { kind: "frame_auth" };
+  | { kind: "frame_auth" }
+  | { kind: "loopback_proxy" };
 
 /** Authoritative caller-scope declaration for every HTTP and WebSocket route served by `helmd`. */
 export const HTTP_ROUTE_SCOPES = {
@@ -342,6 +343,7 @@ export const HTTP_ROUTE_SCOPES = {
   "POST /api/mesh/secrets": { kind: "mesh" },
   "POST /api/mesh/browser/action": { kind: "mesh" },
   "POST /api/mesh/mcp-proxy": { kind: "mesh" },
+  "ALL /api/internal/antigravity-proxy/*": { kind: "loopback_proxy" },
   "WS /ws": { kind: "caller", allowed: ALL_DEVICES },
   "WS /ws/events": { kind: "caller", allowed: ALL_DEVICES },
   "WS /ws/chrome-ext": { kind: "frame_auth" },

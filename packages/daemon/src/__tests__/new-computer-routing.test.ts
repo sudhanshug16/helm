@@ -294,6 +294,8 @@ describe("two computers: routing when a harness is not signed in on a new comput
       { name: "new-mac", logins: {} },
       { name: "studio", logins: { agy: "ok" } },
     );
+    // Keep new-mac on its own logins so the missing local sign-in message (rather than the Hub's "no provider" message) is shown.
+    await a.t.rpc("hub.configure", { config: { agentMode: "never" } });
     setAgentHarness(a.t, "agy");
     await until(() =>
       a.t.daemon.continuity.online().includes(b.podId)

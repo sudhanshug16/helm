@@ -156,17 +156,63 @@ function gemini(): void {
   });
 }
 
+/** Whether `agy` uses `GEMINI_API_KEY` + `GOOGLE_GEMINI_BASE_URL` from its `--gemini-dir` (or `$HOME/.gemini`). */
+function agyUsesGeminiApi(): boolean {
+  const idx = args.indexOf("--gemini-dir");
+  const geminiDir = idx >= 0 && args[idx + 1] ? args[idx + 1]! : `${env.HOME}/.gemini`;
+  const file = `${geminiDir}/antigravity-cli/settings.json`;
+  if (!existsSync(file)) return false;
+  try {
+    return JSON.parse(readFileSync(file, "utf8")).modelProvider === "gemini";
+  } catch {
+    return false;
+  }
+}
+
 function acpTool(name: "agy" | "opencode"): void {
   const refusal = name === "agy" ? "Antigravity (ACP) needs you to sign in first" : "ProviderAuthError: Not authenticated";
+  const byKey = name === "agy" && agyUsesGeminiApi();
   rpc(async (method, params) => {
     switch (method) {
       case "initialize": return { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } };
       case "session/new":
         if (probeDelay) await Bun.sleep(probeDelay);
+        if (byKey) {
+          if (!env.GEMINI_API_KEY) throw new Error("Authentication required");
+          return {
+            sessionId: `${name}_${process.pid}`,
+            models: {
+              currentModelId: "gemini-4-neon-high",
+              availableModels: [
+                { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+                { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+              ],
+            },
+          };
+        }
         if (login === "none") throw new Error("Not logged in");
-        return { sessionId: `${name}_${process.pid}` };
+        return {
+          sessionId: `${name}_${process.pid}`,
+          ...(name === "agy"
+            ? {
+                models: {
+                  currentModelId: "gemini-4-neon-high",
+                  availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+                },
+              }
+            : {}),
+        };
       case "session/prompt": {
         log("turn", { stdin: params.prompt.map((b: { text?: string }) => b.text ?? "").join("\n") });
+        if (byKey) {
+          const base = env.GOOGLE_GEMINI_BASE_URL;
+          const res = base
+            ? await ask(`${base}/v1beta/models/gemini-4-neon:generateContent`, { "x-goog-api-key": env.GEMINI_API_KEY! }, { contents: [{ role: "user", parts: [{ text: "hi" }] }] })
+            : { error: "Missing GOOGLE_GEMINI_BASE_URL" };
+          if ("error" in res) throw new Error(res.error);
+          notify("session/update", { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: res.text } } });
+          return { stopReason: "end_turn" };
+        }
         if (login === "started-expired") {
           notify("session/update", { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Halfway through..." } } });
           throw new Error(refusal);

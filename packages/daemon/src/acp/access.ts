@@ -9,14 +9,16 @@
  */
 import { HARNESS_LABEL, isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolveHomeDir } from "../util/home-dir";
 import { dirname, join } from "node:path";
 import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
+import { safeEqual } from "../util/crypto";
 import { errorMessage, type Logger } from "../util/log";
 import { stripHelmSecretsEnv } from "./bare-session";
+import type { AntigravityHubProxy } from "./antigravity-proxy";
 import { ACP_ERRORS, AcpProcess, AcpRpcError, acp } from "./client";
 import { codexSignedIn } from "./codex-app-server";
 import { NATIVE_HARNESSES } from "./discover";
@@ -51,18 +53,25 @@ export interface HarnessLaunch {
   via: "own" | "hub";
   /** Names the login without its key. A harness session made with another login is not resumed. */
   login: string;
-  /** The Hub key, already in `env`; a process started with an older one has to go. */
+  /** The Hub key (in memory inside helmd only, never exposed to `agy` which receives a scoped loopback proxy token); a process started with an older one has to go. */
   key?: string;
   env: Env;
   /** Extra arguments. */
   args: string[];
+  /** Release any per-launch resources (e.g. revoke the scoped Antigravity loopback proxy token) once the process exits or this launch is discarded. */
+  release?: () => void;
 }
 
 /** Same login and same key: a process started with one can go on serving the other. */
 export const sameLaunch = (a: HarnessLaunch, b: HarnessLaunch): boolean => a.login === b.login && a.key === b.key;
 
-/** Hub provider type behind each harness. Antigravity's CLI needs a settings file for this and OpenCode has no provider here, so they only use their own login. */
-const HUB_TYPE: Partial<Record<Harness, HubAgentType>> = { "claude-acp": "claude", "codex-acp": "codex", "gemini-acp": "antigravity" };
+/** Hub provider type behind each harness. OpenCode has no provider here, so it only uses its own login. */
+const HUB_TYPE: Partial<Record<Harness, HubAgentType>> = {
+  "claude-acp": "claude",
+  "codex-acp": "codex",
+  "gemini-acp": "antigravity",
+  "antigravity-acp": "antigravity",
+};
 
 /** Whether Helm Hub's AI accounts can back this harness directly. */
 export const hubSupportsHarness = (harness: Harness): boolean => !!HUB_TYPE[harness];
@@ -109,6 +118,8 @@ export interface HarnessAccessOptions {
   clientVersion: string;
   logger: Pick<Logger, "info" | "debug">;
   hub?: HubAgents;
+  /** Loopback proxy that gives each `agy` launch its own scoped token instead of the Hub key. */
+  antigravityProxy?: Pick<AntigravityHubProxy, "issue" | "revokeAll">;
   /** Helm's folder, which has what CLIs were like before they were set up for the Hub. */
   dataDir?: string;
   /** The vendor refused a login of this computer: what it can run may have changed. */
@@ -149,7 +160,7 @@ export class HarnessAccess {
     if (mode === "own_first" && !refused && await this.signedIn(h)) return own;
     const provider = await this.opts.hub!.agentProvider(type, TURN_MAX_AGE_MS);
     if (!provider) return own;
-    if (provider.ready) return this.viaHub(type, provider);
+    if (provider.ready) return this.viaHub(h, type, provider);
     if (await this.signedIn(h)) return own;
     throw new HarnessLoginError(h, provider.message, true);
   }
@@ -254,8 +265,15 @@ export class HarnessAccess {
     const found = await Promise.all(harnesses.map(async (preset): Promise<PodHarness | undefined> => {
       if (!this.installed(preset)) return undefined;
       try {
-        const { via } = await this.launch(preset);
-        return via === "hub" || (await this.signedIn(preset, false) && (this.refusedUntil.get(preset) ?? 0) <= this.now()) ? { preset, via } : undefined;
+        const launch = await this.launch(preset);
+        const { via } = launch;
+        launch.release?.();
+        if (via === "hub") return { preset, via };
+        if (await this.signedIn(preset, false) && (this.refusedUntil.get(preset) ?? 0) <= this.now()) return { preset, via };
+        // If an own-login probe could not answer (e.g. timed out on startup), still accept a ready Hub provider.
+        const type = HUB_TYPE[preset];
+        if (type && this.mode() !== "never" && (await this.opts.hub!.agentProvider(type, TURN_MAX_AGE_MS))?.ready) return { preset, via: "hub" };
+        return undefined;
       } catch {
         return undefined;
       }
@@ -353,6 +371,9 @@ export class HarnessAccess {
     const launch: HarnessLaunch = { via: "own", login: "own", env: stripHelmSecretsEnv(this.opts.env), args: [] };
     if (!harness || harness === "custom" || !HUB_TYPE[harness] || this.mode() === "never") return launch;
     launch.env = withoutHubExports(launch.env);
+    if ((harness === "gemini-acp" || harness === "antigravity-acp") && launch.env.GEMINI_API_KEY && isHubKey(launch.env.GEMINI_API_KEY)) {
+      delete launch.env.GEMINI_API_KEY;
+    }
     const before = beforeHubSetup({ env: { ...this.opts.env, ...(this.opts.dataDir && { HELM_DATA_DIR: this.opts.dataDir }) } });
     // In a file, because it can have a key. `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` would hide the person's own login too.
     if (harness === "claude-acp" && before.claude) {
@@ -367,7 +388,7 @@ export class HarnessAccess {
     return launch;
   }
 
-  private viaHub(type: HubAgentType, { url, apiKey }: Extract<HubAgentProvider, { ready: true }>): HarnessLaunch {
+  private viaHub(harness: Harness, type: HubAgentType, { url, apiKey }: Extract<HubAgentProvider, { ready: true }>): HarnessLaunch {
     const env = stripHelmSecretsEnv(this.opts.env);
     const launch = { via: "hub" as const, login: `hub:${url}`, key: apiKey, env, args: [] as string[] };
     switch (type) {
@@ -387,13 +408,40 @@ export class HarnessAccess {
         ];
         return launch;
       case "antigravity":
-        for (const name of ["GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"]) delete env[name];
+        for (const name of ["GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "AGY_ADC_AUTH"]) delete env[name];
+        if (harness === "antigravity-acp") {
+          if (!this.opts.antigravityProxy) {
+            throw new Error("Antigravity Hub proxy is not configured");
+          }
+          // Strip any env var holding the Hub key (e.g. from `helm hub setup` shell exports or `env:...` apiKeyRef).
+          for (const [k, v] of Object.entries(env)) {
+            if (v && safeEqual(v.trim(), apiKey)) delete env[k];
+          }
+          const grant = this.opts.antigravityProxy.issue(url, apiKey);
+          env.GOOGLE_GEMINI_BASE_URL = grant.baseUrl;
+          env.GEMINI_API_KEY = grant.token;
+          launch.args = ["--gemini-dir", this.antigravityHubDir()];
+          return { ...launch, release: grant.revoke };
+        }
         env.GOOGLE_GEMINI_BASE_URL = url;
         env.GEMINI_API_KEY = apiKey;
         env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH ??= join(dirname(geminiSystemSettings(env)), "system-defaults.json");
         env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = this.geminiHubSettings(env);
         return launch;
     }
+  }
+
+  /**
+   * Private `--gemini-dir` for `agy acp` when running through Helm Hub: `agy` requires `modelProvider: "gemini"`
+   * in `settings.json` to read `GEMINI_API_KEY` + `GOOGLE_GEMINI_BASE_URL`, and `agy acp` has no `--settings` flag.
+   * Kept in Helm's data folder (or temporary settings dir) so `$HOME/.gemini` is untouched. The key is never written here.
+   */
+  private antigravityHubDir(): string {
+    const dir = join(this.opts.dataDir ?? this.ensureSettingsDir(), "antigravity-hub");
+    const cliDir = join(dir, "antigravity-cli");
+    mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(cliDir, "settings.json"), JSON.stringify({ modelProvider: "gemini" }), { mode: 0o600 });
+    return dir;
   }
 
   /**
@@ -424,15 +472,20 @@ export class HarnessAccess {
     return this.settingsFile("gemini.json", settings);
   }
 
-  private settingsFile(name: string, settings: object): string {
+  private ensureSettingsDir(): string {
     // The system may tidy up its temporary directory while Helm runs.
     if (!this.settingsDir || !existsSync(this.settingsDir)) this.settingsDir = mkdtempSync(join(tmpdir(), "helm-harness-"));
-    const file = join(this.settingsDir, name);
+    return this.settingsDir;
+  }
+
+  private settingsFile(name: string, settings: object): string {
+    const file = join(this.ensureSettingsDir(), name);
     writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
     return file;
   }
 
   stop(): void {
+    this.opts.antigravityProxy?.revokeAll();
     if (this.settingsDir) rmSync(this.settingsDir, { recursive: true, force: true });
     this.settingsDir = undefined;
   }
