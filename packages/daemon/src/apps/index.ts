@@ -19,7 +19,7 @@ export {
 export { ActionRequestLedger, type ActionLedgerEntry } from "./actions";
 export { AppAnswerCache, hashSourceArgs } from "./answer-cache";
 export { AppSchemaWatch, type ToolSchemaChange } from "./schema-watch";
-export { runIsolatedScriptSource, matchAppConnections } from "./sources";
+export { appScriptKvNamespace, checkScriptHostMessage, runIsolatedScriptSource, matchAppConnections } from "./sources";
 export { buildAutoPageDoc, buildFormFieldsFromTool } from "./auto-pages";
 export { CompanySetupEngine, COMPANY_SETUP_AUTHOR, type CompanySetupDeps } from "./company-setup";
 export {

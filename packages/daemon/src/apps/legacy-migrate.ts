@@ -19,12 +19,22 @@ import {
   type PageId,
   type QueryId,
 } from "@helm/protocol";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { isAbsolute, join, sep } from "node:path";
 import type { Logger } from "../util/log";
+import { appScriptKvNamespace } from "./sources";
 
 export const APPS_MIGRATION_REPORT_META = "apps_migration_report_v1";
 export const SCRIPTED_MIGRATED_META = "apps_scripted_migrated_v2";
+export const MAX_LEGACY_SCRIPT_FILE_BYTES = 190_000;
 
 export interface AppsMigrationReport {
   at: string;
@@ -108,23 +118,112 @@ function isUnmodifiedBrokenV1ScriptApp(doc: AppDoc, automationId: string): boole
   );
 }
 
+function readSafeLegacyFile(
+  dir: string,
+  relPath: string,
+  label: string,
+): { ok: true; content: string } | { ok: false; missing?: boolean; reason: string } {
+  if (typeof relPath !== "string" || !relPath.trim()) {
+    return { ok: false, reason: `Invalid ${label} path.` };
+  }
+  if (relPath.includes("\0")) {
+    return { ok: false, reason: `Refused ${label} "${relPath}": null byte in path.` };
+  }
+  if (isAbsolute(relPath) || /^[A-Za-z]:[\\/]/.test(relPath)) {
+    return { ok: false, reason: `Refused ${label} "${relPath}": absolute paths are not allowed.` };
+  }
+  const rawSegments = relPath.split(/[\\/]+/);
+  if (rawSegments.some((s) => s === "..")) {
+    return { ok: false, reason: `Refused ${label} "${relPath}": path traversal ("..") is not allowed.` };
+  }
+  const segments = rawSegments.filter((s) => s.length > 0 && s !== ".");
+  if (segments.length === 0) {
+    return { ok: false, reason: `Invalid ${label} path "${relPath}".` };
+  }
+
+  let realDir: string;
+  try {
+    const dirLstat = lstatSync(dir);
+    if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+      return { ok: false, reason: `Refused ${label}: page folder is not a plain directory.` };
+    }
+    realDir = realpathSync(dir);
+  } catch (e) {
+    return { ok: false, reason: `Could not inspect page folder (${e instanceof Error ? e.message : String(e)}).` };
+  }
+
+  let current = dir;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    current = join(current, seg);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(current);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        return { ok: false, missing: true, reason: `Missing ${label} "${relPath}".` };
+      }
+      return { ok: false, reason: `Could not inspect ${label} "${relPath}" (${e instanceof Error ? e.message : String(e)}).` };
+    }
+    if (st.isSymbolicLink()) {
+      return { ok: false, reason: `Refused ${label} "${relPath}": symbolic links are not allowed.` };
+    }
+    const isLast = i === segments.length - 1;
+    if (!isLast) {
+      if (!st.isDirectory()) {
+        return { ok: false, reason: `Refused ${label} "${relPath}": parent is not a directory.` };
+      }
+    } else {
+      if (!st.isFile()) {
+        return { ok: false, reason: `Refused ${label} "${relPath}": must be a plain file.` };
+      }
+      if (st.size > MAX_LEGACY_SCRIPT_FILE_BYTES) {
+        return {
+          ok: false,
+          reason: `Refused ${label} "${relPath}": file size (${st.size} bytes) exceeds the ${MAX_LEGACY_SCRIPT_FILE_BYTES}-byte limit.`,
+        };
+      }
+    }
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(current);
+  } catch (e) {
+    return { ok: false, reason: `Could not resolve ${label} "${relPath}" (${e instanceof Error ? e.message : String(e)}).` };
+  }
+  const dirPrefix = realDir.endsWith(sep) ? realDir : `${realDir}${sep}`;
+  if (!realTarget.startsWith(dirPrefix)) {
+    return { ok: false, reason: `Refused ${label} "${relPath}": file resolves outside the page folder.` };
+  }
+
+  try {
+    const content = readFileSync(realTarget, "utf8");
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (bytes > MAX_LEGACY_SCRIPT_FILE_BYTES) {
+      return {
+        ok: false,
+        reason: `Refused ${label} "${relPath}": file size (${bytes} bytes) exceeds the ${MAX_LEGACY_SCRIPT_FILE_BYTES}-byte limit.`,
+      };
+    }
+    return { ok: true, content };
+  } catch (e) {
+    return { ok: false, reason: `Could not read ${label} "${relPath}" (${e instanceof Error ? e.message : String(e)}).` };
+  }
+}
+
 function buildScriptedPageAppDoc(
   appId: AppId,
   manifest: Required<Pick<LegacyScriptManifest, "id" | "name">> & LegacyScriptManifest,
   dir: string,
 ): { ok: true; doc: AppDoc; declaredBindings: { slot: string; serverId: string }[] } | { ok: false; reason: string } {
   const entryFile = manifest.entryFile || "index.ts";
-  const entryPath = join(dir, entryFile);
-  if (!existsSync(entryPath)) {
-    return { ok: false, reason: `Missing script entry file "${entryFile}".` };
+  const entryRead = readSafeLegacyFile(dir, entryFile, "script entry file");
+  if (!entryRead.ok) {
+    return { ok: false, reason: entryRead.reason };
   }
-
-  let scriptSrc: string;
-  try {
-    scriptSrc = readFileSync(entryPath, "utf8");
-  } catch (e) {
-    return { ok: false, reason: `Could not read script entry file "${entryFile}" (${e instanceof Error ? e.message : String(e)}).` };
-  }
+  const scriptSrc = entryRead.content;
 
   const homePageId = deterministicScriptPageId(manifest.id);
   const base = createBlankApp({
@@ -158,27 +257,36 @@ function buildScriptedPageAppDoc(
     kind: "script",
     pageId: homePageId,
     automationId: manifest.id,
-    code: scriptSrc.slice(0, 190_000),
+    code: scriptSrc,
     entryFile,
   };
 
-  const uiHtmlFile = manifest.uiEntryFile || "ui.html";
-  const uiHtmlPath = join(dir, uiHtmlFile);
-  const hasSandboxHtml = manifest.uiMode === "sandbox" && existsSync(uiHtmlPath);
+  const explicitUiFile = typeof manifest.uiEntryFile === "string" && manifest.uiEntryFile.trim().length > 0;
+  const uiHtmlFile = explicitUiFile ? manifest.uiEntryFile! : "ui.html";
+  let sandboxHtml: string | null = null;
+  if (manifest.uiMode === "sandbox" || explicitUiFile) {
+    const uiRead = readSafeLegacyFile(dir, uiHtmlFile, "UI entry file");
+    if (!uiRead.ok) {
+      if (explicitUiFile || !uiRead.missing) {
+        return { ok: false, reason: uiRead.reason };
+      }
+    } else if (manifest.uiMode === "sandbox") {
+      sandboxHtml = uiRead.content;
+    }
+  }
 
-  if (hasSandboxHtml) {
-    const html = readFileSync(uiHtmlPath, "utf8");
+  if (sandboxHtml !== null) {
     const cid = deterministicScriptComponentId(manifest.id, "code");
     base.components[cid] = {
       type: "code",
       title: manifest.name.slice(0, 120),
-      html: html.slice(0, 190_000),
+      html: sandboxHtml,
       sources: { initialData: qid },
       fallback: (manifest.description || `Migrated scripted view for ${manifest.name}.`).slice(0, 2000),
     };
     page.components.push(cid);
   } else {
-    // Structured scripted page: render live blocks from `render(ctx)` / `onAction(action, payload, ctx)`.
+    // Structured scripted page: render live blocks from `render(ctx)` (read-only).
     const blocksCid = deterministicScriptComponentId(manifest.id, "blocks");
     base.components[blocksCid] = {
       type: "blocks",
@@ -226,16 +334,37 @@ function discoverLegacyAutomations(dataDir: string): {
         if (entry.startsWith(".")) continue;
         const dir = join(root, entry);
         try {
-          if (!statSync(dir).isDirectory()) continue;
+          const st = lstatSync(dir);
+          if (st.isSymbolicLink()) {
+            unconverted.push({
+              id: entry,
+              name: entry,
+              kind: "scripted_page",
+              reason: "Refused page folder: symbolic links are not allowed.",
+              backupPath: dir,
+            });
+            continue;
+          }
+          if (!st.isDirectory()) continue;
         } catch {
           continue;
         }
-        const manifestPath = join(dir, "automation.json");
-        if (!existsSync(manifestPath)) continue;
+        const manifestRead = readSafeLegacyFile(dir, "automation.json", "automation manifest");
+        if (!manifestRead.ok) {
+          if (manifestRead.missing) continue;
+          unconverted.push({
+            id: entry,
+            name: entry,
+            kind: "scripted_page",
+            reason: manifestRead.reason,
+            backupPath: dir,
+          });
+          continue;
+        }
 
         let manifest: LegacyScriptManifest;
         try {
-          manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as LegacyScriptManifest;
+          manifest = JSON.parse(manifestRead.content) as LegacyScriptManifest;
         } catch (e) {
           unconverted.push({
             id: entry,
@@ -260,11 +389,43 @@ function discoverLegacyAutomations(dataDir: string): {
   return { items, unconverted };
 }
 
+function copyDirNoSymlinks(src: string, dest: string): void {
+  const srcStat = lstatSync(src);
+  if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) return;
+  mkdirSync(dest, { recursive: true });
+  for (const entry of readdirSync(src)) {
+    const srcPath = join(src, entry);
+    const destPath = join(dest, entry);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(srcPath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      copyDirNoSymlinks(srcPath, destPath);
+    } else if (st.isFile()) {
+      copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
 function copyDirIfMissing(src: string, dest: string): boolean {
   if (existsSync(dest)) return false;
   mkdirSync(join(dest, ".."), { recursive: true });
-  cpSync(src, dest, { recursive: true });
+  copyDirNoSymlinks(src, dest);
   return true;
+}
+
+function copyLegacyKvToAppNamespace(core: HelmCore, legacyAutomationId: string, appId: AppId): void {
+  const oldEntries = core.automationKv.list(legacyAutomationId);
+  const targetNs = appScriptKvNamespace(appId);
+  for (const [key, value] of Object.entries(oldEntries)) {
+    if (core.automationKv.get(targetNs, key) === undefined) {
+      core.automationKv.set(targetNs, key, value);
+    }
+  }
 }
 
 function migrateOneScriptedUiPage(
@@ -294,7 +455,11 @@ function migrateOneScriptedUiPage(
     };
   }
 
+  // Only the person's OWN personal page is auto-prebound without a consent question.
+  // Shared pages must always ask for connections like any company app.
+  const isPersonal = item.scope === "personal";
   const prebindOwnerSlots = (currentBindings: Readonly<Record<string, string>>) => {
+    if (!isPersonal) return;
     for (const { slot, serverId } of built.declaredBindings) {
       if (!currentBindings[slot]) {
         core.apps.setSlotBinding(appId, slot, serverId);
@@ -315,6 +480,9 @@ function migrateOneScriptedUiPage(
         publish: true,
       });
       prebindOwnerSlots({});
+      if (isPersonal) {
+        copyLegacyKvToAppNamespace(core, item.id, appId);
+      }
     });
     return { ok: true, appId, expectedHash, createdOrUpgraded: true };
   }
@@ -333,12 +501,18 @@ function migrateOneScriptedUiPage(
         origin: existingApp.origin,
       });
       prebindOwnerSlots(existingApp.slotBindings);
+      if (isPersonal) {
+        copyLegacyKvToAppNamespace(core, item.id, appId);
+      }
     });
     return { ok: true, appId, expectedHash, createdOrUpgraded: true };
   }
 
-  // Already exists and active: ensure owner's declared slots stay pre-bound if untouched, never overwrite user edits.
+  // Already exists and active: ensure personal page's declared slots & own KV stay available, never overwrite user edits.
   prebindOwnerSlots(existingApp.slotBindings);
+  if (isPersonal) {
+    copyLegacyKvToAppNamespace(core, item.id, appId);
+  }
   return { ok: true, appId, createdOrUpgraded: false };
 }
 
@@ -418,17 +592,7 @@ export function migrateAllLegacyAppData(opts: {
         continue;
       }
 
-      let runnableDir = item.dir;
-      if (item.scope === "shared") {
-        const targetDir = join(personalRoot, item.entry);
-        copyDirIfMissing(item.dir, targetDir);
-        if (workspacePersonalRoot !== personalRoot && existsSync(join(dataDir, "workspace"))) {
-          copyDirIfMissing(item.dir, join(workspacePersonalRoot, item.entry));
-        }
-        runnableDir = targetDir;
-      }
-
-      const res = migrateOneScriptedUiPage(core, item, runnableDir);
+      const res = migrateOneScriptedUiPage(core, item, item.dir);
       seenUiIds.add(item.id);
       if (!res.ok) {
         unconverted.push(res.item);

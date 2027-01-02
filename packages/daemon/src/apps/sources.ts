@@ -40,7 +40,13 @@ import { McpOAuthError, type McpOAuthManager } from "../tools/mcp-oauth";
 import { stripeListResult, stripeResources } from "./stripe";
 import { AppAnswerCache, hashSourceArgs } from "./answer-cache";
 import { AppMcpDoorError, callAppMcpTool, mapDoorErrorCode, slotProblemForMatch } from "./mcp-door";
+import { getActivePartRecalls, getWholeAppRecall } from "./recalls";
 import { AppSchemaWatch, checkToolArgsAgainstSchema, detectOutputFieldDrift } from "./schema-watch";
+
+/** Canonical read-only KV namespace for a Helm App's script sources (keyed strictly by app id). */
+export function appScriptKvNamespace(appId: string): string {
+  return `appkv:${appId}`;
+}
 
 export interface RuntimeMcpClient {
   get(serverId: string): McpServerConfig | undefined;
@@ -559,142 +565,221 @@ function startVm(init) {
     codeGeneration: { strings: false, wasm: false },
   });
 
-  // Bootstrap pure VM-native bridge inside the VM context.
-  // Only JS primitive strings ever cross between host and VM.
+  // Bootstrap an isolated, read-only VM bridge inside a closed IIFE.
+  // Zero bridge names exist in globalThis or user code's lexical scope, and
+  // VM built-in prototypes + globals + ctx are frozen before user code runs.
   const bootstrap = \`
-    "use strict";
-    const __outbox = [];
-    const __pending = new Map();
-    let __seq = 0;
+    (function () {
+      "use strict";
+      const ObjectFreeze = Object.freeze;
+      const ObjectCreate = Object.create;
+      const ObjectDefineProperty = Object.defineProperty;
+      const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
+      const ArrayIsArray = Array.isArray;
+      const ArrayPush = Function.prototype.call.bind(Array.prototype.push);
+      const ArraySplice = Function.prototype.call.bind(Array.prototype.splice);
+      const JSONStringify = JSON.stringify;
+      const JSONParse = JSON.parse;
+      const MapCtor = Map;
+      const MapGet = Function.prototype.call.bind(Map.prototype.get);
+      const MapSet = Function.prototype.call.bind(Map.prototype.set);
+      const MapDelete = Function.prototype.call.bind(Map.prototype.delete);
+      const PromiseCtor = Promise;
+      const PromiseResolve = Promise.resolve.bind(Promise);
+      const DateCtor = Date;
+      const ErrorCtor = Error;
+      const TypeErrorCtor = TypeError;
 
-    function __drainOutbox() {
-      if (__outbox.length === 0) return "";
-      const copy = __outbox.splice(0, __outbox.length);
-      return JSON.stringify(copy);
-    }
+      const outbox = [];
+      const pending = new MapCtor();
+      let seq = 0;
 
-    function __deliver(raw) {
-      const msg = JSON.parse(String(raw));
-      const entry = __pending.get(msg.id);
-      if (!entry) return;
-      __pending.delete(msg.id);
-      if (msg.ok) {
-        if (entry.kvGet) entry.resolve(msg.found ? msg.value : entry.fallback);
-        else entry.resolve(msg.value);
-      } else {
-        entry.reject(new Error(String(msg.error || "Call failed")));
-      }
-    }
-
-    const __logs = [];
-    const __pushLog = (...a) => { if (__logs.length < 100) __logs.push(a.map(String).join(" ").slice(0, 500)); };
-    const console = Object.freeze({
-      debug: __pushLog,
-      log: __pushLog,
-      info: __pushLog,
-      warn: __pushLog,
-      error: __pushLog,
-    });
-
-    function __makeCtx(metaJson, readOnlyPhase) {
-      const meta = JSON.parse(metaJson);
-      const input = Object.freeze(meta.input && typeof meta.input === "object" ? meta.input : {});
-      const allowKvWrite = !readOnlyPhase && meta.allowKvWrite === true;
-      const logFn = Object.assign((...a) => __pushLog(...a), {
-        debug: __pushLog,
-        info: __pushLog,
-        warn: __pushLog,
-        error: __pushLog,
-      });
-      Object.freeze(logFn);
-      const sendMcp = (serverId, tool, args, raw) => new Promise((resolve, reject) => {
-        if (typeof serverId !== "string" || typeof tool !== "string") {
-          reject(new TypeError("ctx.mcp.call(connection, tool, args) requires strings"));
-          return;
+      const logs = [];
+      const pushLog = (...a) => {
+        if (logs.length < 100) {
+          ArrayPush(logs, a.map(String).join(" ").slice(0, 500));
         }
-        const id = ++__seq;
-        __pending.set(id, { resolve, reject });
-        __outbox.push({
-          type: "mcp_call",
-          id,
-          serverId,
-          tool,
-          args: args && typeof args === "object" ? args : {},
-          raw: Boolean(raw),
-          readOnlyPhase: Boolean(readOnlyPhase),
-        });
-      });
-      return Object.freeze({
-        automation: Object.freeze(meta.automation || { id: "", name: "", version: 1, scope: "personal" }),
-        user: Object.freeze(meta.user || {}),
-        budget: Object.freeze(meta.budget || {}),
-        input,
-        params: input,
-        now: () => new Date(meta.nowIso || Date.now()),
-        mcp: Object.freeze({
-          call(serverId, tool, args) { return sendMcp(serverId, tool, args, false); },
-          callRaw(serverId, tool, args) { return sendMcp(serverId, tool, args, true); },
-        }),
-        kv: Object.freeze({
-          get(key, fallback) {
-            return new Promise((resolve, reject) => {
-              if (typeof key !== "string" || !key) { reject(new TypeError("ctx.kv.get(key) requires a string key")); return; }
-              const id = ++__seq;
-              __pending.set(id, { resolve, reject, kvGet: true, fallback });
-              __outbox.push({ type: "kv_op", id, op: "get", key });
-            });
-          },
-          list(prefix) {
-            return new Promise((resolve, reject) => {
-              const id = ++__seq;
-              __pending.set(id, { resolve, reject });
-              __outbox.push({ type: "kv_op", id, op: "list", prefix: typeof prefix === "string" ? prefix : undefined });
-            });
-          },
-          set(key, value) {
-            return new Promise((resolve, reject) => {
-              if (!allowKvWrite) { reject(new Error("ctx.kv.set is only allowed inside onAction.")); return; }
-              if (typeof key !== "string" || !key) { reject(new TypeError("ctx.kv.set(key, value) requires a string key")); return; }
-              const id = ++__seq;
-              __pending.set(id, { resolve, reject });
-              __outbox.push({ type: "kv_op", id, op: "set", key, value });
-            });
-          },
-          delete(key) {
-            return new Promise((resolve, reject) => {
-              if (!allowKvWrite) { reject(new Error("ctx.kv.delete is only allowed inside onAction.")); return; }
-              if (typeof key !== "string" || !key) { reject(new TypeError("ctx.kv.delete(key) requires a string key")); return; }
-              const id = ++__seq;
-              __pending.set(id, { resolve, reject });
-              __outbox.push({ type: "kv_op", id, op: "delete", key });
-            });
-          },
-        }),
-        notify(msg) {
-          const title = typeof msg === "string" ? msg : (msg && typeof msg.title === "string" ? msg.title : "");
-          if (title) __pushLog("notify:", title);
-          return Promise.resolve();
-        },
-        log: logFn,
-      });
-    }
+      };
 
-    function __finishOk(val) {
-      let json = "null";
-      try { json = JSON.stringify({ type: "done", ok: true, value: val === undefined ? null : val, logs: __logs }); }
-      catch (e) { json = JSON.stringify({ type: "done", ok: false, error: "Script returned a non-JSON value." }); }
-      __outbox.push({ type: "__raw_done", json });
-    }
-    function __finishErr(err) {
-      const message = err && typeof err === "object" && typeof err.message === "string" ? err.message : String(err);
-      __outbox.push({ type: "__raw_done", json: JSON.stringify({ type: "done", ok: false, error: message, logs: __logs }) });
-    }
+      const frozenConsole = ObjectFreeze({
+        debug: pushLog,
+        log: pushLog,
+        info: pushLog,
+        warn: pushLog,
+        error: pushLog,
+      });
+      try {
+        ObjectDefineProperty(globalThis, "console", {
+          value: frozenConsole,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        });
+      } catch {}
+
+      function deepFreeze(val) {
+        if (!val || typeof val !== "object") return val;
+        if (ArrayIsArray(val)) {
+          for (let i = 0; i < val.length; i++) deepFreeze(val[i]);
+        } else {
+          const keys = ObjectGetOwnPropertyNames(val);
+          for (let i = 0; i < keys.length; i++) deepFreeze(val[keys[i]]);
+        }
+        return ObjectFreeze(val);
+      }
+
+      // Freeze built-in prototypes and constructors so user code cannot tamper with shared intrinsics.
+      for (const target of [
+        Object.prototype,
+        Array.prototype,
+        Function.prototype,
+        Promise.prototype,
+        String.prototype,
+        Number.prototype,
+        Boolean.prototype,
+        Map.prototype,
+        Set.prototype,
+        RegExp.prototype,
+        Error.prototype,
+        Date.prototype,
+        JSON,
+        Math,
+        Object,
+        Array,
+        Promise,
+        Map,
+        Set,
+        Date,
+        RegExp,
+        Error,
+        TypeError,
+        Reflect,
+        Proxy,
+      ]) {
+        try { ObjectFreeze(target); } catch {}
+      }
+
+      function drain() {
+        if (outbox.length === 0) return "";
+        const copy = ArraySplice(outbox, 0, outbox.length);
+        return JSONStringify(copy);
+      }
+
+      function deliver(raw) {
+        const msg = JSONParse(String(raw));
+        const entry = MapGet(pending, msg.id);
+        if (!entry) return;
+        MapDelete(pending, msg.id);
+        if (msg.ok) {
+          if (entry.kvGet) entry.resolve(msg.found ? msg.value : entry.fallback);
+          else entry.resolve(msg.value);
+        } else {
+          entry.reject(new ErrorCtor(String(msg.error || "Call failed")));
+        }
+      }
+
+      function makeCtx(metaJson) {
+        const meta = JSONParse(metaJson);
+        const input = deepFreeze(meta.input && typeof meta.input === "object" ? meta.input : {});
+        const logFn = Object.assign((...a) => pushLog(...a), {
+          debug: pushLog,
+          info: pushLog,
+          warn: pushLog,
+          error: pushLog,
+        });
+        ObjectFreeze(logFn);
+        const sendMcp = (serverId, tool, args, raw) => new PromiseCtor((resolve, reject) => {
+          if (typeof serverId !== "string" || typeof tool !== "string") {
+            reject(new TypeErrorCtor("ctx.mcp.call(connection, tool, args) requires strings"));
+            return;
+          }
+          const id = ++seq;
+          MapSet(pending, id, { resolve, reject });
+          ArrayPush(outbox, {
+            type: "mcp_call",
+            id,
+            serverId,
+            tool,
+            args: args && typeof args === "object" ? args : {},
+            raw: Boolean(raw),
+          });
+        });
+        return ObjectFreeze({
+          automation: deepFreeze(meta.automation || { id: "", name: "", version: 1, scope: "personal" }),
+          user: deepFreeze(meta.user || {}),
+          budget: deepFreeze(meta.budget || {}),
+          input,
+          params: input,
+          now: () => new DateCtor(meta.nowIso || DateCtor.now()),
+          mcp: ObjectFreeze({
+            call(serverId, tool, args) { return sendMcp(serverId, tool, args, false); },
+            callRaw(serverId, tool, args) { return sendMcp(serverId, tool, args, true); },
+          }),
+          kv: ObjectFreeze({
+            get(key, fallback) {
+              return new PromiseCtor((resolve, reject) => {
+                if (typeof key !== "string" || !key) { reject(new TypeErrorCtor("ctx.kv.get(key) requires a string key")); return; }
+                const id = ++seq;
+                MapSet(pending, id, { resolve, reject, kvGet: true, fallback });
+                ArrayPush(outbox, { type: "kv_op", id, op: "get", key });
+              });
+            },
+            list(prefix) {
+              return new PromiseCtor((resolve, reject) => {
+                const id = ++seq;
+                MapSet(pending, id, { resolve, reject });
+                ArrayPush(outbox, { type: "kv_op", id, op: "list", prefix: typeof prefix === "string" ? prefix : undefined });
+              });
+            },
+          }),
+          notify(msg) {
+            const title = typeof msg === "string" ? msg : (msg && typeof msg.title === "string" ? msg.title : "");
+            if (title) pushLog("notify:", title);
+            return PromiseResolve();
+          },
+          log: logFn,
+        });
+      }
+
+      function finishOk(val) {
+        let json = "null";
+        try { json = JSONStringify({ type: "done", ok: true, value: val === undefined ? null : val, logs }); }
+        catch (e) { json = JSONStringify({ type: "done", ok: false, error: "Script returned a non-JSON value." }); }
+        ArrayPush(outbox, { type: "__raw_done", json });
+      }
+
+      function finishErr(err) {
+        const message = err && typeof err === "object" && typeof err.message === "string" ? err.message : String(err);
+        ArrayPush(outbox, { type: "__raw_done", json: JSONStringify({ type: "done", ok: false, error: message, logs }) });
+      }
+
+      function start(loadUserModule, metaJson, mode) {
+        PromiseResolve()
+          .then(() => {
+            const mods = loadUserModule();
+            const fn = mode === "render" ? (mods.render || mods.run) : (mods.run || mods.render);
+            if (typeof fn !== "function") {
+              throw new ErrorCtor(
+                mode === "render"
+                  ? "Script source must export a render(ctx) or run(ctx) function."
+                  : "Script source must export a run(ctx) function."
+              );
+            }
+            const ctx = makeCtx(metaJson);
+            return fn(ctx);
+          })
+          .then(finishOk, finishErr);
+      }
+
+      return ObjectFreeze({ drain, deliver, start });
+    })();
   \`;
 
+  let bridge;
   try {
-    vm.runInContext(bootstrap, context, { timeout: init.timeoutMs });
-    vmDrain = vm.runInContext("__drainOutbox", context);
-    vmDeliver = vm.runInContext("__deliver", context);
+    bridge = vm.runInContext(bootstrap, context, { timeout: init.timeoutMs });
+    vmDrain = bridge.drain;
+    vmDeliver = bridge.deliver;
   } catch (e) {
     sendLine({ type: "done", ok: false, error: "Failed to initialize isolated script runtime." });
     exit(0);
@@ -735,56 +820,33 @@ function startVm(init) {
     user: init.user ?? {},
     budget: init.budget ?? {},
     nowIso: init.nowIso ?? new Date().toISOString(),
-    allowKvWrite: init.allowKvWrite === true,
   });
 
-  const wrappedUserCode = \`
-    (async () => {
-      const __helm_exports = {};
-      const module = { exports: {} };
+  const userLoaderCode = \`
+    (function () {
+      "use strict";
+      const __helm_exports = Object.create(null);
+      const module = { exports: Object.create(null) };
       const exports = module.exports;
       \${init.js}
-      const __renderFn =
-        typeof __helm_exports.render === "function" ? __helm_exports.render :
-        typeof module.exports.render === "function" ? module.exports.render :
-        typeof render === "function" ? render : null;
-      const __runFn =
-        typeof __helm_exports.run === "function" ? __helm_exports.run :
-        typeof __helm_exports.default === "function" ? __helm_exports.default :
-        typeof module.exports === "function" ? module.exports :
-        typeof module.exports.run === "function" ? module.exports.run :
-        typeof run === "function" ? run : null;
-      const __onActionFn =
-        typeof __helm_exports.onAction === "function" ? __helm_exports.onAction :
-        typeof module.exports.onAction === "function" ? module.exports.onAction :
-        typeof onAction === "function" ? onAction : null;
-
-      const __mode = \${JSON.stringify(init.mode || "run")};
-      if (__mode === "action") {
-        if (!__onActionFn) throw new Error("This scripted page has no onAction(action, payload, ctx) handler.");
-        const ctx = __makeCtx(\${JSON.stringify(metaJson)}, false);
-        const actionResult = await __onActionFn(\${JSON.stringify(init.actionName || "")}, JSON.parse(\${JSON.stringify(JSON.stringify(init.payload ?? {}))}), ctx);
-        const v = actionResult && typeof actionResult === "object" ? actionResult : null;
-        const needsRender = !(v && (Array.isArray(v.blocks) || v.spec !== undefined || typeof v.html === "string"));
-        let rendered = null;
-        if (needsRender && __renderFn) {
-          const renderCtx = __makeCtx(\${JSON.stringify(metaJson)}, true);
-          rendered = await __renderFn(renderCtx);
-        }
-        __finishOk({ actionResult: actionResult === undefined ? null : actionResult, rendered: rendered === undefined ? null : rendered });
-        return;
-      }
-
-      const fn = __mode === "render" ? (__renderFn || __runFn) : (__runFn || __renderFn);
-      if (!fn) throw new Error(__mode === "render" ? "Script source must export a render(ctx) or run(ctx) function." : "Script source must export a run(ctx) function.");
-      const ctx = __makeCtx(\${JSON.stringify(metaJson)}, true);
-      const res = await fn(ctx);
-      __finishOk(res);
-    })().catch(__finishErr);
+      return {
+        render:
+          typeof __helm_exports.render === "function" ? __helm_exports.render :
+          typeof module.exports.render === "function" ? module.exports.render :
+          typeof render === "function" ? render : null,
+        run:
+          typeof __helm_exports.run === "function" ? __helm_exports.run :
+          typeof __helm_exports.default === "function" ? __helm_exports.default :
+          typeof module.exports === "function" ? module.exports :
+          typeof module.exports.run === "function" ? module.exports.run :
+          typeof run === "function" ? run : null,
+      };
+    })
   \`;
 
   try {
-    vm.runInContext(wrappedUserCode, context, { timeout: init.timeoutMs });
+    const loadUserModule = vm.runInContext(userLoaderCode, context, { timeout: init.timeoutMs });
+    bridge.start(loadUserModule, metaJson, init.mode === "render" ? "render" : "run");
   } catch (e) {
     vmDone = true;
     clearInterval(pump);
@@ -827,42 +889,28 @@ function transpileScriptSource(code: string, entryFile = "index.ts"): string {
   return `${js}\n${tail.join("\n")}`;
 }
 
-/** Thrown inside a script action callback to abort execution immediately and return a structured result (e.g. needs_confirm / dry_run / uncertain). */
-export class ScriptActionInterruptError extends Error {
-  override readonly name = "ScriptActionInterruptError";
-  constructor(readonly payload: unknown) {
-    super("Script action interrupted");
-  }
-}
-
 export interface IsolatedScriptOptions {
   code: string;
   entryFile?: string;
-  mode?: "run" | "render" | "action";
-  actionName?: string;
-  payload?: Record<string, unknown>;
+  mode?: "run" | "render";
   input: Record<string, unknown>;
   automation?: { id: string; name: string; version?: number; scope?: string };
   user?: { id?: string; deviceId?: string };
   nowIso?: string;
-  allowKvWrite?: boolean;
   timeoutMs?: number;
   maxMcpCalls?: number;
   maxCallsPerTool?: number;
   maxRowsReturned?: number;
-  /** Resolves an MCP call on behalf of the script; throws if forbidden/write/budget exceeded. */
+  /** Resolves a strictly read-only MCP call on behalf of the script; throws if forbidden/write/budget exceeded. */
   callReadOnlyMcp: (serverId: string, tool: string, args: Record<string, unknown>, budget: {
     remainingCalls: number;
     remainingRows: number;
     timeoutMs: number;
     raw?: boolean;
-    readOnlyPhase?: boolean;
   }) => Promise<{ value: unknown; rows: number; nPlusOne?: string }>;
   kv?: {
     get: (key: string) => Promise<{ found: boolean; value: unknown }> | { found: boolean; value: unknown };
     list: (prefix?: string) => Promise<Record<string, unknown>> | Record<string, unknown>;
-    set?: (key: string, value: unknown) => Promise<void> | void;
-    delete?: (key: string) => Promise<boolean> | boolean;
   };
   signal?: AbortSignal;
 }
@@ -880,8 +928,25 @@ export interface IsolatedScriptError {
   error: string;
   budgetExceeded?: boolean;
   timedOut?: boolean;
-  interrupted?: unknown;
   warnings: string[];
+}
+
+/**
+ * Host-enforced message policy for the isolated script runner.
+ * The host decides what is allowed purely from what it started (read-only script execution),
+ * NEVER from flags supplied by the child message. Any disallowed message ends the run immediately.
+ */
+export function checkScriptHostMessage(
+  msg: Record<string, unknown>,
+): { ok: true; kind: "done" | "kv_read" | "mcp_read" } | { ok: false; error: string } {
+  if (msg.type === "done") return { ok: true, kind: "done" };
+  if (msg.type === "mcp_call") return { ok: true, kind: "mcp_read" };
+  if (msg.type === "kv_op") {
+    const op = typeof msg.op === "string" ? msg.op : "";
+    if (op === "get" || op === "list") return { ok: true, kind: "kv_read" };
+    return { ok: false, error: `Refused: disallowed script KV operation "${op}". Page scripts are read-only.` };
+  }
+  return { ok: false, error: `Refused: disallowed script host message "${String(msg.type ?? "")}".` };
 }
 
 /**
@@ -971,19 +1036,16 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
       }
     };
 
-    // Send init payload to child
+    // Send init payload to child (strictly read-only: mode is "run" or "render" only)
     writeToChild({
       type: "init",
       js,
-      mode: opts.mode ?? "run",
-      ...(opts.actionName !== undefined ? { actionName: opts.actionName } : {}),
-      ...(opts.payload !== undefined ? { payload: opts.payload } : {}),
+      mode: opts.mode === "render" ? "render" : "run",
       input: opts.input,
       automation: opts.automation ?? { id: "", name: "", version: 1, scope: "personal" },
       user: opts.user ?? {},
       budget: { maxMcpCalls, maxCallsPerTool, maxRowsReturned, maxDurationMs: timeoutMs },
       nowIso: opts.nowIso ?? new Date().toISOString(),
-      allowKvWrite: opts.allowKvWrite === true,
       timeoutMs,
     });
 
@@ -1002,11 +1064,22 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
             if (!line) continue;
             let msg: Record<string, unknown>;
             try {
-              msg = JSON.parse(line) as Record<string, unknown>;
+              const parsed = JSON.parse(line);
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                finish({ ok: false, error: "Refused: script sent a malformed host message.", warnings });
+                return;
+              }
+              msg = parsed as Record<string, unknown>;
             } catch {
-              continue;
+              finish({ ok: false, error: "Refused: script sent invalid host output.", warnings });
+              return;
             }
-            if (msg.type === "done") {
+            const checked = checkScriptHostMessage(msg);
+            if (!checked.ok) {
+              finish({ ok: false, error: checked.error, warnings });
+              return;
+            }
+            if (checked.kind === "done") {
               if (budgetError) {
                 finish({ ok: false, budgetExceeded: true, error: budgetError, warnings });
               } else if (msg.ok === true) {
@@ -1016,7 +1089,7 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
               }
               return;
             }
-            if (msg.type === "kv_op") {
+            if (checked.kind === "kv_read") {
               const id = msg.id;
               const op = String(msg.op ?? "");
               if (!opts.kv) {
@@ -1027,38 +1100,21 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
                 if (op === "get") {
                   const res = await opts.kv.get(String(msg.key ?? ""));
                   writeToChild({ type: "kv_reply", id, ok: true, found: res.found, value: res.value });
-                } else if (op === "list") {
+                } else {
                   const res = await opts.kv.list(typeof msg.prefix === "string" ? msg.prefix : undefined);
                   writeToChild({ type: "kv_reply", id, ok: true, value: res });
-                } else if (op === "set") {
-                  if (!opts.allowKvWrite || !opts.kv.set) {
-                    writeToChild({ type: "kv_reply", id, ok: false, error: "ctx.kv.set is only allowed inside onAction." });
-                  } else {
-                    await opts.kv.set(String(msg.key ?? ""), msg.value);
-                    writeToChild({ type: "kv_reply", id, ok: true, value: null });
-                  }
-                } else if (op === "delete") {
-                  if (!opts.allowKvWrite || !opts.kv.delete) {
-                    writeToChild({ type: "kv_reply", id, ok: false, error: "ctx.kv.delete is only allowed inside onAction." });
-                  } else {
-                    const deleted = await opts.kv.delete(String(msg.key ?? ""));
-                    writeToChild({ type: "kv_reply", id, ok: true, value: deleted });
-                  }
-                } else {
-                  writeToChild({ type: "kv_reply", id, ok: false, error: `Unknown kv op: ${op}` });
                 }
               } catch (e) {
                 writeToChild({ type: "kv_reply", id, ok: false, error: e instanceof Error ? e.message : String(e) });
               }
               continue;
             }
-            if (msg.type === "mcp_call") {
+            if (checked.kind === "mcp_read") {
               const id = msg.id;
               const serverId = String(msg.serverId ?? "");
               const tool = String(msg.tool ?? "");
               const args = (msg.args && typeof msg.args === "object" ? msg.args : {}) as Record<string, unknown>;
               const rawMode = msg.raw === true;
-              const readOnlyPhase = msg.readOnlyPhase !== false;
 
               const remainingMs = deadline - Date.now();
               if (remainingMs <= 0) {
@@ -1095,7 +1151,6 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
                   remainingRows,
                   timeoutMs: Math.max(1, Math.floor(remainingMs)),
                   raw: rawMode,
-                  readOnlyPhase,
                 });
                 rowsReturned += res.rows;
                 if (res.nPlusOne) {
@@ -1109,10 +1164,6 @@ export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Prom
                 }
                 writeToChild({ type: "mcp_reply", id, ok: true, value: res.value });
               } catch (e) {
-                if (e instanceof ScriptActionInterruptError) {
-                  finish({ ok: false, error: e.message, interrupted: e.payload, warnings });
-                  return;
-                }
                 writeToChild({
                   type: "mcp_reply",
                   id,
@@ -2012,6 +2063,29 @@ export async function runAppPage(
     return state;
   };
 
+  const computeInlineScriptApproval = (qid: QueryId): { scope: "personal" | "shared"; approved: boolean } => {
+    const appRecord = deps.core.apps.get(doc.id);
+    const headVersion = appRecord?.headVersionId
+      ? deps.core.apps.listVersions(doc.id).find((v) => v.id === appRecord.headVersionId)
+      : undefined;
+    const isShared = Boolean(opts.isCompanyApp || appRecord?.origin || headVersion?.by === "company");
+    if (!isShared) {
+      return { scope: "personal", approved: true };
+    }
+    const origin = appRecord?.origin;
+    if (!origin || !origin.hubAppId || !Number.isInteger(origin.release) || origin.release < 1) {
+      return { scope: "shared", approved: false };
+    }
+    if (getWholeAppRecall(deps.core, origin.hubAppId)) {
+      return { scope: "shared", approved: false };
+    }
+    const partRecalls = getActivePartRecalls(deps.core, origin.hubAppId);
+    if (partRecalls.some((r) => r.targetId === qid || (r.kind === "page" && r.targetId === input.pageId))) {
+      return { scope: "shared", approved: false };
+    }
+    return { scope: "shared", approved: true };
+  };
+
   const runScriptSource = async (
     qid: QueryId,
     q: AppScriptSource,
@@ -2022,13 +2096,16 @@ export async function runAppPage(
 
     const loaded =
       typeof q.code === "string" && q.code.trim().length > 0
-        ? {
-            code: q.code,
-            entryFile: q.entryFile ?? "index.ts",
-            scope: "personal" as const,
-            approved: true,
-            budget: undefined,
-          }
+        ? (() => {
+            const approval = computeInlineScriptApproval(qid);
+            return {
+              code: q.code,
+              entryFile: q.entryFile ?? "index.ts",
+              scope: approval.scope,
+              approved: approval.approved,
+              budget: undefined,
+            };
+          })()
         : (deps.loadScript?.(q.automationId) ??
           (() => {
             const src = deps.automationStore?.get(q.automationId);
@@ -2103,6 +2180,7 @@ export async function runAppPage(
     };
     const remainingMs = Math.max(100, deadline - Date.now());
     let scriptAccessRefused: { kind: AppSourceErrorKind; canRetry: boolean; canFixWithHelm: boolean } | null = null;
+    const kvNs = appScriptKvNamespace(doc.id);
 
     const result = await runIsolatedScriptSource({
       code: loaded.code,
@@ -2110,14 +2188,13 @@ export async function runAppPage(
       mode: isBlocksQuery ? "render" : "run",
       input: scriptInput,
       automation: {
-        id: q.automationId,
+        id: doc.id,
         name: doc.name,
         version: doc.revision,
-        scope: opts.isCompanyApp ? "shared" : "personal",
+        scope: loaded.scope,
       },
       user: { ...(userId !== "local" ? { id: userId } : {}), ...(deviceId ? { deviceId } : {}) },
       nowIso,
-      allowKvWrite: false,
       timeoutMs: Math.min(remainingMs, loaded.budget?.maxDurationMs ?? DEFAULT_SCRIPT_TIMEOUT_MS),
       maxMcpCalls: loaded.budget?.maxMcpCalls ?? DEFAULT_SCRIPT_MAX_CALLS,
       maxCallsPerTool: loaded.budget?.maxCallsPerTool ?? DEFAULT_SCRIPT_MAX_CALLS_PER_TOOL,
@@ -2125,10 +2202,10 @@ export async function runAppPage(
       signal: opts.signal,
       kv: {
         get: (key) => {
-          const val = deps.core.automationKv.get(q.automationId, key);
+          const val = deps.core.automationKv.get(kvNs, key);
           return val === undefined ? { found: false, value: undefined } : { found: true, value: val };
         },
-        list: (prefix) => deps.core.automationKv.list(q.automationId, prefix),
+        list: (prefix) => deps.core.automationKv.list(kvNs, prefix),
       },
       callReadOnlyMcp: async (slotOrId, toolName, args, budget) => {
         // Scripts may ONLY reach connections declared by the app that are matched and consented.

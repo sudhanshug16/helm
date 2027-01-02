@@ -1,9 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Switch, Text, TextInput, View, useWindowDimensions } from "react-native";
 import {
-  appActionId, AutomationUiSpecSchema, isStudioRecordWidget, readField, resolveStudioProps, studioWidgetOptions,
-  type AppBlocksComponent, type AppColumnsComponent, type AppDialogComponent, type AppDoc, type AppSectionComponent, type AppTabsComponent,
-  type AutomationUiSpec, type ComponentId, type QueryId, type StudioCustomComponent, type StudioFormat, type StudioInputValue,
+  appActionId, AutomationUiSpecSchema, filterBlocksSpecForDeclaredActions, isStudioRecordWidget,
+  LEGACY_BLOCKS_BUTTONS_CTA, LEGACY_BLOCKS_BUTTONS_NOTICE, readField, resolveStudioProps, studioWidgetOptions,
+  type ActionId, type AppBlocksComponent, type AppColumnsComponent, type AppDialogComponent, type AppDoc, type AppSectionComponent, type AppTabsComponent,
+  type ComponentId, type QueryId, type StudioCustomComponent, type StudioFormat, type StudioInputValue,
   type StudioLink, type StudioRecordWidget, type StudioRow, type StudioWidgetComponent,
 } from "@helm/protocol";
 import { parseDate } from "../../lib/dates";
@@ -1044,11 +1045,11 @@ function CustomPart({ host, cid, instance }: { host: MobileAppHost; cid: Compone
 function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: ComponentId; component: AppBlocksComponent }) {
   const s = useUi();
   const state = component.query ? host.pageData?.sources[component.query] : undefined;
-  const [overrideSpec, setOverrideSpec] = useState<AutomationUiSpec | null>(null);
 
   const parsedBase = state?.data ? AutomationUiSpecSchema.safeParse(state.data) : null;
   const baseSpec = parsedBase?.success ? parsedBase.data : null;
-  const activeSpec = overrideSpec ?? baseSpec;
+  const filtered = baseSpec ? filterBlocksSpecForDeclaredActions(baseSpec, host.doc.actions) : null;
+  const activeSpec = filtered?.spec ?? null;
 
   if (!activeSpec) {
     if (!state) {
@@ -1072,11 +1073,6 @@ function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: Compon
 
   return (
     <View style={{ gap: 10 }}>
-      {overrideSpec ? (
-        <View style={{ alignItems: "flex-start" }}>
-          <Button size="sm" label="← Back" onPress={() => setOverrideSpec(null)} />
-        </View>
-      ) : null}
       <NativeBlocksView
         spec={activeSpec}
         params={blockParams}
@@ -1084,7 +1080,6 @@ function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: Compon
         draftKeyPrefix={`app:${host.appId}:${cid}`}
         draftOwner={{ appId: host.appId, ...(host.company ? { company: host.company } : {}) }}
         onParamsChange={(next) => {
-          setOverrideSpec(null);
           const cleaned: InputValues = {};
           for (const [k, v] of Object.entries(next)) {
             if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") cleaned[k] = v;
@@ -1092,29 +1087,40 @@ function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: Compon
           host.setInputs(cid, Object.keys(cleaned).length ? cleaned : undefined);
         }}
         onAction={(actionName, payload) => {
+          const actionId = actionName as ActionId;
+          const declared = host.doc.actions?.[actionId];
+          if (!declared) return;
           host.runAction({
-            actionKey: actionName,
-            label: actionName,
+            actionKey: actionId,
+            actionId,
+            label: declared.label,
             componentId: cid,
-            args: { __blocksAction: true, payload: payload ?? {}, input: blockParams },
-            onDone: (res) => {
-              const resultObj =
-                res.result && typeof res.result === "object" && !Array.isArray(res.result)
-                  ? (res.result as { spec?: unknown })
-                  : undefined;
-              if (resultObj?.spec) {
-                const parsed = AutomationUiSpecSchema.safeParse(resultObj.spec);
-                if (parsed.success) {
-                  if (res.refresh) setOverrideSpec(null);
-                  else setOverrideSpec(parsed.data);
-                }
-              } else if (res.refresh) {
-                setOverrideSpec(null);
-              }
-            },
+            args: payload ?? {},
+            ...(payload ? { row: payload as StudioRow } : {}),
           });
         }}
       />
+      {filtered?.hasUndeclaredActions ? (
+        <View style={[s.panel, { padding: 12, gap: 8 }]}>
+          <Text style={s.body}>{LEGACY_BLOCKS_BUTTONS_NOTICE}</Text>
+          <View style={{ alignItems: "flex-start" }}>
+            <Button
+              size="sm"
+              label={LEGACY_BLOCKS_BUTTONS_CTA}
+              onPress={() => {
+                const names = filtered.removedActions.length ? ` (${filtered.removedActions.join(", ")})` : "";
+                host.fixWithHelm({
+                  componentId: cid,
+                  ...(component.query ? { queryId: component.query } : {}),
+                  label: component.title ?? "Buttons",
+                  detail: LEGACY_BLOCKS_BUTTONS_NOTICE,
+                  prompt: `${LEGACY_BLOCKS_BUTTONS_NOTICE}${names}. Read the old onAction code in this page's script and declare matching app actions (doc.actions) with their tools and arguments.`,
+                });
+              }}
+            />
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }

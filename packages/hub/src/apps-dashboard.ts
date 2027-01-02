@@ -38,6 +38,12 @@ export const APPS_DASHBOARD_STYLE = `
 .ap-fact-list li { overflow-wrap: anywhere; }
 .ap-fact-box.writes { border-color: rgba(242,196,109,0.4); }
 .ap-fact-box.writes h4 { color: var(--warn); }
+.ap-scripts { display: grid; gap: 10px; }
+.ap-script-box { background: var(--bg-raised); border: 1px solid rgba(242,196,109,0.45); border-radius: 10px; padding: 11px 13px; display: grid; gap: 8px; }
+.ap-script-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; }
+.ap-code-pre { margin: 0; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-family: var(--mono); font-size: 11.5px; line-height: 1.45; overflow: auto; max-height: 320px; white-space: pre; color: var(--text); }
+.ap-diff-add { display: block; background: rgba(70,196,126,0.14); color: var(--ok); }
+.ap-diff-del { display: block; background: rgba(255,138,138,0.14); color: var(--danger); }
 .ap-decide { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; display: grid; gap: 10px; }
 .ap-decide-acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .ap-grid { display: grid; gap: 10px; }
@@ -222,6 +228,35 @@ var HelmApps = (function () {
       ? '<ul class="ap-fact-list">' + changes.map(function (ch) { return "<li>" + esc(ch) + "</li>"; }).join("") + "</ul>"
       : '<div class="muted" style="font-size:12.5px">' + esc(item.words || (item.release > 1 ? "No summary provided." : "Brand new app shared for the first time.")) + "</div>";
 
+    var scripts = Array.isArray(item.scripts) ? item.scripts : [];
+    var scriptsHtml = scripts.length
+      ? '<div class="ap-scripts">' + scripts.map(function (sc) {
+          var badge = sc.isNew
+            ? '<span class="badge warn">New script</span>'
+            : (sc.changed ? '<span class="badge warn">Changed script</span>' : '<span class="badge">Script</span>');
+          var diffBlock = sc.diff
+            ? '<div><div class="muted" style="font-size:12px;margin-bottom:4px">Change since live release</div><pre class="ap-code-pre">' +
+              String(sc.diff).split("\n").map(function (line) {
+                if (line.charAt(0) === "+") return '<span class="ap-diff-add">' + esc(line) + "</span>";
+                if (line.charAt(0) === "-") return '<span class="ap-diff-del">' + esc(line) + "</span>";
+                return esc(line) + "\n";
+              }).join("") +
+              "</pre></div>"
+            : "";
+          var fullCode = sc.code
+            ? (sc.diff
+                ? '<details><summary style="cursor:pointer;font-size:12px;color:var(--text-2)">Full script code (' + esc(sc.entryFile || "index.ts") + ')</summary><pre class="ap-code-pre" style="margin-top:6px">' + esc(sc.code) + "</pre></details>"
+                : '<pre class="ap-code-pre">' + esc(sc.code) + "</pre>")
+            : '<div class="muted" style="font-size:12px">No inline script source attached.</div>';
+          return '<div class="ap-script-box">' +
+            '<div class="ap-script-head"><strong>Script code: ' + esc(sc.automationId || sc.queryId || "script") + "</strong>" +
+            '<span class="mono muted">' + esc(sc.entryFile || "index.ts") + "</span>" + badge + "</div>" +
+            diffBlock +
+            fullCode +
+          "</div>";
+        }).join("") + "</div>"
+      : "";
+
     var decideHtml = state.isAdmin
       ? '<div class="ap-decide">' +
           '<label class="st-field-lbl"><span>A short word for ' + esc(item.authorName) + ' (optional when approving, helpful when declining)</span>' +
@@ -256,6 +291,7 @@ var HelmApps = (function () {
           '<div class="ap-fact-box"><h4>Where it connects to</h4>' + connsHtml + "</div>" +
           '<div class="ap-fact-box"><h4>' + esc(diffTitle) + "</h4>" + diffHtml + "</div>" +
         "</div>" +
+        scriptsHtml +
         decideHtml +
       "</div>" +
     "</div>";

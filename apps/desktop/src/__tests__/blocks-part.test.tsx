@@ -3,6 +3,7 @@ import { act } from "react";
 import {
   canonicalAppDoc,
   createBlankApp,
+  type ActionId,
   type AppId,
   type AppsActionInput,
   type AppsActionResult,
@@ -31,11 +32,12 @@ afterAll(async () => {
 });
 
 describe("BlocksPart (migrated structured scripted page) on desktop AppPageView", () => {
-  test("renders live blocks via AppUiRenderer, re-queries on filter apply, opens detail on row click, and confirms writes", async () => {
+  test("renders live blocks via AppUiRenderer, re-queries on filter apply, replaces undeclared legacy buttons once with Ask Helm notice, and runs declared doc.actions through confirmation", async () => {
     const appId = "app_scrblocks01" as AppId;
     const pageId = "pg_scrblocks01" as PageId;
     const qid = "qry_scrblocks01" as QueryId;
     const cid = "cmp_scrblocks01" as ComponentId;
+    const assignActionId = "act_assignnorth1" as ActionId;
 
     const doc = createBlankApp({ id: appId, homePageId: pageId, name: "Facilities Dispatch Board" });
     doc.connections = { ops_hub: { name: "Ops Hub", template: "ops_hub", why: "Used by Facilities Dispatch Board." } };
@@ -43,8 +45,17 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
       kind: "script",
       pageId,
       automationId: "facilities-board",
-      code: "export async function render() { return { version: 1, title: 'x', blocks: [] }; }",
+      code: "export async function render() { return { title: 'x', blocks: [] }; }",
       entryFile: "index.ts",
+    };
+    doc.actions = {
+      [assignActionId]: {
+        label: "Assign North",
+        connection: "ops_hub",
+        tool: "assign_work_order",
+        input: { id: { row: "id" }, crew: { const: "North Team" } },
+        confirm: { title: "Assign crew?", message: "Assigns to North Team.", confirmLabel: "Assign" },
+      },
     };
     doc.components[cid] = { type: "blocks", title: "Facilities Dispatch Board", query: qid };
     doc.pages[pageId]!.components.push(cid);
@@ -98,8 +109,11 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
             ],
             rows,
             rowIdKey: "id",
-            detailAction: "open_order",
-            rowActions: [{ id: "assign", label: "Assign North", action: "assign_crew", tone: "accent" }],
+            detailAction: "legacy_open_order",
+            rowActions: [
+              { id: "assign", label: "Assign North", action: assignActionId, tone: "accent" },
+              { id: "legacy_btn", label: "Old Script Button", action: "legacy_on_action" },
+            ],
           },
         ],
       };
@@ -107,6 +121,7 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
 
     const pageCalls: AppsPageInput[] = [];
     const actionCalls: AppsActionInput[] = [];
+    const fixCalls: { message: string }[] = [];
 
     const api: AppPageApi = {
       page: async (input: AppsPageInput): Promise<AppsPageResult> => {
@@ -129,28 +144,7 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
       },
       action: async (input: AppsActionInput): Promise<AppsActionResult> => {
         actionCalls.push(input);
-        if (input.actionKey === "open_order") {
-          return {
-            ok: true,
-            status: "done",
-            requestId: input.requestId,
-            refresh: false,
-            result: {
-              spec: {
-                version: 1,
-                title: "WO-101 · Boiler valve inspection",
-                blocks: [
-                  {
-                    type: "detail",
-                    title: "Work order details",
-                    fields: [{ label: "Order ID", value: "WO-101", mono: true }],
-                  },
-                ],
-              },
-            },
-          };
-        }
-        if (input.actionKey === "assign_crew" && !input.confirmed) {
+        if (input.actionId === assignActionId && !input.confirmed) {
           return {
             ok: true,
             status: "needs_confirm",
@@ -170,7 +164,9 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
     };
 
     const cache = createAppPageCache();
-    const { container } = await dom.mount(<AppPageView doc={canon} api={api} cache={cache} />);
+    const { container } = await dom.mount(
+      <AppPageView doc={canon} api={api} cache={cache} onAskHelmToFix={(c) => fixCalls.push(c)} />,
+    );
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
 
     const text = () => container.textContent ?? "";
@@ -178,6 +174,17 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
     expect(text()).toContain("Boiler valve inspection");
     expect(text()).toContain("Air handler belt swap");
     expect(text()).toContain("2 crews ready");
+
+    // Undeclared legacy button is stripped; notice appears ONCE with "Ask Helm to do it"
+    expect(text()).not.toContain("Old Script Button");
+    const notices = container.querySelectorAll('[data-legacy-blocks-buttons-notice="true"]');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.textContent).toContain("The buttons of this page need to be set up again");
+    const askBtn = [...notices[0]!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Ask Helm to do it");
+    expect(askBtn).toBeDefined();
+    await act(async () => { askBtn!.click(); });
+    expect(fixCalls).toHaveLength(1);
+    expect(fixCalls[0]!.message).toContain("onAction");
 
     // 1. Apply filter (`q: "boiler"`, `days: "7"`) -> calls apps.page with updated filters and hides WO-102
     const searchInput = container.querySelector<HTMLInputElement>('input[name="q"]');
@@ -200,7 +207,7 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
     expect(text()).toContain("Boiler valve inspection");
     expect(text()).not.toContain("Air handler belt swap");
 
-    // 2. Click row action ("Assign North") -> triggers `needs_confirm` and opens ConfirmActionSheet; confirming sends `confirmed: true`
+    // 2. Click declared row action ("Assign North") -> triggers `needs_confirm` and opens ConfirmActionSheet; confirming sends `confirmed: true`
     const assignBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Assign North"));
     expect(assignBtn).toBeDefined();
     await act(async () => {
@@ -208,7 +215,7 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(actionCalls.some((a) => a.actionKey === "assign_crew" && !a.confirmed)).toBe(true);
+    expect(actionCalls.some((a) => a.actionId === assignActionId && !a.confirmed)).toBe(true);
     expect(document.body.textContent ?? "").toContain("assign_work_order");
 
     const confirmBtn = [...document.body.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Assign");
@@ -218,20 +225,7 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(actionCalls.some((a) => a.actionKey === "assign_crew" && a.confirmed === true)).toBe(true);
-
-    // 3. Click table row -> triggers `detailAction: "open_order"` and shows detail view with Back button
-    const row = container.querySelector("tbody tr");
-    expect(row).not.toBeNull();
-    await act(async () => {
-      (row as HTMLElement).click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(actionCalls.some((a) => a.actionKey === "open_order")).toBe(true);
-    expect(text()).toContain("Work order details");
-    const backBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Back"));
-    expect(backBtn).toBeDefined();
+    expect(actionCalls.some((a) => a.actionId === assignActionId && a.confirmed === true)).toBe(true);
   });
 
   test("shows the normal Connect / Sign in question when a scripted page's tool is not connected", async () => {

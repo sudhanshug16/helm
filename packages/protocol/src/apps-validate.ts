@@ -583,10 +583,11 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
   if (declaredActions.length > STUDIO_LIMITS.maxActions) {
     add("error", "too_many_actions", `An App can declare at most ${STUDIO_LIMITS.maxActions} actions.`, "actions");
   }
+  const hasDynamicActionPart = Object.values(doc.components).some((c) => c.type === "blocks" || c.type === "code");
   const checkAction = (
     action: AppAction,
     path: string,
-    opts: { pageId?: PageId; componentId?: ComponentId; rowSource?: QueryId | null; allowForm?: ReadonlySet<string> },
+    opts: { pageId?: PageId; componentId?: ComponentId; rowSource?: QueryId | null; allowForm?: ReadonlySet<string>; allowDynamicInputs?: boolean },
   ) => {
     const ids = { ...(opts.pageId ? { pageId: opts.pageId } : {}), ...(opts.componentId ? { componentId: opts.componentId } : {}) };
     if (STUDIO_RESERVED_TOOLS.includes(action.tool)) {
@@ -597,13 +598,16 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       if ("param" in value && opts.pageId) checkParam(opts.pageId, value.param, valuePath, ids);
       if ("input" in value && opts.pageId) checkQueryValue(opts.pageId, value, undefined, valuePath);
       if ("row" in value) {
-        if (!opts.rowSource) add("error", "row_outside_row_context", "Only row or detail actions can read row fields.", valuePath, ids);
-        else {
+        if (!opts.rowSource) {
+          if (!opts.allowDynamicInputs) {
+            add("error", "row_outside_row_context", "Only row or detail actions can read row fields.", valuePath, ids);
+          }
+        } else {
           const src = doc.queries[opts.rowSource];
           if (src) checkRowPath(src, opts.rowSource, value.row, valuePath, ids);
         }
       }
-      if ("form" in value && (!opts.allowForm || !opts.allowForm.has(value.form))) {
+      if ("form" in value && !opts.allowDynamicInputs && (!opts.allowForm || !opts.allowForm.has(value.form))) {
         add("error", "invalid_action", `Form field "${value.form}" does not exist.`, valuePath, ids);
       }
       if ("selection" in value) {
@@ -617,7 +621,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     }
   };
   for (const [actId, act] of declaredActions) {
-    checkAction(act, `actions.${actId}`, {});
+    checkAction(act, `actions.${actId}`, { allowDynamicInputs: hasDynamicActionPart });
   }
 
   // --- links ----------------------------------------------------------------
