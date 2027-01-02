@@ -149,17 +149,22 @@ Bun.serve({
     if (p === "/health") return Response.json({ service: "helmd", podId: "pod_s5" });
     if (p === "/app/") return new Response("<!doctype html>");
     if (p === "/ws/desktop") return server.upgrade(req, { data: "link" }) ? undefined : new Response("no", { status: 400 });
-    if (p === "/ws/events") return server.upgrade(req, { data: "events" }) ? undefined : new Response("no", { status: 400 });
+    if (p === "/ws/events") {
+      if (req.headers.get("authorization") !== "Bearer tok-s5") return new Response("unauthorized", { status: 401 });
+      return server.upgrade(req, { data: "events" }) ? undefined : new Response("no", { status: 400 });
+    }
     if (p === "/api/dictation/transcribe") {
       return Response.json({ text: "hello from hyprland", rawText: "hello from hyprland", provider: "local", durationMs: 1000 });
     }
     if (p === "/api/clips/upload") {
+      if (req.headers.get("authorization") !== "Bearer tok-s5") return new Response("unauthorized", { status: 401 });
       const form = await req.formData();
       const video = form.get("video") as File | null;
       if (video) writeFileSync(${JSON.stringify(uploadedClip)}, Buffer.from(await video.arrayBuffer()));
       return Response.json({ clip: { id: "clp_test", title: "Test" } });
     }
     if (p === "/api/rpc") {
+      if (req.headers.get("authorization") !== "Bearer tok-s5") return new Response("unauthorized", { status: 401 });
       const body = await req.json();
       if (body.method === "dictation.get") {
         return Response.json({ id: body.id, result: { config: { enabled: true, shortcut: "Control+Shift+Space", provider: "local", polish: false, autoPaste: true, restoreClipboard: true } } });

@@ -137,7 +137,10 @@ Bun.serve({
     if (p === "/health") return Response.json({ service: "helmd", podId: "pod_linux" });
     if (p === "/app/") return new Response("<!doctype html><title>Helm</title>");
     if (p === "/ws/desktop") return server.upgrade(req, { data: "link" }) ? undefined : new Response("no", { status: 400 });
-    if (p === "/ws/events") return server.upgrade(req, { data: "events" }) ? undefined : new Response("no", { status: 400 });
+    if (p === "/ws/events") {
+      if (req.headers.get("authorization") !== "Bearer tok-linux") return new Response("unauthorized", { status: 401 });
+      return server.upgrade(req, { data: "events" }) ? undefined : new Response("no", { status: 400 });
+    }
     if (p === "/emit") {
       const ev = await req.json();
       eventsWs?.send(JSON.stringify({ kind: "event", seq: ++seq, at: "", event: ev }));
@@ -148,6 +151,7 @@ Bun.serve({
       return new Response("ok");
     }
     if (p === "/api/rpc") {
+      if (req.headers.get("authorization") !== "Bearer tok-linux") return new Response("unauthorized", { status: 401 });
       const body = await req.json();
       logRpc(body.method);
       if (body.method === "power.sleeping") {
@@ -162,7 +166,25 @@ Bun.serve({
         return Response.json({ id: body.id, result: statusJson() });
       }
       if (body.method === "threads.list") {
-        return Response.json({ id: body.id, result: { items: [{ id: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", title: "Oslo notes", kind: "side_chat", status: "active", unreadCount: 0, updatedAt: "2027-01-01T10:00:00.000Z" }] } });
+        return Response.json({
+          id: body.id,
+          result: {
+            items: [{
+              id: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA",
+              title: "Oslo notes",
+              kind: "side_chat",
+              status: "active",
+              unreadCount: 0,
+              updatedAt: "2027-01-01T10:00:00.000Z",
+              notices: {
+                shortTitle: "Oslo notes",
+                replyReady: "Reply ready · Oslo notes",
+                waiting: "Waiting for you · Oslo notes",
+                handoffFailed: "Background work needs attention in Chat",
+              },
+            }],
+          },
+        });
       }
       return Response.json({ id: body.id, result: { items: [], projects: [], clips: [], config: { enabled: false } } });
     }
@@ -286,6 +308,7 @@ async function runSuite() {
       body: JSON.stringify({
         type: "run.finished",
         run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "failed", error: "Trial boom" },
+        noticeText: "Agent run failed: Trial boom",
       }),
     });
     const notifyLine = await until("org.freedesktop.Notifications.Notify received", () => noticesMock!.lines.find((l) => l.startsWith("NOTIFY ") && l.includes("Trial boom")));
@@ -405,9 +428,21 @@ async function runSuite() {
 
       appProc = spawn(binary, ["--helm-quiet"], { env: uEnv, stdio: "ignore" });
       await until("update line visible in menu", () => uMenu().some((m) => m.id === "install" && m.label === "Update to Latest (9.9.9)"));
-      const installIdx = uMenu().findIndex((m) => m.id === "install");
       const uExitP = new Promise<number | null>((resolve) => appProc!.once("exit", (code) => resolve(code)));
-      dbusSend(sessionBus.address, ["--dest=dev.helm.desktop.Tray", "/MenuBar", "com.canonical.dbusmenu.Event", `int32:${installIdx + 1}`, "string:clicked", 'variant:string:""', "uint32:0"]);
+      // Startup items (e.g. dictation status) can shift dbusmenu indices while the menu settles;
+      // click the current index of `install` until the app starts updating or relaunches.
+      await until("update click accepted", () => {
+        if (existsSync(relaunchedMarker)) return true;
+        const m = uMenu();
+        if (m.some((item) => item.label.startsWith("Updating to "))) return true;
+        const idx = m.findIndex((item) => item.id === "install");
+        if (idx >= 0) {
+          try {
+            dbusSend(sessionBus.address, ["--dest=dev.helm.desktop.Tray", "/MenuBar", "com.canonical.dbusmenu.Event", `int32:${idx + 1}`, "string:clicked", 'variant:string:""', "uint32:0"]);
+          } catch { /* app may already be exiting for relaunch */ }
+        }
+        return false;
+      });
 
       const relaunched = await until("updated AppImage swapped and relaunched", () =>
         existsSync(relaunchedMarker) ? readFileSync(relaunchedMarker, "utf8").trim() : ""

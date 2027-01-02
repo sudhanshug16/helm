@@ -96,7 +96,12 @@ const how = process.env.HELM_PRETEND;
 /** What the app said, for a test to read; and what the test wants it to hear, by a POST to /pretend. */
 const heard = (text) => appendFileSync(process.env.HELM_DATA_DIR + "/heard", text + "\\n");
 let link, events, seq = 0, woke = 0;
-const chat = (id, title, unreadCount, more) => ({ id, title, kind: "side_chat", status: "active", unreadCount, updatedAt: "2026-12-30T10:0" + unreadCount + ":00.000Z", ...more });
+const chat = (id, title, unreadCount, more) => ({
+  id, title, kind: "side_chat", status: "active", unreadCount,
+  updatedAt: "2026-12-30T10:0" + unreadCount + ":00.000Z",
+  notices: { shortTitle: title, replyReady: "Reply ready · " + title, waiting: "Waiting for you · " + title, handoffFailed: "Background work needs attention in Chat" },
+  ...more,
+});
 /** What the lists say when it has news. */
 const lists = {
   "threads.list": { items: [chat("thr_01JZZZZZZZZZZZZZZZZZZZZZZA", "Trip to Oslo", 0), chat("thr_01JZZZZZZZZZZZZZZZZZZZZZZB", "Taxes & more", 2), chat("thr_01JZZZZZZZZZZZZZZZZZZZZZZC", "Handed on", 1, { handoff: { originRunId: "run_0" }, parentThreadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZB" })] },
@@ -340,7 +345,19 @@ async function record(mode: "both" | "screen" | "camera", transcript = false): P
 
 /** Something happens in the pretended helmd. */
 const happens = (event: object) => fetch(`${origin}/happens`, { method: "POST", body: JSON.stringify(event) });
-const thread = (letter: string, title: string, unreadCount: number, more: object = {}) => happens({ type: "thread.updated", thread: { id: `thr_01JZZZZZZZZZZZZZZZZZZZZZZ${letter}`, title, kind: "side_chat", status: "active", unreadCount, updatedAt: "2026-12-31T10:00:00.000Z", ...more } });
+const thread = (letter: string, title: string, unreadCount: number, more: object = {}) => happens({
+  type: "thread.updated",
+  thread: {
+    id: `thr_01JZZZZZZZZZZZZZZZZZZZZZZ${letter}`,
+    title,
+    kind: "side_chat",
+    status: "active",
+    unreadCount,
+    updatedAt: "2026-12-31T10:00:00.000Z",
+    notices: { shortTitle: title, replyReady: `Reply ready · ${title}`, waiting: `Waiting for you · ${title}`, handoffFailed: "Background work needs attention in Chat" },
+    ...more,
+  },
+});
 const noticed = () => { try { return JSON.parse(read(join(own(), "notice.json"))) as { body: string; at: { chat: string; hash: string }; unless_front: string }; } catch { return undefined; } };
 /** What the search panel shows, its rows as `<section>: <title>`. */
 const search = () => { try { return JSON.parse(read(join(own(), "search.json"))) as { open: boolean; at: string; note: string; x: number; y: number; sections: { title: string; rows: { key: string; title: string; detail: string }[] }[] }; } catch { return undefined; } };
@@ -363,10 +380,14 @@ const parts: Record<string, () => Promise<void>> = {
     // A reply, from the question on.
     await happens({ type: "message.created", message: { id: "m1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", authorType: "owner" } });
     await happens({ type: "run.started", run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "running" } });
-    await happens({ type: "run.finished", run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "completed" } });
+    await happens({ type: "run.finished", run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "completed" }, noticeText: "Reply ready · Trip to Oslo" });
     await until("its notification", () => noticed()?.body === "Reply ready · Trip to Oslo", 3000);
     // An agent waits for the person: said once, by the chat's name alone. A page that shows the chat says so.
-    const asking = (id: string, status: string) => happens({ type: `secret_request.${status === "pending" ? "created" : "resolved"}`, request: { id, title: "Harbour key", status, threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA" } });
+    const asking = (id: string, status: string) => happens({
+      type: `secret_request.${status === "pending" ? "created" : "resolved"}`,
+      request: { id, title: "Harbour key", status, threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA" },
+      ...(status === "pending" ? { noticeText: "Waiting for you · Trip to Oslo" } : {}),
+    });
     await asking("s2", "pending");
     await until("it is said", () => noticed()?.body === "Waiting for you · Trip to Oslo" && !noticed()!.unless_front, 3000);
     await until("and in the menu, first", () => listed()[1] === "Trip to Oslo", 3000);
@@ -383,7 +404,7 @@ const parts: Record<string, () => Promise<void>> = {
     await fetch(`${origin}/breaks`);
     await until("it listens again", () => subscribed().length === 2, 5000);
     check(`from where it was (${subscribed()[1]})`, subscribed()[1]!.endsWith(',"sinceSeq":9}'));
-    await happens({ type: "run.finished", run: { id: "run_2", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "failed", error: "no key" } });
+    await happens({ type: "run.finished", run: { id: "run_2", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "failed", error: "no key" }, noticeText: "Agent run failed: no key" });
     await until("a failure is said", () => noticed()?.body === "Agent run failed: no key", 3000);
     say("feed", "menu", "read");
     await until("they are marked as read", () => heard().includes("threads.bulk"), 3000);
