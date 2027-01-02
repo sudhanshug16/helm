@@ -172,9 +172,9 @@ describe("Settings › Computers (Finding 17 & 6)", () => {
     expect(text).toContain("1 computer");
     expect(text).toContain("Add phone");
     expect(text).toContain("Add a computer");
-    // Paired phone appears with Remove action.
+    // Paired phone appears in the Phones list with Sign out action.
     expect(text).toContain("Pixel 9");
-    expect(container.querySelector('[aria-label="Remove Pixel 9"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Sign out Pixel 9"]')).not.toBeNull();
 
     // Zero old jargon in normal view.
     expect(text).not.toContain("Pods & Mesh");
