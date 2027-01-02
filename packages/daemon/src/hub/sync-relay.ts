@@ -802,7 +802,7 @@ export class HubSyncRelay {
         received += ops.length;
         pulled += res.applied;
         needsReload ||= !!res.needsReload;
-        if (!data.hasMore || (res.applied === 0 && res.duplicates === 0)) break;
+        if (!data.hasMore || (res.applied === 0 && res.duplicates === 0 && !res.skipped)) break;
       }
     } finally {
       // Once per pull, and also when a later page failed: the pages before it are applied.

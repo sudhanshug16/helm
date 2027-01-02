@@ -608,15 +608,23 @@ describe("stand-in selection rules", () => {
     expect(resolveInsideCloudRoot(localCloud, "escape-link/sub", fakeHome)).toBeUndefined();
     expect(resolveInsideCloudRoot(localCloud, "dangling-link", fakeHome)).toBeUndefined();
 
-    // 3. OpLogEngine rejects remote ops where a pod tries to write another pod's run_pod.* / mesh.podFacts.* / run_hub_left.*.
+    // 3. Legacy cross-pod `run_pod.*` upserts (as in 0.2.26/0.2.27 logs) are skipped without materializing,
+    // advance the sync cursor so they are never re-requested, and never block later ops in that pod's chain.
     const receiver = new HelmCore({ path: ":memory:", seedDefaults: true });
-    const attacker = new HelmCore({ path: ":memory:" });
-    cleanups.push(() => receiver.close(), () => attacker.close());
+    const oldPeer = new HelmCore({ path: ":memory:" });
+    cleanups.push(() => receiver.close(), () => oldPeer.close());
     const victimPod = newId("pod") as PodId;
-    attacker.settings.set(`run_pod.${victimPod}`, { harnesses: ["claude-acp"], folders: [], alwaysOn: true });
-    const applyRes = receiver.applyRemoteOps(attacker.exportOpsPage({}).ops);
-    expect(applyRes.applied).toBe(0);
-    expect(applyRes.rejected.length).toBeGreaterThan(0);
+    oldPeer.settings.set(`run_pod.${victimPod}`, { harnesses: ["claude-acp"], folders: [], alwaysOn: true });
+    oldPeer.settings.set("benign.pref", { theme: "dark" });
+    const applyRes = receiver.applyRemoteOps(oldPeer.exportOpsPage({}).ops);
+    expect(applyRes.rejected).toEqual([]);
+    expect(applyRes.skipped).toBe(1);
+    expect(applyRes.applied).toBe(1);
+    expect(receiver.settings.get(`run_pod.${victimPod}`, null)).toBeNull();
+    expect(receiver.settings.get("benign.pref", null)).toEqual({ theme: "dark" });
+    expect(receiver.oplog.verifyChain().ok).toBe(true);
+    // Re-exporting from receiver's updated cursor returns 0 ops (the skipped op is counted as handled).
+    expect(oldPeer.exportOpsSince(receiver.getSyncCursor())).toEqual([]);
 
     // 4. Unknown pod (even self-authored!) and forged local row both count for nothing; known self-authored peer works.
     const unknownPod = newId("pod") as PodId;
