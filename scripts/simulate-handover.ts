@@ -594,6 +594,27 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
       return outcome;
     },
   },
+  "run-here": {
+    title: "Run it here instead takes over a pinned turn while laptop sleeps, and waking laptop stops its own",
+    play: async (world) => {
+      const turn = await begin(world.laptop, { steps: 6 }, { pin: true });
+      const lid = await closeLid(world, true);
+      await until("cloud sees laptop offline", async () => {
+        const { computers } = await rpc(world.others[0]!, "mesh.pods.list");
+        return computers.find((c: any) => c.podId === world.laptop.id)?.online === false;
+      });
+      const clickedAt = Date.now();
+      await world.others[0]!.local("runs.continue_here", { runId: turn.runId });
+      const takenMs = await taken(world, turn, clickedAt);
+      // Wake the laptop while cloud is still working on it.
+      await lid.open();
+      const outcome = await finishedOnce(world, turn);
+      const did = await lid.didSince(turn);
+      check(!did.length, `the laptop's agent went on after waking: ${did.join(", ")}`);
+      check(outcome.by === `${world.others[0]!.name}, epoch 3`, `the turn went to ${outcome.by}`);
+      return { ...outcome, takenMs };
+    },
+  },
   idle: {
     title: "Sleep with no turn running: the idle agent works afterwards",
     play: async (world) => {

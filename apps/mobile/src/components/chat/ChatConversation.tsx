@@ -5,7 +5,7 @@ import {
 } from "react-native";
 import { useRouter, type Href } from "expo-router";
 import {
-  callsInTheWay, runningCommands, timeline, toolCallName, whoWaits,
+  callsInTheWay, NOBODY, runningCommands, timeline, toolCallName, whoWaits,
   type AgentRun, type ChatUi, type LiveMessage, type MessageDelivery, type MessageId, type RunOn, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
 import { AttachSheet, RunOnSheet } from "../ComposerSheets";
@@ -575,7 +575,7 @@ export function ThreadConversation({
               cancelling={cancelling}
               onCancel={() => void cancelRun()}
               continuing={continuing}
-              onContinue={() => void continueRun()}
+              onContinue={activeRun.podId !== NOBODY ? () => void continueRun() : undefined}
             />
           ) : null}
           {error ? <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} /> : null}

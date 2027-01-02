@@ -63,9 +63,9 @@ export const DaemonMethods = {
     if (!run) throw new HelmError("not_found", `run not found: ${p.runId}`);
     return { run };
   }),
-  "runs.continue_here": system(DaemonSystemMethods["runs.continue_here"], (p, d, ctx) => {
+  "runs.continue_here": system(DaemonSystemMethods["runs.continue_here"], async (p, d, ctx) => {
     localOnly(ctx);
-    if (!d.continuity.continueHere(p.runId)) throw new HelmError("conflict", "This run is not held still.");
+    if (!(await d.continuity.continueHereAsync(p.runId))) throw new HelmError("conflict", "This run is not waiting for an offline computer or held still.");
     return {};
   }),
   "power.sleeping": system(DaemonSystemMethods["power.sleeping"], async (_p, d, ctx) => {

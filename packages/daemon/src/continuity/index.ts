@@ -808,12 +808,70 @@ export class RunContinuity {
     const { core } = this.deps;
     const run = core.runs.get(runId);
     if (!run || isTerminalRunStatus(run.status) || run.podId === core.podId || run.podId === NOBODY) return false;
-    if (run.podId !== NOBODY && this.online().includes(run.podId)) return false;
+    if (this.online().includes(run.podId)) return false;
+    if (!this.link.free) {
+      if (!this.claims.has(run.id)) void this.claimOfflineRun(run);
+      return true;
+    }
     const latest = this.checkpointOf(run);
     this.deps.logger.info("the owner moves a waiting turn to this computer", { area: "continuity", runId, from: run.podId, epoch: run.epoch + 1 });
     core.moveRun(run.id, { podId: core.podId, epoch: run.epoch + 1, progressed: madeProgress(latest) }, () => postEarlierPart(core, run, latest));
     this.nudge();
     return true;
+  }
+
+  /** Async version for RPC: waits for the Hub claim so a race with a waking computer refuses instead of running twice. */
+  async continueHereAsync(runId: string): Promise<boolean> {
+    if (this.held.has(runId)) return this.continueHere(runId);
+    const { core } = this.deps;
+    const run = core.runs.get(runId);
+    if (!run || isTerminalRunStatus(run.status) || run.podId === core.podId || run.podId === NOBODY) return false;
+    if (this.online().includes(run.podId)) return false;
+    if (!this.link.free) {
+      if (this.claims.has(run.id)) return true;
+      return this.claimOfflineRun(run);
+    }
+    return this.continueHere(runId);
+  }
+
+  private async claimOfflineRun(run: AgentRun): Promise<boolean> {
+    const { core, logger } = this.deps;
+    const asked = this.now;
+    const row = { epoch: run.epoch, podId: run.podId };
+    const holder = [this.lost.get(run.id), this.claimant(run)]
+      .reduce<typeof row>((a, b) => (b && outranks(b, a) ? { epoch: b.epoch, podId: b.podId } : a), row);
+    const from = holder.podId === core.podId && run.podId !== core.podId ? row : holder;
+    if (from.podId === core.podId) return false;
+    let moved = false;
+    const ok = await this.claim(
+      run,
+      from,
+      (epoch) => {
+        const latest = this.checkpointOf(run);
+        this.goneSince.delete(run.id);
+        const word = this.link.word(from.podId);
+        this.behind.set(run.id, { files: word?.unsent ?? [], until: word?.leaving ? this.now + FILES_WAIT_MS : 0 });
+        logger.info("the owner moves a waiting turn to this computer", { area: "continuity", runId: run.id, from: from.podId, epoch, steps: latest?.steps.length ?? 0 });
+        core.moveRun(run.id, { podId: core.podId, epoch, progressed: madeProgress(latest) }, () => postEarlierPart(core, run, latest));
+        moved = true;
+      },
+      () => !this.online().includes(from.podId),
+    );
+    if (ok || moved) return true;
+    // If the Hub is down or the other computer left the Hub (Rule 3), honour the owner's override at epoch + 1 (Rule 5).
+    // If the Hub answered that the other computer is back or another computer took it, refuse so nothing runs twice.
+    if (this.asleep || this.sleptSince(asked) || !this.hasStill(run) || this.online().includes(run.podId)) return false;
+    const hubUnreachable = this.link.silent || !(await this.link.beat({ now: true, bare: true }));
+    if (!this.asleep && !this.sleptSince(asked) && this.hasStill(run) && !this.online().includes(run.podId) && (hubUnreachable || this.kept.has(run.id))) {
+      const latest = this.checkpointOf(run);
+      this.freedAt = this.now;
+      this.freed.add(run.id);
+      logger.info("the owner moves a waiting turn to this computer without the Hub", { area: "continuity", runId: run.id, from: run.podId, epoch: run.epoch + 1, steps: latest?.steps.length ?? 0 });
+      core.moveRun(run.id, { podId: core.podId, epoch: run.epoch + 1, progressed: madeProgress(latest) }, () => postEarlierPart(core, run, latest));
+      this.nudge();
+      return true;
+    }
+    return false;
   }
 
   /** `held`, and the other held turns in the same harness process: it cannot go on for one of them alone. */

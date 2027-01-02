@@ -52,7 +52,7 @@ export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" |
   if (run.podId === NOBODY) {
     return {
       checking: false,
-      canRunHere: true,
+      canRunHere: false,
       ...(since && { since }),
       text: "Waits for a computer that can do this",
       why: "No computer that can run this is online yet.",

@@ -133,7 +133,7 @@ const inside = (pod: Computer) => pod.helmd!.continuity as unknown as { theirs: 
 async function playSeed(seed: number, name: string, options: WorldOptions): Promise<void> {
   const w = world = new World(seed, options);
   try {
-    checkWork(w);
+    const own = checkWork(w);
     const schedule = w.pods[0]!.schedule();
     await w.play(20 * SECOND);
     if (w.random() < 0.4) {
@@ -153,6 +153,21 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
       if (pod.helmd && !pod.asleep && other) w.note(`${pod.name} gets ${pod.say(other.id).slice(-4)} after ${other.id.slice(-4)}`);
       for (let j = 0; j < 5; j++) {
         await w.play(w.between(SECOND, 20 * SECOND));
+        // Occasionally exercise "Run it here instead" on a turn waiting for an offline computer while connected to the Hub.
+        if (w.random() < 0.25) {
+          const taker = w.pods[Math.floor(w.random() * w.pods.length)]!;
+          if (taker.helmd && !taker.asleep && taker.usesHub && !w.hub.asleep && w.open(taker.id, "hub") && w.open("hub", taker.id)) {
+            const online = new Set(taker.helmd.continuity.online());
+            const waiting = taker.core.listActiveRuns().find((r) => r.podId !== taker.id && r.podId !== NOBODY && !online.has(r.podId));
+            if (waiting) {
+              w.note(`${taker.name} clicks Run it here instead on ${waiting.id.slice(-4)}`);
+              void taker.helmd.continuity.continueHereAsync(waiting.id).then((ok) => {
+                // Only an offline override (epoch + 1 without Hub) is allowed by Rule 5 to overlap briefly until Hub hears.
+                if (ok && (taker.core.runs.get(waiting.id)?.epoch ?? 0) === waiting.epoch + 1) own.add(waiting.id);
+              });
+            }
+          }
+        }
         trouble(w);
       }
     }
@@ -894,6 +909,79 @@ describe("who goes on, and who does not", () => {
     // Once A's full beat fetches checkpoints, A takes over run1.
     await w.play(5 * SECOND);
     expect(at(A, run1)).toBe("A5 running");
+  });
+
+  test("\"Run it here instead\" takes over a turn waiting for an offline computer, and when that computer comes back it stops its own turn", async () => {
+    const { w, A, B } = stage({ pods: 2, work: { steps: 10, stepMs: 4 * SECOND } });
+    await w.play(MINUTE);
+    // Pin the chat to A so B does NOT take it over automatically while A sleeps.
+    const thread = A.core.createThread({ title: "Pinned", pinnedPodId: A.id });
+    const runId = A.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Do work" }).runId!;
+    await w.play(10 * SECOND);
+    expect(at(B, runId)).toBe("A1 running");
+    // A sleeps without a word; after POD_SILENT_MS B sees A offline, and the turn still waits for A.
+    A.sleep();
+    await w.play(60 * SECOND);
+    expect(at(B, runId)).toBe("A1 running");
+    expect(B.helmd!.continuity.online()).not.toContain(A.id);
+    // Owner clicks "Run it here instead" on B.
+    const moved = B.helmd!.continuity.continueHereAsync(runId);
+    await w.play(5 * SECOND);
+    expect(await moved).toBe(true);
+    expect(at(B, runId)).toBe("B3 running");
+    expect(works(w, runId)).toBe("B");
+    // A wakes up mid-turn: A MUST drop its own epoch 1 turn and never work alongside B.
+    openLid(w, A, true);
+    await w.play(10 * SECOND);
+    expect(works(w, runId)).toBe("B");
+    expect(at(A, runId)).toBe("B3 running");
+    await w.play(2 * MINUTE, () => [A, B].every((p) => isTerminalRunStatus(p.core.runs.get(runId)!.status)));
+    expect([at(A, runId), at(B, runId)]).toEqual(["B3 completed", "B3 completed"]);
+  });
+
+  test("\"Run it here instead\" racing with the offline computer waking up never runs two workers at once", async () => {
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    await w.play(MINUTE);
+    const thread = A.core.createThread({ title: "Pinned race", pinnedPodId: A.id });
+    const runId = A.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Do work" }).runId!;
+    await w.play(10 * SECOND);
+    A.sleep();
+    await w.play(60 * SECOND);
+    expect(B.helmd!.continuity.online()).not.toContain(A.id);
+    // Start "Run it here instead" on B AND wake A at the exact same moment with realistic network latency.
+    w.delay = () => 120;
+    const moved = B.helmd!.continuity.continueHereAsync(runId);
+    w.after(10, () => openLid(w, A, true));
+    await w.play(15 * SECOND);
+    const ok = await moved;
+    // Whichever computer won the Hub decision, ONLY ONE works on the turn (checkWork also enforces this at every tick).
+    expect(w.workers(runId)).toHaveLength(1);
+    if (ok) expect([at(A, runId), at(B, runId)]).toEqual(["B3 running", "B3 running"]);
+    else expect([at(A, runId), at(B, runId)]).toEqual(["A1 running", "A1 running"]);
+  });
+
+  test("\"Run it here instead\" while the Hub is down moves the turn at epoch + 1, and when the Hub and offline computer return the old computer stops", async () => {
+    const { w, A, B, own } = stage({ pods: 2, work: ENDLESS });
+    await w.play(MINUTE);
+    const thread = A.core.createThread({ title: "Pinned Hub down", pinnedPodId: A.id });
+    const runId = A.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Do work" }).runId!;
+    await w.play(10 * SECOND);
+    A.sleep();
+    await w.play(60 * SECOND);
+    // Hub goes down, then owner clicks "Run it here instead" on B (Rule 5 override).
+    w.hub.asleep = true;
+    await w.play(10 * SECOND);
+    own.add(runId);
+    const moved = B.helmd!.continuity.continueHereAsync(runId);
+    await w.play(30 * SECOND);
+    expect(await moved).toBe(true);
+    expect(at(B, runId)).toBe("B2 running");
+    // Hub and A come back: A learns B2 from the Hub and stops its own epoch 1 turn.
+    w.hub.asleep = false;
+    await w.play(10 * SECOND);
+    openLid(w, A, true);
+    await w.play(20 * SECOND);
+    expect([at(A, runId), at(B, runId), works(w, runId)]).toEqual(["B2 running", "B2 running", "B"]);
   });
 });
 
