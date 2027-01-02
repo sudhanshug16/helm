@@ -33,7 +33,7 @@ import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
 import type { McpOAuthManager } from "../tools/mcp-oauth";
 import { AppAnswerCache, ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
 import { APPS_CACHE_DIR } from "./company-caches";
-import { AppMcpDoorError, callAppMcpTool } from "./mcp-door";
+import { AppMcpDoorError, callAppMcpTool, slotProblemForMatch } from "./mcp-door";
 import { AppSchemaWatch, checkToolArgsAgainstSchema, toolUiMeta, toolUndoableHint } from "./schema-watch";
 import {
   classifyMcpFailure,
@@ -869,17 +869,12 @@ async function runBlocksScriptAction(
         ? match.candidates.find((c) => c.id === match.boundConnectionId)
         : undefined;
       const connLabel = boundCandidate?.name?.trim() || match.name || match.slot;
-      if (match.state !== "matched" || !match.boundConnectionId) {
-        const msg =
-          match.state === "needs_signin"
-            ? `Sign in to ${connLabel} before running this.`
-            : match.state === "needs_consent" || match.state === "ambiguous"
-              ? `Choose which "${connLabel}" connection this app may use before running this.`
-              : `Connect "${connLabel}" before running this.`;
-        throw new Error(msg);
+      const slotProblem = slotProblemForMatch(match, connLabel, "run");
+      if (slotProblem) {
+        throw new Error(slotProblem.message);
       }
 
-      const connId = match.boundConnectionId;
+      const connId = match.boundConnectionId!;
       let tools = toolsByConn.get(connId);
       if (!tools) {
         tools = await deps.mcp.discoverTools(connId, {
@@ -1213,22 +1208,17 @@ async function runAppActionInner(
     : undefined;
   const boundConnName = boundCandidate?.name?.trim() || slotMatch?.boundConnectionId;
   const connLabel = boundConnName || slotMatch?.name || spec.connectionSlot;
-  if (!slotMatch || slotMatch.state !== "matched" || !slotMatch.boundConnectionId) {
-    const msg =
-      slotMatch?.state === "needs_signin"
-        ? `Sign in to ${connLabel} before running this.`
-        : slotMatch?.state === "needs_consent" || slotMatch?.state === "ambiguous"
-          ? `Choose which "${connLabel}" connection this app may use before running this.`
-          : `Connect "${connLabel}" before running this.`;
+  const slotProblem = slotProblemForMatch(slotMatch, connLabel, "run");
+  if (slotProblem) {
     return {
       ok: false,
       status: "error",
       requestId: input.requestId,
-      message: msg,
+      message: slotProblem.message,
     };
   }
 
-  const connId = slotMatch.boundConnectionId;
+  const connId = slotMatch!.boundConnectionId!;
 
   // 3. Discover tools & verify caller has access + schema compatibility
   let tools: McpToolInfo[];

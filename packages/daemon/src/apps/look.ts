@@ -540,7 +540,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
   // Only show top-level pages (without required params) in the page tab strip so parameterized detail pages don't clutter nav.
   const navPages = pageEntries.filter(([, p]) => !Object.values(p.params ?? {}).some((pm) => pm.required));
   const showPageTabs = navPages.length > 1;
-  const missingConns = pageResult.connections.filter((c) => c.state === "missing" || c.state === "needs_signin");
+  const missingConns = pageResult.connections.filter((c) => c.state !== "matched");
 
   const renderPart = (cid: ComponentId, depth = 0): string => {
     if (depth > STUDIO_LIMITS.maxContainerDepth) return "";
@@ -764,6 +764,13 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
       case "blocks": {
         const st = sources[c.query];
         if (st?.status === "error") {
+          if (st.errorKind === "not_signed_in") {
+            return `
+              <section class="card empty-part" data-part="${escapeHtml(cid)}" data-part-type="blocks" data-empty="true">
+                ${c.title ? `<div class="part-head"><h2>${escapeHtml(c.title)}</h2></div>` : ""}
+                <div class="empty-box">${escapeHtml(st.errorMessage ?? c.errorText ?? "Sign in above to load this.")}</div>
+              </section>`;
+          }
           return `
             <section class="card" data-part="${escapeHtml(cid)}" data-part-type="blocks">
               ${c.title ? `<div class="part-head"><h2>${escapeHtml(c.title)}</h2></div>` : ""}

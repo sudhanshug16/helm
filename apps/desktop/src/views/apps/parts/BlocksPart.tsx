@@ -104,16 +104,14 @@ export function BlocksPart({
   }
 
   if (view.error && !activeSpec) {
-    const waitingSlot = ctx.pageResult?.connections.find(
-      (c) => c.state === "needs_consent" || c.state === "ambiguous" || c.state === "needs_signin",
-    )?.slot;
+    const pendingSlot = ctx.pageResult?.connections.find((c) => c.state !== "matched")?.slot;
     return (
       <div data-part={componentId} data-part-type="blocks">
         <PartErrorCard
           ctx={ctx}
           source={view}
           componentId={componentId}
-          {...(waitingSlot ? { connectionSlot: waitingSlot } : {})}
+          {...(pendingSlot ? { connectionSlot: pendingSlot } : {})}
         />
       </div>
     );

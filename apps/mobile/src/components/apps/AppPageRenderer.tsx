@@ -1059,6 +1059,10 @@ function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: Compon
       );
     }
     if (state.status !== "ok") {
+      const hasPendingConn = Boolean(host.pageData?.connections.some((c) => c.state !== "matched"));
+      if (state.errorKind === "not_signed_in" && hasPendingConn) {
+        return null;
+      }
       return <PartErrorCard host={host} state={state} queryId={component.query} componentId={cid} noun={component.title ?? "live page"} />;
     }
     return <Text style={s.muted}>{component.emptyText ?? "Nothing to show yet."}</Text>;

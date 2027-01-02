@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import type { AppDoc } from "@helm/protocol";
+import type { AppConnectionMatch, AppDoc, AppSourceErrorKind } from "@helm/protocol";
 import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
 import type { McpOAuthManager } from "../tools/mcp-oauth";
 import { toolUiMeta, toolUndoableHint } from "./schema-watch";
@@ -13,6 +13,85 @@ export type AppMcpDoorErrorCode =
   | "tool_missing"
   | "not_read_only"
   | "needs_confirm";
+
+export interface MappedDoorError {
+  errorKind: AppSourceErrorKind;
+  helmCode: "bad_request" | "forbidden" | "unauthorized";
+  canRetry: boolean;
+  canFixWithHelm: boolean;
+}
+
+/**
+ * Single canonical mapping from `AppMcpDoorErrorCode` to `AppSourceErrorKind` & retry/fix flags.
+ * Used by records/tool/script sources, actions, history, comments, and pictures so every surface
+ * speaks the exact same language for the same connection state.
+ */
+export function mapDoorErrorCode(code: AppMcpDoorErrorCode): MappedDoorError {
+  switch (code) {
+    case "missing":
+    case "needs_signin":
+    case "needs_consent":
+      return { errorKind: "not_signed_in", helmCode: "unauthorized", canRetry: true, canFixWithHelm: false };
+    case "not_read_only":
+      return { errorKind: "broken", helmCode: "bad_request", canRetry: false, canFixWithHelm: true };
+    case "not_declared":
+    case "tool_missing":
+    case "needs_confirm":
+      return { errorKind: "not_allowed", helmCode: "forbidden", canRetry: false, canFixWithHelm: false };
+  }
+}
+
+export interface SlotConnectionProblem {
+  code: "missing" | "needs_signin" | "needs_consent";
+  errorKind: "not_signed_in";
+  message: string;
+  canRetry: true;
+  canFixWithHelm: false;
+}
+
+/**
+ * Single canonical mapping from a connection slot's match state (`missing`, `needs_signin`,
+ * `needs_consent`, `ambiguous`) to its error code, `errorKind` ("not_signed_in"), and plain-English prompt.
+ * Returns `null` when the slot is matched and ready to call.
+ */
+export function slotProblemForMatch(
+  match: AppConnectionMatch | undefined,
+  fallbackLabel: string,
+  verb: "load" | "run" = "load",
+): SlotConnectionProblem | null {
+  const label = match?.name || fallbackLabel;
+  if (!match || match.state === "missing") {
+    return {
+      code: "missing",
+      errorKind: "not_signed_in",
+      message: verb === "run" ? `Connect "${label}" before running this.` : `Connect "${label}" to load this.`,
+      canRetry: true,
+      canFixWithHelm: false,
+    };
+  }
+  if (match.state === "needs_signin") {
+    return {
+      code: "needs_signin",
+      errorKind: "not_signed_in",
+      message: verb === "run" ? `Sign in to ${label} before running this.` : `Sign in to ${label} to see this.`,
+      canRetry: true,
+      canFixWithHelm: false,
+    };
+  }
+  if (match.state !== "matched" || !match.boundConnectionId) {
+    return {
+      code: "needs_consent",
+      errorKind: "not_signed_in",
+      message:
+        verb === "run"
+          ? `Choose which "${label}" connection this app may use before running this.`
+          : `Choose which "${label}" connection this app may read from.`,
+      canRetry: true,
+      canFixWithHelm: false,
+    };
+  }
+  return null;
+}
 
 export class AppMcpDoorError extends Error {
   constructor(
@@ -91,19 +170,11 @@ export async function callAppMcpTool(
       throw new AppMcpDoorError("not_declared", `Connection "${target.slot}" is not declared by this app.`);
     }
     connLabel = slotMatch.name;
-    if (slotMatch.state === "missing") {
-      throw new AppMcpDoorError("missing", `Connect "${connLabel}" before using this.`);
+    const problem = slotProblemForMatch(slotMatch, connLabel, input.mode === "write" ? "run" : "load");
+    if (problem) {
+      throw new AppMcpDoorError(problem.code, problem.message);
     }
-    if (slotMatch.state === "needs_signin") {
-      throw new AppMcpDoorError("needs_signin", `Sign in to ${connLabel} before using this.`);
-    }
-    if (slotMatch.state !== "matched" || !slotMatch.boundConnectionId) {
-      throw new AppMcpDoorError(
-        "needs_consent",
-        `Choose which "${connLabel}" connection this app may use before running this.`,
-      );
-    }
-    connId = slotMatch.boundConnectionId;
+    connId = slotMatch.boundConnectionId!;
   } else {
     connId = input.target.connectionId;
     connLabel = connId;

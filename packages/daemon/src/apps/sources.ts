@@ -39,7 +39,7 @@ import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from
 import { McpOAuthError, type McpOAuthManager } from "../tools/mcp-oauth";
 import { stripeListResult, stripeResources } from "./stripe";
 import { AppAnswerCache, hashSourceArgs } from "./answer-cache";
-import { AppMcpDoorError, callAppMcpTool } from "./mcp-door";
+import { AppMcpDoorError, callAppMcpTool, mapDoorErrorCode, slotProblemForMatch } from "./mcp-door";
 import { AppSchemaWatch, checkToolArgsAgainstSchema, detectOutputFieldDrift } from "./schema-watch";
 
 export interface RuntimeMcpClient {
@@ -1421,44 +1421,23 @@ export async function runAppPage(
       return runScriptSource(qid, q, cacheKey);
     }
 
-    // Connection slot check
+    // Connection slot check (canonical mapping shared across all sources)
     const slotMatch = connBySlot.get(q.connection);
     const slotLabel = slotMatch?.name ?? q.connection;
-    if (!slotMatch || slotMatch.state === "missing") {
+    const slotProblem = slotProblemForMatch(slotMatch, slotLabel, "load");
+    if (slotProblem) {
       return {
         queryId: qid,
         status: "error",
-        errorKind: "not_signed_in",
-        errorMessage: `Connect "${slotLabel}" to load this.`,
-        canRetry: true,
-        canFixWithHelm: false,
-        canTellOwner,
-      };
-    }
-    if (slotMatch.state === "needs_signin") {
-      return {
-        queryId: qid,
-        status: "error",
-        errorKind: "not_signed_in",
-        errorMessage: `Sign in to ${slotLabel} to see this.`,
-        canRetry: true,
-        canFixWithHelm: false,
-        canTellOwner,
-      };
-    }
-    if (slotMatch.state === "needs_consent" || slotMatch.state === "ambiguous") {
-      return {
-        queryId: qid,
-        status: "error",
-        errorKind: "not_signed_in",
-        errorMessage: `Choose which "${slotLabel}" connection this app may read from.`,
-        canRetry: true,
-        canFixWithHelm: false,
+        errorKind: slotProblem.errorKind,
+        errorMessage: slotProblem.message,
+        canRetry: slotProblem.canRetry,
+        canFixWithHelm: slotProblem.canFixWithHelm,
         canTellOwner,
       };
     }
 
-    const connId = slotMatch.boundConnectionId!;
+    const connId = slotMatch!.boundConnectionId!;
     totalAttempted++;
 
     // Serve fresh kept answer if caller didn't force refresh
@@ -1598,14 +1577,15 @@ export async function runAppPage(
         opts.signal,
       );
     } catch (e) {
-      if (e instanceof AppMcpDoorError && e.code === "not_read_only") {
+      if (e instanceof AppMcpDoorError) {
+        const mapped = mapDoorErrorCode(e.code);
         return {
           queryId: qid,
           status: "error",
-          errorKind: "broken",
+          errorKind: mapped.errorKind,
           errorMessage: e.message,
-          canRetry: false,
-          canFixWithHelm: true,
+          canRetry: mapped.canRetry,
+          canFixWithHelm: mapped.canFixWithHelm,
           canTellOwner,
         };
       }
@@ -1834,14 +1814,15 @@ export async function runAppPage(
         opts.signal,
       );
     } catch (e) {
-      if (e instanceof AppMcpDoorError && e.code === "not_read_only") {
+      if (e instanceof AppMcpDoorError) {
+        const mapped = mapDoorErrorCode(e.code);
         return {
           queryId: qid,
           status: "error",
-          errorKind: "broken",
+          errorKind: mapped.errorKind,
           errorMessage: e.message,
-          canRetry: false,
-          canFixWithHelm: true,
+          canRetry: mapped.canRetry,
+          canFixWithHelm: mapped.canFixWithHelm,
           canTellOwner,
         };
       }
@@ -2121,7 +2102,7 @@ export async function runAppPage(
       ...(planned.kind === "call" ? planned.call.args : {}),
     };
     const remainingMs = Math.max(100, deadline - Date.now());
-    let scriptAccessRefused: "not_allowed" | "not_signed_in" | null = null;
+    let scriptAccessRefused: { kind: AppSourceErrorKind; canRetry: boolean; canFixWithHelm: boolean } | null = null;
 
     const result = await runIsolatedScriptSource({
       code: loaded.code,
@@ -2153,26 +2134,25 @@ export async function runAppPage(
         // Scripts may ONLY reach connections declared by the app that are matched and consented.
         const match = resolveDeclaredSlotMatch(connections, slotOrId);
         if (!match) {
-          scriptAccessRefused = "not_allowed";
+          const mapped = mapDoorErrorCode("not_declared");
+          scriptAccessRefused = { kind: mapped.errorKind, canRetry: mapped.canRetry, canFixWithHelm: mapped.canFixWithHelm };
           throw new Error(`Connection "${slotOrId}" is not declared by this app.`);
         }
-        if (match.state !== "matched" || !match.boundConnectionId) {
-          if (match.state === "needs_consent" || match.state === "ambiguous") {
-            scriptAccessRefused = "not_allowed";
-            throw new Error(`Connection "${match.name}" needs your permission before this app can read it.`);
-          }
-          if (match.state === "needs_signin") {
-            scriptAccessRefused = "not_signed_in";
-            throw new Error(`Sign in to "${match.name}" before this app can read it.`);
-          }
-          scriptAccessRefused = "not_allowed";
-          throw new Error(`Connection "${match.name}" is not connected.`);
+        const slotProblem = slotProblemForMatch(match, slotOrId, "load");
+        if (slotProblem) {
+          scriptAccessRefused = {
+            kind: slotProblem.errorKind,
+            canRetry: slotProblem.canRetry,
+            canFixWithHelm: slotProblem.canFixWithHelm,
+          };
+          throw new Error(slotProblem.message);
         }
-        const connId = match.boundConnectionId;
+        const connId = match.boundConnectionId!;
         const cfg = deps.mcp.get(connId);
         if (!cfg || !cfg.enabled) {
-          scriptAccessRefused = "not_allowed";
-          throw new Error(`Connection "${match.name}" is not connected.`);
+          const mapped = mapDoorErrorCode("missing");
+          scriptAccessRefused = { kind: mapped.errorKind, canRetry: mapped.canRetry, canFixWithHelm: mapped.canFixWithHelm };
+          throw new Error(`Connect "${match.name}" to load this.`);
         }
         // Discover tools within the page deadline and strictly enforce read-only!
         let cachedAccess = toolsByConn.get(connId);
@@ -2193,7 +2173,7 @@ export async function runAppPage(
         const toolDef = cachedAccess.tools.find((t) => t.name === toolName);
         if (!toolDef) throw new Error(`Tool "${toolName}" is not available on "${match.name}".`);
         if (toolDef.annotations?.readOnlyHint !== true) {
-          scriptAccessRefused = "not_allowed";
+          scriptAccessRefused = { kind: "not_allowed", canRetry: false, canFixWithHelm: false };
           throw new Error(`Refused: script sources may only call read-only tools ("${toolName}" can change data).`);
         }
 
@@ -2214,7 +2194,8 @@ export async function runAppPage(
           );
         } catch (e) {
           if (e instanceof AppMcpDoorError) {
-            scriptAccessRefused = e.code === "needs_signin" ? "not_signed_in" : "not_allowed";
+            const mapped = mapDoorErrorCode(e.code);
+            scriptAccessRefused = { kind: mapped.errorKind, canRetry: mapped.canRetry, canFixWithHelm: mapped.canFixWithHelm };
           }
           throw e;
         }
@@ -2224,7 +2205,11 @@ export async function runAppPage(
           const msg = structured.message ?? `Tool "${toolName}" failed.`;
           const classified = classifyMcpFailure(match.name, new Error(msg));
           if (classified.kind === "not_allowed" || classified.kind === "not_signed_in") {
-            scriptAccessRefused = classified.kind;
+            scriptAccessRefused = {
+              kind: classified.kind,
+              canRetry: classified.canRetry,
+              canFixWithHelm: classified.canFixWithHelm,
+            };
           }
           throw new Error(msg);
         }
@@ -2243,12 +2228,13 @@ export async function runAppPage(
     for (const w of result.warnings) warnings.push(w);
 
     if (!result.ok) {
-      const err: ClassifiedError = scriptAccessRefused
+      const refused = scriptAccessRefused as { kind: AppSourceErrorKind; canRetry: boolean; canFixWithHelm: boolean } | null;
+      const err: ClassifiedError = refused
         ? {
-            kind: scriptAccessRefused,
+            kind: refused.kind,
             message: result.error,
-            canRetry: false,
-            canFixWithHelm: false,
+            canRetry: refused.canRetry,
+            canFixWithHelm: refused.canFixWithHelm,
           }
         : {
             kind: result.timedOut ? "too_slow" : "broken",

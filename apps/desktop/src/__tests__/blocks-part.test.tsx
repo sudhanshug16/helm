@@ -233,4 +233,64 @@ describe("BlocksPart (migrated structured scripted page) on desktop AppPageView"
     const backBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Back"));
     expect(backBtn).toBeDefined();
   });
+
+  test("shows the normal Connect / Sign in question when a scripted page's tool is not connected", async () => {
+    const appId = "app_scrconn001" as AppId;
+    const pageId = "pg_scrconn001" as PageId;
+    const qid = "qry_scrconn001" as QueryId;
+    const cid = "cmp_scrconn001" as ComponentId;
+
+    const doc = createBlankApp({ id: appId, homePageId: pageId, name: "Needs Connection Page" });
+    doc.connections = { ops_hub: { name: "Ops Hub", template: "ops_hub", why: "Used by this page." } };
+    doc.queries[qid] = { kind: "script", pageId, automationId: "needs-conn", code: "export async function render() { return { title: 'x', blocks: [] }; }" };
+    doc.components[cid] = { type: "blocks", title: "Needs Connection Page", query: qid };
+    doc.pages[pageId]!.components.push(cid);
+
+    let openedSlot: string | undefined;
+    const api: AppPageApi = {
+      page: async (): Promise<AppsPageResult> => ({
+        appId,
+        pageId,
+        docHash: "hash_missing",
+        fetchedAt: "2026-04-10T10:00:00.000Z",
+        offline: false,
+        sources: {
+          [qid]: {
+            queryId: qid,
+            status: "error",
+            errorKind: "not_signed_in",
+            errorMessage: 'Connect "Ops Hub" to load this.',
+            canRetry: true,
+            canFixWithHelm: false,
+          },
+        },
+        connections: [{ slot: "ops_hub", name: "Ops Hub", why: "Used by this page.", state: "missing", candidates: [] }],
+        warnings: [],
+      }),
+      action: async () => { throw new Error("unused"); },
+      autoPage: async () => { throw new Error("unused"); },
+      promoteAutoPage: async () => { throw new Error("unused"); },
+      recordHistory: async () => ({ items: [] }),
+      recordComments: async () => ({ items: [] }),
+      flagIssue: async () => ({ ok: true, issueId: "iss_1", queuedForHub: false }),
+      bindSlot: async () => ({ slotBindings: {} }),
+    };
+
+    const { container } = await dom.mount(
+      <AppPageView
+        doc={canonicalAppDoc(doc)}
+        api={api}
+        cache={createAppPageCache()}
+        onOpenConnections={(slot) => { openedSlot = slot; }}
+      />,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const txt = container.textContent ?? "";
+    expect(txt).toContain("Ops Hub");
+    const connectBtn = [...container.querySelectorAll("button")].find((b) => /Connect|Sign in/i.test(b.textContent ?? ""));
+    expect(connectBtn).toBeDefined();
+    await act(async () => { connectBtn!.click(); });
+    expect(openedSlot).toBe("ops_hub");
+  });
 });

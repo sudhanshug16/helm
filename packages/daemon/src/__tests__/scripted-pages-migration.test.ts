@@ -21,6 +21,8 @@ import {
   reconcileLocalSharedScriptedPages,
   SCRIPTED_MIGRATED_META,
 } from "../apps";
+import { renderAppPageHtml } from "../apps/look";
+import { mapDoorErrorCode, slotProblemForMatch } from "../apps/mcp-door";
 import { AutomationRunner } from "../automations/runner";
 import { AutomationStore } from "../automations/store";
 import type { McpCallResult, McpServerConfig, McpToolInfo } from "../tools/mcp-client";
@@ -836,6 +838,128 @@ describe("Scripted structured pages migration, marker recovery, and shared dedup
       rmSync(hubDir, { recursive: true, force: true });
       rmSync(podWithHubDir, { recursive: true, force: true });
       rmSync(podNoHubDir, { recursive: true, force: true });
+    }
+  });
+
+  test("4. Unconnected, signed-out, and unconsented slots on scripted pages map to not_signed_in identically to other apps (sources, actions, history/comments, pictures)", async () => {
+    const dir = tmpDir("helm-slot-map-");
+    const core = new HelmCore({ path: join(dir, "core.db"), podId: "pod_slot_map" });
+    core.ensureDefaultMainAgent();
+
+    try {
+      // Direct canonical mapping invariants across all door codes
+      expect(mapDoorErrorCode("missing")).toMatchObject({ errorKind: "not_signed_in", canRetry: true, canFixWithHelm: false });
+      expect(mapDoorErrorCode("needs_signin")).toMatchObject({ errorKind: "not_signed_in", canRetry: true, canFixWithHelm: false });
+      expect(mapDoorErrorCode("needs_consent")).toMatchObject({ errorKind: "not_signed_in", canRetry: true, canFixWithHelm: false });
+      expect(mapDoorErrorCode("not_declared")).toMatchObject({ errorKind: "not_allowed", canRetry: false });
+      expect(slotProblemForMatch({ slot: "erp", name: "ERP", why: "x", state: "missing", candidates: [] }, "erp", "load"))
+        .toMatchObject({ code: "missing", errorKind: "not_signed_in", message: 'Connect "ERP" to load this.' });
+
+      const appId = "app_scrslot0001" as AppId;
+      const pageId = "pg_scrslot0001" as PageId;
+      const qid = "qry_scrslot0001" as QueryId;
+      const cid = "cmp_scrslot0001" as ComponentId;
+      const doc = createBlankApp({ id: appId, homePageId: pageId, name: "Unconnected Script Page" });
+      doc.connections = { ops_hub: { name: "Ops Hub", template: "ops_hub", why: "Reads work orders." } };
+      doc.queries[qid] = {
+        kind: "script",
+        pageId,
+        automationId: "unconnected-script",
+        code: `
+          export async function render(ctx: any) {
+            await ctx.mcp.call("ops_hub", "list_work_orders", {});
+            return { title: "Unconnected Script Page", blocks: [] };
+          }
+          export async function onAction(_action: string, _payload: any, ctx: any) {
+            await ctx.mcp.call("ops_hub", "assign_work_order", { id: "WO-1", crew: "North" });
+          }
+        `,
+        entryFile: "index.ts",
+      };
+      doc.components[cid] = { type: "blocks", title: "Unconnected Script Page", query: qid };
+      doc.pages[pageId]!.components.push(cid);
+      const canon = canonicalAppDoc(doc);
+      core.apps.create({ doc: canon, by: "me", words: "create" });
+
+      // A. Missing server (not connected on this computer)
+      const emptyMcp = {
+        get: () => undefined,
+        list: () => [],
+        discoverTools: async () => [],
+        callTool: async () => { throw new Error("should not call"); },
+      };
+      const appsMissing = new AppsService(core, { dataDir: dir, runtime: { dataDir: dir, mcp: emptyMcp } });
+      const resMissing = await appsMissing.runtime.page({ appId, pageId });
+      expect(resMissing.connections[0]).toMatchObject({ slot: "ops_hub", state: "missing" });
+      expect(resMissing.sources[qid]).toMatchObject({
+        status: "error",
+        errorKind: "not_signed_in",
+        errorMessage: 'Connect "Ops Hub" to load this.',
+        canRetry: true,
+        canFixWithHelm: false,
+      });
+      // Pictures (_look fallback HTML) render the top connection notice and calm empty-part box
+      const htmlMissing = renderAppPageHtml(canon, pageId, resMissing);
+      expect(htmlMissing).toContain("Ops Hub");
+      expect(htmlMissing).toContain('data-part-type="blocks"');
+      expect(htmlMissing).toContain("empty-part");
+      // Action on missing slot gives the same Connect wording
+      const actMissing = await appsMissing.runtime.action({
+        appId,
+        componentId: cid,
+        actionKey: "assign",
+        requestId: "req_missing_slot",
+      });
+      expect(actMissing.ok).toBe(false);
+      expect(actMissing.message).toBe('Connect "Ops Hub" before running this.');
+
+      // B. Personal server present but NOT consented (`needs_consent`) -> errorKind is STILL `not_signed_in` with top question!
+      const { mcp } = createOpsHubMcpHarness();
+      const appsConsent = new AppsService(core, { dataDir: dir, runtime: { dataDir: dir, mcp } });
+      const resConsent = await appsConsent.runtime.page({ appId, pageId });
+      expect(resConsent.connections[0]).toMatchObject({ slot: "ops_hub", state: "needs_consent" });
+      expect(resConsent.sources[qid]).toMatchObject({
+        status: "error",
+        errorKind: "not_signed_in",
+        errorMessage: 'Choose which "Ops Hub" connection this app may read from.',
+        canRetry: true,
+        canFixWithHelm: false,
+      });
+      // History & comments also map `needs_consent` to `unauthorized` (not `forbidden`)
+      await expect(
+        appsConsent.runtime.recordHistory({ appId, connection: "ops_hub", resource: "orders", recordId: "1" }),
+      ).rejects.toMatchObject({ code: "unauthorized" });
+      await expect(
+        appsConsent.runtime.recordComments({ appId, connection: "ops_hub", resource: "orders", recordId: "1" }),
+      ).rejects.toMatchObject({ code: "unauthorized" });
+
+      // C. OAuth server bound but signed out (`needs_signin`) -> `not_signed_in` with Sign in wording!
+      core.apps.setSlotBinding(appId, "ops_hub", "ops_hub");
+      const oauthMcp = {
+        ...mcp,
+        get: (id: string) => (id === "ops_hub" ? { ...mcp.get(id)!, oauth: { enabled: true, scopes: [], clientName: "Helm" } } : undefined),
+        list: () => [{ ...mcp.list()[0]!, oauth: { enabled: true, scopes: [], clientName: "Helm" } }],
+      };
+      const appsSignin = new AppsService(core, {
+        dataDir: dir,
+        runtime: {
+          dataDir: dir,
+          mcp: oauthMcp,
+          mcpOAuth: { status: () => ({ state: "disconnected" } as any), hasTokens: () => false },
+        },
+      });
+      const resSignin = await appsSignin.runtime.page({ appId, pageId });
+      expect(resSignin.connections[0]).toMatchObject({ slot: "ops_hub", state: "needs_signin" });
+      expect(resSignin.sources[qid]).toMatchObject({
+        status: "error",
+        errorKind: "not_signed_in",
+        errorMessage: "Sign in to Ops Hub to see this.",
+        canRetry: true,
+        canFixWithHelm: false,
+      });
+    } finally {
+      core.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
