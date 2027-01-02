@@ -98,6 +98,9 @@ export function isOwnerToken(token: string, config: Pick<DaemonConfig, "ownerTok
 
 export type CallerKind = "owner" | "computer" | "phone";
 
+/** How the caller authenticated on this request / socket. */
+export type AuthSource = "owner_token" | "mesh_token" | "device_token" | "loopback_page";
+
 export interface DeviceTokenMatch {
   id: string;
   name: string;
@@ -115,6 +118,7 @@ export interface OwnerAuthOptions {
 export interface OwnerAuthResult {
   ok: boolean;
   callerKind?: CallerKind;
+  authSource?: AuthSource;
   device?: DeviceTokenMatch;
 }
 
@@ -136,10 +140,10 @@ export function authenticateOwnerInfo(
   opts: OwnerAuthOptions = {},
 ): OwnerAuthResult {
   const checkToken = (token: string): OwnerAuthResult => {
-    if (safeEqual(token, config.ownerToken)) return { ok: true, callerKind: "owner" };
-    if (config.meshToken && safeEqual(token, config.meshToken)) return { ok: true, callerKind: "computer" };
+    if (safeEqual(token, config.ownerToken)) return { ok: true, callerKind: "owner", authSource: "owner_token" };
+    if (config.meshToken && safeEqual(token, config.meshToken)) return { ok: true, callerKind: "computer", authSource: "mesh_token" };
     const device = opts.verifyDeviceToken?.(token) ?? null;
-    if (device) return { ok: true, callerKind: device.kind, device };
+    if (device) return { ok: true, callerKind: device.kind, authSource: "device_token", device };
     return { ok: false };
   };
   const bearer = bearerOf(req);
@@ -160,11 +164,11 @@ export function authenticateOwnerInfo(
     const exactMatch =
       isOwnHelmdOrigin(origin, ownPorts) &&
       origin.toLowerCase() === `http://${host!.toLowerCase()}`;
-    return exactMatch ? { ok: true, callerKind: "owner" } : { ok: false };
+    return exactMatch ? { ok: true, callerKind: "owner", authSource: "loopback_page" } : { ok: false };
   }
   // No Origin header: allow without a token ONLY for browser same-origin subresources/navigations.
   const fetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  return fetchSite === "same-origin" ? { ok: true, callerKind: "owner" } : { ok: false };
+  return fetchSite === "same-origin" ? { ok: true, callerKind: "owner", authSource: "loopback_page" } : { ok: false };
 }
 
 export function authenticateOwner(

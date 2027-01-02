@@ -8,7 +8,7 @@ import { RunKeepers } from "../../../hub/src/run-keeper";
 import type { AgentRuntime } from "../agents/runtime";
 import { RunContinuity } from "../continuity";
 import type { Clock } from "../continuity/clock";
-import type { Computers } from "../continuity/computers";
+import { Computers, harnessKey } from "../continuity/computers";
 import type { RunHub } from "../continuity/hub-link";
 import { CheckpointStore } from "../continuity/store";
 import { EventHub } from "../stream/event-hub";
@@ -44,6 +44,10 @@ export interface WorldOptions {
   /** One harness process for all turns of a pod, one for each, or none (turns in helmd itself). */
   harness?: (pod: number) => "shared" | "own" | "none";
   able?: (pod: number) => boolean;
+  /** Signed-in `harnessKey`s per pod (e.g. `["antigravity-acp"]`, `["claude-acp", "codex-acp"]`). Uses the real `Computers` class. */
+  harnesses?: (pod: number) => readonly string[];
+  /** Model config for the seeded agent role (default: Anthropic API). */
+  model?: ModelConfig;
   /** Containers in the cloud. */
   alwaysOn?: (pod: number) => boolean;
   /** The Hub is turned on in Helm's settings there. */
@@ -81,9 +85,14 @@ export class World {
     this.hub = new Hub(this);
     this.pods = Array.from({ length: opts.pods }, (_, i) => new Computer(this, i));
     const [first, ...others] = this.pods;
-    first!.core.ensureDefaultMainAgent({ modelConfig: MODEL });
+    first!.core.ensureDefaultMainAgent({ modelConfig: opts.model ?? MODEL });
     for (const pod of others) pod.core.applyRemoteOps(first!.core.exportOpsPage({}).ops);
     for (const pod of this.pods) pod.boot();
+    // Share initial `run_pod.*` advertisements so computers know each other's harnesses at t=0.
+    if (opts.harnesses) {
+      const ops = this.pods.flatMap((pod) => pod.core.exportOpsPage({}).ops);
+      for (const pod of this.pods) pod.core.applyRemoteOps(ops);
+    }
   }
 
   between(a: number, b: number): number {
@@ -418,6 +427,7 @@ interface Turn { run: AgentRun; over: boolean; process?: Process }
 /** One life of helmd on a computer. */
 export class Helmd {
   readonly clock: Clock;
+  readonly computers: Computers;
   readonly continuity: RunContinuity;
   readonly runtime: Runtime;
   readonly triggers?: Triggers;
@@ -436,14 +446,37 @@ export class Helmd {
     const find = (roots: readonly number[]) => computer.processes.filter((p) => roots.includes(p.pid));
     this.runtime = new Runtime(this);
     const say = (message: string, about?: object) => world.note(`${computer.name}: ${message} ${JSON.stringify(about ?? {}).replace(/"area":"continuity",?/, "")}`);
+    if (world.opts.harnesses) {
+      this.computers = new Computers({
+        core,
+        canRun: (cfg) => world.opts.harnesses!(computer.index).includes(harnessKey(cfg)) && (world.opts.able?.(computer.index) ?? true),
+        cloudFolder: () => undefined,
+        knownPod: (podId) => world.pods.some((p) => p.id === podId),
+        alwaysOn: Boolean(world.opts.alwaysOn?.(computer.index)),
+      });
+      this.computers.publish();
+    } else {
+      const canRun = (podId: PodId) => !core.getRunPlacement().off.includes(podId) && (world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true);
+      const tierOf = (podId: PodId) => (canRun(podId) ? 0 : undefined);
+      this.computers = {
+        publish: () => undefined,
+        canRun,
+        canRunAny: canRun,
+        standInKeyFor: () => undefined,
+        tierOf,
+        bestCandidates: (podIds: readonly PodId[]) => {
+          const able = podIds.filter((podId) => canRun(podId));
+          return able.length ? { tier: 0, podIds: able } : undefined;
+        },
+        bestStandInCandidates: () => undefined,
+        resolveStandIn: () => undefined,
+        alwaysOn: () => world.pods.filter((p) => world.opts.alwaysOn?.(p.index)).map((p) => p.id),
+      } as unknown as Computers;
+    }
     this.continuity = new RunContinuity({
       core, hub: this.runtime.hub, podName: computer.name, store: disk,
       runtime: () => this.runtime as unknown as AgentRuntime,
-      computers: {
-        publish: () => undefined,
-        canRun: (podId: PodId) => !core.getRunPlacement().off.includes(podId) && (world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true),
-        alwaysOn: () => world.pods.filter((p) => world.opts.alwaysOn?.(p.index)).map((p) => p.id),
-      } as unknown as Computers,
+      computers: this.computers,
       runHub: () => (computer.usesHub ? this.hub : undefined), hubSetUp: () => computer.usesHub,
       toolProcesses: () => computer.processes.filter((p) => p.isTool).map((p) => ({ pid: p.pid, ...(p.forRun && { runId: p.forRun }) })), files: { unsent: async () => [], sync: async () => undefined, has: () => true },
       forms: { asks: () => [], answers: () => [], setForeign: () => undefined, receive: () => undefined },
@@ -599,6 +632,9 @@ class Runtime {
     run = turn.run = core.runs.get(runId)!;
     if (!run.startedAt) run = turn.run = core.joinQueued(run);
     if (this.helmd.continuity.tooLate(run)) return core.skipRun(runId, { error: "Missed" });
+    const role = core.getRole(run.agentId);
+    const standIn = role ? this.helmd.computers.resolveStandIn(core.podId, role) : undefined;
+    if (standIn && standIn.runModel !== run.model) core.runs.setRoutedModel(runId, standIn.runModel);
     core.updateRunStatus(runId, "running", { epoch: run.epoch });
     world.note(`${computer.name} starts ${runId.slice(-4)} at epoch ${run.epoch}`);
     const { work } = world.opts;

@@ -7,9 +7,9 @@
  *
  * What `helm hub setup` or a Cloud Pod wrote there for terminals is the Hub's, not a login of the computer's own.
  */
-import { isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
+import { HARNESS_LABEL, isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolveHomeDir } from "../util/home-dir";
 import { dirname, join } from "node:path";
@@ -17,7 +17,9 @@ import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
 import { stripHelmSecretsEnv } from "./bare-session";
+import type { AntigravityHubProxy } from "./antigravity-proxy";
 import { ACP_ERRORS, AcpProcess, AcpRpcError, acp } from "./client";
+import { LlmError } from "../llm/types";
 import { codexSignedIn } from "./codex-app-server";
 import { NATIVE_HARNESSES } from "./discover";
 import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
@@ -25,14 +27,7 @@ import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
 export type Harness = Exclude<AcpPreset, "custom">;
 export type HubAgentType = "claude" | "codex" | "antigravity";
 
-/** Plain-English name of each local harness for chat notices and error messages. */
-export const HARNESS_LABEL: Record<Harness, string> = {
-  "claude-acp": "Claude Code",
-  "codex-acp": "Codex",
-  "gemini-acp": "Gemini CLI",
-  "antigravity-acp": "Antigravity",
-  opencode: "OpenCode",
-};
+export { HARNESS_LABEL };
 
 /** How a person installs or signs in to each local AI app on this computer. */
 export const HARNESS_SETUP: Record<Harness, { signInCommand: string; installUrl: string }> = {
@@ -58,18 +53,25 @@ export interface HarnessLaunch {
   via: "own" | "hub";
   /** Names the login without its key. A harness session made with another login is not resumed. */
   login: string;
-  /** The Hub key, already in `env`; a process started with an older one has to go. */
+  /** The Hub key (in memory inside helmd only, never exposed to `agy` which receives a scoped loopback proxy token); a process started with an older one has to go. */
   key?: string;
   env: Env;
   /** Extra arguments. */
   args: string[];
+  /** Release any per-launch resources (e.g. revoke the scoped Antigravity loopback proxy token) once the process exits or this launch is discarded. */
+  release?: () => void;
 }
 
 /** Same login and same key: a process started with one can go on serving the other. */
 export const sameLaunch = (a: HarnessLaunch, b: HarnessLaunch): boolean => a.login === b.login && a.key === b.key;
 
-/** Hub provider type behind each harness. Antigravity's CLI needs a settings file for this and OpenCode has no provider here, so they only use their own login. */
-const HUB_TYPE: Partial<Record<Harness, HubAgentType>> = { "claude-acp": "claude", "codex-acp": "codex", "gemini-acp": "antigravity" };
+/** Hub provider type behind each harness. OpenCode has no provider here, so it only uses its own login. */
+const HUB_TYPE: Partial<Record<Harness, HubAgentType>> = {
+  "claude-acp": "claude",
+  "codex-acp": "codex",
+  "gemini-acp": "antigravity",
+  "antigravity-acp": "antigravity",
+};
 
 /** Whether Helm Hub's AI accounts can back this harness directly. */
 export const hubSupportsHarness = (harness: Harness): boolean => !!HUB_TYPE[harness];
@@ -91,10 +93,33 @@ const REFUSED_MS = 10 * 60_000;
 /** Before a turn, the Hub's answer may be this old. */
 const TURN_MAX_AGE_MS = 10_000;
 
-const LOGIN_ERROR = /not logged in|please run \/login|run `?claude login|run `?codex login|invalid (x-)?api[- ]key|api key not valid|no api key|missing api key|api key (is )?(missing|required|not set)|providerautherror|not authenticated|login required|authentication required|invalid_grant|invalid authentication|authentication_error|failed to authenticate|oauth token|token (has )?expired|could not be refreshed|refresh token|unauthori[sz]ed|\b401\b|sign in first/i;
-/** The vendor refused this computer's login (not a limit, an outage or a bad request). */
-export const isLoginError = (error: unknown): boolean =>
-  (error instanceof AcpRpcError && (error.code === ACP_ERRORS.authRequired || error.code === 401)) || LOGIN_ERROR.test(errorMessage(error));
+/**
+ * Strict harness-reported login/auth failures. Never matches bare `401` or `unauthorized` (which commonly appear
+ * in downstream tool, webhook, or model output after a turn has already done work).
+ */
+const LOGIN_ERROR =
+  /\bnot logged in\b|please run \/login|run `?claude login|run `?codex login|run `?agy auth login|run `?opencode auth login|needs you to sign in first|\bsign in first\b|please log out and sign in again|providerautherror|\blogin required\b|\bauthentication required\b|\bauthentication_error\b|\binvalid_grant\b|\bfailed to authenticate\b|\binvalid (x-)?api[- ]key\b|\bapi key (is )?(not valid|invalid|missing|required|not set)\b|\bno api key\b|\bmissing api key\b|\boauth token (has )?(expired|invalid|revoked)\b|\b(access |oauth )?token could not be refreshed\b|\b(invalid|expired|revoked) refresh token\b|\brefresh token (has )?(expired|invalid|revoked|failed)\b/i;
+
+function hasStructuredAuthData(data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const d = data as Record<string, unknown>;
+  if (d.authRequired === true || d.auth_required === true) return true;
+  if (typeof d.code === "string" && /^(AUTH_REQUIRED|UNAUTHENTICATED|INVALID_AUTH|LOGIN_REQUIRED)$/i.test(d.code)) return true;
+  return false;
+}
+
+/**
+ * Whether `error` is a harness- or LLM-provider-reported login failure (never arbitrary tool or model text).
+ * `phase: "startup"` applies to pre-prompt `initialize` / `session/new` probes where ACP code `-32000` means `auth_required`.
+ */
+export function isLoginError(error: unknown, opts: { phase?: "startup" | "prompt" } = {}): boolean {
+  if (error instanceof LlmError && error.status === 401) return true;
+  if (error instanceof AcpRpcError) {
+    if (error.code === 401 || hasStructuredAuthData(error.data)) return true;
+    if (opts.phase === "startup" && error.code === ACP_ERRORS.authRequired) return true;
+  }
+  return LOGIN_ERROR.test(errorMessage(error));
+}
 
 /** A turn could not start because this computer has no working login for `harness` (and nothing was done yet). */
 export class HarnessLoginError extends Error {
@@ -116,6 +141,8 @@ export interface HarnessAccessOptions {
   clientVersion: string;
   logger: Pick<Logger, "info" | "debug">;
   hub?: HubAgents;
+  /** Loopback proxy that gives each `agy` launch its own scoped token instead of the Hub key. */
+  antigravityProxy?: Pick<AntigravityHubProxy, "issue" | "revokeAll">;
   /** Helm's folder, which has what CLIs were like before they were set up for the Hub. */
   dataDir?: string;
   /** The vendor refused a login of this computer: what it can run may have changed. */
@@ -156,7 +183,7 @@ export class HarnessAccess {
     if (mode === "own_first" && !refused && await this.signedIn(h)) return own;
     const provider = await this.opts.hub!.agentProvider(type, TURN_MAX_AGE_MS);
     if (!provider) return own;
-    if (provider.ready) return this.viaHub(type, provider);
+    if (provider.ready) return this.viaHub(h, type, provider);
     if (await this.signedIn(h)) return own;
     throw new HarnessLoginError(h, provider.message, true);
   }
@@ -261,8 +288,15 @@ export class HarnessAccess {
     const found = await Promise.all(harnesses.map(async (preset): Promise<PodHarness | undefined> => {
       if (!this.installed(preset)) return undefined;
       try {
-        const { via } = await this.launch(preset);
-        return via === "hub" || (await this.signedIn(preset, false) && (this.refusedUntil.get(preset) ?? 0) <= this.now()) ? { preset, via } : undefined;
+        const launch = await this.launch(preset);
+        const { via } = launch;
+        launch.release?.();
+        if (via === "hub") return { preset, via };
+        if (await this.signedIn(preset, false) && (this.refusedUntil.get(preset) ?? 0) <= this.now()) return { preset, via };
+        // If an own-login probe could not answer (e.g. timed out on startup), still accept a ready Hub provider.
+        const type = HUB_TYPE[preset];
+        if (type && this.mode() !== "never" && (await this.opts.hub!.agentProvider(type, TURN_MAX_AGE_MS))?.ready) return { preset, via: "hub" };
+        return undefined;
       } catch {
         return undefined;
       }
@@ -360,6 +394,9 @@ export class HarnessAccess {
     const launch: HarnessLaunch = { via: "own", login: "own", env: stripHelmSecretsEnv(this.opts.env), args: [] };
     if (!harness || harness === "custom" || !HUB_TYPE[harness] || this.mode() === "never") return launch;
     launch.env = withoutHubExports(launch.env);
+    if ((harness === "gemini-acp" || harness === "antigravity-acp") && launch.env.GEMINI_API_KEY && isHubKey(launch.env.GEMINI_API_KEY)) {
+      delete launch.env.GEMINI_API_KEY;
+    }
     const before = beforeHubSetup({ env: { ...this.opts.env, ...(this.opts.dataDir && { HELM_DATA_DIR: this.opts.dataDir }) } });
     // In a file, because it can have a key. `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` would hide the person's own login too.
     if (harness === "claude-acp" && before.claude) {
@@ -374,8 +411,8 @@ export class HarnessAccess {
     return launch;
   }
 
-  private viaHub(type: HubAgentType, { url, apiKey }: Extract<HubAgentProvider, { ready: true }>): HarnessLaunch {
-    const env = stripHelmSecretsEnv(this.opts.env);
+  private viaHub(harness: Harness, type: HubAgentType, { url, apiKey }: Extract<HubAgentProvider, { ready: true }>): HarnessLaunch {
+    const env = scrubHubKeyFromEnv(stripHelmSecretsEnv(this.opts.env), apiKey);
     const launch = { via: "hub" as const, login: `hub:${url}`, key: apiKey, env, args: [] as string[] };
     switch (type) {
       case "claude":
@@ -394,13 +431,36 @@ export class HarnessAccess {
         ];
         return launch;
       case "antigravity":
-        for (const name of ["GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"]) delete env[name];
+        for (const name of ["GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "AGY_ADC_AUTH"]) delete env[name];
+        if (harness === "antigravity-acp") {
+          if (!this.opts.antigravityProxy) {
+            throw new Error("Antigravity Hub proxy is not configured");
+          }
+          const grant = this.opts.antigravityProxy.issue(url, apiKey);
+          env.GOOGLE_GEMINI_BASE_URL = grant.baseUrl;
+          env.GEMINI_API_KEY = grant.token;
+          launch.args = ["--gemini-dir", this.antigravityHubDir()];
+          return { ...launch, release: grant.revoke };
+        }
         env.GOOGLE_GEMINI_BASE_URL = url;
         env.GEMINI_API_KEY = apiKey;
         env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH ??= join(dirname(geminiSystemSettings(env)), "system-defaults.json");
         env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = this.geminiHubSettings(env);
         return launch;
     }
+  }
+
+  /**
+   * Private `--gemini-dir` for `agy acp` when running through Helm Hub: `agy` requires `modelProvider: "gemini"`
+   * in `settings.json` to read `GEMINI_API_KEY` + `GOOGLE_GEMINI_BASE_URL`, and `agy acp` has no `--settings` flag.
+   * Kept in Helm's data folder (or temporary settings dir) so `$HOME/.gemini` is untouched. The key is never written here.
+   */
+  private antigravityHubDir(): string {
+    const dir = join(this.opts.dataDir ?? this.ensureSettingsDir(), "antigravity-hub");
+    const cliDir = join(dir, "antigravity-cli");
+    mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(cliDir, "settings.json"), JSON.stringify({ modelProvider: "gemini" }), { mode: 0o600 });
+    return dir;
   }
 
   /**
@@ -431,15 +491,20 @@ export class HarnessAccess {
     return this.settingsFile("gemini.json", settings);
   }
 
-  private settingsFile(name: string, settings: object): string {
+  private ensureSettingsDir(): string {
     // The system may tidy up its temporary directory while Helm runs.
     if (!this.settingsDir || !existsSync(this.settingsDir)) this.settingsDir = mkdtempSync(join(tmpdir(), "helm-harness-"));
-    const file = join(this.settingsDir, name);
+    return this.settingsDir;
+  }
+
+  private settingsFile(name: string, settings: object): string {
+    const file = join(this.ensureSettingsDir(), name);
     writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
     return file;
   }
 
   stop(): void {
+    this.opts.antigravityProxy?.revokeAll();
     if (this.settingsDir) rmSync(this.settingsDir, { recursive: true, force: true });
     this.settingsDir = undefined;
   }
@@ -447,6 +512,82 @@ export class HarnessAccess {
 
 function geminiSystemSettings(env: Env): string {
   return env.GEMINI_CLI_SYSTEM_SETTINGS_PATH || (process.platform === "darwin" ? "/Library/Application Support/GeminiCli/settings.json" : "/etc/gemini-cli/settings.json");
+}
+
+/** Decode valid `%XX` sequences without failing on stray `%` characters. */
+function safeUrlDecode(value: string): string {
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+    try {
+      return decodeURIComponent(seq);
+    } catch {
+      return seq;
+    }
+  });
+}
+
+function decodeBase64Candidate(token: string): string | undefined {
+  const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
+  if (normalized.length < 8 || normalized.length % 4 === 1) return undefined;
+  const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+  try {
+    return Buffer.from(padded, "base64").toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function containsEncodedSecret(value: string, needle: string, b64Needle: string, b64UrlNeedle: string, pctNeedleLower: string): boolean {
+  if (value.includes(needle)) return true;
+  if (pctNeedleLower && value.toLowerCase().includes(pctNeedleLower)) return true;
+  if (b64Needle.length >= 8 && value.includes(b64Needle)) return true;
+  if (b64UrlNeedle.length >= 8 && value.includes(b64UrlNeedle)) return true;
+
+  // Check URL-decoded forms (up to 2 passes for double-encoding).
+  const decoded1 = safeUrlDecode(value);
+  const decoded2 = decoded1 === value ? decoded1 : safeUrlDecode(decoded1);
+  for (const variant of [decoded1, decoded2, decoded1.replace(/\+/g, " ")]) {
+    if (variant !== value && variant.includes(needle)) return true;
+  }
+
+  // Decode embedded base64/base64url tokens (catches HTTP Basic auth like `Basic base64("user:" + key)` at any mod-3 alignment, `data:...;base64,...`, etc.).
+  const sources = decoded2 === value ? [value] : [value, decoded1, decoded2];
+  const tokenRe = /[A-Za-z0-9+/_-]{8,}={0,2}/g;
+  for (const src of sources) {
+    tokenRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(src))) {
+      const tok = m[0];
+      const decoded = decodeBase64Candidate(tok);
+      if (decoded && decoded.includes(needle)) return true;
+      // Also check `/`-separated segments in URLs like `https://host/path/<base64>`.
+      if (tok.includes("/")) {
+        for (const seg of tok.split("/")) {
+          const segDecoded = decodeBase64Candidate(seg);
+          if (segDecoded && segDecoded.includes(needle)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Drop every environment variable (except `keepName`, if any) whose value contains `apiKey`
+ * anywhere — raw, URL-encoded, or base64/base64url-encoded (including embedded Basic auth).
+ */
+export function scrubHubKeyFromEnv(env: Env, apiKey: string, keepName?: string): Env {
+  const needle = apiKey.trim();
+  if (!needle) return env;
+  const b64Needle = Buffer.from(needle, "utf8").toString("base64").replace(/=+$/, "");
+  const b64UrlNeedle = Buffer.from(needle, "utf8").toString("base64url");
+  const pctNeedleLower = encodeURIComponent(needle).toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k === keepName || typeof v !== "string" || !v) continue;
+    if (containsEncodedSecret(v, needle, b64Needle, b64UrlNeedle, pctNeedleLower)) {
+      delete env[k];
+    }
+  }
+  return env;
 }
 
 /** `claude auth status` prints JSON and exits with 1 when signed out. Versions without the command say nothing useful. */
@@ -529,7 +670,7 @@ async function acpSignedIn(opts: { command: string; args: string[]; env: Env; cl
     const res = await acp.newSession(proc, cwd, [], timeoutMs);
     return !!res?.sessionId;
   } catch (e) {
-    if (isLoginError(e)) return false;
+    if (isLoginError(e, { phase: "startup" })) return false;
     return undefined;
   } finally {
     proc.kill();

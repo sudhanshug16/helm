@@ -117,46 +117,47 @@ export function parseAcpModels(preset: AcpPreset, res: AcpNewSessionResult | nul
  * Throws on any failure (missing binary, sign-in needed, timeout).
  */
 export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegistryOptions): Promise<Parsed & { label: string }> {
-  const { env, args } = await opts.access.launch(query.command ? undefined : query.preset);
+  const launchCreds = await opts.access.launch(query.command ? undefined : query.preset);
+  const { env, args } = launchCreds;
   const timeoutMs = opts.timeoutMs ?? 20_000;
-  if (!query.command) {
-    if (query.preset === "codex-acp") {
-      const codex = findExecutable("codex", env);
-      // Live `model/list` metadata from the installed binary: no CODEX_KNOWN_MODELS guesses appended.
-      if (codex) {
-        return probeCodexAppServerModels({
-          command: codex.path,
-          args: ["app-server", "--stdio", ...args],
-          env,
-          timeoutMs,
-          clientVersion: opts.clientVersion,
-          ...(opts.probeCwd ? { cwd: opts.probeCwd } : {}),
-        });
-      }
-    } else if (query.preset === "claude-acp") {
-      const claude = findExecutable("claude", env);
-      if (claude) {
-        // Async `--version` + `--help`, each capped so a wedged CLI can't hold the probe for long.
-        const { version: _version, ...parsed } = await probeClaudeCliModels({ command: claude.path, env, timeoutMs: Math.min(timeoutMs, 10_000) });
-        return parsed;
-      }
-    }
-  }
-  const cwd = opts.probeCwd ?? join(tmpdir(), "helm-acp-probe");
-  mkdirSync(cwd, { recursive: true });
-  const launch = resolveAcpLaunch(
-    {
-      provider: "acp",
-      model: "default",
-      acpPreset: query.preset,
-      ...(query.command ? { acpCommand: query.command } : {}),
-      ...(query.args ? { acpArgs: query.args } : {}),
-      acpCwd: cwd,
-    } as ModelConfig,
-    env,
-  );
   let proc: AcpProcess | undefined;
   try {
+    if (!query.command) {
+      if (query.preset === "codex-acp") {
+        const codex = findExecutable("codex", env);
+        // Live `model/list` metadata from the installed binary: no CODEX_KNOWN_MODELS guesses appended.
+        if (codex) {
+          return await probeCodexAppServerModels({
+            command: codex.path,
+            args: ["app-server", "--stdio", ...args],
+            env,
+            timeoutMs,
+            clientVersion: opts.clientVersion,
+            ...(opts.probeCwd ? { cwd: opts.probeCwd } : {}),
+          });
+        }
+      } else if (query.preset === "claude-acp") {
+        const claude = findExecutable("claude", env);
+        if (claude) {
+          // Async `--version` + `--help`, each capped so a wedged CLI can't hold the probe for long.
+          const { version: _version, ...parsed } = await probeClaudeCliModels({ command: claude.path, env, timeoutMs: Math.min(timeoutMs, 10_000) });
+          return parsed;
+        }
+      }
+    }
+    const cwd = opts.probeCwd ?? join(tmpdir(), "helm-acp-probe");
+    mkdirSync(cwd, { recursive: true });
+    const launch = resolveAcpLaunch(
+      {
+        provider: "acp",
+        model: "default",
+        acpPreset: query.preset,
+        ...(query.command ? { acpCommand: query.command } : {}),
+        ...(query.args ? { acpArgs: query.args } : {}),
+        acpCwd: cwd,
+      } as ModelConfig,
+      env,
+    );
     proc = new AcpProcess({
       command: launch.command,
       args: [...launch.args, ...args],
@@ -188,6 +189,7 @@ export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegist
     return { ...parseAcpModels(query.preset, res), label: launch.label };
   } finally {
     proc?.kill();
+    launchCreds.release?.();
   }
 }
 
@@ -205,6 +207,13 @@ export class AcpModelRegistry {
 
   static key(q: Pick<AcpModelsQuery, "preset" | "command" | "args">): string {
     return JSON.stringify([q.preset, q.command ?? null, q.args ?? null]);
+  }
+
+  /** Model ids from the last successful probe of `preset`, if cached. */
+  cachedModels(preset: AcpPreset): readonly string[] | undefined {
+    const hit = this.cache.get(AcpModelRegistry.key({ preset }));
+    if (!hit?.ok || !hit.result.models.length) return undefined;
+    return hit.result.models.map((m) => m.id);
   }
 
   async get(query: AcpModelsQuery): Promise<AcpModelsResult> {

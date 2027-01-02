@@ -88,3 +88,19 @@ test "Screen Recording says that Helm has to be opened again" {
     assert !view(f).rows[2].text.contains("Reopen Helm")
     assert view(f).rows[2].granted
 }
+
+test "link reconnects schedule sync-token so helm.json follows a rotated owner token" {
+    let app = helm.App.new(helm.Config {})
+    app.ardia.saved.added = true
+    app.ardia.saved.key = "k_plugin"
+    provide { helm.Quick } {
+        hear(mut app, helm.Msg { to: "*", kind: "link", data: "down" })
+        let jobs = app.take_jobs()
+        assert jobs.len() == 1
+        assert jobs[0].to == "setup" && jobs[0].kind == "sync-token"
+        hear(mut app, helm.Msg { to: "*", kind: "link", data: "up" })
+        let jobs2 = app.take_jobs()
+        assert jobs2.len() == 1
+        assert jobs2[0].to == "setup" && jobs2[0].kind == "sync-token"
+    }
+}

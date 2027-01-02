@@ -3,7 +3,7 @@ import { ActivityIndicator, KeyboardAvoidingView, Platform, RefreshControl, Scro
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
-  isTerminalRunStatus, NOBODY, type AgentRun, type RunOn, type TriggerId, type TriggerInput, type TriggerView, type When,
+  isTerminalRunStatus, NOBODY, type AgentRole, type AgentRun, type RunOn, type TriggerId, type TriggerInput, type TriggerView, type When,
 } from "@helm/protocol";
 import { RunOnSheet } from "../../src/components/ComposerSheets";
 import { runStatusLabel } from "../../src/components/chat";
@@ -122,8 +122,11 @@ function formatWhen(iso?: string, timeZone?: string): string {
   return `${get("weekday")} ${get("day")} ${get("month")}, ${Number(get("hour"))}:${get("minute").padStart(2, "0")}`;
 }
 
-function runStatus(run: AgentRun): { label: string; tone: Tone; detail?: string } {
-  const label = runStatusLabel(run);
+function runStatus(
+  run: AgentRun,
+  modelConfig?: Pick<AgentRole["modelConfig"], "provider" | "acpPreset" | "acpCommand" | "acpCwd">,
+): { label: string; tone: Tone; detail?: string } {
+  const label = runStatusLabel(run, { modelConfig });
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
     return { label: "Waiting", tone: "gold", detail: label };
   }
@@ -483,7 +486,9 @@ export default function ScheduleScreen() {
               {runs.length === 0 ? (
                 <Panel><Text style={s.muted}>No turns yet. Tap Run now to try it.</Text></Panel>
               ) : runs.map((run) => {
-                const status = runStatus(run);
+                const cachedRoles = pod.cached("agents.list", {})?.roles;
+                const runRole = cachedRoles?.find((r) => r.id === run.agentId) ?? cachedRoles?.[0];
+                const status = runStatus(run, runRole?.modelConfig);
                 const computer = run.podId === NOBODY ? undefined : resolveMobilePodLabel(run.podId, podNamesById, pods);
                 return (
                   <View key={run.id} style={[s.panel, { padding: 12, gap: 6 }]}>

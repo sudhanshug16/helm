@@ -1,7 +1,10 @@
 import { canonicalJson, sha256Hex } from "./canonical";
 import type { HubTemplateCommand } from "./hub-join";
 import { z } from "zod";
+import { cleanDeviceName } from "./device-name";
+import { ComputerFactsSummarySchema } from "./computers";
 import { HubWebhookId } from "./ids";
+import { BrowserCapability, PodHarness } from "./mesh";
 import { ThreadLinkKind } from "./thread-links";
 
 /**
@@ -119,6 +122,16 @@ export const HubDeviceSchema = z.object({
   id: z.string(),
   label: z.string(),
   kind: z.enum(["device", "cloud"]),
+  /** Whether this key belongs to a phone or a computer, when known. Absent/null for legacy or tool keys. */
+  deviceKind: z.enum(["phone", "computer"]).nullable().optional(),
+  /** Computer pod id if this key is linked to a computer in `hub_mesh_peers`. */
+  podId: z.string().nullable().optional(),
+  /** Stable per-install device id when reported, for matching direct and Hub pairings of the same phone. */
+  clientId: z.string().nullable().optional(),
+  /** Double-hashed phone proof digest (`hashPhoneProof`) proving two keys belong to the same phone install. */
+  clientProofHash: z.string().nullable().optional(),
+  /** Name of the device that made this key (or its invite link), when made by another device. */
+  createdByLabel: z.string().nullable().optional(),
   /** The first characters of the key. */
   prefix: z.string(),
   createdAt: z.string(),
@@ -1556,6 +1569,8 @@ export const HubCloudPodSchema = z.object({
   status: HubCloudPodStatusSchema,
   lastError: z.string().nullable().optional(),
   lastSeenAt: z.string().nullable().optional(),
+  /** Known computer facts (version, AIs, browser) resolved by the Hub from `hub_mesh_peers`. */
+  facts: ComputerFactsSummarySchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -1573,18 +1588,26 @@ export const HubMeshPeerSchema = z.object({
   os: z.string().nullable().optional(),
   arch: z.string().nullable().optional(),
   version: z.string().nullable().optional(),
+  browsers: z.array(BrowserCapability).nullable().optional(),
+  harnesses: z.array(PodHarness).nullable().optional(),
+  alwaysOn: z.boolean().nullable().optional(),
   lastSeenAt: z.string(),
 });
 export type HubMeshPeer = z.infer<typeof HubMeshPeerSchema>;
 
 export const HubMeshAnnounceRequestSchema = z.object({
   podId: z.string().trim().min(1).max(120),
-  podName: z.string().trim().max(120).default(""),
+  podName: z.string().transform((v) => cleanDeviceName(v)).default(""),
   advertiseUrl: z.string().trim().max(500).default(""),
+  /** Digest of a secret only this computer has (`computerProof`): shows it is the same computer after it signs in again with a new key. */
+  computerProof: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   tailscaleIp: z.string().trim().max(64).nullable().optional(),
   os: z.string().trim().max(32).nullable().optional(),
   arch: z.string().trim().max(32).nullable().optional(),
   version: z.string().trim().max(64).nullable().optional(),
+  browsers: z.array(BrowserCapability).max(10).nullable().optional(),
+  harnesses: z.array(PodHarness).max(20).nullable().optional(),
+  alwaysOn: z.boolean().optional(),
   /** Optional current mesh token so the first pod on an existing mesh seeds Hub without disrupting already-paired peers. */
   currentMeshToken: z.string().trim().min(16).max(256).optional(),
 });

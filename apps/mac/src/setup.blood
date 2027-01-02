@@ -86,6 +86,10 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
             if msg.data == "yes" { helm.ardia.remember(mut app, .TurnedOn) } else { app.setup.quiet_since = app.now }
             look(mut app)
         }
+        // When helmd rotates its main key it closes `/ws/desktop`; refresh `helm.json` for Ardia's plugin right away.
+        "link" => if (msg.data == "down" || msg.data == "up") && app.ardia.saved.added {
+            app.work("setup", "sync-token", std.json.encode(app.ardia.saved))
+        }
         // "Set Up…", or Ardia couldn't be brought up.
         "menu" | "show" => { app.setup.show_next = true; look(mut app) }
         "kept" => {
@@ -311,6 +315,10 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
             helm.setup.Native.random(mut bytes)
             let next = helm.plugin.add(p, saved, std.enc.base64_str(bytes, .UrlNoPad), token) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
             std.json.encode(Put { saved: next })
+        }
+        "sync-token" => {
+            helm.plugin.sync_token(p, saved, token)
+            ""
         }
         _ => {
             helm.plugin.sync_token(p, saved, token)

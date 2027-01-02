@@ -252,12 +252,13 @@ inBothThemes("What the chat says about computers", () => {
     expect(lines().at(-1)).toBe("Back on desk");
   });
 
-  test("a turn held by NOBODY says it waits for a computer that can do this", async () => {
-    show({ runs: [run({ podId: NOBODY, status: "queued" })] });
+  test("a turn held by NOBODY says what it waits for", async () => {
+    const agyRole: AgentRole = { ...role, modelConfig: { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" } };
+    show({ roles: [agyRole], runs: [run({ podId: NOBODY, status: "queued" })] });
     const { container } = await dom.mount(<><ActiveRunBar threadId={threadId} docked /><LiveSessionRail threadId={threadId} /></>);
-    expect(text(container, "[data-run-pause=waiting]")).toContain("Waits for a computer that can do this");
+    expect(text(container, "[data-run-pause=waiting]")).toContain("Waits for a computer with Antigravity");
     expect(container.querySelector("[data-run-machine]")).toBeNull();
-    expect(text(container, `[data-session-run="${runId}"] [data-session-now]`)).toBe("Waits for a computer that can do this");
+    expect(text(container, `[data-session-run="${runId}"] [data-session-now]`)).toBe("Waits for a computer with Antigravity");
   });
 
   test("waiting for the Hub after the computer woke up, with a way to run it here instead, until the pod says it is settled", async () => {

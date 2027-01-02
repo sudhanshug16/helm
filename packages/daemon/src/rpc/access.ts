@@ -155,6 +155,7 @@ export const RPC_METHOD_SCOPES: Record<AllRpcMethodName, CallerScope> = {
   "mesh.devices.list": COMPUTERS,
   // Phone is allowed ONLY for its own deviceId (enforced in handler).
   "mesh.devices.remove": ALL_DEVICES,
+  "mesh.devices.rename": ALL_DEVICES,
   "mesh.add_peer": COMPUTERS,
   "mesh.remove_peer": COMPUTERS,
 
@@ -204,7 +205,9 @@ export const RPC_METHOD_SCOPES: Record<AllRpcMethodName, CallerScope> = {
   "hub.status": ALL_DEVICES,
   "hub.configure": COMPUTERS,
   "hub.account": COMPUTERS,
+  "hub.devices.list": COMPUTERS,
   "hub.devices.signOut": COMPUTERS,
+  "hub.devices.rename": COMPUTERS,
   "hub.devices.invite": COMPUTERS,
   "hub.test": ALL_DEVICES,
   "hub.syncNow": ALL_DEVICES,
@@ -305,7 +308,8 @@ export type RouteAccessPolicy =
   | { kind: "public" }
   | { kind: "ticket" }
   | { kind: "oauth_state" }
-  | { kind: "frame_auth" };
+  | { kind: "frame_auth" }
+  | { kind: "loopback_proxy" };
 
 /** Authoritative caller-scope declaration for every HTTP and WebSocket route served by `helmd`. */
 export const HTTP_ROUTE_SCOPES = {
@@ -323,7 +327,7 @@ export const HTTP_ROUTE_SCOPES = {
   "GET /clips/:id": { kind: "caller", allowed: COMPUTERS },
   "GET /clips/:id/video": { kind: "caller", allowed: COMPUTERS },
   "GET /clips/:id/thumb": { kind: "caller", allowed: COMPUTERS },
-  "GET /oauth/mcp/callback": { kind: "oauth_state" },
+  "GET /api/mcp/oauth/callback": { kind: "oauth_state" },
   "GET /app": { kind: "public" },
   "GET /app/*": { kind: "public" },
   "GET /api/desktop/status": { kind: "caller", allowed: OWNER_ONLY },
@@ -341,7 +345,8 @@ export const HTTP_ROUTE_SCOPES = {
   "POST /api/mesh/heartbeat": { kind: "mesh" },
   "POST /api/mesh/secrets": { kind: "mesh" },
   "POST /api/mesh/browser/action": { kind: "mesh" },
-  "POST /api/mesh/mcp-proxy": { kind: "mesh" },
+  "POST /api/mesh/mcp/proxy": { kind: "mesh" },
+  "ALL /api/internal/antigravity-proxy/*": { kind: "loopback_proxy" },
   "WS /ws": { kind: "caller", allowed: ALL_DEVICES },
   "WS /ws/events": { kind: "caller", allowed: ALL_DEVICES },
   "WS /ws/chrome-ext": { kind: "frame_auth" },

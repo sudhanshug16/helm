@@ -60,7 +60,8 @@ async function until(check: () => boolean) {
 }
 
 test("runStatusLabel handles NOBODY and skipped (missed vs called off) runs", () => {
-  expect(runStatusLabel(runFixture({ status: "queued", podId: NOBODY }))).toBe("Waits for a computer that can do this");
+  expect(runStatusLabel(runFixture({ status: "queued", podId: NOBODY }))).toBe("Waits for a computer with a signed-in AI");
+  expect(runStatusLabel(runFixture({ status: "queued", podId: NOBODY }), { modelConfig: { provider: "acp", acpPreset: "antigravity-acp" } })).toBe("Waits for a computer with Antigravity");
   expect(runStatusLabel(runFixture({ status: "skipped", error: "Laptop was offline" }))).toBe("Missed");
   expect(runStatusLabel(runFixture({ status: "skipped" }))).toBe("Called off");
 });

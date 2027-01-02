@@ -22,6 +22,8 @@ export * from "./models";
 export * from "./memory";
 export * from "./events";
 export * from "./mesh";
+export * from "./computers";
+export * from "./device-name";
 export * from "./rpc";
 export * from "./role-packs";
 export * from "./skills";

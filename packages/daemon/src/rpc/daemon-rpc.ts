@@ -167,6 +167,7 @@ export const DaemonMethods = {
     mode: d.mesh.mode,
     peers: d.mesh.peerStates(),
     pods: d.core.listPods().pods,
+    computerFacts: d.computerFacts(),
   })),
   "mesh.sync": system(DaemonSystemMethods["mesh.sync"], async (_p, d) => ({ results: await d.mesh.syncNow() })),
   "mesh.sync_status": system(DaemonSystemMethods["mesh.sync_status"], (_p, d) => d.mesh.syncStatus()),
@@ -175,10 +176,24 @@ export const DaemonMethods = {
   "mesh.ticket.cancel": system(DaemonSystemMethods["mesh.ticket.cancel"], (p, d) => d.cancelPairingTicket(p.ticketId)),
   "mesh.devices.list": system(DaemonSystemMethods["mesh.devices.list"], (_p, d) => ({ devices: d.listPairedDevices() })),
   "mesh.devices.remove": system(DaemonSystemMethods["mesh.devices.remove"], (p, d, ctx) => {
-    if (ctx.callerKind === "phone" && (!ctx.deviceId || p.id !== ctx.deviceId)) {
-      throw new HelmError("forbidden", "A phone can only remove itself.");
+    if (ctx.callerKind === "phone") {
+      if (d.pairingStore.getDeviceMeta(p.id).legacyFullAccess) {
+        throw new HelmError("forbidden", "Only a computer can sign out old pairings.");
+      }
+      if (!ctx.deviceId || p.id !== ctx.deviceId) {
+        throw new HelmError("forbidden", "A phone can only remove itself.");
+      }
     }
-    return d.removePairedDevice(p.id);
+    return d.removePairedDevice(p.id, ctx.requestController);
+  }),
+  "mesh.devices.rename": system(DaemonSystemMethods["mesh.devices.rename"], (p, d, ctx) => {
+    if (ctx.callerKind === "phone") {
+      if (!ctx.deviceId || (p.id !== "self" && p.id !== ctx.deviceId)) {
+        throw new HelmError("forbidden", "A phone can only rename itself.");
+      }
+      return d.renamePairedDevice(ctx.deviceId, p.name, { auto: p.auto, clientId: p.clientId, clientProof: p.clientProof, isSelf: true });
+    }
+    return d.renamePairedDevice(p.id, p.name, { auto: p.auto });
   }),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
@@ -317,7 +332,9 @@ export const DaemonMethods = {
     return status;
   }),
   "hub.account": system(DaemonSystemMethods["hub.account"], (_p, d) => d.hubClient.account()),
+  "hub.devices.list": system(DaemonSystemMethods["hub.devices.list"], (_p, d) => d.hubClient.listDevices()),
   "hub.devices.signOut": system(DaemonSystemMethods["hub.devices.signOut"], (p, d) => d.hubClient.signOutDevice(p.id)),
+  "hub.devices.rename": system(DaemonSystemMethods["hub.devices.rename"], (p, d) => d.hubClient.renameDevice(p.id, p.label)),
   "hub.devices.invite": system(DaemonSystemMethods["hub.devices.invite"], (_p, d) => d.hubClient.inviteDevice()),
   "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config, p.apiKey)),
   "hub.syncNow": system(DaemonSystemMethods["hub.syncNow"], (_p, d) => d.hubClient.syncNow()),

@@ -55,9 +55,14 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, HubInviteAcceptInputSchema);
     if (!body.ok) return body.response;
     c.header("Cache-Control", "no-store");
-    const accepted = acceptInvite(ctx, body.data.token, body.data.deviceName);
-    if ("error" in accepted) return c.json(accepted, 410);
-    return c.json({ hubUrl: ctx.publicUrl, email: accepted.user.email, name: accepted.user.name, apiKey: { ...publicKey(accepted.record), key: accepted.key } }, 201);
+    const accepted = acceptInvite(ctx, body.data.token, body.data.deviceName, {
+      ...(body.data.kind ? { kind: body.data.kind } : {}),
+      ...(body.data.clientId ? { clientId: body.data.clientId } : {}),
+      ...(body.data.clientProof ? { clientProof: body.data.clientProof } : {}),
+    });
+    if ("error" in accepted) return c.json({ error: accepted.error }, accepted.status ?? 410);
+    const createdByLabel = accepted.record.createdByKeyId ? (ctx.store.getApiKey(accepted.record.createdByKeyId)?.label ?? null) : null;
+    return c.json({ hubUrl: ctx.publicUrl, email: accepted.user.email, name: accepted.user.name, apiKey: { ...publicKey(accepted.record, null, createdByLabel), key: accepted.key } }, 201);
   });
 
   /* Who has joined, who is active and what each person spends. Counts and times only. */

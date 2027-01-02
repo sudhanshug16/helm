@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { checkpointAfter, mergeCheckpoint, newId, pickPod, RUN_CHECKING_TEXT, runMovedText, RunPlacement, runWaitingText, type PodId, type RunCheckpoint } from "../index";
+import { checkpointAfter, mergeCheckpoint, newId, pickPod, RUN_CHECKING_TEXT, runMovedText, RunPlacement, runWaitingForComputer, runWaitingText, type PodId, type RunCheckpoint } from "../index";
 
 test("only what changed travels, and it is the same checkpoint again on the other side", () => {
   const text = (id: string, rev: number, words: string) => ({ kind: "text" as const, id, rev, messageId: newId("message") as never, text: words });
@@ -42,4 +42,12 @@ test("shared wording for held, waiting, and moved runs stays true for sleep, qui
   expect(runWaitingText("desk")).toBe("Waiting for desk");
   expect(runMovedText({ from: "desk", to: "cloud-pod", back: false })).toBe("Went on on cloud-pod after desk went offline. Something may be left over on desk.");
   expect(runMovedText({ from: "cloud-pod", to: "desk", back: true })).toBe("Back on desk");
+  expect(runWaitingForComputer({ provider: "acp", acpPreset: "antigravity-acp" }).text).toBe("Waits for a computer with Antigravity");
+  expect(runWaitingForComputer({ provider: "acp", acpPreset: "claude-acp", acpCwd: "/work/repo" }).text).toBe("Waits for a computer with Claude Code and its folder");
+  expect(runWaitingForComputer({ provider: "acp", acpPreset: "custom", acpCommand: "/opt/bin/my-agent" })).toEqual({
+    text: "Waits for a computer with my-agent",
+    why: "No online computer has my-agent ready to run.",
+  });
+  expect(runWaitingForComputer({ provider: "anthropic" }).text).toBe("Waits for a computer with Anthropic");
+  expect(runWaitingForComputer().text).toBe("Waits for a computer with a signed-in AI");
 });

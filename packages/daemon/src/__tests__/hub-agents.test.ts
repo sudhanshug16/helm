@@ -6,6 +6,7 @@ import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
 import { HarnessAccess } from "../acp/access";
+import { ANTIGRAVITY_PROXY_PREFIX, AntigravityHubProxy } from "../acp/antigravity-proxy";
 import { setupTool, unsetupTool, type ToolSetupInput } from "../hub/tool-config";
 import { LlmRouter, type HubLlm } from "../llm/router";
 import { silentLogger } from "../util/log";
@@ -24,10 +25,10 @@ afterEach(async () => {
   cleanupDirs();
 });
 
-type Cli = "claude" | "codex" | "gemini";
+type Cli = "claude" | "codex" | "gemini" | "agy";
 type Login = "ok" | "expired" | "moved" | "asks";
-const PRESET: Record<Cli, Exclude<AcpPreset, "custom">> = { claude: "claude-acp", codex: "codex-acp", gemini: "gemini-acp" };
-const TYPE = { claude: "claude", codex: "codex", gemini: "antigravity" } as const;
+const PRESET: Record<Cli, Exclude<AcpPreset, "custom">> = { claude: "claude-acp", codex: "codex-acp", gemini: "gemini-acp", agy: "antigravity-acp" };
+const TYPE = { claude: "claude", codex: "codex", gemini: "antigravity", agy: "antigravity" } as const;
 interface Seen { cli: Cli; what: string; args: string[]; env: Record<string, string>; stdin: string; params?: any }
 
 async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Login>>; connect?: boolean; probeHarnesses?: boolean; inPod?: boolean } = {}) {
@@ -95,7 +96,7 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
   /** Another provider of this type. */
   const provide = (cli: Cli, slug: string) => {
     const p = hub.store.createProvider({ slug, name: slug, type: TYPE[cli] });
-    hub.store.createProviderAccount({ providerId: p.id, label: "seat", email: "seat@example.com", accountId: "acct", accessToken: "oauth_seat", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+    hub.store.createProviderAccount({ providerId: p.id, label: "seat", email: "seat@example.com", accountId: "acct", projectId: "proj", accessToken: "oauth_seat", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
   };
   /** What somebody gets who types `claude` in a terminal here. */
   const typeClaude = async () => {
@@ -119,14 +120,23 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
 describe("agents on the Hub's accounts", () => {
   test("no login: every harness runs with the Hub, given only to its own process", async () => {
     const s = await setup();
-    for (const cli of ["claude", "codex", "gemini"] as const) expect(await s.say(s.thread(cli), "hello")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
+    for (const cli of ["claude", "codex", "gemini", "agy"] as const) expect(await s.say(s.thread(cli), "hello")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
 
     const url = s.hub.ctx.publicUrl;
-    const [claude, codex, gemini] = [s.turns("claude")[0]!, s.turns("codex")[0]!, s.turns("gemini")[0]!];
+    const [claude, codex, gemini, agy] = [s.turns("claude")[0]!, s.turns("codex")[0]!, s.turns("gemini")[0]!, s.turns("agy")[0]!];
     expect(claude.env).toMatchObject({ ANTHROPIC_BASE_URL: `${url}/p/team-claude`, ANTHROPIC_AUTH_TOKEN: s.key, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" });
     expect(codex.args.join(" ")).toContain(`base_url="${url}/p/team-codex/v1"`);
     expect(codex.env.HELM_CODEX_HUB_TOKEN).toBe(s.key);
     expect(gemini.env).toMatchObject({ GOOGLE_GEMINI_BASE_URL: `${url}/p/team-gemini`, GEMINI_API_KEY: s.key });
+    expect(agy.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`);
+    expect(agy.env.GEMINI_API_KEY).toBeTruthy();
+    expect(agy.env.GEMINI_API_KEY).not.toBe(s.key);
+    expect(JSON.stringify(agy.env)).not.toContain(s.key);
+    const gemDirIdx = agy.args.indexOf("--gemini-dir");
+    expect(gemDirIdx).toBeGreaterThanOrEqual(0);
+    const agySettings = readFileSync(join(agy.args[gemDirIdx + 1]!, "antigravity-cli", "settings.json"), "utf8");
+    expect(JSON.parse(agySettings)).toEqual({ modelProvider: "gemini" });
+    expect(agySettings).not.toContain(s.key);
     for (const c of s.seen()) {
       // Other users of the computer can read a process's arguments, not its environment.
       expect(c.args.join(" ")).not.toContain(s.key);
@@ -397,10 +407,10 @@ describe("agents on the Hub's accounts", () => {
   }, 30_000);
 
   test("a login the vendor refuses: the same turn goes on with the Hub", async () => {
-    const s = await setup({ logins: { claude: "expired", codex: "expired", gemini: "expired" }, probeHarnesses: true });
+    const s = await setup({ logins: { claude: "expired", codex: "expired", gemini: "expired", agy: "expired" }, probeHarnesses: true });
     const listed = () => s.t.daemon.core.listPods().pods.find((p) => p.id === s.t.daemon.core.podId)!.capabilities.harnesses;
-    await until(() => listed().length === 3 && listed().every((h) => h.via === "own"));
-    for (const cli of ["claude", "codex", "gemini"] as const) {
+    await until(() => listed().length === 4 && listed().every((h) => h.via === "own"));
+    for (const cli of ["claude", "codex", "gemini", "agy"] as const) {
       const id = s.thread(cli);
       expect(await s.say(id, "first")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
       expect(s.turns(cli)).toHaveLength(2);
@@ -725,4 +735,291 @@ describe("the CLIs' own settings", () => {
     await until(() => s.settings().claude === "claude-b");
     expect(s.settings().claude).toBe("claude-b");
   }, 30_000);
+});
+
+describe("Antigravity (agy) via Helm Hub", () => {
+  test("own login keeps precedence, hub_first uses Hub, never stays own, and model list + internal completions use Hub", async () => {
+    const s = await setup({ logins: { agy: "ok" } });
+    expect((await s.say(s.thread("agy"), "hi")).replies).toEqual(["agy with its own login"]);
+    expect(s.turns("agy")[0]!.args).not.toContain("--gemini-dir");
+
+    await s.configure({ agentMode: "hub_first" });
+    expect((await s.say(s.thread("agy"), "hi")).replies).toEqual(["paid by subscription"]);
+    expect(s.turns("agy")[1]!.args).toContain("--gemini-dir");
+
+    await s.configure({ agentMode: "never" });
+    expect((await s.say(s.thread("agy"), "hi")).replies).toEqual(["agy with its own login"]);
+
+    // With no own login: model list and internal requests run through the Hub.
+    const noOwn = await setup();
+    const models = await noOwn.t.rpc("acp.models", { preset: "antigravity-acp", refresh: true });
+    expect(models.source).toBe("acp_probe");
+    expect(models.models.map((m: { id: string }) => m.id)).toContain("gemini-4-neon-high");
+    noOwn.t.daemon.runtime.setInternalModel({ mode: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "antigravity-acp", fallback: false });
+    expect((await noOwn.t.daemon.runtime.complete({ purpose: "test", system: "Be brief.", user: "hi" })).text).toBe("paid by subscription");
+  }, 30_000);
+
+  test("advertising, wrong/revoked Hub key messages, leaving the company, and Hub allowed AI accounts settings", async () => {
+    const s = await setup({ accounts: [], connect: false, probeHarnesses: true });
+    const listed = () => s.t.daemon.core.listPods().pods.find((p) => p.id === s.t.daemon.core.podId)!.capabilities.harnesses;
+    const hasAgy = (via?: "own" | "hub") => listed().some((h) => h.preset === "antigravity-acp" && (!via || h.via === via));
+
+    // Not signed in and not connected to Hub -> not advertised.
+    await until(() => (s.t.daemon as unknown as { harnessesChecked: boolean }).harnessesChecked);
+    expect(hasAgy()).toBe(false);
+
+    // Connect with two Antigravity providers on the Hub.
+    s.provide("agy", "agy-a");
+    s.provide("agy", "agy-b");
+    s.t.daemon.secrets.set("hub_api_key", s.key);
+    await s.configure({ url: s.hub.ctx.publicUrl, apiKeyRef: "secret:hub_api_key", enabled: true });
+    await until(() => hasAgy("hub"));
+
+    // Hub admin "allowed providers": restrict to agy-a, then switch to agy-b without waiting for cache expiry.
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["agy-a"] });
+    await s.later();
+    const chat = s.thread("agy");
+    expect((await s.say(chat, "first")).replies).toEqual(["paid by subscription"]);
+    expect(s.turns("agy").at(-1)!.env.GOOGLE_GEMINI_BASE_URL).toBe(`${s.t.daemon.url}${ANTIGRAVITY_PROXY_PREFIX}`);
+    expect(s.turns("agy").at(-1)!.env.GEMINI_API_KEY).not.toBe(s.key);
+    const agyUsed = (slug: string) => s.hub.store.listProviderAccounts(s.hub.store.getProviderBySlug(slug)!.id)[0]?.lastUsedAt;
+    expect(agyUsed("agy-a")).toBeTruthy();
+    expect(agyUsed("agy-b")).toBeNull();
+
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["agy-b"] });
+    expect((await s.say(chat, "second")).replies).toEqual(["paid by subscription"]);
+    expect(agyUsed("agy-b")).toBeTruthy();
+
+    // Exclude Antigravity from allowed providers -> not offered and chat explains why.
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["only-other"] });
+    await s.later();
+    await until(() => !hasAgy());
+    expect((await s.say(chat, "blocked")).error).toBe("Your Hub has no Antigravity for you. Whoever runs the Hub can add it.");
+
+    // Hub admin "allowed AI accounts" (`accountAccess`): api_key-only refuses subscription-only Antigravity.
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: [], accountAccess: "api_key" });
+    await s.later();
+    await until(() => !hasAgy());
+    expect((await s.say(chat, "api-only")).error).toBe("Antigravity on your Hub has no API key for you.");
+
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { accountAccess: "subscription" });
+    await s.later();
+    await until(() => hasAgy("hub"));
+    expect((await s.say(chat, "sub-ok")).replies).toEqual(["paid by subscription"]);
+
+    // Wrong Hub key -> clear message in chat and not advertised.
+    await s.t.rpc("hub.configure", { config: { url: s.hub.ctx.publicUrl, enabled: true }, apiKey: "hk_wrong_hub_key_9999" });
+    await until(() => !hasAgy());
+    expect((await s.say(chat, "bad-key")).error).toBe("Your company's server no longer accepts this computer's key. Connect again in Settings › Company.");
+
+    // Restore valid key, then delete the Hub key secret (leaving company / key gone -> not offered).
+    await s.t.rpc("hub.configure", { config: { url: s.hub.ctx.publicUrl, enabled: true }, apiKey: s.key });
+    await until(() => hasAgy("hub"));
+    await s.t.rpc("secrets.delete", { name: "hub_api_key" });
+    await until(() => !hasAgy());
+
+    // Restore valid key, then Hub admin offboards user ("Left the company") -> revoked key message and not offered.
+    await s.t.rpc("hub.configure", { config: { url: s.hub.ctx.publicUrl, enabled: true }, apiKey: s.key });
+    await until(() => hasAgy("hub"));
+    await s.admin("POST", `/api/admin/users/${s.userId}/disable`);
+    await s.later();
+    await until(() => !hasAgy());
+    const offboarded = await s.say(chat, "after-offboard");
+    expect(offboarded.status).toBe("failed");
+    expect(offboarded.error).toMatch(/disabled|no longer accepts|access/i);
+  }, 30_000);
+
+  test("hourly Antigravity probe accepts the Hub (including when own probe times out) without re-probing every check", async () => {
+    const work = mkdtempSync(join(tmpdir(), "helm-agy-hourly-"));
+    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+    const [bin, home, dataDir, log, modeFile] = [join(work, "bin"), join(work, "home"), join(work, "data"), join(work, "probes.log"), join(work, "mode")];
+    mkdirSync(bin);
+    mkdirSync(home);
+    mkdirSync(dataDir);
+    writeFileSync(join(bin, "agy"), `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(log)}, "probe\\n");
+const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+if (mode === "timeout") process.exit(2);
+for await (const chunk of Bun.stdin.stream()) {
+  for (const line of new TextDecoder().decode(chunk).split("\\n")) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));
+    else if (msg.method === "session/new") {
+      if (mode === "signed_out") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } }));
+      else console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } }));
+    }
+  }
+}
+`, { mode: 0o755 });
+
+    const countProbes = () => (existsSync(log) ? (readFileSync(log, "utf8").match(/probe/g) ?? []).length : 0);
+    let clock = 1_000_000;
+    let hubReady = true;
+    const proxy = new AntigravityHubProxy({ baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}` });
+    const access = new HarnessAccess({
+      env: { PATH: bin, HOME: home },
+      dataDir,
+      clientVersion: "test",
+      logger: silentLogger,
+      now: () => clock,
+      antigravityProxy: proxy,
+      hub: {
+        agentMode: () => "own_first",
+        agentProvider: async (type) => type === "antigravity"
+          ? hubReady ? { ready: true, url: "https://hub.test/p/agy", apiKey: "hk_test" } : { ready: false, message: "paused" }
+          : { ready: false, message: "none", absent: true },
+      },
+    });
+    cleanups.push(() => access.stop());
+    const agyEntry = async () => (await access.refresh()).find((h) => h.preset === "antigravity-acp");
+
+    // 1. Even if startup probe times out (cannot say), Hub-backed Antigravity is accepted, and refresh leaves zero dangling proxy tokens.
+    writeFileSync(modeFile, "timeout");
+    expect(await agyEntry()).toEqual({ preset: "antigravity-acp", via: "hub" });
+    expect(proxy.activeCount()).toBe(0);
+    expect(countProbes()).toBe(1);
+
+    // 2. Repeated checks within the hour do not spawn `agy acp` again.
+    clock += 30 * 60_000;
+    expect(await agyEntry()).toEqual({ preset: "antigravity-acp", via: "hub" });
+    expect(countProbes()).toBe(1);
+
+    // 3. Past the hour, probe runs once, sees signed_out, and still advertises via Hub.
+    clock += 35 * 60_000;
+    writeFileSync(modeFile, "signed_out");
+    expect(await agyEntry()).toEqual({ preset: "antigravity-acp", via: "hub" });
+    expect(countProbes()).toBe(2);
+
+    // 4. Hub pauses -> no longer offered, still without re-probing `agy acp`.
+    hubReady = false;
+    expect(await agyEntry()).toBeUndefined();
+    expect(countProbes()).toBe(2);
+
+    // 5. Hub back -> offered again immediately without re-probing.
+    hubReady = true;
+    expect(await agyEntry()).toEqual({ preset: "antigravity-acp", via: "hub" });
+    expect(countProbes()).toBe(2);
+
+    // 6. Own sign-in file changes -> immediate re-probe finds own login and switches back to `via: "own"`.
+    writeFileSync(modeFile, "ok");
+    mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "antigravity-cli", "settings.json"), '{"signedIn":true}');
+    expect(await agyEntry()).toEqual({ preset: "antigravity-acp", via: "own" });
+    expect(countProbes()).toBe(3);
+  }, 20_000);
+
+  test("`helm hub setup antigravity` in env + settings.json is not treated as an own login", async () => {
+    const work = mkdtempSync(join(tmpdir(), "helm-agy-setup-own-"));
+    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+    const [bin, home, dataDir] = [join(work, "bin"), join(work, "home"), join(work, "data")];
+    mkdirSync(bin);
+    mkdirSync(home);
+    mkdirSync(dataDir);
+    installFakeCli(bin, "agy");
+    setupTool("antigravity", { homeDir: home, env: { HOME: home, SHELL: "/bin/zsh", HELM_DATA_DIR: dataDir }, hubUrl: "https://hub.test", slug: "gone", apiKey: "hk_PERSON" });
+
+    const proxy = new AntigravityHubProxy({ baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}` });
+    const launchFor = async (mode: HubAgentMode) => {
+      const access = new HarnessAccess({
+        env: { PATH: bin, HOME: home, GEMINI_API_KEY: "hk_PERSON", GOOGLE_GEMINI_BASE_URL: "https://hub.test/p/gone" },
+        dataDir,
+        clientVersion: "1",
+        logger: silentLogger,
+        antigravityProxy: proxy,
+        hub: { agentMode: () => mode, agentProvider: async () => ({ ready: true, url: "https://hub.test/p/team", apiKey: "hk_PERSON" }) },
+      });
+      cleanups.push(() => access.stop());
+      return access.launch("antigravity-acp");
+    };
+    const viaHub = await launchFor("own_first");
+    expect(viaHub.via).toBe("hub");
+    expect(viaHub.login).toBe("hub:https://hub.test/p/team");
+    expect(viaHub.env.GOOGLE_GEMINI_BASE_URL).toBe(`http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}`);
+    expect(viaHub.env.GEMINI_API_KEY).toBeTruthy();
+    expect(viaHub.env.GEMINI_API_KEY).not.toBe("hk_PERSON");
+    expect(viaHub.args).toEqual(["--gemini-dir", join(dataDir, "antigravity-hub")]);
+    viaHub.release?.();
+    expect(proxy.activeCount()).toBe(0);
+
+    const never = await launchFor("never");
+    expect(never.via).toBe("own");
+    expect(never.env.GOOGLE_GEMINI_BASE_URL).toBe("https://hub.test/p/gone");
+  }, 20_000);
+
+  test("scrubs raw, URL-encoded, and base64/Basic-auth Hub keys from child env for agy, claude, codex, and gemini (F10)", async () => {
+    const work = mkdtempSync(join(tmpdir(), "helm-f10-scrub-"));
+    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+    const dataDir = join(work, "data");
+    mkdirSync(dataDir);
+
+    const hubKey = "hk_live_secret/with+chars=123456";
+    const pctKey = encodeURIComponent(hubKey);
+    const doublePctKey = encodeURIComponent(pctKey);
+    const b64Key = Buffer.from(hubKey, "utf8").toString("base64");
+    const b64UrlKey = Buffer.from(hubKey, "utf8").toString("base64url");
+    const basicAuth = Buffer.from(`user:${hubKey}`, "utf8").toString("base64"); // 5-byte prefix shifts mod-3 alignment
+    const basicAuth2 = Buffer.from(`u:${hubKey}`, "utf8").toString("base64"); // 2-byte prefix shifts mod-3 alignment
+    const nodeDataUri = Buffer.from(`console.log("${hubKey}")`, "utf8").toString("base64");
+
+    const poisonedEnv: Record<string, string> = {
+      HOME: work,
+      PATH: "/usr/bin:/bin",
+      SAFE_KEEP: "ordinary-value-123",
+      NODE_OPTIONS_SAFE: "--max-old-space-size=4096",
+      HTTPS_PROXY: `http://user:${hubKey}@corp-proxy.local:8080`,
+      HTTP_PROXY: `http://user:${pctKey}@corp-proxy.local:8080/100%`,
+      ALL_PROXY: `http://user:${doublePctKey}@corp-proxy.local:8080`,
+      ANTHROPIC_CUSTOM_HEADERS: `Authorization: Basic ${basicAuth}`,
+      OPENAI_CUSTOM_HEADERS: `Authorization: Basic ${basicAuth2}`,
+      GEMINI_CUSTOM_HEADERS: `X-Tok: ${b64UrlKey}`,
+      EXTRA_B64: b64Key,
+      EXTRA_URL_B64: `Basic%20${encodeURIComponent(basicAuth)}`,
+      EXTRA_URL_PATH_B64: `https://proxy.local/path/${basicAuth}`,
+      NODE_OPTIONS: `--require=data:text/javascript;base64,${nodeDataUri}`,
+    };
+
+    const proxy = new AntigravityHubProxy({ baseUrl: () => `http://127.0.0.1:4242${ANTIGRAVITY_PROXY_PREFIX}` });
+    cleanups.push(() => proxy.revokeAll());
+
+    const access = new HarnessAccess({
+      env: poisonedEnv,
+      dataDir,
+      clientVersion: "test",
+      logger: silentLogger,
+      antigravityProxy: proxy,
+      hub: {
+        agentMode: () => "hub_first",
+        agentProvider: async (type) => ({ ready: true, url: `https://hub.test/p/${type}`, apiKey: hubKey }),
+      },
+    });
+    cleanups.push(() => access.stop());
+
+    const poisonedNames = [
+      "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_CUSTOM_HEADERS",
+      "GEMINI_CUSTOM_HEADERS", "EXTRA_B64", "EXTRA_URL_B64", "EXTRA_URL_PATH_B64", "NODE_OPTIONS",
+    ];
+
+    const cases: Array<[Exclude<AcpPreset, "custom" | "opencode">, string | undefined]> = [
+      ["antigravity-acp", undefined],
+      ["claude-acp", "ANTHROPIC_AUTH_TOKEN"],
+      ["codex-acp", "HELM_CODEX_HUB_TOKEN"],
+      ["gemini-acp", "GEMINI_API_KEY"],
+    ];
+
+    for (const [preset, expectedKeep] of cases) {
+      const launch = await access.launch(preset);
+      cleanups.push(() => launch.release?.());
+      for (const bad of poisonedNames) {
+        expect(launch.env[bad], `${preset} must drop ${bad}`).toBeUndefined();
+      }
+      expect(launch.env.SAFE_KEEP).toBe("ordinary-value-123");
+      expect(launch.env.NODE_OPTIONS_SAFE).toBe("--max-old-space-size=4096");
+      const varsWithKey = Object.entries(launch.env)
+        .filter(([, v]) => typeof v === "string" && (v.includes(hubKey) || v.includes(b64Key) || v.includes(basicAuth)))
+        .map(([k]) => k);
+      expect(varsWithKey, `${preset} key-bearing env vars`).toEqual(expectedKeep ? [expectedKeep] : []);
+    }
+  });
 });

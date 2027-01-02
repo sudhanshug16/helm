@@ -3,7 +3,7 @@ import { isBrowserTab, navigateStandalone, openPlaceTab, tabIsNewChat, tabThread
 import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, looksTechnicalError, normalizeMessageOrder, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, toPlainError, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
-  type ChatUi, type ClientUpdateRegistration, type ConnectorConfig, type HelmStreamEvent, type LiveMessage, type MessageOrder, type MessageOrderEntry,
+  type ChatUi, type ClientUpdateRegistration, type ComputerFacts, type ConnectorConfig, type HelmStreamEvent, type LiveMessage, type MessageOrder, type MessageOrderEntry,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type RunComputer, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadLink, type ThreadLinkAttachInput, type ThreadLinkId, type ThreadLinkUpdateInput, type ThreadMessage, type MessageDelivery, type MessageId, type TriggerView, type UserHabit,
@@ -93,6 +93,8 @@ interface Snapshot {
   podNames: Record<string, string>;
   /** Every computer that can work on chats, also those that are no pod here (only the Hub connects them). */
   computers: RunComputer[];
+  /** Known computer facts (`podId` → version, AIs, browsers, OS/arch), including Hub-only computers. */
+  computerFacts: Record<string, ComputerFacts>;
   connectors: ConnectorConfig[];
   /** Schedules, reminders and event triggers (`triggers.list`, kept current on `trigger.updated`). */
   triggers: TriggerView[];
@@ -118,7 +120,7 @@ interface Snapshot {
 
 const emptySnapshot = (): Snapshot => ({
   projects: [], skills: [], tasks: [], threads: [], threadLinks: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], matters: [],
-  pods: [], podNames: {}, computers: [], connectors: [], triggers: [], triggersRevision: 0, quiet: QuietTimeConfig.parse({}), placement: RunPlacement.parse({}),
+  pods: [], podNames: {}, computers: [], computerFacts: {}, connectors: [], triggers: [], triggersRevision: 0, quiet: QuietTimeConfig.parse({}), placement: RunPlacement.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
   webApps: [], browserTabs: [],
 });
@@ -683,7 +685,7 @@ export async function snapshotParts(
     // These may fail quietly: status that events or their own page bring up to date, or a log of recent activity.
     pods: async () => {
       const res = await call("mesh.pods.list", {});
-      return { pods: res.pods, podNames: res.podNames ?? {}, computers: res.computers };
+      return { pods: res.pods, podNames: res.podNames ?? {}, computers: res.computers, computerFacts: res.computerFacts ?? {} };
     },
     syncProgress: async () => {
       const sync = await rpc.callSystem("mesh.sync_status", {}, signal);

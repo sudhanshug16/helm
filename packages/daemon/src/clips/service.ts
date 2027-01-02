@@ -25,6 +25,7 @@ import {
 } from "@helm/protocol";
 import type { ToolRegistry } from "../agents/tool-registry";
 import type { DictationService } from "../dictation/service";
+import { abortableReadableStream } from "../util/abort-stream";
 import { safeEqual } from "../util/crypto";
 import { escapeHtml } from "../util/html";
 import type { Logger } from "../util/log";
@@ -278,7 +279,7 @@ export class ClipsService {
    * Store a multipart clip upload (`meta`, `video`, optional `audio` and `thumb`). It goes to a temporary folder
    * as it arrives, and only a complete one becomes a clip. Throws `ClipUploadError` with the HTTP status to answer.
    */
-  async receiveUpload(req: Request): Promise<ClipRecord> {
+  async receiveUpload(req: Request, signal?: AbortSignal): Promise<ClipRecord> {
     const maxBytes = this.opts.maxUploadBytes ?? MAX_CLIP_UPLOAD_BYTES;
     const tooLarge = (bytes?: number) =>
       new ClipUploadError(413, `This clip is too large${bytes ? ` (${mb(bytes)})` : ""}: a pod accepts up to ${mb(maxBytes)}.`);
@@ -286,6 +287,7 @@ export class ClipsService {
     if (declared > maxBytes) throw tooLarge(declared);
     this.requireSpace(declared);
     if (!req.body) throw new ClipUploadError(400, "Video upload is empty");
+    const uploadBody = signal ? abortableReadableStream(req.body, signal) : req.body;
 
     const staging = join(this.rootDir, UPLOADS_DIR, ulid());
     mkdirSync(staging, { recursive: true });
@@ -306,7 +308,7 @@ export class ClipsService {
       };
       const metaChunks: Uint8Array[] = [];
       let metaBytes = 0;
-      await readMultipart(counted.call(this, req.body), req.headers.get("content-type"), async (part, data) => {
+      await readMultipart(counted.call(this, uploadBody), req.headers.get("content-type"), async (part, data) => {
         if (part.name === "meta") {
           metaBytes += data.byteLength;
           if (metaBytes > MAX_META_BYTES) throw new ClipUploadError(400, "Clip details are too long");

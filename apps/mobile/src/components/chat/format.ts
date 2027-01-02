@@ -1,6 +1,6 @@
 import {
-  isTerminalRunStatus, NOBODY, runStatusLabel as protocolRunStatusLabel,
-  type AgentRun,
+  isTerminalRunStatus, NOBODY, runStatusLabel as protocolRunStatusLabel, runWaitingForComputer,
+  type AgentRun, type ModelConfig,
 } from "@helm/protocol";
 
 export function formatElapsed(ms: number): string {
@@ -49,11 +49,11 @@ export function runTokenUsage(run: Pick<AgentRun, "inputTokens" | "outputTokens"
  */
 export function runStatusLabel(
   run: Pick<AgentRun, "status"> & Partial<Pick<AgentRun, "error" | "summary" | "podId">>,
-  { doing, pause }: { doing?: string; pause?: string } = {},
+  { doing, pause, modelConfig }: { doing?: string; pause?: string; modelConfig?: Pick<ModelConfig, "provider" | "acpPreset" | "acpCommand" | "acpCwd"> } = {},
 ): string {
   if (pause) return pause;
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
-    return "Waits for a computer that can do this";
+    return runWaitingForComputer(modelConfig).text;
   }
   if (run.status === "running" && doing) return doing;
   if (run.status === "waiting_input") return "Needs input";

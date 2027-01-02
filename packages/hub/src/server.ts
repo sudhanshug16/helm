@@ -343,7 +343,10 @@ export function createHubServer(opts: HubServerOptions): HubServer {
         websocket: {
           open(ws: ServerWebSocket<ProxyWsData>) {
             const data = ws.data;
-            data.forget = ctx.auth.whenStopped(data.keyId, () => ws.close(1008, "signed out"));
+            data.forget = ctx.auth.whenStopped(data.keyId, () => {
+              try { ws.close(1008, "signed out"); } catch { /* closing */ }
+              try { data.upstream?.close(); } catch { /* closing */ }
+            });
             if (!ctx.auth.isActive(data.keyId)) return;
             const NativeWs = WebSocket as unknown as new (url: string, options?: { headers?: Record<string, string> }) => WebSocket;
             const upstream = new NativeWs(data.upstreamUrl, {

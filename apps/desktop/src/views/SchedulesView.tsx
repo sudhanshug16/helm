@@ -3,7 +3,7 @@ import {
   AlertTriangle, ArrowUpRight, CalendarClock, Check, ChevronDown, Clock, Laptop, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Square, Trash2, X, Zap,
 } from "lucide-react";
 import {
-  classifyAiFailure, isTerminalRunStatus, NOBODY, plainErrorMessage, type AgentRun, type RunOn, type TriggerDraft, type TriggerInput, type TriggerView, type When,
+  classifyAiFailure, isTerminalRunStatus, NOBODY, plainErrorMessage, type AgentRole, type AgentRun, type RunOn, type TriggerDraft, type TriggerInput, type TriggerView, type When,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { describeRunStatus } from "../components/chat";
@@ -493,11 +493,11 @@ export function ScheduleEditorModal({ trigger, draft, api, onClose, onSaved }: {
 
 /* ------------------------------ detail pane ------------------------------ */
 
-function TurnRow({ run, computerLabel, timeZone, pause, onOpenChat, onTryAgain, onRunHere, onStop, busy }: {
-  run: AgentRun; computerLabel?: string; timeZone?: string; pause?: RunPauseInfo;
+function TurnRow({ run, modelConfig, computerLabel, timeZone, pause, onOpenChat, onTryAgain, onRunHere, onStop, busy }: {
+  run: AgentRun; modelConfig?: Pick<AgentRole["modelConfig"], "provider" | "acpPreset" | "acpCommand" | "acpCwd">; computerLabel?: string; timeZone?: string; pause?: RunPauseInfo;
   onOpenChat: () => void; onTryAgain?: () => void; onRunHere?: () => void; onStop?: () => void; busy?: boolean;
 }) {
-  const status = triggerRunStatus(run);
+  const status = triggerRunStatus(run, modelConfig);
   const terminal = isTerminalRunStatus(run.status);
   const whenIso = run.dueAt ?? run.finishedAt ?? run.startedAt ?? run.createdAt;
   const whenText = whenIso ? (run.dueAt ? formatScheduleTime(run.dueAt, timeZone) : shortTime(whenIso)) : "—";
@@ -546,7 +546,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
     call: s.call, callSystem: s.callSystem, session: s.session, notify: s.notify, openThread: s.openThread,
     triggersRevision: s.triggersRevision, pods: s.pods, podNames: s.podNames, computers: s.computers,
     podConfig: s.podConfig, origin: s.origin, connectedPodId: s.connectedPodId,
-    checkingRuns: s.checkingRuns, threads: s.threads, storeRuns: s.runs,
+    checkingRuns: s.checkingRuns, threads: s.threads, roles: s.roles, storeRuns: s.runs,
   })));
   const api = useMemo(() => apiOverride ?? triggersApi(state.callSystem), [apiOverride, state.callSystem]);
 
@@ -957,7 +957,8 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                 : displayedRuns.length ? <ul>
                     {displayedRuns.map((run) => {
                       const pause = runPause(state, run);
-                      return <TurnRow key={run.id} run={run} timeZone={selectedTz}
+                      const role = state.roles.find((r) => r.id === run.agentId);
+                      return <TurnRow key={run.id} run={run} modelConfig={role?.modelConfig} timeZone={selectedTz}
                         computerLabel={computerLabelFor(run.podId)}
                         pause={pause}
                         busy={header.busy}

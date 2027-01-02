@@ -27,6 +27,20 @@ const PLACES: Record<string, WorldOptions> = {
   "three computers that only the Hub connects": { pods: 3, linked: nobody, harness: () => "shared" },
   "three computers connected to each other, too": { pods: 3, linked: pair, harness: (i) => (["shared", "own", "none"] as const)[i]! },
   "four computers, one of them only on the Hub": { pods: 4, linked: (a, b) => a < 3 && b < 3 && a !== b, harness: (i) => (i % 2 ? "shared" : "own"), moody: true },
+  "four computers with different harnesses (exact, same-family, always-on, opencode)": {
+    pods: 4,
+    linked: (a, b) => a < 3 && b < 3 && a !== b,
+    harness: (i) => (i % 2 ? "shared" : "own"),
+    model: { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" },
+    harnesses: (i) => ([
+      ["antigravity-acp"],
+      ["claude-acp", "codex-acp", "gemini-acp"],
+      ["claude-acp", "codex-acp"],
+      ["claude-acp", "codex-acp", "gemini-acp", "opencode"],
+    ] as const)[i]!,
+    alwaysOn: (i) => i === 2,
+    moody: true,
+  },
 };
 
 let world: World | undefined;
@@ -1741,4 +1755,51 @@ test("a goodbye after a failed beat sends active checkpoints in its first reques
   const goodbyeBeats = bodies.slice(before);
   expect(goodbyeBeats[0]?.leaving).toBe("sleep");
   expect(goodbyeBeats[0]?.checkpoints).toHaveLength(1);
+});
+
+test("computers with different harnesses: exact first, then same model family, then claude/codex, and back to exact on wake", async () => {
+  const w = world = new World(77, {
+    pods: 3,
+    linked: nobody,
+    work: { steps: 1, stepMs: 200 },
+    model: { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" },
+    harnesses: (i) => ([
+      ["antigravity-acp"],
+      ["claude-acp", "codex-acp", "gemini-acp"],
+      ["claude-acp", "codex-acp"],
+    ] as const)[i]!,
+    alwaysOn: (i) => i === 2,
+    steady: true,
+  });
+  checkWork(w);
+  const [air, workMac, cloud] = w.pods as [Computer, Computer, Computer];
+  await w.play(MINUTE);
+  const chat = cloud.core.createThread({ title: "Phone" }).id;
+  await w.play(5 * SECOND);
+
+  // 1. Air awake -> Air answers with exact harness.
+  const r1 = cloud.sayFromPhone(chat);
+  await w.play(MINUTE, () => cloud.core.runs.get(r1)?.status === "completed");
+  expect(cloud.core.runs.get(r1)).toMatchObject({ podId: air.id, status: "completed", model: "gemini-4-neon" });
+
+  // 2. Air sleeps -> workMac (same family gemini-acp) answers over cloud (claude/codex).
+  closeLid(w, air);
+  await w.play(2 * MINUTE);
+  const r2 = cloud.sayFromPhone(chat);
+  await w.play(MINUTE, () => cloud.core.runs.get(r2)?.status === "completed");
+  expect(cloud.core.runs.get(r2)).toMatchObject({ podId: workMac.id, status: "completed", model: "gemini-acp:gemini-4-neon" });
+
+  // 3. workMac also sleeps -> always-on cloud (claude-acp) answers.
+  closeLid(w, workMac);
+  await w.play(2 * MINUTE);
+  const r3 = cloud.sayFromPhone(chat);
+  await w.play(MINUTE, () => cloud.core.runs.get(r3)?.status === "completed");
+  expect(cloud.core.runs.get(r3)).toMatchObject({ podId: cloud.id, status: "completed", model: "claude-acp" });
+
+  // 4. Air wakes -> next turn returns to Air with exact harness.
+  openLid(w, air, true);
+  await w.play(MINUTE);
+  const r4 = cloud.sayFromPhone(chat);
+  await w.play(MINUTE, () => cloud.core.runs.get(r4)?.status === "completed");
+  expect(cloud.core.runs.get(r4)).toMatchObject({ podId: air.id, status: "completed", model: "gemini-4-neon" });
 });

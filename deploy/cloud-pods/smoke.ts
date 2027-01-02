@@ -124,6 +124,7 @@ async function main(): Promise<void> {
   check("there is no way in without a token", (await inPod(`curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"id":"1","method":"browser.status"}' http://127.0.0.1:4242/api/rpc`)) === "401");
   check("claude runs", /\d+\.\d+/.test(await inPod("claude --version")));
   check("codex runs", /\d+\.\d+/.test(await inPod("codex --version")));
+  check("agy runs", /\d+\.\d+/.test(await inPod("agy --version")));
   check("claude and codex are pointed at the Hub",
     (await inPod("cat ~/.claude/settings.json")).includes(`${hub}/p/smoke-claude`) && (await inPod("cat ~/.codex/config.toml")).includes(`${hub}/p/smoke-codex/v1`));
   const dom = await inPod(`chromium --headless=new --disable-dev-shm-usage --dump-dom 'data:text/html,<p id=a></p><script>a.textContent="six times seven is "+6*7</script>' 2>&1`);

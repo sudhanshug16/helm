@@ -6,7 +6,10 @@ import {
   DEFAULT_USER_STORAGE_QUOTA_BYTES,
   HubFleetSyncStatusSchema,
   HubMeshDirectoryResponseSchema,
+  sanitizeDisplayName,
+  sanitizeInlineError,
   type Attachment,
+  type BrowserCapability,
   type HubActiveTransfer,
   type HubCloudFolderStatus,
   type HubFleetSyncStatus,
@@ -15,6 +18,7 @@ import {
   type HubSyncFileNamespace,
   type OpLogEntry,
   type PeerSyncProgress,
+  type PodHarness,
   type SyncProblem,
   type ThreadMessage,
   type UnsentFile,
@@ -73,7 +77,11 @@ export interface HubMeshSyncHooks {
     os: string;
     arch: string;
     version: string;
+    browsers?: BrowserCapability[];
+    harnesses?: PodHarness[];
+    alwaysOn?: boolean;
     currentMeshToken: string;
+    computerProof: string;
   };
   applyDirectory: (directory: HubMeshDirectoryResponse) => Promise<void> | void;
 }
@@ -116,6 +124,7 @@ const TRANSFER_REPORT_MS = 10_000;
 const MAX_LISTED_PROBLEMS = 50;
 /** How many files an agent is told about that are not here yet. */
 const MAX_LISTED_FILES = 5;
+const OLD_HUB_ERROR = "This Helm Hub is older than Helm on this computer. Update the Hub to sync the Cloud folder and chat attachments.";
 
 /** The longest a turn waits for the files attached to its messages: without them it can hardly do what it was asked. */
 const ATTACHMENTS_WAIT_MS = 60_000;
@@ -405,10 +414,14 @@ export class HubSyncRelay {
         podId: this.deps.core.podId,
         podName: self.podName,
         advertiseUrl: self.advertiseUrl,
+        computerProof: self.computerProof,
         ...(self.tailscaleIp ? { tailscaleIp: self.tailscaleIp } : {}),
         os: self.os,
         arch: self.arch,
         version: self.version,
+        ...(self.browsers !== undefined ? { browsers: self.browsers } : {}),
+        ...(self.harnesses !== undefined ? { harnesses: self.harnesses } : {}),
+        ...(self.alwaysOn !== undefined ? { alwaysOn: self.alwaysOn } : {}),
         ...(ownToken && self.currentMeshToken.length >= 16 ? { currentMeshToken: self.currentMeshToken } : {}),
       },
       allowStatus: [404, 405],
@@ -599,12 +612,16 @@ export class HubSyncRelay {
     if (!this.syncsCloudFolder) return undefined;
     const lines: string[] = [];
     if (this.lastError && this.decision?.kind !== "deletes") {
-      lines.push(`The Cloud folder doesn't sync at the moment (${this.lastError}). Files from other devices can be missing or old here, and what you save there stays on this machine for now.`);
+      // Never pass arbitrary Hub or vendor error text into agent prompts; only Helm's own fixed notice.
+      const reason = this.lastError === OLD_HUB_ERROR
+        ? "The Cloud folder doesn't sync because this Helm Hub is older than Helm on this computer (Update the Hub)."
+        : "The Cloud folder doesn't sync at the moment.";
+      lines.push(`${reason} Files from other devices can be missing or old here, and what you save there stays on this machine for now.`);
     }
     const uploads = this.activeTransfers.filter((t) => t.namespace === "workspace" && t.direction === "upload" && t.podId !== this.deps.core.podId);
     const files = [
-      ...uploads.map((t) => `${t.path} (${t.podName} is uploading it, ${t.totalBytes > 0 ? Math.min(100, Math.round((t.bytesDone / t.totalBytes) * 100)) : 0}%)`),
-      ...[...this.expected].filter(([path]) => !uploads.some((t) => t.path === path)).map(([path, bytes]) => `${path} (${(bytes / 1024 ** 2).toFixed(1)} MB, to be downloaded)`),
+      ...uploads.map((t) => `${sanitizeInlineError(t.path, 200)} (${sanitizeDisplayName(t.podName) || "another device"} is uploading it, ${t.totalBytes > 0 ? Math.min(100, Math.round((t.bytesDone / t.totalBytes) * 100)) : 0}%)`),
+      ...[...this.expected].filter(([path]) => !uploads.some((t) => t.path === path)).map(([path, bytes]) => `${sanitizeInlineError(path, 200)} (${(bytes / 1024 ** 2).toFixed(1)} MB, to be downloaded)`),
     ];
     if (files.length) {
       const more = files.length > MAX_LISTED_FILES ? `; and ${files.length - MAX_LISTED_FILES} more` : "";
@@ -787,7 +804,7 @@ export class HubSyncRelay {
         received += ops.length;
         pulled += res.applied;
         needsReload ||= !!res.needsReload;
-        if (!data.hasMore || (res.applied === 0 && res.duplicates === 0)) break;
+        if (!data.hasMore || (res.applied === 0 && res.duplicates === 0 && !res.skipped)) break;
       }
     } finally {
       // Once per pull, and also when a later page failed: the pages before it are applied.
@@ -905,7 +922,7 @@ export class HubSyncRelay {
           `/api/sync/files/manifest?namespace=${encodeURIComponent(namespace)}&includeDeleted=1&versioned=1`,
         );
         if (Array.isArray(data.files) && !data.userId) {
-          throw new HubUnavailableError("This Helm Hub is older than Helm on this computer. Update the Hub to sync the Cloud folder and chat attachments.");
+          throw new HubUnavailableError(OLD_HUB_ERROR);
         }
         if (!data.userId || !Array.isArray(data.files)) throw new HubUnavailableError("Helm Hub did not say which files it has.");
         if (typeof data.usedBytes === "number") this.usedBytes = data.usedBytes;

@@ -134,6 +134,7 @@ export class BareAcpSession {
         proc.notify("session/cancel", { sessionId });
     }
     proc?.kill();
+    this.launch?.release?.();
     if (this.cwd) rmSync(this.cwd, { recursive: true, force: true });
     this.proc = undefined;
     this.sessionId = undefined;
@@ -158,23 +159,34 @@ export class BareAcpSession {
     const harness = this.config.acpCommand ? undefined : this.config.acpPreset;
     let launch: HarnessLaunch | undefined;
     try {
-      launch = await race(this.opts.access.launch(harness));
-      if (this.launch && !sameLaunch(this.launch, launch)) this.recycle();
-      this.launch = launch;
+      const pendingLaunch = this.opts.access.launch(harness);
+      let active = await race(pendingLaunch.then((l) => {
+        if (req.signal.aborted) l.release?.();
+        return l;
+      }));
+      if (this.launch && sameLaunch(this.launch, active)) {
+        active.release?.();
+        active = this.launch;
+      } else {
+        this.recycle();
+        this.launch = active;
+      }
+      launch = active;
       const stop = (tool: string) => rejectStop(new InternalToolUseError(tool));
       try {
-        return await this.askOn(launch, req, race, stop);
+        return await this.askOn(active, req, race, stop);
       } catch (e) {
         const refused = harness && harness !== "custom" && !req.signal.aborted && !(e instanceof InternalToolUseError) && isLoginError(e);
-        const next = refused ? await race(this.opts.access.afterRefusedLogin(harness, launch)) : undefined;
+        const next = refused ? await race(this.opts.access.afterRefusedLogin(harness, active)) : undefined;
         if (!next) throw e;
         this.recycle();
-        this.launch = launch = next;
-        return await this.askOn(launch, req, race, stop);
+        this.launch = launch = active = next;
+        return await this.askOn(active, req, race, stop);
       }
     } catch (e) {
       // Fresh process + session next time (tool use, cancelled, stuck, crashed, or sign-in needed).
       this.active = undefined;
+      launch?.release?.();
       this.recycle();
       if (!launch || req.signal.aborted || e instanceof InternalToolUseError || e instanceof InternalBackendUnavailableError || e instanceof HarnessLoginError) throw e;
       throw await this.opts.access.explain(harness, launch, e);
@@ -277,6 +289,8 @@ export class BareAcpSession {
         onExit: ({ code, stderr }) => {
           if (this.proc === proc) {
             this.opts.logger.debug("internal acp session exited", { area: "harness", harness: "acp-internal", purpose: this.opts.purpose, code, stderr: stderr.slice(-300) });
+            this.launch?.release?.();
+            this.launch = undefined;
             this.proc = undefined;
             this.sessionId = undefined;
             this.starting = undefined;

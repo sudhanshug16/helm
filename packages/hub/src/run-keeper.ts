@@ -389,7 +389,10 @@ export class RunKeepers {
 
   /** Ops tell which runs ended or moved, and who left the Hub. */
   learnFromOps(userId: string, ops: readonly OpLogEntry[]): void {
-    const left = (op: OpLogEntry) => op.payload.table === "settings" && (op.payload.fields as { key?: unknown } | undefined)?.key === RUN_HUB_LEFT_PREFIX + op.podId;
+    const left = (op: OpLogEntry) =>
+      op.kind !== "delete"
+      && op.payload.table === "settings"
+      && op.entityId === `setting:${RUN_HUB_LEFT_PREFIX}${op.podId}`;
     const news = ops.filter((op) => op.payload.table === "agent_runs" || left(op));
     if (!news.length) return;
     this.use(userId, (keeper) => {

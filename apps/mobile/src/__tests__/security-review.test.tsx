@@ -325,6 +325,8 @@ describe("Phone company data cleanup", () => {
       "src/lib/pod-client.ts",
       "src/lib/device-files.ts",
       "src/lib/android-bridge.ts",
+      // The phone's own id: signing out of a company does not make it another phone.
+      "src/lib/device-name.ts",
     ]);
 
     const registeredPrefixes = MOBILE_COMPANY_DATA_STORES

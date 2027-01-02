@@ -127,13 +127,13 @@ export class LlmRouter {
    * Whether `config` can be served without a network probe: a registered provider plus a resolvable
    * credential (its own or the Hub's, or an `openai-compatible` base URL that may need no key).
    */
-  canServe(config: LlmRequest["config"]): boolean {
+  canServe(config: LlmRequest["config"], opts: { allowMock?: boolean } = {}): boolean {
     const provider = this.providers.get(config.provider);
     if (!provider || config.provider === "acp") return false;
     if (config.provider === "openai-compatible" && config.baseUrl) return true;
     const cred = this.credential(config);
     if (cred.missing) return false;
-    if (provider instanceof MockLlmProvider) return true;
+    if (opts.allowMock !== false && provider instanceof MockLlmProvider) return true;
     return !!cred.apiKey;
   }
 

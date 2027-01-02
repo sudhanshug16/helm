@@ -54,6 +54,15 @@ export const ACP_PRESETS: Readonly<Record<Exclude<AcpPreset, "custom">, AcpPrese
   },
 };
 
+/** Plain-English name of each local harness for chat notices, wait text, and error messages. */
+export const HARNESS_LABEL: Readonly<Record<Exclude<AcpPreset, "custom">, string>> = {
+  "claude-acp": "Claude Code",
+  "codex-acp": "Codex",
+  "gemini-acp": "Gemini CLI",
+  "antigravity-acp": "Antigravity",
+  opencode: "OpenCode",
+};
+
 /** `ModelConfig.model` value meaning "whatever the ACP agent defaults to". */
 export const ACP_DEFAULT_MODEL = "default";
 

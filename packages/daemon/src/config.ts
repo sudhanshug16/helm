@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { resolveHomeDir } from "./util/home-dir";
 import { dirname, join } from "node:path";
@@ -41,6 +42,8 @@ export interface DaemonConfig {
   dbPath: string;
   /** Owner bearer token for remote clients (mobile, remote desktop, MCP). */
   ownerToken: string;
+  /** True when the owner token came from `HELM_TOKEN` / an override, so credentials.json does not decide it at startup. */
+  ownerTokenPinned: boolean;
   /** Token for the `hello` frame of Helm's plugin in Ardia. Its name is the one in credentials.json. */
   chromeToken: string;
   /** Shared secret for pod-to-pod mesh calls (replaced live when this pod joins another mesh). */
@@ -78,7 +81,7 @@ export interface DaemonConfig {
   github: { reviewerLogin?: string };
 }
 
-export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github" | "meshTokenPinned">> & {
+export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github" | "meshTokenPinned" | "ownerTokenPinned">> & {
   slack?: Partial<DaemonConfig["slack"]>;
   github?: Partial<DaemonConfig["github"]>;
 };
@@ -119,24 +122,110 @@ export function loadOrCreateCredentials(dataDir: string): StoredCredentials {
   return creds;
 }
 
-/** Write a JSON file readable only by the owner (0600), atomically via a temp file. */
+/**
+ * Write a JSON file readable only by the owner (0600), atomically and crash-safely via
+ * a flushed temp file + rename. On a crash in between, either the old or the new file is
+ * present intact — never an empty or truncated file.
+ */
 export function writePrivateJson(file: string, value: unknown): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const payload = JSON.stringify(value, null, 2);
+  let fd: number | undefined;
   try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    // best effort on platforms without POSIX modes
+    fd = openSync(tmp, "w", 0o600);
+    writeFileSync(fd, payload, "utf8");
+    try {
+      fsyncSync(fd);
+    } catch {
+      // Some virtual filesystems do not support fsync; atomic rename still protects against partial writes.
+    }
+    closeSync(fd);
+    fd = undefined;
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      // best effort on platforms without POSIX modes
+    }
+    // On Windows another local reader (Blood app, antivirus) can transiently lock the destination; retry briefly.
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        renameSync(tmp, file);
+        return;
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (attempt < 5 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+          lastErr = err;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
   }
-  renameSync(tmp, file);
 }
 
-/** Replace the persisted mesh token in `<dataDir>/credentials.json` (0600), keeping the other tokens. */
-export function storeMeshToken(dataDir: string, meshToken: string): void {
-  const creds = loadOrCreateCredentials(dataDir);
-  if (creds.meshToken === meshToken) return;
-  writePrivateJson(join(dataDir, "credentials.json"), { ...creds, meshToken });
+function readExistingCredentials(dataDir: string): Partial<StoredCredentials> {
+  const file = join(dataDir, "credentials.json");
+  if (!existsSync(file)) return {};
+  try {
+    const parsed: Partial<StoredCredentials> = JSON.parse(readFileSync(file, "utf8")) ?? {};
+    return {
+      ...(typeof parsed.ownerToken === "string" && parsed.ownerToken ? { ownerToken: parsed.ownerToken } : {}),
+      ...(typeof parsed.chromeToken === "string" && parsed.chromeToken ? { chromeToken: parsed.chromeToken } : {}),
+      ...(typeof parsed.meshToken === "string" && parsed.meshToken ? { meshToken: parsed.meshToken } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Replace the persisted mesh token in `<dataDir>/credentials.json` (0600), keeping the other tokens.
+ * When `credentials.json` is absent or unreadable, preserves `fallback` (the running daemon's live keys)
+ * rather than generating divergent random tokens.
+ */
+export function storeMeshToken(
+  dataDir: string,
+  meshToken: string,
+  fallback?: { ownerToken?: string; chromeToken?: string },
+): void {
+  const existing = readExistingCredentials(dataDir);
+  if (existing.meshToken === meshToken && existing.ownerToken && existing.chromeToken) return;
+  const next: StoredCredentials = {
+    ownerToken: existing.ownerToken || fallback?.ownerToken || randomToken(),
+    chromeToken: existing.chromeToken || fallback?.chromeToken || randomToken(),
+    meshToken,
+  };
+  writePrivateJson(join(dataDir, "credentials.json"), next);
+}
+
+/**
+ * Replace the persisted owner token in `<dataDir>/credentials.json` (0600), keeping the other tokens.
+ * When `credentials.json` is absent or unreadable, preserves `fallback` (the running daemon's live keys)
+ * rather than generating divergent random tokens.
+ */
+export function storeOwnerToken(
+  dataDir: string,
+  ownerToken: string,
+  fallback?: { chromeToken?: string; meshToken?: string },
+): void {
+  const existing = readExistingCredentials(dataDir);
+  if (existing.ownerToken === ownerToken && existing.chromeToken && existing.meshToken) return;
+  const next: StoredCredentials = {
+    ownerToken,
+    chromeToken: existing.chromeToken || fallback?.chromeToken || randomToken(),
+    meshToken: existing.meshToken || fallback?.meshToken || randomToken(),
+  };
+  writePrivateJson(join(dataDir, "credentials.json"), next);
 }
 
 const bool = (v: string | undefined, fallback: boolean): boolean =>
@@ -170,6 +259,7 @@ export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string,
     dataDir,
     dbPath: input.dbPath ?? env.HELM_DB_PATH ?? join(dataDir, "helm.db"),
     ownerToken: ownerToken ?? stored.ownerToken,
+    ownerTokenPinned: !!ownerToken,
     chromeToken: chromeToken ?? stored.chromeToken,
     meshToken: meshToken ?? stored.meshToken,
     meshTokenPinned: !!meshToken,

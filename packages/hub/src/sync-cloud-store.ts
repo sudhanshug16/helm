@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import {
+  BrowserCapability,
   DEFAULT_USER_STORAGE_QUOTA_BYTES,
+  PodHarness,
   type HubCloudHost,
   type HubCloudPod,
   type HubCloudPodStatus,
@@ -123,16 +125,32 @@ interface CloudPodRow {
 interface MeshPeerRow {
   user_id: string;
   pod_id: string;
+  key_id: string | null;
   pod_name: string;
   advertise_url: string;
   tailscale_ip: string | null;
   os: string | null;
   arch: string | null;
   version: string | null;
+  browsers_json: string | null;
+  harnesses_json: string | null;
+  always_on: number | null;
+  proof_hash: string | null;
   last_seen_at: string;
 }
 
+function parseOptionalJson<T>(raw: string | null | undefined, validate: (v: unknown) => T | undefined): T | undefined {
+  if (!raw) return undefined;
+  try {
+    return validate(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
 function toMeshPeer(r: MeshPeerRow): HubMeshPeer {
+  const browsers = parseOptionalJson(r.browsers_json, (v) => BrowserCapability.array().safeParse(v).data);
+  const harnesses = parseOptionalJson(r.harnesses_json, (v) => PodHarness.array().safeParse(v).data);
   return {
     podId: r.pod_id,
     podName: r.pod_name,
@@ -141,6 +159,9 @@ function toMeshPeer(r: MeshPeerRow): HubMeshPeer {
     os: r.os,
     arch: r.arch,
     version: r.version,
+    ...(browsers !== undefined ? { browsers } : {}),
+    ...(harnesses !== undefined ? { harnesses } : {}),
+    ...(r.always_on !== null && r.always_on !== undefined ? { alwaysOn: r.always_on === 1 } : {}),
     lastSeenAt: r.last_seen_at,
   };
 }
@@ -242,6 +263,14 @@ export class HubSyncCloudStore {
     this.db.query("UPDATE hub_users SET mesh_token = ? WHERE id = ?").run(`hmt_${randomBytes(32).toString("base64url")}`, userId);
   }
 
+  /** Existing mesh peer row for `(userId, podId)`, including which key currently owns it. */
+  getMeshPeer(userId: string, podId: string): { keyId: string | null; podName: string; proofHash: string | null } | null {
+    const row = this.db
+      .query("SELECT key_id, pod_name, proof_hash FROM hub_mesh_peers WHERE user_id = ? AND pod_id = ?")
+      .get(userId, podId) as { key_id: string | null; pod_name: string; proof_hash: string | null } | null;
+    return row ? { keyId: row.key_id, podName: row.pod_name, proofHash: row.proof_hash } : null;
+  }
+
   upsertMeshPeer(
     userId: string,
     keyId: string,
@@ -253,14 +282,18 @@ export class HubSyncCloudStore {
       os?: string | null;
       arch?: string | null;
       version?: string | null;
+      browsers?: readonly BrowserCapability[] | null;
+      harnesses?: readonly PodHarness[] | null;
+      alwaysOn?: boolean;
+      proofHash?: string | null;
     },
   ): HubMeshPeer {
     const now = nowIso();
     this.db
       .query(
         `INSERT INTO hub_mesh_peers
-           (user_id, pod_id, key_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
-         VALUES ($user, $podId, $keyId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
+           (user_id, pod_id, key_id, pod_name, advertise_url, tailscale_ip, os, arch, version, browsers_json, harnesses_json, always_on, proof_hash, last_seen_at)
+         VALUES ($user, $podId, $keyId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $browsers, $harnesses, $alwaysOn, $proofHash, $now)
          ON CONFLICT(user_id, pod_id) DO UPDATE SET
            key_id = excluded.key_id,
            pod_name = CASE WHEN excluded.pod_name <> '' THEN excluded.pod_name ELSE hub_mesh_peers.pod_name END,
@@ -269,6 +302,12 @@ export class HubSyncCloudStore {
            os = COALESCE(excluded.os, hub_mesh_peers.os),
            arch = COALESCE(excluded.arch, hub_mesh_peers.arch),
            version = COALESCE(excluded.version, hub_mesh_peers.version),
+           browsers_json = COALESCE(excluded.browsers_json, hub_mesh_peers.browsers_json),
+           harnesses_json = COALESCE(excluded.harnesses_json, hub_mesh_peers.harnesses_json),
+           always_on = COALESCE(excluded.always_on, hub_mesh_peers.always_on),
+           -- The first proof stays while the same key holds the row: another computer with that shared key cannot replace it.
+           proof_hash = CASE WHEN hub_mesh_peers.key_id = excluded.key_id AND hub_mesh_peers.proof_hash IS NOT NULL
+             THEN hub_mesh_peers.proof_hash ELSE COALESCE(excluded.proof_hash, hub_mesh_peers.proof_hash) END,
            last_seen_at = excluded.last_seen_at`,
       )
       .run({
@@ -281,6 +320,10 @@ export class HubSyncCloudStore {
         os: peer.os ?? null,
         arch: peer.arch ?? null,
         version: peer.version ?? null,
+        browsers: peer.browsers !== undefined && peer.browsers !== null ? JSON.stringify(peer.browsers) : null,
+        harnesses: peer.harnesses !== undefined && peer.harnesses !== null ? JSON.stringify(peer.harnesses) : null,
+        alwaysOn: peer.alwaysOn === undefined ? null : peer.alwaysOn ? 1 : 0,
+        proofHash: peer.proofHash ?? null,
         now,
       });
     const row = this.db
@@ -291,9 +334,46 @@ export class HubSyncCloudStore {
 
   listMeshPeers(userId: string): HubMeshPeer[] {
     const rows = this.db
-      .query("SELECT * FROM hub_mesh_peers WHERE user_id = ? ORDER BY last_seen_at DESC, pod_id ASC")
-      .all(userId) as MeshPeerRow[];
-    return rows.map(toMeshPeer);
+      .query(
+        `SELECT p.*, k.kind AS key_kind FROM hub_mesh_peers p
+         LEFT JOIN hub_api_keys k ON k.id = p.key_id AND k.user_id = p.user_id
+         WHERE p.user_id = ?
+         ORDER BY p.last_seen_at DESC, p.pod_id ASC`,
+      )
+      .all(userId) as (MeshPeerRow & { key_kind: string | null })[];
+    return rows.map((row) => {
+      const peer = toMeshPeer(row);
+      // Only a genuine `kind = 'cloud'` key may claim `alwaysOn: true`.
+      if (row.key_kind !== "cloud" && peer.alwaysOn) {
+        return { ...peer, alwaysOn: false };
+      }
+      return peer;
+    });
+  }
+
+  /** Map `key_id` → `pod_id` for computers that have announced themselves in `hub_mesh_peers`. */
+  meshPeerPodsByKeyId(userId: string): Map<string, string> {
+    const rows = this.db
+      .query("SELECT key_id, pod_id FROM hub_mesh_peers WHERE user_id = ? AND key_id IS NOT NULL ORDER BY last_seen_at DESC")
+      .all(userId) as { key_id: string; pod_id: string }[];
+    const map = new Map<string, string>();
+    for (const row of rows) {
+      if (!map.has(row.key_id)) map.set(row.key_id, row.pod_id);
+    }
+    return map;
+  }
+
+  /** Latest `hub_mesh_peers` record announced by this user's own cloud container key (`kind = 'cloud'`). */
+  findCloudMeshPeer(userId: string): HubMeshPeer | null {
+    const row = this.db
+      .query(
+        `SELECT p.* FROM hub_mesh_peers p
+         INNER JOIN hub_api_keys k ON k.id = p.key_id AND k.user_id = p.user_id
+         WHERE p.user_id = ? AND k.kind = 'cloud' AND k.revoked_at IS NULL
+         ORDER BY p.last_seen_at DESC LIMIT 1`,
+      )
+      .get(userId) as MeshPeerRow | null;
+    return row ? toMeshPeer(row) : null;
   }
 
   getUserPreferredRegion(userId: string): string | null {

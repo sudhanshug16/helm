@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { ComputerFacts } from "./computers";
+import { cleanDeviceName, ClientProofSchema } from "./device-name";
 import {
   DictationConfig,
   DictationConfigPatch,
@@ -505,6 +507,8 @@ export const DaemonSystemMethods = {
     mode: z.enum(["standalone", "mesh"]),
     peers: z.array(MeshPeerState),
     pods: z.array(PodNode),
+    /** Known facts per computer (`podId` → facts), including Hub-only computers without a local `pods` row. */
+    computerFacts: z.record(z.string(), ComputerFacts).optional(),
   }), "Mesh mode and peers."),
   "mesh.sync": method(Empty, z.object({
     results: z.record(z.string(), z.union([MeshSyncStats, z.object({ error: z.string() })])),
@@ -553,8 +557,28 @@ export const DaemonSystemMethods = {
   ),
   "mesh.devices.remove": method(
     z.object({ id: z.string().min(1) }),
-    z.object({ ok: z.literal(true), removed: z.boolean(), devices: z.array(PairedDevice) }),
+    z.object({
+      ok: z.literal(true),
+      removed: z.boolean(),
+      /** True when the device is paired on another computer that is currently offline (will be revoked when it comes back). */
+      pending: z.boolean().optional(),
+      pendingPodId: PodId.optional(),
+      /** All device ids revoked together (e.g. every legacy full-access pairing on a computer whose main key rotated). */
+      revokedIds: z.array(z.string()).optional(),
+      devices: z.array(PairedDevice),
+    }),
     "Revoke a paired device's access token immediately and disconnect it.",
+  ),
+  "mesh.devices.rename": method(
+    z.object({
+      id: z.string().min(1),
+      name: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)),
+      clientId: z.string().trim().min(1).max(120).optional(),
+      clientProof: ClientProofSchema.optional(),
+      auto: z.boolean().optional(),
+    }),
+    z.object({ ok: z.literal(true), updated: z.boolean(), devices: z.array(PairedDevice) }),
+    "Rename a paired device (a phone may rename only itself).",
   ),
   "mesh.add_peer": method(
     z.object({ pairCode: optionalText, url: optionalText, ticket: optionalText, meshToken: optionalText })
@@ -767,10 +791,25 @@ export const DaemonSystemMethods = {
     z.object({ devices: z.array(HubDeviceSchema), log: z.array(HubAuditEntrySchema) }),
     "The signed-in person's devices on Helm Hub, and what was done to their account.",
   ),
+  "hub.devices.list": method(
+    Empty,
+    z.object({
+      connected: z.boolean(),
+      hubHost: z.string().optional(),
+      devices: z.array(HubDeviceSchema),
+      error: z.string().optional(),
+    }),
+    "List the signed-in person's devices on Helm Hub.",
+  ),
   "hub.devices.signOut": method(
     z.object({ id: z.string().min(1) }),
     z.object({ ok: z.literal(true) }),
     "Sign one of the person's own devices out of Helm Hub, for good.",
+  ),
+  "hub.devices.rename": method(
+    z.object({ id: z.string().min(1), label: z.string().transform((v) => cleanDeviceName(v)).pipe(z.string().min(1).max(80)) }),
+    z.object({ device: HubDeviceSchema }),
+    "Rename one of the person's own devices on Helm Hub.",
   ),
   "hub.devices.invite": method(Empty, HubInviteLinkSchema, "Make a one-time link that signs in another phone or computer of this person."),
   "hub.test": method(
@@ -1630,6 +1669,8 @@ export const RpcMethods = {
       podNames: z.record(z.string(), z.string()).optional(),
       /** Every computer of this account, with this one: the pods above, and those only the Hub connects. */
       computers: z.array(RunComputer),
+      /** Known facts per computer (`podId` → facts), including Hub-only computers. */
+      computerFacts: z.record(z.string(), ComputerFacts).optional(),
     }),
     "List known pods.",
   ),

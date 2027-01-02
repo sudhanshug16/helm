@@ -492,7 +492,7 @@ const SCRIPT = `
     }
     return '<div class="usr-key-row" title="' + esc("Key " + k.prefix + "…, made " + until(k.createdAt)) + '">' +
       '<span class="usr-key-lbl">' + (k.label ? esc(k.label) : '<span class="muted">unnamed</span>') +
-        (k.kind === "cloud" ? ' <span class="badge">cloud container</span>' : "") + (k.current ? ' <span class="badge ok">this one</span>' : "") + "</span>" +
+        (k.kind === "cloud" ? ' <span class="badge">cloud container</span>' : k.deviceKind === "phone" ? ' <span class="badge">phone</span>' : k.deviceKind === "computer" ? ' <span class="badge">computer</span>' : "") + (k.current ? ' <span class="badge ok">this one</span>' : "") + (k.createdByLabel ? ' <span class="muted">· made by ' + esc(k.createdByLabel) + "</span>" : "") + "</span>" +
       '<span class="muted">' + (k.lastUsedAt ? "used " + ago(k.lastUsedAt) : "never used") + "</span>" +
       '<span class="usr-key-actions">' +
         (scope === "me" && k.kind !== "cloud" ? '<button type="button" class="btn small ghost" data-act="key-rename-open" data-key="' + esc(k.id) + '">Rename</button>' : "") +
@@ -1601,12 +1601,14 @@ const SCRIPT = `
             return '<div class="mono">' + esc(t.podName + " " + (t.direction === "upload" ? "uploading " : "downloading ") + t.path) + "</div>";
           }).join("") + "</div>"
         : "";
+      var factsLine = p && p.facts && p.facts.summary ? '<div class="dim" style="margin:6px 0 10px;font-size:12.5px">' + esc(p.facts.summary) + "</div>" : "";
       var body = p
         ? '<div class="body"><div class="grid kpis">' +
             kpi("Status", statusBadge(p.status === "running" ? "ok" : p.status === "error" ? "error" : p.status), "Container " + esc(p.containerName)) +
             kpi("Region", esc(p.region), "Where it runs") +
             storageKpi +
           "</div>" +
+          factsLine +
           copyLine("Cloud computer URL", p.proxyUrl) +
           xferHtml +
           '<div class="form-row" style="margin-top:12px"><button class="btn" data-act="cloud-my-restart">Restart my cloud computer</button></div>' +
@@ -1674,7 +1676,7 @@ const SCRIPT = `
         return "<tr><td><div>" + esc(u.name) + '</div><div class="muted">' + esc(u.email) + "</div></td><td>" + storageCell + '</td><td class="mono">' + esc(p.region) + "</td><td>" +
           statusBadge(p.status === "running" ? "ok" : p.status === "error" ? "error" : p.status) +
           (p.lastError ? '<div class="dim" style="color:var(--danger);font-size:12px">' + esc(p.lastError) + "</div>" : "") +
-          '</td><td class="mono dim">' + esc(p.containerName) + '</td><td><div class="form-row" style="gap:4px">' +
+          '</td><td><div class="mono dim">' + esc(p.containerName) + "</div>" + (p.facts && p.facts.summary ? '<div class="dim" style="font-size:12px">' + esc(p.facts.summary) + "</div>" : "") + '</td><td><div class="form-row" style="gap:4px">' +
           '<button class="btn small" data-act="cloud-pod-restart" data-user="' + esc(u.id) + '">Restart</button>' +
           '<button class="btn small" data-act="cloud-pod-stop" data-user="' + esc(u.id) + '">Stop</button>' +
           '<button class="btn small danger" data-act="cloud-pod-delete" data-user="' + esc(u.id) + '">Delete</button>' +

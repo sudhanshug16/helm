@@ -12,6 +12,7 @@ import {
   RUN_BEAT_MAX_BYTES,
   RunBeatRequest,
   RunClaimRequest,
+  sanitizeDeviceName,
   type HubActiveTransfer,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
@@ -19,7 +20,7 @@ import {
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { requireKeyId, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
+import { requireKeyId, requireUser, sha256Hex, stoppedMeanwhile, type HubEnv } from "../auth";
 import { receiveUpload, withBlob } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
@@ -156,15 +157,46 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
         return c.json({ error: "invalid advertiseUrl" }, 400);
       }
     }
+    const keyId = requireKeyId(c);
+    const callingKey = ctx.store.getApiKey(keyId);
+    if (!callingKey || callingKey.revokedAt !== null) return c.json({ error: "key not found" }, 401);
+    if (callingKey.deviceKind === "phone") {
+      return c.json({ error: "A phone key cannot announce as a computer." }, 403);
+    }
+    // A computer's row on the Hub belongs to the key that announced it first. Another key may take it over
+    // when the old key is no longer active, for legacy rows with no recorded key_id, or when it is the same
+    // computer signed in again: it shows the secret that only this computer has.
+    const existingPeer = ctx.store.syncCloud.getMeshPeer(user.id, body.data.podId);
+    const proofHash = body.data.computerProof ? sha256Hex(body.data.computerProof) : null;
+    const sameComputer = proofHash !== null && existingPeer?.proofHash === proofHash;
+    if (existingPeer?.keyId && existingPeer.keyId !== keyId && !sameComputer) {
+      const ownerKey = ctx.store.getApiKey(existingPeer.keyId);
+      if (ownerKey && ownerKey.revokedAt === null) {
+        const detail = `${body.data.podId} (attempted by ${callingKey.label}, owned by ${ownerKey.label})`;
+        ctx.auth.audit(c, "Refused a computer announce for an already-claimed pod", { user, detail });
+        ctx.log(`refused /api/mesh/announce for user ${user.id}: ${detail}`);
+        return c.json(
+          { error: "Another active key already owns this computer on the Hub. Sign out the old key first." },
+          403,
+        );
+      }
+    }
     const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
-    ctx.store.syncCloud.upsertMeshPeer(user.id, requireKeyId(c), {
+    ctx.store.markKeyAsComputerIfUnset(keyId);
+    // Only the user's cloud container key (`kind === "cloud"`) may report `alwaysOn: true`.
+    const trustedAlwaysOn = callingKey.kind === "cloud" ? (body.data.alwaysOn ?? true) : false;
+    ctx.store.syncCloud.upsertMeshPeer(user.id, keyId, {
       podId: body.data.podId,
-      podName: body.data.podName,
+      podName: sanitizeDeviceName(body.data.podName, "Computer"),
       advertiseUrl,
       tailscaleIp: body.data.tailscaleIp ?? null,
       os: body.data.os ?? null,
       arch: body.data.arch ?? null,
       version: body.data.version ?? null,
+      ...(body.data.browsers !== undefined ? { browsers: body.data.browsers } : {}),
+      ...(body.data.harnesses !== undefined ? { harnesses: body.data.harnesses } : {}),
+      alwaysOn: trustedAlwaysOn,
+      proofHash,
     });
     const peers = ctx.store.syncCloud.listMeshPeers(user.id);
     return c.json({ meshToken, peers });

@@ -197,6 +197,8 @@ export type { SyncCursor };
 export interface ApplyResult {
   applied: number;
   duplicates: number;
+  /** Valid legacy ops accepted into the hash chain to advance the cursor, without materializing (e.g. pre-0.2.28 cross-pod `run_pod.*`). */
+  skipped?: number;
   rejected: { opId?: string; podId?: string; seq?: number; reason: string }[];
 }
 
@@ -224,10 +226,32 @@ interface StateRow {
 
 /** Rough JSON size of an op besides its payload: ids, HLC and two hashes. */
 const OP_ENVELOPE_BYTES = 330;
-const SETTING_ENTITY_PREFIX = "setting:";
+export const SETTING_ENTITY_PREFIX = "setting:";
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 
+/** Setting key prefixes that carry a pod's own facts: only `<podId>` may author `<prefix><podId>`. */
+export const SELF_AUTHORED_SETTING_PREFIXES = ["run_pod.", "mesh.podFacts.", "run_hub_left."] as const;
+
 export const settingEntityId = (key: string): string => `${SETTING_ENTITY_PREFIX}${key}`;
+
+/** Canonical setting key targeted by a `settings` op (from `op.entityId`, valid for upserts, patches, and deletes). */
+export function settingKeyOfOp(op: Pick<OpLogEntry, "entityId" | "payload">): string | undefined {
+  if ((op.payload as { table?: unknown }).table !== "settings") return undefined;
+  if (!op.entityId.startsWith(SETTING_ENTITY_PREFIX)) return undefined;
+  const key = op.entityId.slice(SETTING_ENTITY_PREFIX.length);
+  return key || undefined;
+}
+
+/** Returns the rightful owner pod id when `key` is a self-authored pod setting written by a different pod (`opPodId !== owner`). */
+function foreignSelfAuthoredOwner(key: string, opPodId: string): string | undefined {
+  for (const prefix of SELF_AUTHORED_SETTING_PREFIXES) {
+    if (key.startsWith(prefix)) {
+      const ownerPodId = key.slice(prefix.length);
+      if (!ownerPodId || opPodId !== ownerPodId) return ownerPodId;
+    }
+  }
+  return undefined;
+}
 
 /** `hash = sha256(prevHash + canonicalJSON(entry sans hash))` — see `OpLogEntry` in @helm/protocol. */
 export function hashOpEntry(entry: Omit<OpLogEntry, "hash">): string {
@@ -488,6 +512,13 @@ export class OpLogEngine {
         }
         this.hlcState = this.tick(decodeHlc(op.hlc));
         this.insertOp(op);
+        const canonicalSettingKey = settingKeyOfOp(op);
+        if (canonicalSettingKey && foreignSelfAuthoredOwner(canonicalSettingKey, op.podId) !== undefined) {
+          // Legacy 0.2.26/0.2.27 logs may contain a cross-pod `run_pod.*` / `mesh.podFacts.*` / `run_hub_left.*` upsert.
+          // Keep the op in `op_log` so the pod's hash chain and sync cursor advance past it without ever materializing it.
+          result.skipped = (result.skipped ?? 0) + 1;
+          continue;
+        }
         beforeProjection?.((op.payload as unknown as OpPayload).table, op.entityId);
         this.materialize(op);
         result.applied++;
@@ -683,6 +714,21 @@ export class OpLogEngine {
     }
     const state = this.db.get<{ tbl: string }>("SELECT tbl FROM sync_entity_state WHERE entity_id = ?", op.entityId);
     if (state && state.tbl !== payload.table) return `entity ${op.entityId} belongs to ${state.tbl}`;
+    if (payload.table === "settings") {
+      const canonicalKey = settingKeyOfOp(op);
+      if (!canonicalKey) return `settings entityId must start with ${SETTING_ENTITY_PREFIX} and name a non-empty key`;
+      const fields = payload.fields as Record<string, unknown>;
+      if (fields.key !== undefined && fields.key !== canonicalKey) {
+        return `settings fields.key (${String(fields.key)}) does not match entityId key (${canonicalKey})`;
+      }
+      if (op.kind === "upsert" && fields.key !== canonicalKey) {
+        return `settings upsert must include matching fields.key (${canonicalKey})`;
+      }
+      const foreignOwner = foreignSelfAuthoredOwner(canonicalKey, op.podId);
+      if (foreignOwner !== undefined && op.kind === "delete") {
+        return `setting ${canonicalKey} may only be deleted by pod ${foreignOwner || "(unknown)"}`;
+      }
+    }
     return undefined;
   }
 

@@ -64,6 +64,7 @@ import type { HubProxiedDictationProvider } from "../dictation/service";
 import type { HubLlm, HubLlmRoute, HubProxiedLlmProvider } from "../llm/router";
 import type { Desk } from "../triggers/desk";
 import { errorMessage, type Logger } from "../util/log";
+import { safeEqual } from "../util/crypto";
 import { unseenCommands } from "../apps/mcp-export";
 
 export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
@@ -110,6 +111,8 @@ export interface HubClientDeps {
   onEvent?: (event: HubQueuedEvent) => void;
   /** What the Hub lets this pod's agents use may have changed. */
   onProviders?: () => void;
+  /** The Hub address, enabled flag, key ref, or agentMode changed locally. */
+  onConfigChanged?: () => void;
   /** Called during periodic sync while connected (e.g. company setup & app updates). */
   onPeriodicSync?: () => Promise<void>;
   /** Called when the pod disconnects or leaves its Hub (`enabled: false` or switching Hubs). */
@@ -225,6 +228,8 @@ export class HubClient implements HubAgents, HubLlm {
   private providersLoading?: Promise<void>;
   private lastError: string | null = null;
   private signedOut: string | null = null;
+  /** Hub key that the Hub recently rejected with 401/403 (cleared on config change or a successful Hub answer). */
+  private refusedKey?: string;
   private lastContact: string | null = null;
   private lastSyncAt: string | null = null;
   private lastEventPollAt: string | null = null;
@@ -334,6 +339,23 @@ export class HubClient implements HubAgents, HubLlm {
     return this.active();
   }
 
+  /** True when `apiKey` was refused (401/403) by the Hub and has not been replaced or re-accepted yet. */
+  isKeyRefused(apiKey: string): boolean {
+    return !!this.refusedKey && safeEqual(this.refusedKey, apiKey);
+  }
+
+  private handleSignedOut(base: { url: string; apiKey: string }, error: string): void {
+    const now = this.active();
+    if (!now || now.url !== base.url || !safeEqual(now.apiKey, base.apiKey)) return;
+    this.refusedKey = base.apiKey;
+    this.identityCache = null;
+    this.connected = false;
+    if (this.signedOut !== error) {
+      this.signedOut = error;
+      this.deps.onSignedOut?.(error);
+    }
+  }
+
   /**
    * Zero-config Cloud Pod bootstrap: `HELM_HUB_URL` + `HELM_HUB_API_KEY` connect this pod, whatever its data says. Neither
    * is stored: settings and secrets are shared with the owner's other computers, which have a connection of their own.
@@ -343,6 +365,8 @@ export class HubClient implements HubAgents, HubLlm {
     const apiKey = env.HELM_HUB_API_KEY?.trim();
     if (!url || !apiKey) return false;
     this.envConnection = { url: normalizeUrl(url), apiKey };
+    this.refusedKey = undefined;
+    this.deps.onConfigChanged?.();
     return true;
   }
 
@@ -380,6 +404,8 @@ export class HubClient implements HubAgents, HubLlm {
         enabled: true,
       });
       this.deps.core.settings.set(HUB_SETTING_KEY, next);
+      this.refusedKey = undefined;
+      this.deps.onConfigChanged?.();
       return true;
     } catch {
       return false;
@@ -422,6 +448,8 @@ export class HubClient implements HubAgents, HubLlm {
     const { deviceId: _local, agentMode: _mode, ...shared } = mergeHubConfig(this.savedConfig(), patch);
     if (apiKey) this.storeKey(apiKey);
     this.deps.core.settings.set(HUB_SETTING_KEY, shared);
+    this.refusedKey = undefined;
+    this.deps.onConfigChanged?.();
     const next = this.getConfig();
     this.bucket.setCapacity(next.maxEventsPerMinute);
     const wasActive = current.enabled && Boolean(current.url);
@@ -493,7 +521,7 @@ export class HubClient implements HubAgents, HubLlm {
     if (unseen) throw new HelmError("conflict", `Joining also sets up commands on this computer that you have not been shown: ${unseen}. Open the link again if you agree.`);
     const link = this.joinLink(raw);
     const deviceName = (this.deps.deviceName?.() || "Helm").slice(0, 80);
-    const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName }, fetch: this.fetchImpl }).catch(joinFailed);
+    const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName, kind: "computer" }, fetch: this.fetchImpl }).catch(joinFailed);
     const before = this.apiKey();
     // Now, not at the first connection: a Hub that does not answer at once has this computer all the same.
     this.saveAccount({ hubId, url: link.hubUrl, email });
@@ -520,10 +548,32 @@ export class HubClient implements HubAgents, HubLlm {
     });
   }
 
+  async listDevices(): Promise<{ connected: boolean; hubHost?: string; devices: HubDevice[]; error?: string }> {
+    const conn = this.active();
+    if (!conn) return { connected: false, devices: [] };
+    const hubHost = hostOf(conn.url);
+    try {
+      const res = await this.request<{ keys: unknown }>(conn, "/api/me/keys");
+      return { connected: true, hubHost, devices: HubDeviceSchema.array().parse(res.keys) };
+    } catch (e) {
+      return { connected: false, hubHost, devices: [], error: redactSecrets(errorMessage(e)) };
+    }
+  }
+
   async signOutDevice(id: string): Promise<{ ok: true }> {
     return this.asHelmError(async () => {
       await this.requestJson(`/api/me/keys/${encodeURIComponent(id)}`, { method: "DELETE" });
       return { ok: true };
+    });
+  }
+
+  async renameDevice(id: string, label: string): Promise<{ device: HubDevice }> {
+    return this.asHelmError(async () => {
+      const res = await this.requestJson<{ key: unknown }>(`/api/me/keys/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: { label },
+      });
+      return { device: HubDeviceSchema.parse(res.key) };
     });
   }
 
@@ -614,6 +664,7 @@ export class HubClient implements HubAgents, HubLlm {
       if (moved()) return this.identityCache;
       this.identityCache = HubIdentitySchema.parse(identity);
       this.connected = true;
+      this.refusedKey = undefined;
       this.lastContact = this.deps.core.clock().toISOString();
       this.lastError = this.signedOut = null;
       this.saveAccount({ hubId: this.identityCache.hubId, url: base.url, email: this.identityCache.email });
@@ -623,9 +674,10 @@ export class HubClient implements HubAgents, HubLlm {
       this.connected = false;
       const error = redactSecrets(errorMessage(e));
       if (e instanceof HubHttpError && e.signedOut) {
-        this.identityCache = null;
-        if (this.signedOut !== error) this.deps.onSignedOut?.(error);
-        this.signedOut = error;
+        this.handleSignedOut(base, error);
+      } else if (e instanceof HubHttpError && (e.status === 401 || e.status === 403)) {
+        this.refusedKey = base.apiKey;
+        this.deps.onConfigChanged?.();
       }
       if (wasConnected || this.lastError !== error) this.deps.logger?.warn(wasConnected ? "hub disconnected" : "hub connect failed", { area: "hub", host: hostOf(base.url), error });
       this.lastError = error;
@@ -745,6 +797,7 @@ export class HubClient implements HubAgents, HubLlm {
       return ids.length;
     } catch (e) {
       const error = redactSecrets(errorMessage(e));
+      if (e instanceof HubHttpError && e.signedOut) this.handleSignedOut(base, error);
       if (this.lastError !== error) logger?.warn("hub event poll failed", { area: "hub", error });
       this.lastError = error;
       return 0;
@@ -897,17 +950,24 @@ export class HubClient implements HubAgents, HubLlm {
       const base = this.active();
       if (!base) return;
       const before = JSON.stringify(this.providers?.list?.items.map((p) => [p.slug, p.type, p.access?.state]));
+      let refused = false;
       try {
         const list = HubProviderListSchema.parse(await this.request<unknown>(base, "/api/providers", { timeout: { ms: 5_000, message: "Helm Hub did not answer in time" } }));
+        this.refusedKey = undefined;
         this.providers = { at: this.now(), list };
       } catch (e) {
-        const refused = e instanceof HubHttpError && (e.status === 401 || e.status === 403);
+        refused = e instanceof HubHttpError && (e.status === 401 || e.status === 403);
         const error = e instanceof HubHttpError && e.signedOut ? e.message : refused ? "Your company's server no longer accepts this computer's key. Connect again in Settings › Company." : "Your company's server isn't answering right now.";
+        if (e instanceof HubHttpError && e.signedOut) {
+          this.handleSignedOut(base, redactSecrets(e.message));
+        } else if (refused) {
+          this.refusedKey = base.apiKey;
+        }
         // A Hub that is away for a moment has not changed its mind about anything.
         this.providers = { at: this.now(), error, ...(!refused && this.providers?.list ? { list: this.providers.list } : {}) };
         this.deps.logger?.debug("hub providers unavailable", { area: "hub", error: redactSecrets(errorMessage(e)) });
       }
-      if (JSON.stringify(this.providers.list?.items.map((p) => [p.slug, p.type, p.access?.state])) !== before) this.deps.onProviders?.();
+      if (refused || JSON.stringify(this.providers.list?.items.map((p) => [p.slug, p.type, p.access?.state])) !== before) this.deps.onProviders?.();
     })().finally(() => (this.providersLoading = undefined)));
   }
 

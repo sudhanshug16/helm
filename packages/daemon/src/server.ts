@@ -25,7 +25,7 @@ import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
 import {
-  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError,
+  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, settingKeyOfOp,
   type HelmCoreOptions, type RpcContext,
 } from "@helm/core";
 import {
@@ -34,10 +34,15 @@ import {
   type ArdiaMessage,
   ClientId,
   ClientUpdateRegistration,
+  ComputerFacts,
   DEFAULT_MAIN_AGENT_ID,
   DIRECT_PROVIDER_MODELS,
   type DaemonSystemOutput,
+  HUB_SETTING_KEY,
+  type HubMeshPeer,
+  POD_FACTS_SETTING_PREFIX,
   PeerUpdateRequest,
+  RUN_POD_SETTING_PREFIX,
   UpdateRelayPath,
   encodePairCode,
   encodePhonePairUri,
@@ -46,8 +51,10 @@ import {
   PairExchangeResult,
   parsePairCode,
   parsePhonePairInput,
+  resolveComputerFacts,
   type PairedDevice,
   type PairTicketKind,
+  type PodId,
   type PodNode,
   HelmClientFrame,
   MAX_CLIP_UPLOAD_BYTES,
@@ -56,6 +63,7 @@ import {
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
+  computerProof,
   sanitizeOutboundAppText,
   toolValueBudget,
   type HelmServerFrame,
@@ -70,7 +78,8 @@ import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, networkInterfaces, platform, tmpdir } from "node:os";
 import { join } from "node:path";
-import { HARNESS_LABEL, HARNESS_SETUP, HarnessAccess, type Harness } from "./acp/access";
+import { HARNESS_LABEL, HARNESS_SETUP, HarnessAccess, hubSupportsHarness, type Harness } from "./acp/access";
+import { ANTIGRAVITY_PROXY_PREFIX, AntigravityHubProxy } from "./acp/antigravity-proxy";
 import { discoverAcpAgents } from "./acp/discover";
 import { runTiming, RunContinuity, type RunTiming } from "./continuity";
 import { Computers, harnessRuns } from "./continuity/computers";
@@ -85,12 +94,12 @@ import { registerCoreTools } from "./agents/tools";
 import { OldMemoryKeeper } from "./memory/old-memory";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
-import { authenticateMesh, authenticateOwnerInfo, isAllowedOrigin, isLoopbackAddress, isLoopbackHost, type CallerKind, type OwnerAuthResult } from "./auth";
+import { authenticateMesh, authenticateOwnerInfo, bearerOf, isAllowedOrigin, isLoopbackAddress, isLoopbackHost, isOwnHelmdHost, type AuthSource, type CallerKind, type OwnerAuthResult } from "./auth";
 import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
-import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
+import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, storeOwnerToken, type DaemonConfig, type DaemonConfigInput } from "./config";
 import { ChatTitler } from "./agents/chat-titler";
 import { InternalEvents } from "./events/internal-events";
 import { GithubConnector } from "./events/connectors/github";
@@ -127,7 +136,9 @@ import { enrichStreamEvent } from "./stream/notices";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
+import { abortableReadableStream, raceAbort } from "./util/abort-stream";
 import { DEFAULT_MAX_BODY_BYTES, limitBody, readJson } from "./util/body-limit";
+import { randomToken, safeEqual } from "./util/crypto";
 import { compressReply } from "./util/compress-reply";
 import { lockDataFolder } from "./util/data-folder-lock";
 import { escapeHtml } from "./util/html";
@@ -210,7 +221,12 @@ export interface HelmDaemonOptions {
   pairingTicketTtlMs?: number;
   /** Override wrong-guess rate limit / slowdown settings on `/api/pair/exchange` (tests). */
   pairingRateLimit?: PairingRateLimitOptions;
+  /** Override wall clock in ms (tests). */
+  now?: () => number;
 }
+
+/** Hard ceiling for how long a retired ownerToken may keep serving a pre-rotation local CLI turn on `/mcp`. */
+const RETIRED_MCP_GRACE_MAX_MS = 2 * 60 * 60 * 1000;
 
 /** One bound `Bun.serve` listener. */
 export interface DaemonListener {
@@ -223,7 +239,7 @@ export interface DaemonListener {
 
 type WsData =
   /** `local`: from this computer. */
-  | { kind: "events"; local: boolean; callerKind?: CallerKind; deviceId?: string; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
+  | { kind: "events"; local: boolean; callerKind?: CallerKind; authSource?: AuthSource; deviceId?: string; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "ardia" }
   /** Helm's former Chrome extension. */
   | { kind: "retired" }
@@ -237,7 +253,7 @@ interface EventBacklog {
   liveChars: number;
 }
 
-const CLIP_UPLOAD_PATH = "/api/clips/upload";
+export const CLIP_UPLOAD_PATH = "/api/clips/upload";
 
 /** Most a socket may have waiting (Bun's default). Past it `ws.send` drops the message and returns 0. */
 const WS_BACKPRESSURE_LIMIT = 16 * 1024 * 1024;
@@ -294,6 +310,7 @@ export class HelmDaemon {
   /** Which computers can run which harnesses and folders. */
   private readonly computers: Computers;
   /** Which login each harness runs with, and which harnesses can run here. */
+  readonly antigravityProxy: AntigravityHubProxy;
   readonly harnessAccess: HarnessAccess;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
   readonly acpModels: AcpModelRegistry;
@@ -323,6 +340,18 @@ export class HelmDaemon {
   readonly pairingRateLimiter: PairingRateLimiter;
   private readonly deviceSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
   private readonly deviceControllers = new Map<string, Set<AbortController>>();
+  /** Open `/ws` and `/ws/events` sockets authenticated with this computer's `ownerToken` (closed immediately on main-key rotation). */
+  private readonly ownerTokenSockets = new Set<ServerWebSocket<WsData>>();
+  /** Active HTTP requests authenticated with `ownerToken` (aborted immediately on main-key rotation, excluding the rotation request itself). */
+  private readonly ownerTokenControllers = new Set<AbortController>();
+  /**
+   * Per-rotation grace entries for turns that were ALREADY `running` inside a local CLI child process
+   * started by Helm at rotation time. Bounded to 2 hours max, pruned as soon as the process exits or
+   * the turn leaves `running`, scoped strictly to that turn's own thread/task, and cleared on restart.
+   */
+  private readonly retiredMcpGraces: { oldToken: string; expiresAt: number; runsByThread: Map<string, Map<string, number>> }[] = [];
+  /** Every computer returned by Hub's `/api/mesh/announce` (including Hub-only cloud containers without `advertiseUrl`). */
+  private readonly hubMeshPeers = new Map<string, HubMeshPeer>();
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
   readonly sharedPods: SharedPodConfigStore;
   readonly ardiaHub: ArdiaHub;
@@ -412,17 +441,56 @@ export class HelmDaemon {
 
     const env = opts.env ?? process.env;
     this.env = env;
+    this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env, this.logger);
+    const hubWatchers = new Set<() => void>();
+    const notifyAntigravityHubChange = () => {
+      for (const fn of [...hubWatchers]) fn();
+    };
+    this.antigravityProxy = new AntigravityHubProxy({
+      baseUrl: () => `${httpUrl(localConnectHost(this.config.host), this.port)}${ANTIGRAVITY_PROXY_PREFIX}`,
+      ownPorts: () => this.ownPorts(),
+      fetch: opts.fetch,
+      activeHub: () => {
+        if (!this.hubClient || this.hubClient.agentMode() === "never") return undefined;
+        const conn = this.hubClient.getActiveConnection();
+        if (!conn || this.hubClient.isKeyRefused(conn.apiKey)) return undefined;
+        return conn;
+      },
+      watchChanges: (onChange) => {
+        hubWatchers.add(onChange);
+        const unsubSecrets = this.secrets.subscribe((changed) => {
+          onChange();
+          const ref = this.hubClient?.getConfig().apiKeyRef ?? "";
+          const secretName = ref.startsWith("secret:") ? ref.slice("secret:".length) : undefined;
+          if (secretName && changed.has(secretName)) void this.checkHarnesses();
+        });
+        const unsubOplog = this.core.oplog.subscribe((entry) => {
+          if (settingKeyOfOp(entry) === HUB_SETTING_KEY) {
+            onChange();
+          }
+        });
+        return () => {
+          hubWatchers.delete(onChange);
+          unsubSecrets();
+          unsubOplog();
+        };
+      },
+      onHubSignedOut: (message) => {
+        void this.leaveCompany(message, { publishSignedOut: true }).catch(() => undefined);
+      },
+      logger: this.logger,
+    });
     this.harnessAccess = new HarnessAccess({
       env, clientVersion: HELMD_VERSION, logger: this.logger,
       hub: {
         agentMode: () => this.hubClient.agentMode(),
         agentProvider: (type, maxAgeMs, prefer) => this.hubClient.agentProvider(type, maxAgeMs, prefer),
       },
+      antigravityProxy: this.antigravityProxy,
       dataDir: this.config.dataDir,
       onRefused: () => void this.checkHarnesses(),
     });
     this.acpModels = new AcpModelRegistry({ access: this.harnessAccess, clientVersion: HELMD_VERSION, logger: this.logger });
-    this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env, this.logger);
     this.llm = new LlmRouter({
       secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders,
       hub: {
@@ -489,7 +557,13 @@ export class HelmDaemon {
         });
         if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
       },
-      onProviders: () => void this.checkHarnesses(),
+      onConfigChanged: () => {
+        notifyAntigravityHubChange();
+      },
+      onProviders: () => {
+        notifyAntigravityHubChange();
+        void this.checkHarnesses();
+      },
     });
     this.automationRunner = new AutomationRunner({
       store: this.automationStore,
@@ -594,8 +668,11 @@ export class HelmDaemon {
     this.meshPeers = MeshPeerStore.forDataDir(this.config.dataDir);
     this.pairingStore = new PairingStore({
       dataDir: this.config.dataDir,
+      podId: this.core.podId,
       now: () => this.core.clock().getTime(),
       replicatedSettings: this.core.settings,
+      currentOwnerTokenHash: () => hashPairingKey(this.config.ownerToken),
+      ownerTokenPinned: this.config.ownerTokenPinned,
     });
     this.pairingRateLimiter = new PairingRateLimiter({
       now: () => this.core.clock().getTime(),
@@ -657,21 +734,32 @@ export class HelmDaemon {
     });
     // Personal Automations replicated by peers land in pod-local stores (Apps replicate natively via SQLite tables).
     this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
-      if (origin !== "remote" || entry.payload.table !== "settings") return;
-      const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
-      if (key.startsWith(AUTOMATIONS_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("automations");
+      if (origin !== "remote") return;
+      const key = settingKeyOfOp(entry);
+      if (key?.startsWith(AUTOMATIONS_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("automations");
     }));
     this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
-      if (origin === "remote" && entry.payload.table === "settings" && /^updates\.(autoUpdate|repo)$/.test(String((entry.payload.fields as { key?: string } | undefined)?.key))) {
+      if (origin !== "remote") return;
+      const key = settingKeyOfOp(entry);
+      if (!key) return;
+      if (/^updates\.(autoUpdate|repo)$/.test(key)) {
         queueMicrotask(() => {
           if (this.server) this.updates.configChanged();
         });
       }
-      if (entry.payload.table === "settings") {
-        const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
-        if (key.startsWith(REPLICATED_REVOKED_PREFIX)) {
-          const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
-          if (revokedDeviceId) this.closeDeviceConnections(revokedDeviceId);
+      if (entry.kind !== "delete" && key.startsWith(REPLICATED_REVOKED_PREFIX)) {
+        const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
+        if (revokedDeviceId) {
+          if (this.pairingStore.isLocalUnrevokedLegacyDevice(revokedDeviceId)) {
+            try {
+              this.rotateOwnerTokenForLegacySignOut();
+            } catch (e) {
+              this.logger.warn("failed to rotate main key for replicated old-pairing sign-out", { error: errorMessage(e) });
+            }
+          } else {
+            this.pairingStore.applyReplicatedRevocation(revokedDeviceId);
+            this.closeDeviceConnections(revokedDeviceId);
+          }
         }
       }
     }));
@@ -802,6 +890,7 @@ export class HelmDaemon {
           const allowLoopback = !!this.opts.allowLoopbackHubMesh;
           const rawOs = platform();
           const os = rawOs === "darwin" ? "macos" : rawOs === "win32" ? "windows" : "linux";
+          const alwaysOn = env.HELM_CLOUD_POD === "1";
           return {
             podName: this.config.podName,
             advertiseUrl: !allowLoopback && isLoopbackUrl(advertised) ? "" : advertised,
@@ -809,7 +898,11 @@ export class HelmDaemon {
             os,
             arch: arch() === "arm64" ? "arm64" : "x64",
             version: HELMD_VERSION,
+            browsers: this.browser.localCapabilities(),
+            ...(this.harnessesChecked || !this.opts.probeHarnesses ? { harnesses: this.harnessAccess.list() } : {}),
+            ...(alwaysOn ? { alwaysOn: true } : {}),
             currentMeshToken: this.config.meshToken,
+            computerProof: computerProof(this.core.podId, this.config.chromeToken),
           };
         },
         applyDirectory: (directory) => this.applyHubMeshDirectory(directory),
@@ -872,24 +965,50 @@ export class HelmDaemon {
         env,
         llm: this.llm,
         refused: (preset) => this.harnessAccess.isRefused(preset),
+        viaHub: (preset) => this.hubClient.isConnected && this.hubClient.agentMode() !== "never" && hubSupportsHarness(preset),
         ...(this.harnessesChecked && { harnesses: this.harnessAccess.list() }),
       }),
+      canStandIn: (config) => {
+        if (config.provider !== "acp") return this.llm.canServe(config, { allowMock: false });
+        if (!this.harnessesChecked) return false;
+        return harnessRuns(config, {
+          env,
+          llm: this.llm,
+          refused: (preset) => this.harnessAccess.isRefused(preset),
+          harnesses: this.harnessAccess.list(),
+        });
+      },
       canPublish: (config) => harnessRuns(config, {
         env,
         llm: this.llm,
         refused: (preset) => this.harnessAccess.isRefused(preset),
         ...(this.opts.probeHarnesses && { harnesses: this.harnessAccess.list() }),
       }),
+      knownModels: (preset) => this.acpModels.cachedModels(preset),
       cloudFolder: () => {
         const cloud = this.hubSync.getStatus();
         return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
       },
+      configuredCloudFolder: () => env.HELM_CLOUD_WORKSPACE_DIR?.trim() || this.hubClient.getConfig().cloudFolderPath?.trim() || undefined,
+      knownPod: (podId) => this.isKnownPod(podId),
       alwaysOn: env.HELM_CLOUD_POD === "1",
     });
     this.computers = computers;
     this.runtime = new AgentRuntime({
       continuity: () => this.continuity,
       roleHere: (role) => computers.roleHere(role),
+      resolveStandIn: (role, thread, tried) => {
+        if (
+          role.modelConfig.provider !== "acp"
+          && !thread?.pinnedPodId
+          && !this.continuity.hasOtherComputers()
+          && this.hubClient.isConnected
+          && this.hubClient.agentMode() !== "never"
+        ) return undefined;
+        const standIn = computers.resolveStandIn(this.core.podId, role, tried);
+        return standIn ? { role: computers.roleWithStandIn(role, standIn), standIn } : undefined;
+      },
+      podName: this.config.podName,
       core: this.core,
       hub: this.hub,
       llm: this.llm,
@@ -924,13 +1043,16 @@ export class HelmDaemon {
         for (const s of inventory) if (s.access !== "not_allowed" && s.auth !== "sign-in required" && !s.tools) this.mcpClients.warmTools(s.id);
         return inventory;
       },
-      acp: {
-        mcpUrl: () => `${this.url}/mcp`,
-        ownerToken: this.config.ownerToken,
-        clientVersion: HELMD_VERSION,
-        env,
-        access: this.harnessAccess,
-      },
+      acp: (() => {
+        const daemon = this;
+        return {
+          mcpUrl: () => `${daemon.url}/mcp`,
+          get ownerToken() { return daemon.config.ownerToken; },
+          clientVersion: HELMD_VERSION,
+          env,
+          access: daemon.harnessAccess,
+        };
+      })(),
     });
     const self = this;
     this.apps.sync.attach({
@@ -1022,22 +1144,39 @@ export class HelmDaemon {
     this.memoryWriter.start();
     this.chatTitler = new ChatTitler({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger });
 
+    this.unsubs.push(this.hub.subscribe((frame) => {
+      if (frame.event.type === "run.finished" || frame.event.type === "run.updated") this.pruneRetiredMcpGraces();
+    }));
     this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
     this.rpcHandlers = this.withChatTitles(createRpcHandlers(this.core));
     this.mcpServer = new McpServer(this.core, this.tools, (threadId) => this.runtime.acp?.toolContextFor(threadId));
+    if (this.pairingStore.hasPendingLegacyRotation()) {
+      try {
+        this.rotateOwnerTokenForLegacySignOut();
+      } catch (e) {
+        this.logger.warn("failed to complete pending main-key rotation on startup", { error: errorMessage(e) });
+      }
+    }
     this.app = this.buildApp();
   }
 
   /** Single offboarding / leave-company cleanup used by sign-out, account disable, and disconnect. */
   private async leaveCompany(reason?: string, opts: { publishSignedOut?: boolean } = {}): Promise<void> {
+    this.antigravityProxy.revokeAll();
     this.apps?.runtime.purgeCache();
     try {
       await this.apps?.sync.onLeaveCompany(reason);
     } finally {
+      void this.hubClient.refreshLlm(0).then(() => this.checkHarnesses()).catch(() => undefined);
       if (opts.publishSignedOut) {
         this.hub.publish({ type: "hub.signed_out", message: reason ?? "Signed out of your company Hub." });
       }
     }
+  }
+
+  /** Re-check which local and Hub-backed harnesses this pod can offer right now. */
+  refreshHarnesses(): Promise<void> {
+    return this.checkHarnesses();
   }
 
   /** `threads.send` that also asks the Chat Titler to name a new chat after its first (waking) owner message. */
@@ -1049,7 +1188,98 @@ export class HelmDaemon {
       return res;
     };
     handlers["threads.setPod"] = async (p) => ({ thread: this.triggers.setThreadPod(p.threadId, p.podId, p.only) });
+    const listPods = handlers["mesh.pods.list"];
+    handlers["mesh.pods.list"] = async (p, ctx) => {
+      const res = await listPods(p, ctx);
+      const podNames: Record<string, string> = { ...(res.podNames ?? {}) };
+      for (const [podId, peer] of this.hubMeshPeers) {
+        if (peer.podName && !podNames[podId]) podNames[podId] = peer.podName;
+      }
+      const facts = this.computerFacts(res.pods);
+      for (const [podId, item] of Object.entries(facts)) {
+        if (item.podName && !podNames[podId]) podNames[podId] = item.podName;
+      }
+      return { ...res, podNames, computerFacts: facts };
+    };
     return handlers;
+  }
+
+  /** Publish this computer's non-secret facts (version, browsers, harnesses, OS/arch) to replicated settings. */
+  publishSelfFacts(): void {
+    const rawOs = platform();
+    const os = rawOs === "darwin" ? "macos" : rawOs === "win32" ? "windows" : "linux";
+    const alwaysOn = this.env.HELM_CLOUD_POD === "1";
+    const existing = ComputerFacts.safeParse(this.core.settings.get(`${POD_FACTS_SETTING_PREFIX}${this.core.podId}`, undefined)).data;
+    const harnesses = this.harnessesChecked || !this.opts.probeHarnesses ? this.harnessAccess.list() : existing?.harnesses;
+    const next: ComputerFacts = {
+      podId: this.core.podId,
+      podName: this.config.podName,
+      version: HELMD_VERSION,
+      os,
+      arch: arch() === "arm64" ? "arm64" : "x64",
+      browsers: this.browser.localCapabilities(),
+      ...(harnesses !== undefined ? { harnesses } : {}),
+      ...(alwaysOn ? { alwaysOn: true as const } : {}),
+    };
+    const comparable = (item: ComputerFacts | undefined) => {
+      if (!item) return null;
+      const { updatedAt: _u, lastSeenAt: _l, ...rest } = item;
+      return rest;
+    };
+    if (JSON.stringify(comparable(existing)) !== JSON.stringify(comparable(next))) {
+      this.core.settings.set(`${POD_FACTS_SETTING_PREFIX}${this.core.podId}`, {
+        ...next,
+        updatedAt: this.core.clock().toISOString(),
+      });
+    }
+  }
+
+  /** True when `podId` is this pod, a registered mesh peer, a Hub-announced peer, or a pod seen on Hub continuity. */
+  private isKnownPod(podId: string): boolean {
+    if (podId === this.core.podId) return true;
+    if (this.hubMeshPeers.has(podId)) return true;
+    if (this.core.mesh.listPods().pods.some((p) => p.id === podId)) return true;
+    return this.continuity?.knowsPod(podId) === true;
+  }
+
+  /**
+   * Resolve facts for every known computer (local pod, direct mesh pods, and Hub-known computers such as
+   * the always-on container). Replicated `run_pod.<id>` and `mesh.podFacts.<id>` rows are believed ONLY
+   * when authored by `<id>` itself and `<id>` is a known computer.
+   * Unknown fields stay `undefined` so no surface ever shows an unknown as "none".
+   */
+  computerFacts(knownPods: readonly PodNode[] = this.core.listPods().pods): Record<string, ComputerFacts> {
+    const podById = new Map(knownPods.map((pod) => [pod.id, pod]));
+    const replicatedFacts = this.core.settings.list(POD_FACTS_SETTING_PREFIX);
+    const replicatedRunPods = this.core.settings.list(RUN_POD_SETTING_PREFIX);
+
+    const ids = new Set<string>([this.core.podId]);
+    for (const pod of knownPods) ids.add(pod.id);
+    for (const peer of this.mesh.peerStates()) if (peer.podId) ids.add(peer.podId);
+    for (const podId of this.hubMeshPeers.keys()) ids.add(podId);
+    for (const c of this.core.listPods().computers) ids.add(c.podId);
+
+    const out: Record<string, ComputerFacts> = {};
+    for (const podId of ids) {
+      if (!podId) continue;
+      const factsKey = `${POD_FACTS_SETTING_PREFIX}${podId}`;
+      const runPodKey = `${RUN_POD_SETTING_PREFIX}${podId}`;
+      const parsedFacts = this.core.settings.authorOf(factsKey) === podId
+        ? ComputerFacts.safeParse(replicatedFacts[factsKey]).data
+        : undefined;
+      const runPod = this.core.settings.authorOf(runPodKey) === podId
+        ? replicatedRunPods[runPodKey]
+        : undefined;
+      const hubPeer = this.hubMeshPeers.get(podId);
+      out[podId] = resolveComputerFacts({
+        podId,
+        pod: podById.get(podId as PodId),
+        facts: parsedFacts,
+        runPod,
+        hubPeer,
+      });
+    }
+    return out;
   }
 
   /** The Hub that decides which computer works on a turn, while data syncs with it. */
@@ -1225,8 +1455,13 @@ export class HelmDaemon {
    */
   private applyHubMeshDirectory(directory: {
     meshToken: string;
-    peers: readonly { podId: string; podName: string; advertiseUrl: string }[];
+    peers: readonly HubMeshPeer[];
   }): void {
+    // Remember every computer announced on this Hub account, including Hub-only containers with no direct `advertiseUrl`.
+    this.hubMeshPeers.clear();
+    for (const peer of directory.peers) {
+      if (peer.podId) this.hubMeshPeers.set(peer.podId, peer);
+    }
     const allowLoopback = !!this.opts.allowLoopbackHubMesh;
     let tokenChanged = false;
     if (
@@ -1236,7 +1471,10 @@ export class HelmDaemon {
       directory.meshToken !== this.config.meshToken
     ) {
       this.config.meshToken = directory.meshToken;
-      storeMeshToken(this.config.dataDir, directory.meshToken);
+      storeMeshToken(this.config.dataDir, directory.meshToken, {
+        ownerToken: this.config.ownerToken,
+        chromeToken: this.config.chromeToken,
+      });
       tokenChanged = true;
       this.logger.info("adopted canonical mesh token from Helm Hub account");
     }
@@ -1388,13 +1626,21 @@ export class HelmDaemon {
     return { ok: true as const, cancelled: this.pairingStore.cancelTicket(ticketId) };
   }
 
-  /** `mesh.devices.list`: list paired phones and devices with their own revocable access tokens. */
+  /** `mesh.devices.list`: list paired phones and devices across this computer and other own computers. */
   listPairedDevices(): PairedDevice[] {
-    return this.pairingStore.listDevices();
+    const podNames = this.core.podNames();
+    podNames[this.core.podId] = this.config.podName;
+    for (const [podId, peer] of this.hubMeshPeers) {
+      if (peer.podName && !podNames[podId]) podNames[podId] = peer.podName;
+    }
+    return this.pairingStore.listDevices().map((device) => {
+      const podName = device.podName ?? (device.podId ? podNames[device.podId] : undefined);
+      return podName ? { ...device, podName } : device;
+    });
   }
 
   /** Close every open WebSocket and abort every active request belonging to a revoked device. */
-  private closeDeviceConnections(id: string): void {
+  private closeDeviceConnections(id: string, excludeController?: AbortController): void {
     const sockets = this.deviceSockets.get(id);
     if (sockets) {
       this.deviceSockets.delete(id);
@@ -1404,44 +1650,245 @@ export class HelmDaemon {
     }
     const controllers = this.deviceControllers.get(id);
     if (controllers) {
-      this.deviceControllers.delete(id);
-      for (const ac of controllers) {
+      for (const ac of [...controllers]) {
+        if (ac === excludeController) continue;
+        controllers.delete(ac);
         try { ac.abort(new Error("Device removed")); } catch { /* already aborted */ }
       }
+      if (controllers.size === 0) this.deviceControllers.delete(id);
     }
   }
 
-  /** Track an in-flight HTTP request belonging to a paired device so removing the device aborts it immediately. */
-  private trackDeviceSignal(deviceId: string | undefined, upstream?: AbortSignal): { signal: AbortSignal | undefined; release: () => void } {
-    if (!deviceId) return { signal: upstream, release: () => {} };
+  /** Track an in-flight HTTP request belonging to a paired device or owner-token caller so revocation/rotation aborts it immediately. */
+  private trackRequestSignal(
+    opts: { deviceId?: string; ownerToken?: boolean },
+    upstream?: AbortSignal,
+  ): { signal: AbortSignal | undefined; controller?: AbortController; release: () => void } {
+    if (!opts.deviceId && !opts.ownerToken) return { signal: upstream, release: () => {} };
     const ac = new AbortController();
     const onUpstream = () => ac.abort(upstream?.reason);
     if (upstream) {
       if (upstream.aborted) ac.abort(upstream.reason);
       else upstream.addEventListener("abort", onUpstream, { once: true });
     }
-    let set = this.deviceControllers.get(deviceId);
-    if (!set) {
-      set = new Set();
-      this.deviceControllers.set(deviceId, set);
+    if (opts.deviceId) {
+      let set = this.deviceControllers.get(opts.deviceId);
+      if (!set) {
+        set = new Set();
+        this.deviceControllers.set(opts.deviceId, set);
+      }
+      set.add(ac);
     }
-    set.add(ac);
+    if (opts.ownerToken) {
+      this.ownerTokenControllers.add(ac);
+    }
     return {
       signal: ac.signal,
+      controller: ac,
       release: () => {
         upstream?.removeEventListener("abort", onUpstream);
-        const cur = this.deviceControllers.get(deviceId);
-        cur?.delete(ac);
-        if (cur && cur.size === 0) this.deviceControllers.delete(deviceId);
+        if (opts.deviceId) {
+          const cur = this.deviceControllers.get(opts.deviceId);
+          cur?.delete(ac);
+          if (cur && cur.size === 0) this.deviceControllers.delete(opts.deviceId);
+        }
+        if (opts.ownerToken) {
+          this.ownerTokenControllers.delete(ac);
+        }
       },
     };
   }
 
-  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it. */
-  removePairedDevice(id: string) {
-    const removed = this.pairingStore.removeDevice(id);
-    this.closeDeviceConnections(id);
-    return { ok: true as const, removed, devices: this.pairingStore.listDevices() };
+  /** Currently `running` turns on THIS pod that are actively executing inside a live local CLI process started by Helm. */
+  private liveCliRunPids(): Map<string, number> {
+    const live = new Map<string, number>();
+    for (const proc of this.runtime.harnessProcesses()) {
+      if (!(proc.pid > 0)) continue;
+      for (const runId of proc.runIds) {
+        const run = this.core.runs.get(runId);
+        if (run && run.podId === this.core.podId && run.status === "running") {
+          live.set(runId, proc.pid);
+        }
+      }
+    }
+    return live;
+  }
+
+  /** Drop expired graces and any pre-rotation turn whose local CLI process ended or left `running`. */
+  private pruneRetiredMcpGraces(): void {
+    const now = (this.opts.now ?? Date.now)();
+    const live = this.liveCliRunPids();
+    for (let i = this.retiredMcpGraces.length - 1; i >= 0; i--) {
+      const grace = this.retiredMcpGraces[i]!;
+      if (now >= grace.expiresAt) {
+        this.retiredMcpGraces.splice(i, 1);
+        continue;
+      }
+      for (const [threadId, runPids] of grace.runsByThread) {
+        for (const [runId, pid] of [...runPids]) {
+          if (live.get(runId) !== pid) {
+            runPids.delete(runId);
+          }
+        }
+        if (runPids.size === 0) grace.runsByThread.delete(threadId);
+      }
+      if (grace.runsByThread.size === 0) this.retiredMcpGraces.splice(i, 1);
+    }
+  }
+
+  /**
+   * Rotate this computer's main key (`ownerToken`) so every phone paired the old way is signed out immediately.
+   *
+   * Ordering is crash-safe: `<dataDir>/credentials.json` is written atomically and flushed FIRST.
+   * - Crash before rename: old key remains intact on disk and keeps working on restart.
+   * - Crash after rename: new key is intact on disk, and on restart `PairingStore` sees the hash change
+   *   and clears every stale old-pairing row automatically.
+   * Never leaves the computer with no working key.
+   */
+  rotateOwnerTokenForLegacySignOut(excludeController?: AbortController): { rotated: boolean; revokedIds: string[] } {
+    if (this.config.ownerTokenPinned) throw new HelmError("conflict", "This computer's key is set from outside (HELM_TOKEN). Change it there.");
+    if (!this.pairingStore.hasLocalUnrevokedLegacyDevice()) {
+      return { rotated: false, revokedIds: [] };
+    }
+    const oldToken = this.config.ownerToken;
+    const newToken = randomToken();
+    storeOwnerToken(this.config.dataDir, newToken, {
+      chromeToken: this.config.chromeToken,
+      meshToken: this.config.meshToken,
+    });
+
+    const liveCliRuns = this.liveCliRunPids();
+    if (liveCliRuns.size > 0) {
+      const runsByThread = new Map<string, Map<string, number>>();
+      for (const [runId, pid] of liveCliRuns) {
+        const run = this.core.runs.get(runId);
+        if (!run) continue;
+        let map = runsByThread.get(run.threadId);
+        if (!map) {
+          map = new Map();
+          runsByThread.set(run.threadId, map);
+        }
+        map.set(runId, pid);
+      }
+      if (runsByThread.size > 0) {
+        const now = (this.opts.now ?? Date.now)();
+        this.retiredMcpGraces.push({ oldToken, expiresAt: now + RETIRED_MCP_GRACE_MAX_MS, runsByThread });
+      }
+    }
+    this.config.ownerToken = newToken;
+
+    // Cut off every open WebSocket and in-flight HTTP request authenticated with the old ownerToken.
+    for (const ws of [...this.ownerTokenSockets]) {
+      this.ownerTokenSockets.delete(ws);
+      try { ws.close(4001, "Main key rotated"); } catch { /* closing */ }
+    }
+    for (const ac of [...this.ownerTokenControllers]) {
+      if (ac === excludeController) continue;
+      this.ownerTokenControllers.delete(ac);
+      try { ac.abort(new Error("Main key rotated")); } catch { /* already aborted */ }
+    }
+    // Close `/ws/desktop` so the Blood app immediately reconnects with the new credentials.json token and updates helm.json.
+    this.appLink.disconnectForTokenRotation();
+    // Close any `/ws/chrome-ext` session authenticated with the old ownerToken (leaving `chromeToken` sessions untouched).
+    this.ardiaHub.disconnectByToken(oldToken);
+
+    const revokedIds = this.pairingStore.revokeAllLocalLegacyDevices();
+    if (this.hubSync.active) void this.hubSync.syncOps().catch(() => undefined);
+    this.logger.info("rotated main key to sign out old full-access pairings", { revokedCount: revokedIds.length });
+    return { rotated: true, revokedIds };
+  }
+
+  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it (rotating the main key only when an unrevoked local legacy pairing exists in this computer's own pairing.sqlite, and forwarding to the owning computer when remote). */
+  async removePairedDevice(
+    id: string,
+    excludeController?: AbortController,
+  ): Promise<{ ok: true; removed: boolean; pending?: boolean; pendingPodId?: PodId; revokedIds?: string[]; devices: PairedDevice[] }> {
+    if (this.pairingStore.isLocalUnrevokedLegacyDevice(id)) {
+      const { revokedIds } = this.rotateOwnerTokenForLegacySignOut(excludeController);
+      return {
+        ok: true as const,
+        removed: revokedIds.length > 0,
+        revokedIds,
+        devices: this.listPairedDevices(),
+      };
+    }
+    const meta = this.pairingStore.getDeviceMeta(id);
+    if (meta.legacyFullAccess && (!meta.podId || meta.podId === this.core.podId)) {
+      // Already revoked local legacy pairing, or forged/stale replicated legacy row claiming this pod: harmless no-op.
+      return {
+        ok: true as const,
+        removed: false,
+        devices: this.listPairedDevices(),
+      };
+    }
+
+    const res = this.pairingStore.removeDevice(id);
+    this.closeDeviceConnections(id, excludeController);
+    let pending = false;
+    let pendingPodId: PodId | undefined;
+    let revokedIds: string[] | undefined;
+
+    if (!res.local && res.podId && res.podId !== this.core.podId) {
+      if (res.legacyFullAccess) {
+        this.pairingStore.markRemoteLegacyPending(res.podId);
+      }
+      const peerUrl =
+        this.mesh.peerStates().find((p) => p.podId === res.podId)?.baseUrl ??
+        this.core.listPods().pods.find((p) => p.id === res.podId)?.baseUrl ??
+        this.hubMeshPeers.get(res.podId)?.advertiseUrl;
+      let confirmed = false;
+      if (peerUrl && this.config.meshToken) {
+        try {
+          const doFetch = this.opts.fetch ?? globalThis.fetch.bind(globalThis);
+          const remote = await doFetch(`${peerUrl.replace(/\/$/, "")}/api/rpc`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${this.config.meshToken}`,
+            },
+            body: JSON.stringify({ id: `rm-dev-${Date.now()}`, method: "mesh.devices.remove", params: { id } }),
+            signal: AbortSignal.timeout(4_000),
+          });
+          if (remote.ok) {
+            const parsed = (await remote.json().catch(() => undefined)) as { ok?: boolean; result?: { revokedIds?: string[] } } | undefined;
+            if (parsed?.ok) {
+              this.pairingStore.ackRevocation(id, res.podId);
+              if (Array.isArray(parsed.result?.revokedIds)) {
+                revokedIds = parsed.result.revokedIds;
+                for (const rid of revokedIds) this.pairingStore.ackRevocation(rid, res.podId);
+              }
+              confirmed = true;
+            }
+          }
+        } catch {
+          // Remote computer is offline or unreachable directly; replicated tombstone will apply when it is back.
+        }
+      }
+      if (!confirmed) {
+        pending = true;
+        pendingPodId = res.podId;
+      }
+      if (this.hubSync.active) void this.hubSync.syncOps().catch(() => undefined);
+    }
+
+    return {
+      ok: true as const,
+      removed: res.removed,
+      ...(pending ? { pending: true, pendingPodId } : {}),
+      ...(revokedIds ? { revokedIds } : {}),
+      devices: this.listPairedDevices(),
+    };
+  }
+
+  /** `mesh.devices.rename`: update a paired device's name (and optional clientId/proof when called by the device itself). */
+  renamePairedDevice(
+    id: string,
+    name: string,
+    opts: { auto?: boolean; clientId?: string; clientProof?: string; isSelf?: boolean } = {},
+  ) {
+    const res = this.pairingStore.renameDevice(id, name, opts);
+    if (res.conflict) throw new HelmError("conflict", res.conflict);
+    return { ok: true as const, updated: res.updated, devices: this.listPairedDevices() };
   }
 
   /**
@@ -1553,7 +2000,10 @@ export class HelmDaemon {
       run.done.catch((e) => this.logger.warn("initial mesh backfill failed", { peer: peerUrl, error: errorMessage(e) }));
     }
     if (meshTokenChanged) {
-      storeMeshToken(this.config.dataDir, this.config.meshToken);
+      storeMeshToken(this.config.dataDir, this.config.meshToken, {
+        ownerToken: this.config.ownerToken,
+        chromeToken: this.config.chromeToken,
+      });
       if (this.config.meshTokenPinned) {
         this.logger.warn("joined a mesh with a new token, but HELM_MESH_TOKEN pins the old one at startup; update it to keep this pairing after a restart");
       }
@@ -1820,6 +2270,7 @@ export class HelmDaemon {
     this.apps.runtime.startSchemaWatch();
     await Promise.all([this.cdpBrowser.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
+    this.publishSelfFacts();
     this.reconcileMesh();
     this.syncSharedPods();
     this.startTailscaleWatch();
@@ -1868,9 +2319,11 @@ export class HelmDaemon {
           const next = JSON.stringify(await this.harnessAccess.refresh());
           this.harnessesChecked = true;
           if (next !== before) this.mesh.registerSelf();
+          this.computers.publish();
           if (!wasChecked || next !== before) {
-            this.computers.publish();
+            this.publishSelfFacts();
             this.continuity.news();
+            if (this.hubSync.active) void this.hubSync.announceMesh().catch(() => undefined);
           }
         } catch (e) {
           this.logger.warn("harness check failed", { error: errorMessage(e) });
@@ -1946,6 +2399,7 @@ export class HelmDaemon {
     this.autoCorrector.stop();
     this.runtime.stop();
     this.harnessAccess.stop();
+    this.antigravityProxy.stop();
     this.secretRequests.stop();
     this.mesh.stop();
     this.triggers.stop();
@@ -1998,7 +2452,13 @@ export class HelmDaemon {
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
-      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), callerKind: auth.callerKind, deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
+      if (auth.authSource === "owner_token" && metadata.success && metadata.data.clientKind === "mobile") {
+        this.pairingStore.recordLegacyFullAccessPhone({
+          name: metadata.data.hostname,
+          clientId: metadata.data.clientId,
+        });
+      }
+      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), callerKind: auth.callerKind, authSource: auth.authSource, deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -2087,6 +2547,9 @@ export class HelmDaemon {
       }
       set.add(ws);
     }
+    if (ws.data.kind === "events" && ws.data.authSource === "owner_token") {
+      this.ownerTokenSockets.add(ws);
+    }
     this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId, seq: this.hub.lastSeq });
   }
 
@@ -2174,6 +2637,9 @@ export class HelmDaemon {
         set?.delete(ws);
         if (set && set.size === 0) this.deviceSockets.delete(data.deviceId);
       }
+      if (data.authSource === "owner_token") {
+        this.ownerTokenSockets.delete(ws);
+      }
       if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
     }
   }
@@ -2214,9 +2680,45 @@ export class HelmDaemon {
 
     // Before every route, so none can read a body without a limit.
     app.use("*", limitBody((path) =>
-      path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own
+      path === CLIP_UPLOAD_PATH || path === ANTIGRAVITY_PROXY_PREFIX || path.startsWith(`${ANTIGRAVITY_PROXY_PREFIX}/`) ? Infinity // route enforces its own after auth
       : path === "/api/files/content" ? MAX_SYNC_FILE_BYTES
       : DEFAULT_MAX_BODY_BYTES));
+
+    const trackedByReq = new WeakMap<Request, { signal?: AbortSignal; controller?: AbortController; release: () => void }>();
+
+    // Single enforcement point for in-flight HTTP request & stream cancellation: whenever any route
+    // authenticates via `requireRoute`, rotating the main key or signing out that device immediately
+    // aborts its upload/async work AND cuts off any outgoing streaming response body.
+    app.use("*", async (c, next) => {
+      try {
+        await next();
+      } finally {
+        const tracked = trackedByReq.get(c.req.raw);
+        if (tracked) {
+          if (tracked.controller?.signal.aborted) {
+            tracked.release();
+            c.res = new Response(
+              new ReadableStream<Uint8Array>({
+                start(ctrl) {
+                  ctrl.error(tracked.controller!.signal.reason ?? new Error("Auth revoked"));
+                },
+              }),
+              { status: 401 },
+            );
+          } else if (tracked.signal && c.res?.body && c.req.path !== "/api/rpc") { // an RPC reply is complete in memory: it keeps its length
+            const origRes = c.res;
+            const origBody = origRes.body!;
+            c.res = new Response(abortableReadableStream(origBody, tracked.signal, tracked.release), {
+              status: origRes.status,
+              statusText: origRes.statusText,
+              headers: origRes.headers,
+            });
+          } else {
+            tracked.release();
+          }
+        }
+      }
+    });
 
     const verifyDeviceToken = (token: string) => this.pairingStore.verifyDeviceToken(token);
     const ownerInfo = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}): OwnerAuthResult =>
@@ -2226,11 +2728,26 @@ export class HelmDaemon {
       c: Context<Env>,
       route: DeclaredRouteKey,
       opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {},
-    ): { ok: true; auth: OwnerAuthResult } | { ok: false; res: Response } => {
+    ): { ok: true; auth: OwnerAuthResult; signal?: AbortSignal; controller?: AbortController } | { ok: false; res: Response } => {
       const check = checkCallerRouteAccess(route, ownerInfo(c, opts));
       if (!check.ok) return { ok: false, res: c.json({ error: check.error }, check.status) };
-      return { ok: true, auth: check.auth };
+      let tracked = trackedByReq.get(c.req.raw);
+      if (!tracked && (check.auth.device?.id || check.auth.authSource === "owner_token")) {
+        tracked = this.trackRequestSignal(
+          { deviceId: check.auth.device?.id, ownerToken: check.auth.authSource === "owner_token" },
+          c.req.raw.signal,
+        );
+        trackedByReq.set(c.req.raw, tracked);
+      }
+      return { ok: true, auth: check.auth, signal: tracked?.signal ?? c.req.raw.signal, controller: tracked?.controller };
     };
+
+    /* -------------- Internal loopback Gemini proxy for `agy` -------------- */
+    const handleAntigravityProxy = (c: Context<Env>) => {
+      // Token auth runs before any body byte is read or connection timer is extended (`onActivity`).
+      return this.antigravityProxy.handle(c.req.raw, c.env?.ip, { onActivity: () => c.env?.allowSecretWait?.() });
+    };
+    app.all(`${ANTIGRAVITY_PROXY_PREFIX}/*`, handleAntigravityProxy);
 
     /* ---------------------- One-time pairing exchange --------------------- */
     const isHelmPairOrigin = (origin: string | null, host: string | null): boolean =>
@@ -2264,7 +2781,14 @@ export class HelmDaemon {
           return c.json({ error: "Too many wrong pairing attempts. Wait a moment and try again." }, 429);
         }
       }
-      const outcome = this.pairingStore.exchangeTicket(parsed.data.ticket, parsed.data.deviceName, parsed.data.kind);
+      const outcome = this.pairingStore.exchangeTicket(
+        parsed.data.ticket,
+        parsed.data.deviceName,
+        parsed.data.kind,
+        undefined,
+        parsed.data.clientId,
+        parsed.data.clientProof,
+      );
       if (!outcome.ok) {
         const rl = this.pairingRateLimiter.recordFailure(ip, ticketKey);
         if (rl.delayMs > 0) {
@@ -2348,8 +2872,9 @@ export class HelmDaemon {
       // Bun's idle timeout would end a slow upload that is still arriving; `receiveUpload` notices a dead one itself.
       c.env?.allowSecretWait?.();
       try {
-        return c.json({ clip: await this.clips.receiveUpload(c.req.raw) }, 201);
+        return c.json({ clip: await this.clips.receiveUpload(c.req.raw, gate.signal) }, 201);
       } catch (e) {
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         this.logger.warn("clip upload failed", { area: "clips", error: errorMessage(e) });
         return c.json({ error: errorMessage(e) }, e instanceof ClipUploadError ? e.status : 400);
       }
@@ -2363,7 +2888,8 @@ export class HelmDaemon {
       if (Number(c.req.header("content-length") ?? 0) > MAX_ATTACHMENT_BYTES + 64 * 1024) return c.json({ error: new AttachmentTooLargeError().message }, 413);
       c.env?.allowSecretWait?.();
       try {
-        const form = await c.req.formData();
+        const form = await raceAbort(c.req.formData(), gate.signal);
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         const file = form.get("file");
         if (!(file instanceof Blob)) return c.json({ error: "missing file" }, 400);
         if (file.size > MAX_ATTACHMENT_BYTES) throw new AttachmentTooLargeError();
@@ -2371,13 +2897,16 @@ export class HelmDaemon {
           const value = form.get(field);
           return typeof value === "string" && value.trim() ? value : undefined;
         };
+        const bytes = new Uint8Array(await raceAbort(file.arrayBuffer(), gate.signal));
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         const attachment = this.attachments.save({
-          bytes: new Uint8Array(await file.arrayBuffer()),
+          bytes,
           name: text("name") ?? (file as File).name ?? "",
           mimeType: text("mimeType") ?? file.type,
         });
         return c.json({ attachment }, 201);
       } catch (e) {
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         if (isDiskFullError(e)) return c.json({ error: DISK_FULL_MESSAGE }, 507);
         return c.json({ error: errorMessage(e) }, e instanceof AttachmentTooLargeError ? 413 : 400);
       }
@@ -2456,12 +2985,16 @@ export class HelmDaemon {
       const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
       if (!abs) return c.json({ error: "invalid file path" }, 400);
       const bodyArriving = c.env?.bodyArriving;
-      const body = c.req.raw.body;
+      const rawBody = c.req.raw.body;
+      const body = rawBody && gate.signal ? abortableReadableStream(rawBody, gate.signal) : rawBody;
       const chunks = async function* () {
+        if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
         for await (const chunk of body ?? []) {
+          if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
           bodyArriving?.();
           yield chunk;
         }
+        if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
       };
       let claimed = false;
       let taken = false;
@@ -2469,6 +3002,7 @@ export class HelmDaemon {
         this.hubSync.requireCloudFolder();
         const sizeBytes = await saveFile(abs, chunks(), {
           beforeReplace: () => {
+            if (gate.signal?.aborted) throw gate.signal.reason ?? new Error("Auth revoked");
             this.hubSync.requireCloudFolder();
             claimed ||= claimNewFile(abs); // once: this runs again when Windows has the file locked
             taken = !claimed;
@@ -2479,6 +3013,7 @@ export class HelmDaemon {
         return c.json({ ok: true, path: clean, sizeBytes }, 201);
       } catch (e) {
         if (claimed) rmSync(abs, { force: true });
+        if (gate.signal?.aborted) return c.json({ error: "unauthorized" }, 401);
         if (isDiskFullError(e)) return c.json({ error: DISK_FULL_MESSAGE }, 507);
         return c.json({ error: errorMessage(e), exists: taken || undefined }, 409);
       }
@@ -2652,22 +3187,24 @@ export class HelmDaemon {
         c.env?.allowSecretWait?.();
       }
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
-      const tracked = this.trackDeviceSignal(auth.device?.id, c.req.raw.signal);
-      let response;
-      try {
-        response = await handleRpc(this, body, {
-          actorId: "owner",
-          actorType: "owner",
-          actorName: "Owner",
-          updateClientId: clientId.success ? clientId.data : undefined,
-          signal: tracked.signal,
-          local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
-          callerKind: auth.callerKind,
-          deviceId: auth.device?.id,
+      const reqId = (body as { id?: unknown } | null)?.id;
+      if (auth.authSource === "owner_token" && typeof reqId === "string" && reqId.startsWith("mobile-")) {
+        this.pairingStore.recordLegacyFullAccessPhone({
+          name: c.req.header("x-helm-device-name")?.trim() || undefined,
+          clientId: clientId.success ? clientId.data : undefined,
         });
-      } finally {
-        tracked.release();
       }
+      const response = await handleRpc(this, body, {
+        actorId: "owner",
+        actorType: "owner",
+        actorName: "Owner",
+        updateClientId: clientId.success ? clientId.data : undefined,
+        signal: gate.signal,
+        requestController: gate.controller,
+        local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
+        callerKind: auth.callerKind,
+        deviceId: auth.device?.id,
+      });
       const status = response.id ? 200 : 400;
       if (!isCompressible(call?.method) || isLocalCaller(c.req.raw.headers, c.env?.ip, this.tailscaleIp)) return c.json(response, status);
       return gzipJson(response, status, c.req.header("accept-encoding") ?? null);
@@ -2696,8 +3233,35 @@ export class HelmDaemon {
     /* --------------------------------- MCP -------------------------------- */
     app.all("/mcp", async (c) => {
       const gate = requireRoute(c, "ALL /mcp");
-      if (!gate.ok) return gate.res;
-      return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait);
+      if (gate.ok) {
+        return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait);
+      }
+      // After a main-key rotation, the old key works ONLY for turns that were ALREADY `running` in a local
+      // CLI process started by Helm at rotation time, for at most 2 hours and ending with that process,
+      // strictly scoped to that turn's own thread and task (everything else: 401).
+      if (gate.res.status === 401) {
+        this.pruneRetiredMcpGraces();
+        const bearer = bearerOf(c.req.raw);
+        const threadId = c.req.header("x-helm-thread")?.trim();
+        const loopback = isLoopbackAddress(c.env?.ip);
+        const ownHost = isOwnHelmdHost(c.req.header("host") ?? null, this.ownPorts());
+        const hasOrigin = Boolean(c.req.header("origin"));
+        const hasFetchSite = Boolean(c.req.header("sec-fetch-site"));
+        if (loopback && ownHost && !hasOrigin && !hasFetchSite && bearer && threadId) {
+          const grace = this.retiredMcpGraces.find((g) => safeEqual(g.oldToken, bearer));
+          const runPids = grace?.runsByThread.get(threadId);
+          const runId = runPids ? runPids.keys().next().value : undefined;
+          if (runId) {
+            const run = this.core.runs.get(runId);
+            const thread = this.core.getThread(threadId);
+            const taskId = run?.taskId ?? thread?.taskId ?? undefined;
+            return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait, {
+              retiredTurn: { threadId, runId, ...(taskId ? { taskId } : {}) },
+            });
+          }
+        }
+      }
+      return gate.res;
     });
 
     /* ------------------------------ Android ------------------------------- */
@@ -2705,6 +3269,11 @@ export class HelmDaemon {
       const gate = requireRoute(c, route, { requireBearer: true });
       if (!gate.ok) return { ok: false, res: gate.res };
       if ((c.req.header("x-helm-scope") ?? "owner") !== "owner") return { ok: false, res: unauthorized(c) };
+      if (gate.auth.authSource === "owner_token") {
+        this.pairingStore.recordLegacyFullAccessPhone({
+          name: c.req.header("x-helm-device-name")?.trim() || undefined,
+        });
+      }
       return { ok: true };
     };
     app.post("/api/events/android", async (c) => {

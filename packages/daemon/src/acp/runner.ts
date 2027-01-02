@@ -255,7 +255,10 @@ export class AcpRunner {
     this.unsubscribeRole?.();
     clearInterval(this.sweepTimer);
     for (const turn of this.turnsByRun.values()) this.releaseTurn(turn);
-    for (const c of this.conns.values()) c.proc.kill();
+    for (const c of this.conns.values()) {
+      c.proc.kill();
+      c.login.release?.();
+    }
     this.conns.clear();
     this.sessions.clear();
   }
@@ -347,7 +350,9 @@ export class AcpRunner {
 
   /** Every harness process, with the runs it works on now. */
   processes(): { pid: number; runIds: string[] }[] {
-    const own = [...this.conns.values()].map((c) => ({ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }));
+    const own = [...this.conns.values()]
+      .filter((c) => c.proc.alive)
+      .map((c) => ({ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }));
     return [...own, ...this.codex.processes(), ...this.claude.processes()];
   }
 
@@ -373,7 +378,10 @@ export class AcpRunner {
     if (!turn) return;
     this.releaseTurn(turn);
     const conn = [...this.conns.values()].find((c) => [...c.turns.values()].includes(turn));
-    if (conn) killTrees([conn.proc.pid]);
+    if (conn) {
+      conn.login.release?.();
+      killTrees([conn.proc.pid]);
+    }
   }
 
   /**
@@ -604,53 +612,58 @@ export class AcpRunner {
   }
 
   private async openSession(input: AcpTurnInput, login: HarnessLaunch): Promise<Session> {
-    const resolved = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, login.env);
-    const launch = { ...resolved, args: [...resolved.args, ...login.args] };
-    const key = JSON.stringify([
-      launch.command,
-      launch.args,
-      launch.cwd,
-      login.login,
-      input.role.id,
-      input.role.systemInstructions,
-      input.role.allowedTools,
-      input.role.allowedMcpServers,
-      promptKey(input.system),
-    ]);
-    const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key === key && existing.conn.proc.alive && sameLaunch(existing.conn.login, login)) {
-      if (existing.model === input.role.modelConfig.model && existing.effort === input.role.modelConfig.effort) return existing;
-      if (await this.trySwitchSessionModel(existing, input.role)) return existing;
-    }
-    if (existing) this.dropAcpSession(input.thread.id);
-
-    const conn = await this.connection(launch, login);
-    let res: AcpNewSessionResult;
+    let adopted = false;
     try {
-      res = await acp.newSession(conn.proc, launch.cwd, this.mcpServersFor(conn, input.thread));
-    } catch (e) {
-      if (e instanceof AcpRpcError && e.code === ACP_ERRORS.authRequired) {
-        const methods = (conn.init.authMethods ?? []).map((m) => m.name || m.id).join(", ");
-        throw new Error(`${launch.label} needs you to sign in first${methods ? ` (${methods})` : ""}: run it once in a terminal and log in.`);
+      const resolved = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, login.env);
+      const launch = { ...resolved, args: [...resolved.args, ...login.args] };
+      const key = JSON.stringify([
+        launch.command,
+        launch.args,
+        launch.cwd,
+        login.login,
+        input.role.id,
+        input.role.systemInstructions,
+        input.role.allowedTools,
+        input.role.allowedMcpServers,
+        promptKey(input.system),
+      ]);
+      const existing = this.sessions.get(input.thread.id);
+      if (existing && existing.key === key && existing.conn.proc.alive && sameLaunch(existing.conn.login, login)) {
+        if (existing.model === input.role.modelConfig.model && existing.effort === input.role.modelConfig.effort) return existing;
+        if (await this.trySwitchSessionModel(existing, input.role)) return existing;
       }
-      throw e;
+      if (existing) this.dropAcpSession(input.thread.id);
+
+      const conn = await this.connection(launch, login, () => { adopted = true; });
+      let res: AcpNewSessionResult;
+      try {
+        res = await acp.newSession(conn.proc, launch.cwd, this.mcpServersFor(conn, input.thread));
+      } catch (e) {
+        if (e instanceof AcpRpcError && e.code === ACP_ERRORS.authRequired) {
+          const methods = (conn.init.authMethods ?? []).map((m) => m.name || m.id).join(", ");
+          throw new Error(`${launch.label} needs you to sign in first${methods ? ` (${methods})` : ""}: run it once in a terminal and log in.`);
+        }
+        throw e;
+      }
+      if (!res?.sessionId) throw new Error(`${launch.label}: session/new returned no sessionId`);
+      const session: Session = {
+        ...newCursor(),
+        key,
+        conn,
+        sessionId: res.sessionId,
+        caps: { configOptions: res.configOptions, models: res.models, modes: res.modes },
+        model: input.role.modelConfig.model,
+        effort: input.role.modelConfig.effort,
+        lastCostUsd: 0,
+        lastUsed: Date.now(),
+      };
+      conn.sessions.add(res.sessionId);
+      this.sessions.set(input.thread.id, session);
+      await this.applyModelConfig(session, res, input.role);
+      return session;
+    } finally {
+      if (!adopted) login.release?.();
     }
-    if (!res?.sessionId) throw new Error(`${launch.label}: session/new returned no sessionId`);
-    const session: Session = {
-      ...newCursor(),
-      key,
-      conn,
-      sessionId: res.sessionId,
-      caps: { configOptions: res.configOptions, models: res.models, modes: res.modes },
-      model: input.role.modelConfig.model,
-      effort: input.role.modelConfig.effort,
-      lastCostUsd: 0,
-      lastUsed: Date.now(),
-    };
-    conn.sessions.add(res.sessionId);
-    this.sessions.set(input.thread.id, session);
-    await this.applyModelConfig(session, res, input.role);
-    return session;
   }
 
   /** Switch model or reasoning effort on a live ACP session in-place; returns false if a fresh session is needed. */
@@ -746,12 +759,13 @@ export class AcpRunner {
     ];
   }
 
-  private connection(launch: AcpLaunch, login: HarnessLaunch): Promise<Conn> {
+  private connection(launch: AcpLaunch, login: HarnessLaunch, onAdopt: () => void): Promise<Conn> {
     const key = JSON.stringify([launch.command, launch.args, launch.cwd, login.login, login.key]);
     const live = this.conns.get(key);
     if (live?.proc.alive) return Promise.resolve(live);
     const pending = this.connecting.get(key);
     if (pending) return pending;
+    onAdopt();
     const p = this.spawn(key, launch, login).finally(() => this.connecting.delete(key));
     this.connecting.set(key, p);
     return p;
@@ -773,6 +787,7 @@ export class AcpRunner {
         },
       },
       onExit: ({ code, stderr }) => {
+        login.release?.();
         if (this.conns.get(key) === conn) this.conns.delete(key);
         for (const [threadId, s] of this.sessions) if (s.conn === conn) this.sessions.delete(threadId);
         logger.info("acp agent exited", { area: "harness", harness: "acp", command: launch.command, code, durationMs: Date.now() - spawnedAt, stderr: stderr.slice(-500) });
@@ -783,11 +798,13 @@ export class AcpRunner {
       conn.init = await acp.initialize(proc, clientVersion);
     } catch (e) {
       proc.kill();
+      login.release?.();
       logger.warn("acp agent failed to initialize", { area: "harness", harness: "acp", command: launch.command, error: errorMessage(e) });
       throw new Error(`${launch.label} failed to initialize over ACP: ${errorMessage(e)}`);
     }
     if (conn.init.protocolVersion !== 1) {
       proc.kill();
+      login.release?.();
       throw new Error(`${launch.label} speaks ACP protocol ${conn.init.protocolVersion}; Helm supports 1`);
     }
     this.conns.set(key, conn);
@@ -810,6 +827,7 @@ export class AcpRunner {
       if (!c.sessions.size && !c.turns.size && now - c.lastUsed > idleMs) {
         this.conns.delete(key);
         c.proc.kill();
+        c.login.release?.();
       }
     }
   }

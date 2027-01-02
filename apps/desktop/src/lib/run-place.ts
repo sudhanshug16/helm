@@ -1,4 +1,4 @@
-import { isTerminalRunStatus, NOBODY, RUN_CHECKING_TEXT, RUN_CHECKING_WHY, runWaitingText, type AgentRun, type PodId, type RunPlacement, type ThreadMessage } from "@helm/protocol";
+import { isTerminalRunStatus, NOBODY, RUN_CHECKING_TEXT, RUN_CHECKING_WHY, runWaitingForComputer, runWaitingText, type AgentRole, type AgentRun, type PodId, type RunPlacement, type ThreadMessage } from "@helm/protocol";
 import type { HelmState } from "../store/useHelmStore";
 import { podMachineLabel, type PodLabelState } from "./pod-config";
 
@@ -44,18 +44,20 @@ export function waitingComputerForRun(state: Pick<HelmState, "computers" | "conn
 }
 
 /** Why nothing happens in this run now, when that is about computers. */
-export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): RunPauseInfo | undefined {
+export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & { roles?: readonly Pick<AgentRole, "id" | "modelConfig">[] } & PodLabelState, run: AgentRun | undefined): RunPauseInfo | undefined {
   if (!run || isTerminalRunStatus(run.status)) return undefined;
   if (state.checkingRuns.includes(run.id)) return { checking: true, canRunHere: true, text: RUN_CHECKING_TEXT, why: RUN_CHECKING_WHY };
   const thread = state.threads.find((item) => item.id === run.threadId);
   const since = run.startedAt ?? run.dueAt ?? run.createdAt ?? thread?.updatedAt;
   if (run.podId === NOBODY) {
+    const role = state.roles?.find((item) => item.id === run.agentId);
+    const wait = runWaitingForComputer(role?.modelConfig);
     return {
       checking: false,
       canRunHere: false,
       ...(since && { since }),
-      text: "Waits for a computer that can do this",
-      why: "No computer that can run this is online yet.",
+      text: wait.text,
+      why: wait.why,
     };
   }
   if (!podAway(state, run.podId)) return undefined;

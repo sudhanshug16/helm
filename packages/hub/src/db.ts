@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
+  cleanDeviceName,
   HUB_API_KEY_PROVIDER_TYPES,
   HubAccountAccessSchema,
   HubAccountKindSchema,
@@ -820,6 +821,25 @@ CREATE INDEX idx_hub_idempotency_created ON hub_idempotency(created_at);
     version: 21,
     sql: `ALTER TABLE hub_idempotency ADD COLUMN request_hash TEXT NOT NULL DEFAULT '';`,
   },
+  {
+    // Distinguish phones, computers, and legacy sign-ins on hub_api_keys, plus computer facts on hub_mesh_peers.
+    // All existing rows survive; legacy keys already used in hub_mesh_peers are marked as computers.
+    version: 22,
+    sql: `
+ALTER TABLE hub_api_keys ADD COLUMN device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('phone', 'computer'));
+ALTER TABLE hub_api_keys ADD COLUMN client_id TEXT;
+ALTER TABLE hub_api_keys ADD COLUMN client_proof_hash TEXT;
+ALTER TABLE hub_api_keys ADD COLUMN created_by_key_id TEXT;
+ALTER TABLE hub_api_keys ADD COLUMN label_custom INTEGER NOT NULL DEFAULT 0 CHECK (label_custom IN (0, 1));
+UPDATE hub_api_keys SET device_kind = 'computer'
+  WHERE kind = 'device' AND device_kind IS NULL
+    AND EXISTS (SELECT 1 FROM hub_mesh_peers p WHERE p.user_id = hub_api_keys.user_id AND p.key_id = hub_api_keys.id);
+ALTER TABLE hub_mesh_peers ADD COLUMN browsers_json TEXT;
+ALTER TABLE hub_mesh_peers ADD COLUMN harnesses_json TEXT;
+ALTER TABLE hub_mesh_peers ADD COLUMN always_on INTEGER;
+ALTER TABLE hub_mesh_peers ADD COLUMN proof_hash TEXT;
+`,
+  },
 ];
 
 /** Events are kept this long after they are done, so that a sender who repeats one is known, and for the dashboard. */
@@ -1068,6 +1088,16 @@ export interface HubApiKey {
   userId: string;
   /** `cloud`: the one the Hub made for the user's cloud container. It never has admin rights. */
   kind: "device" | "cloud";
+  /** `phone` or `computer` when known; null for legacy or unclassified keys. */
+  deviceKind: "phone" | "computer" | null;
+  /** Stable per-install device id when reported. */
+  clientId: string | null;
+  /** Double-hashed phone proof digest (`hashPhoneProof`) proving two keys belong to the same phone install. */
+  clientProofHash: string | null;
+  /** Key id of the device that created this key (directly or via a device invite), or null if admin/bootstrap. */
+  createdByKeyId: string | null;
+  /** True once the user explicitly renamed this key, so automatic device-name updates leave it alone. */
+  labelCustom: boolean;
   label: string;
   prefix: string;
   revokedWhy: KeyStopReason | null;
@@ -1079,14 +1109,15 @@ export interface HubApiKey {
 /** A user's newest one-time invite; making another replaces it. */
 export interface HubInvite {
   userId: string;
+  keyId: string | null;
   createdAt: string;
   expiresAt: string;
   usedAt: string | null;
 }
 
-interface InviteRow { user_id: string; created_at: string; expires_at: string; used_at: string | null }
+interface InviteRow { user_id: string; key_id: string | null; created_at: string; expires_at: string; used_at: string | null }
 
-const toInvite = (r: InviteRow): HubInvite => ({ userId: r.user_id, createdAt: r.created_at, expiresAt: r.expires_at, usedAt: r.used_at });
+const toInvite = (r: InviteRow): HubInvite => ({ userId: r.user_id, keyId: r.key_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at, usedAt: r.used_at });
 
 interface AuditRow { seq: number; at: string; actor_id: string | null; actor: string; action: string; user_id: string | null; user_label: string | null; detail: string }
 
@@ -1250,6 +1281,11 @@ interface KeyRow {
   user_id: string;
   label: string;
   kind: "device" | "cloud";
+  device_kind: "phone" | "computer" | null;
+  client_id: string | null;
+  client_proof_hash: string | null;
+  created_by_key_id: string | null;
+  label_custom: number;
   key_prefix: string;
   key_hash: string;
   revoked_at: string | null;
@@ -1483,6 +1519,11 @@ const toKey = (r: KeyRow): HubApiKey => ({
   id: r.id,
   userId: r.user_id,
   kind: r.kind,
+  deviceKind: r.device_kind ?? null,
+  clientId: r.client_id ?? null,
+  clientProofHash: r.client_proof_hash ?? null,
+  createdByKeyId: r.created_by_key_id ?? null,
+  labelCustom: r.label_custom === 1,
   label: r.label,
   prefix: r.key_prefix,
   revokedAt: r.revoked_at,
@@ -2192,15 +2233,49 @@ export class HubStore {
 
   // -- api keys ------------------------------------------------------------
 
-  insertApiKey(input: { userId: string; label: string; prefix: string; hash: string; kind?: HubApiKey["kind"] }): HubApiKey {
+  insertApiKey(input: {
+    userId: string;
+    label: string;
+    prefix: string;
+    hash: string;
+    kind?: HubApiKey["kind"];
+    deviceKind?: "phone" | "computer" | null;
+    clientId?: string | null;
+    clientProofHash?: string | null;
+    createdByKeyId?: string | null;
+  }): HubApiKey {
     const id = newHubId("key");
     this.raw
       .query(
-        `INSERT INTO hub_api_keys (id, user_id, label, kind, key_prefix, key_hash, created_at)
-         VALUES ($id, $user, $label, $kind, $prefix, $hash, $now)`,
+        `INSERT INTO hub_api_keys (id, user_id, label, kind, device_kind, client_id, client_proof_hash, created_by_key_id, key_prefix, key_hash, created_at)
+         VALUES ($id, $user, $label, $kind, $deviceKind, $clientId, $clientProofHash, $createdByKeyId, $prefix, $hash, $now)`,
       )
-      .run({ id, user: input.userId, label: input.label, kind: input.kind ?? "device", prefix: input.prefix, hash: input.hash, now: nowIso() });
+      .run({
+        id,
+        user: input.userId,
+        label: input.label,
+        kind: input.kind ?? "device",
+        deviceKind: input.deviceKind ?? null,
+        clientId: input.clientId ?? null,
+        clientProofHash: input.clientProofHash ?? null,
+        createdByKeyId: input.createdByKeyId ?? null,
+        prefix: input.prefix,
+        hash: input.hash,
+        now: nowIso(),
+      });
     return this.getApiKey(id) as HubApiKey;
+  }
+
+  /** True when another active (non-revoked) key of this user already owns `clientId`. */
+  hasOtherActiveKeyWithClientId(userId: string, clientId: string, excludeKeyId?: string): boolean {
+    const row = excludeKeyId
+      ? this.raw
+          .query("SELECT 1 FROM hub_api_keys WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL AND id != ? LIMIT 1")
+          .get(userId, clientId, excludeKeyId)
+      : this.raw
+          .query("SELECT 1 FROM hub_api_keys WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL LIMIT 1")
+          .get(userId, clientId);
+    return row !== null;
   }
 
   getApiKey(id: string): HubApiKey | null {
@@ -2240,8 +2315,39 @@ export class HubStore {
   updateApiKeyLabel(id: string, label: string): HubApiKey | null {
     const existing = this.getApiKey(id);
     if (!existing) return null;
-    this.raw.query("UPDATE hub_api_keys SET label = ? WHERE id = ?").run(label, id);
+    const clean = cleanDeviceName(label);
+    if (!clean) return existing;
+    this.raw.query("UPDATE hub_api_keys SET label = ?, label_custom = 1 WHERE id = ?").run(clean, id);
     return this.getApiKey(id);
+  }
+
+  /** Update a device's own metadata (kind when unset, clientId/proof when unset, and label unless manually renamed). */
+  updateApiKeyDeviceInfo(
+    id: string,
+    patch: { label?: string; deviceKind?: "phone"; clientId?: string; clientProofHash?: string; auto?: boolean },
+  ): HubApiKey | null {
+    const existing = this.getApiKey(id);
+    if (!existing || existing.revokedAt !== null) return null;
+    const cleanedLabel = patch.label !== undefined ? cleanDeviceName(patch.label) : "";
+    const nextLabel = cleanedLabel && (!patch.auto || !existing.labelCustom) ? cleanedLabel : existing.label;
+    const nextLabelCustom = cleanedLabel && !patch.auto ? 1 : existing.labelCustom ? 1 : 0;
+    // Device kind is immutable once established; only an unclassified device key may self-report as "phone".
+    const nextDeviceKind =
+      existing.deviceKind ?? (patch.deviceKind === "phone" && existing.kind === "device" ? "phone" : null);
+    // `clientId` and `clientProofHash` are set once by the key holder and never overwritten.
+    const nextClientId = existing.clientId ?? patch.clientId ?? null;
+    const nextClientProofHash = existing.clientProofHash ?? patch.clientProofHash ?? null;
+    this.raw
+      .query("UPDATE hub_api_keys SET label = ?, label_custom = ?, device_kind = ?, client_id = ?, client_proof_hash = ? WHERE id = ?")
+      .run(nextLabel, nextLabelCustom, nextDeviceKind, nextClientId, nextClientProofHash, id);
+    return this.getApiKey(id);
+  }
+
+  /** Record that a non-cloud key belongs to a computer when it announces itself in `hub_mesh_peers`. */
+  markKeyAsComputerIfUnset(id: string): void {
+    this.raw
+      .query("UPDATE hub_api_keys SET device_kind = 'computer' WHERE id = ? AND kind = 'device' AND device_kind IS NULL")
+      .run(id);
   }
 
   touchKey(id: string, at: string): void {

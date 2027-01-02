@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { formatComputerFacts, resolveComputerFacts } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { issueApiKey, requireUser, sha256Hex, stoppedMeanwhile, type HubEnv } from "../auth";
@@ -584,10 +585,18 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ ok: !checked.lastHealthError, host: checked });
   });
 
+  const podWithFacts = (p: StoredCloudPod) => {
+    const base = ctx.store.syncCloud.sanitizeCloudPod(p, ctx.publicUrl);
+    const peer = ctx.store.syncCloud.findCloudMeshPeer(p.userId);
+    if (!peer) return base;
+    const facts = formatComputerFacts(resolveComputerFacts({ podId: peer.podId, hubPeer: peer }));
+    return Object.keys(facts).length > 0 ? { ...base, facts } : base;
+  };
+
   // -- Admin: manage per-user Cloud Pods -----------------------------------
 
   app.get("/api/admin/cloud/pods", admin, (c) => {
-    const pods = ctx.store.syncCloud.listCloudPods().map((p) => ctx.store.syncCloud.sanitizeCloudPod(p, ctx.publicUrl));
+    const pods = ctx.store.syncCloud.listCloudPods().map(podWithFacts);
     return c.json({ pods });
   });
 
@@ -668,7 +677,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     const pod = ctx.store.syncCloud.getCloudPodByUser(user.id);
     return c.json({
-      pod: pod ? ctx.store.syncCloud.sanitizeCloudPod(pod, ctx.publicUrl) : null,
+      pod: pod ? podWithFacts(pod) : null,
       regions: ctx.store.syncCloud.listAvailableRegions(),
       preferredRegion: ctx.store.syncCloud.getUserPreferredRegion(user.id),
     });

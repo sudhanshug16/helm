@@ -19,6 +19,7 @@ import {
   RUN_PLACEMENT_SETTING_KEY,
   RUN_TAKEN_UP_SUMMARY,
   RunPlacement,
+  sanitizeDisplayName,
   SLACK_MENTIONS_TRIGGER_ID,
   SLACK_TRIGGER_ID,
   type RunComputer,
@@ -1122,7 +1123,7 @@ export class HelmCore {
    * The run is queued there and `run.started` says so on that pod; for everyone else it is the same run, updated.
    * `before` writes what the run did so far, in the same transaction: whoever sees the move sees that too.
    */
-  moveRun(runId: string, to: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean }, before?: () => void): AgentRun {
+  moveRun(runId: string, to: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean; tried?: readonly string[] }, before?: () => void): AgentRun {
     return this.atomically(() => {
       before?.();
       const run = this.runs.move(runId, to);
@@ -1574,32 +1575,41 @@ export class HelmCore {
     return this.mesh.heartbeat(podId, status);
   }
 
-  /** Known pod display names across the live mesh registry and replicated `mesh.pod.*` / `mesh.tabs.*` settings. */
+  /** Known pod display names across the live mesh registry and replicated `mesh.pod.*` / `mesh.tabs.*` settings (sanitized single-line, <= 60 chars). */
   podNames(): Record<string, string> {
     const out: Record<string, string> = {};
     for (const [key, raw] of Object.entries(this.settings.list(SHARED_TABS_PREFIX))) {
       const val = raw as { podId?: unknown; podName?: unknown } | null;
       const id = typeof val?.podId === "string" && val.podId.trim() ? val.podId.trim() : key.slice(SHARED_TABS_PREFIX.length);
-      if (id && typeof val?.podName === "string" && val.podName.trim()) out[id] = val.podName.trim();
+      const name = typeof val?.podName === "string" ? sanitizeDisplayName(val.podName) : "";
+      if (id && name) out[id] = name;
     }
     for (const [key, raw] of Object.entries(this.settings.list(HelmCore.POD_IDENTITY_PREFIX))) {
       const val = raw as { name?: unknown } | null;
       const id = key.slice(HelmCore.POD_IDENTITY_PREFIX.length);
-      if (id && typeof val?.name === "string" && val.name.trim()) out[id] = val.name.trim();
+      const name = typeof val?.name === "string" ? sanitizeDisplayName(val.name) : "";
+      if (id && name) out[id] = name;
     }
     for (const pod of this.mesh.listPods().pods) {
-      if (pod.name.trim()) out[pod.id] = pod.name.trim();
+      const name = sanitizeDisplayName(pod.name);
+      if (name) out[pod.id] = name;
     }
     return out;
   }
 
   podName(podId: string): string | undefined {
-    const direct = this.mesh.getPod(podId)?.name?.trim();
+    const direct = sanitizeDisplayName(this.mesh.getPod(podId)?.name);
     if (direct) return direct;
     const identity = this.settings.get<{ name?: unknown } | null>(`${HelmCore.POD_IDENTITY_PREFIX}${podId}`, null);
-    if (typeof identity?.name === "string" && identity.name.trim()) return identity.name.trim();
+    if (typeof identity?.name === "string") {
+      const clean = sanitizeDisplayName(identity.name);
+      if (clean) return clean;
+    }
     const tabs = this.settings.get<{ podName?: unknown } | null>(`${SHARED_TABS_PREFIX}${podId}`, null);
-    if (typeof tabs?.podName === "string" && tabs.podName.trim()) return tabs.podName.trim();
+    if (typeof tabs?.podName === "string") {
+      const clean = sanitizeDisplayName(tabs.podName);
+      if (clean) return clean;
+    }
     return undefined;
   }
 

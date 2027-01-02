@@ -1,4 +1,4 @@
-import type { HelmCore } from "@helm/core";
+import { settingKeyOfOp, type HelmCore } from "@helm/core";
 import {
   CLAIM_EPOCHS,
   holdKey,
@@ -17,6 +17,8 @@ import {
   RUN_PLACEMENT_SETTING_KEY,
   RUN_BEAT_MS,
   sameHold,
+  sanitizeDisplayName,
+  sanitizeInlineError,
   SLEEP_GAP_MS,
   toolValueBudget,
   type AgentRole,
@@ -43,7 +45,7 @@ import type { SecretRequestManager } from "../secrets/secret-requests";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { growing, pause, systemClock, within, type Clock } from "./clock";
-import type { Computers } from "./computers";
+import { triedPair, type Computers } from "./computers";
 import { podBefore, podItCameFrom, postEarlierPart } from "./earlier-part";
 import { HubLink, type BeatBody, type RunHub } from "./hub-link";
 import { ProcessSignals, type Signals } from "./processes";
@@ -494,17 +496,26 @@ export class RunContinuity {
   }
 
   /**
-   * The first in the owner's order that can. When none is there: this pod, if somebody wrote here and it runs agents.
-   * Else `NOBODY` when a Hub can give the turn away, and without one the first computer to come back.
+   * The first in the owner's order that can (exact harness first, then best stand-in). When none is there: `NOBODY`
+   * when a Hub can give the turn away (from phone, when this pod runs no agents, or when another computer exists that
+   * may come online), else this pod.
    */
   private first(thread: Thread, here: boolean): PodId {
     const { core, computers } = this.deps;
     const role = core.getRole(core.getDefaultRoleId() ?? thread.roleId);
-    const pick = (podIds: string[]) => this.pick(thread, role ? podIds.filter((podId) => computers.canRun(podId, role)) : [], here ? core.podId : undefined);
+    const pick = (podIds: string[]) => this.pickBest(thread, role, podIds, here ? core.podId : undefined);
     const now = pick(this.online());
     if (now) return now;
-    if (this.deps.hubSetUp() && !(here && this.runsAgents)) return NOBODY;
+    const otherComputer = this.computers().some((c) => c.podId !== core.podId);
+    if (this.deps.hubSetUp() && (!here || !this.runsAgents || (role && !computers.canRunAny(core.podId, role) && otherComputer))) return NOBODY;
     return this.runsAgents ? core.podId : pick(this.computers().map((c) => c.podId)) ?? core.podId;
+  }
+
+  /** Among `podIds`, pick by harness tier first (exact before stand-in, better stand-in before worse), then computer order. */
+  private pickBest(thread: Thread, role: AgentRole | undefined, podIds: readonly string[], here?: PodId): PodId | undefined {
+    if (!role) return undefined;
+    const best = this.deps.computers.bestCandidates(podIds, role);
+    return best ? this.pick(thread, best.podIds, here) : undefined;
   }
 
   /** The first of `podIds` for `thread`: its own first computer, the owner's order, the ones that are always on, the others. */
@@ -526,21 +537,32 @@ export class RunContinuity {
     const { core, computers } = this.deps;
     if (!this.runsAgents && run.epoch <= 1 && this.runBefore(run)?.podId !== core.podId) {
       const to = thread.pinnedPodId ?? this.first(thread, true);
-      const off = `"${this.deps.podName}" runs no agents (Settings › Computers)`;
+      const off = `"${sanitizeDisplayName(this.deps.podName) || "this computer"}" runs no agents (Settings › Computers)`;
       if (to === core.podId || to === NOBODY) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
       core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
       return false;
     }
     const role = core.getRole(run.agentId);
-    if (role?.modelConfig.provider === "acp" && !thread.pinnedPodId && run.epoch <= 1 && this.runBefore(run)?.podId !== core.podId) {
-      await this.deps.ensureHarnessesReady?.();
-      const current = core.runs.get(run.id);
-      if (!current || current.podId !== core.podId || current.epoch !== run.epoch || isTerminalRunStatus(current.status)) return false;
-      if (!computers.canRun(core.podId, role)) {
-        const candidates = this.online().filter((podId) => podId !== core.podId && computers.canRun(podId, role));
-        const to = this.pick(thread, candidates, core.podId);
-        if (to && to !== core.podId) {
-          core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
+    if (role && run.epoch <= 1 && this.runBefore(run)?.podId !== core.podId) {
+      const mayUseAcp = role.modelConfig.provider === "acp" || !computers.canRun(core.podId, role);
+      if (mayUseAcp) {
+        await this.deps.ensureHarnessesReady?.();
+        const current = core.runs.get(run.id);
+        if (!current || current.podId !== core.podId || current.epoch !== run.epoch || isTerminalRunStatus(current.status)) return false;
+      }
+      if (!thread.pinnedPodId) {
+        const ownTier = computers.tierOf(core.podId, role, run.tried);
+        const best = computers.bestCandidates(this.online(), role, run.tried);
+        if (best && (ownTier === undefined || best.tier < ownTier)) {
+          const to = this.pick(thread, best.podIds, core.podId);
+          if (to && to !== core.podId) {
+            core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
+            this.nudge();
+            return false;
+          }
+        }
+        if (ownTier === undefined && !best && !run.startedAt && this.deps.hubSetUp() && this.computers().some((c) => c.podId !== core.podId)) {
+          core.moveRun(run.id, { podId: NOBODY, epoch: run.epoch + 1, progressed: true });
           this.nudge();
           return false;
         }
@@ -550,47 +572,67 @@ export class RunContinuity {
   }
 
   /**
-   * Sign-in turned out to be missing as the turn began (nothing was done yet): stop advertising the harness here, and
-   * move the turn to the first other online computer that can run it and has not already failed login on it, posting a
-   * note in the chat.
+   * Sign-in turned out to be missing as the turn began (nothing was done yet): stop advertising the harness here, record
+   * `(this pod, failed harness)` on the run handover record so no computer+AI pair is ever tried twice, and move the turn
+   * to the first other online computer with an untried exact harness (posting a note), or else fall back to the best
+   * untried stand-in (including locally or on a pinned computer). When every pair is exhausted, returns `false` at once.
    */
   async handOffMissingLogin(run: AgentRun, thread: Thread, role: AgentRole, err: HarnessLoginError): Promise<boolean> {
     const { core, computers } = this.deps;
-    await this.deps.onHarnessUnavailable?.(err.harness);
-    if (thread.pinnedPodId === core.podId) return false;
+    if (!err.hubReason) await this.deps.onHarnessUnavailable?.(err.harness);
     if (!(await this.clear(run))) return false;
     const current = core.runs.get(run.id);
     if (!current || current.podId !== core.podId || current.epoch !== run.epoch || isTerminalRunStatus(current.status) || this.hasLost(current)) return false;
-    const tried = new Set<string>(
-      core.threads.recentTranscript(run.threadId, 100)
-        .filter((m) => m.authorType === "system" && m.authorId === "helm-continuity" && m.runId === run.id && m.podId)
-        .map((m) => m.podId!),
-    );
-    tried.add(core.podId);
-    const candidates = this.online().filter((podId) => !tried.has(podId) && computers.canRun(podId, role));
+    const tried = [...new Set([...(current.tried ?? []), triedPair(core.podId, err.harness)])];
+    if (thread.pinnedPodId === core.podId) {
+      if (err.hubReason || !computers.standInKeyFor(core.podId, role, tried)) return false;
+      this.records.delete(run.id);
+      this.deps.store.drop(run.id);
+      this.deps.logger.info("retrying pinned turn with a local stand-in after missing harness sign-in", {
+        area: "continuity", runId: run.id, harness: err.harness,
+      });
+      core.moveRun(run.id, { podId: core.podId, epoch: run.epoch + 1, progressed: true, tried });
+      this.nudge();
+      return true;
+    }
+    const candidates = this.online().filter((podId) => podId !== core.podId && computers.canRun(podId, role, tried));
     const to = this.pick(thread, candidates, core.podId);
-    if (!to || to === core.podId) return false;
+    if (to && to !== core.podId) {
+      this.records.delete(run.id);
+      this.deps.store.drop(run.id);
+      const tool = HARNESS_LABEL[err.harness];
+      const fromName = sanitizeDisplayName(core.podName(core.podId) ?? this.deps.podName) || "this computer";
+      const toName = sanitizeDisplayName(core.podName(to)) || "another computer";
+      const note = err.hubReason
+        ? `${tool} could not start on ${fromName} (${sanitizeInlineError(err.message) || "unavailable"}); moved this turn to ${toName}.`
+        : `${tool} is not signed in on ${fromName}; moved this turn to ${toName}.`;
+      this.deps.logger.info("moved turn to another computer after missing harness sign-in", {
+        area: "continuity", runId: run.id, harness: err.harness, from: core.podId, to,
+      });
+      core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true, tried }, () => {
+        core.replyToThread(run.threadId, {
+          authorType: "system",
+          authorId: "helm-continuity",
+          authorName: "Helm",
+          runId: run.id,
+          podId: core.podId,
+          content: note,
+        });
+      });
+      this.nudge();
+      return true;
+    }
+    if (err.hubReason) return false;
+    const standIn = computers.bestStandInCandidates(this.online(), role, tried);
+    if (!standIn) return false;
+    const standInPod = this.pick(thread, standIn.podIds, core.podId);
+    if (!standInPod) return false;
     this.records.delete(run.id);
     this.deps.store.drop(run.id);
-    const tool = HARNESS_LABEL[err.harness];
-    const fromName = core.podName(core.podId) ?? this.deps.podName;
-    const toName = core.podName(to) ?? "another computer";
-    const note = err.hubReason
-      ? `${tool} could not start on ${fromName} (${err.message}); moved this turn to ${toName}.`
-      : `${tool} is not signed in on ${fromName}; moved this turn to ${toName}.`;
-    this.deps.logger.info("moved turn to another computer after missing harness sign-in", {
-      area: "continuity", runId: run.id, harness: err.harness, from: core.podId, to,
+    this.deps.logger.info("falling back to stand-in after missing harness sign-in", {
+      area: "continuity", runId: run.id, harness: err.harness, from: core.podId, to: standInPod, tier: standIn.tier,
     });
-    core.moveRun(run.id, { podId: to, epoch: run.epoch + 1 }, () => {
-      core.replyToThread(run.threadId, {
-        authorType: "system",
-        authorId: "helm-continuity",
-        authorName: "Helm",
-        runId: run.id,
-        podId: core.podId,
-        content: note,
-      });
-    });
+    core.moveRun(run.id, { podId: standInPod, epoch: run.epoch + 1, progressed: true, tried });
     this.nudge();
     return true;
   }
@@ -600,7 +642,7 @@ export class RunContinuity {
     if (err.hubReason) return new Error(err.message);
     const { core } = this.deps;
     const tool = HARNESS_LABEL[err.harness];
-    const computer = core.podName(core.podId) ?? this.deps.podName;
+    const computer = sanitizeDisplayName(core.podName(core.podId) ?? this.deps.podName) || "this computer";
     const pinned = thread?.pinnedPodId === core.podId;
     const hub = this.deps.hubAccess?.();
     const hubAction = hubSupportsHarness(err.harness)
@@ -625,7 +667,7 @@ export class RunContinuity {
     const before = run && run.podId === core.podId && !run.stays && podBefore(core, run);
     if (!before) return undefined;
     this.waits.set(run.id, before);
-    return core.podName(before) ?? "the other computer";
+    return sanitizeDisplayName(core.podName(before)) || "the other computer";
   }
 
   /** The owner said something since: the agent decides again. */
@@ -687,6 +729,16 @@ export class RunContinuity {
   online(): string[] {
     const registry = this.deps.core.mesh.listPods().pods.filter((pod) => pod.status !== "offline" && !this.link.away(pod.id)).map((pod) => pod.id);
     return [...new Set([this.deps.core.podId, ...this.link.others().map((pod) => pod.podId), ...registry])];
+  }
+
+  /** True when Helm knows of at least one other computer besides this pod. */
+  hasOtherComputers(): boolean {
+    return this.computers().some((c) => c.podId !== this.deps.core.podId);
+  }
+
+  /** True when `podId` is this pod or a computer reported by the Hub or local mesh registry. */
+  knowsPod(podId: string): boolean {
+    return podId === this.deps.core.podId || this.met.has(podId) || this.online().includes(podId);
   }
 
   /** For lists: every computer this pod knows, also one that only the Hub connects and that sleeps now. */
@@ -1139,7 +1191,7 @@ export class RunContinuity {
     // Nobody says goodbye before everything stands still, also if this Hub was set up a moment ago.
     if (this.asleep) this.holdAll();
     return {
-      podName: this.deps.podName.slice(0, 200),
+      podName: sanitizeDisplayName(this.deps.podName),
       ...(leaving && { leaving }),
       working: this.own().filter((run) => !this.lost.has(run.id)).map((run) => ({ runId: run.id, epoch: run.epoch })),
       ended: [...this.ended.values()].map(({ at: _, ...ended }) => ended),
@@ -1332,7 +1384,7 @@ export class RunContinuity {
     // The agent changed: say with the next tick whether this pod can run it.
     if (table === "agent_roles") this.lastHousekeeping = 0;
     // Another computer may take turns now, or none.
-    if (table === "settings" && fields?.key === RUN_PLACEMENT_SETTING_KEY) this.nudge();
+    if (settingKeyOfOp(entry) === RUN_PLACEMENT_SETTING_KEY) this.nudge();
     if (origin !== "local" || !this.timer || !this.link.connected) return;
     this.pushTimer ??= this.clock.after(Math.min(500, this.deps.timing.beatMs), () => {
       this.pushTimer = undefined;
@@ -1465,12 +1517,16 @@ export class RunContinuity {
     if (free && this.chatIsElsewhere(run)) return false;
     // Nobody knows what it did: only its own computer can go on.
     if (!free && !checkpoint && !this.isWanted(run, () => !!this.runBefore(run))) return false;
-    const needsProbe = role.modelConfig.provider === "acp" && !role.modelConfig.acpCommand && (role.modelConfig.acpPreset ?? "custom") !== "custom";
+    const ownTier = computers.tierOf(core.podId, role, run.tried);
+    if (ownTier === undefined) return false;
+    const standInKey = ownTier > 0 ? computers.standInKeyFor(core.podId, role, run.tried) : undefined;
+    const needsProbe = ownTier > 0
+      ? !!standInKey && !standInKey.startsWith("api:")
+      : role.modelConfig.provider === "acp" && !role.modelConfig.acpCommand && (role.modelConfig.acpPreset ?? "custom") !== "custom";
     if ((thread.pinnedPodId && thread.pinnedPodId !== core.podId)
-      || (needsProbe && this.deps.harnessesReady && !this.deps.harnessesReady())
-      || !computers.canRun(core.podId, role)) return false;
-    // The first in the owner's order goes at once, the next ones only if it does not.
-    const rank = thread.pinnedPodId ? 0 : this.rank(thread, this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
+      || (needsProbe && this.deps.harnessesReady && !this.deps.harnessesReady())) return false;
+    // Exact-harness computers outrank stand-ins; within a tier, the first in the owner's order goes at once, the next ones only if it does not.
+    const rank = thread.pinnedPodId ? 0 : this.rank(thread, role, this.online().filter((podId) => podId !== from.podId && computers.tierOf(podId, role, run.tried) !== undefined), ownTier, run.tried);
     if (this.now - since < rank * 5 * timing.beatMs) return false;
     return this.claim(run, from, (epoch) => {
       const latest = this.checkpointOf(run);
@@ -1504,16 +1560,20 @@ export class RunContinuity {
     }
   }
 
-  /** This pod's place in the owner's order among `able`. */
-  private rank(thread: Thread, able: string[]): number {
-    const { core } = this.deps;
-    let left = able;
+  /** This pod's place among `able`: lower tier (exact before stand-in, better stand-in before worse) wins first, then the owner's order. */
+  private rank(thread: Thread, role: AgentRole, able: string[], ownTier: number, tried?: readonly string[]): number {
+    const { core, computers } = this.deps;
+    const better = able.filter((podId) => {
+      const tier = computers.tierOf(podId, role, tried);
+      return tier !== undefined && tier < ownTier;
+    }).length;
+    let left = able.filter((podId) => computers.tierOf(podId, role, tried) === ownTier);
     for (let place = 0; left.length; place++) {
       const first = this.pick(thread, left);
-      if (!first || first === core.podId) return place;
+      if (!first || first === core.podId) return better + place;
       left = left.filter((podId) => podId !== first);
     }
-    return 0;
+    return better;
   }
 }
 

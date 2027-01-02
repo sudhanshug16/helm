@@ -2,10 +2,11 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import {
-  DaemonSystemMethods, HelmClientFrame, HelmServerFrame, LARGE_BODY_BYTES, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  DaemonSystemMethods, HelmClientFrame, HelmServerFrame, isHubKey, LARGE_BODY_BYTES, PROTOCOL_VERSION, RpcMethods, RpcResponse,
   newId, parseRpcParams, uploadLimitMs, uploadRequest, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
   type RpcInput, type RpcMethod, type RpcOutput, type SyncCursor, type TaskId,
 } from "@helm/protocol";
+import { getPhoneDeviceName, getPhoneIdentity } from "./device-name";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
 import { covers, freshest } from "./pod-choice";
 import { purgeMobileCompanyData, type MobileCompanyPurgeReason } from "./company-data";
@@ -246,6 +247,8 @@ export class PodClient {
   onPurgeCompanyData?: (reason: MobileCompanyPurgeReason, podUrl?: string) => void | Promise<void>;
   private meshSync?: Promise<number>;
   private lastMeshSyncAt = new Map<string, number>();
+  /** `url\0token` combinations that already reported this phone's kind/name during this session. */
+  private reportedPhoneIdentity = new Set<string>();
   private lastSeq?: number;
   private streamId?: string;
 
@@ -519,6 +522,37 @@ export class PodClient {
     return added.length;
   }
 
+  /**
+   * Tell the Hub (or paired computer) this phone's `kind: "phone"`, recognisable name, and stable `clientId`
+   * once per session. Upgrades phones that joined before this change on their next start without overwriting
+   * a custom name the person set in Helm.
+   */
+  private async reportPhoneIdentity(settings: PodSettings): Promise<void> {
+    const key = `${settings.url}\0${settings.token}`;
+    if (this.reportedPhoneIdentity.has(key)) return;
+    this.reportedPhoneIdentity.add(key);
+    try {
+      const name = getPhoneDeviceName();
+      const { clientId, clientProof } = await getPhoneIdentity();
+      if (isHubKey(settings.token) && /\/pods\/me\/?$/i.test(settings.url)) {
+        const hubBase = settings.url.replace(/\/pods\/me\/?$/i, "");
+        await fetch(`${hubBase}/api/me/keys/current`, {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${settings.token}`,
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({ kind: "phone", label: name, clientId, clientProof, auto: true }),
+        });
+      } else if (settings.token.startsWith("hp_")) {
+        await this.callSystem("mesh.devices.rename", { id: "self", name, clientId, clientProof, auto: true });
+      }
+    } catch {
+      // Best-effort: older Hubs/daemons without the endpoint or transient network errors are harmless.
+    }
+  }
+
   /** Runs mesh discovery at most once per minute per pod, after it comes online. */
   private scheduleMeshSync(url: string) {
     const now = Date.now();
@@ -672,7 +706,10 @@ export class PodClient {
       this.connectStream();
       void this.flushQueue();
       void this.returnToChosen();
-      if (recovered && this.settings) this.scheduleMeshSync(this.settings.url);
+      if (recovered && this.settings) {
+        this.scheduleMeshSync(this.settings.url);
+        void this.reportPhoneIdentity(this.settings);
+      }
     } catch (error) {
       if (session.aborted) return;
       this.closeStream();
