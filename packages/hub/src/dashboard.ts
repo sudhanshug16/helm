@@ -1353,13 +1353,8 @@ const SCRIPT = `
       if (type === "antigravity") {
         var ao = prov.agyOpts[type] || {};
         if (ao.clientVariant) body.clientVariant = ao.clientVariant;
-        if (ao.oauthClientId || ao.oauthClientSecret) {
-          var cfgPatch = {};
-          if (ao.clientVariant) cfgPatch.clientVariant = ao.clientVariant;
-          if (ao.oauthClientId) cfgPatch.oauthClientId = ao.oauthClientId;
-          if (ao.oauthClientSecret) cfgPatch.oauthClientSecret = ao.oauthClientSecret;
-          await api("PATCH", "/api/admin/providers/" + encodeURIComponent(p.id), { config: cfgPatch });
-        }
+        if (ao.oauthClientId) body.oauthClientId = ao.oauthClientId;
+        if (ao.oauthClientSecret) body.oauthClientSecret = ao.oauthClientSecret;
       }
       var started = await api("POST", "/api/admin/providers/" + encodeURIComponent(p.id) + "/oauth/start", body);
       prov.oauth[type] = Object.assign({ providerId: p.id, callbackInput: "", label: prefillLabel || "", busy: false, error: "" }, started);

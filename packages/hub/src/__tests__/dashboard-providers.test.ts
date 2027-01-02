@@ -81,10 +81,15 @@ describe("dashboard HTML: Providers tab, OAuth controls, USD limits & strict CSP
     expect(html).toContain("helm hub auth ");
     expect(html).toContain("helm hub setup ");
 
-    // Plain account states, running now / chats in 24 h, card switch, and stale stats cache reset.
+    // Plain account states, running now / chats in 24 h, card switch, Try again now, Details, and stale stats cache reset.
     expect(html).toContain("Resting until ");
     expect(html).toContain(" rest until ");
     expect(html).toContain("Sign in again");
+    expect(html).toContain("Try again now");
+    expect(html).not.toContain("Clear rest");
+    expect(html).toContain("Show each model");
+    expect(html).toContain("prov-acct-more");
+    expect(html).toContain("prov-err-details");
     expect(html).toContain("running now");
     expect(html).toContain("chats in 24 h");
     expect(html).toContain('role="switch"');
@@ -391,7 +396,7 @@ describe("usage dashboard: bird's-eye team budgets, quota health & member USD ba
     }
     expect(html).not.toContain("Alice <script>");
 
-    // Subscription Quota Health strip with Claude % used, Antigravity % left, reset labels & Refresh button.
+    // Subscription Quota Health strip with unified % used (including Antigravity), reset labels & Refresh button.
     for (const expected of [
       "Subscription Quota Health",
       'data-u-act="refresh-stats"',
@@ -403,13 +408,14 @@ describe("usage dashboard: bird's-eye team budgets, quota health & member USD ba
       "32% used",
       "resets in 3d",
       "Google Pro",
-      "Gemini 2.5 Pro",
-      "85% left",
+      "Gemini models",
+      "15% used",
       "resets in 4h",
       "cooldown",
     ]) {
       expect(html).toContain(expected);
     }
+    expect(html).not.toContain("% left");
 
     // No request payload / body inspector rendered.
     expect(html.toLowerCase()).not.toContain("request payload");
@@ -813,6 +819,83 @@ describe("usage dashboard: bird's-eye team budgets, quota health & member USD ba
     expect(memberHtml).not.toContain("Usage by account");
     expect(memberHtml).not.toContain("Ben Team");
   });
+
+  test("groups 20 Antigravity model windows by shared quota, shows % used, and expands Show each model when values differ", () => {
+    const r3h = new Date(NOW + 3 * 3_600_000).toISOString();
+    const r4h = new Date(NOW + 4 * 3_600_000).toISOString();
+    const r45m = new Date(NOW + 45 * 60_000).toISOString();
+    const twentyWindows = [
+      // 9 Gemini models sharing the exact same quota (24% used, resets in 3h)
+      ...["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low", "gemini-2.5-pro", "gemini-2.5-pro-high", "gemini-3-pro"].map((name) => ({
+        name,
+        remainingPercent: 76,
+        resetAt: r3h,
+      })),
+      // 4 Flash models sharing one separate quota (10% used, resets in 4h)
+      ...["gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash-tiered", "tab_flash_lite_preview"].map((name) => ({
+        name,
+        remainingPercent: 90,
+        resetAt: r4h,
+      })),
+      // 5 Claude models with differing usage (fullest is 100% used, resets in 45m)
+      { name: "claude-opus-5-5-high", remainingPercent: 0, resetAt: r45m },
+      { name: "claude-opus-5-5-medium", remainingPercent: 0, resetAt: r45m },
+      { name: "claude-sonnet-4-6-high", remainingPercent: 32, resetAt: r3h },
+      { name: "claude-sonnet-4-6", remainingPercent: 45, resetAt: r3h },
+      { name: "claude-haiku-4-5", remainingPercent: 60, resetAt: r3h },
+      // 2 Other models sharing one quota (15% used, resets in 4h)
+      { name: "tab_autocomplete_v2", remainingPercent: 85, resetAt: r4h },
+      { name: "custom_embed_v1", remainingPercent: 85, resetAt: r4h },
+    ];
+    expect(twentyWindows).toHaveLength(20);
+
+    const grouped = U.groupQuotaWindows(twentyWindows, "antigravity", NOW);
+    expect(grouped.map((g) => ({ label: g.label, used: g.usedPercent, differs: g.differs, count: g.count }))).toEqual([
+      { label: "Gemini models", used: 24, differs: false, count: 9 },
+      { label: "Gemini Flash models", used: 10, differs: false, count: 4 },
+      { label: "Claude models", used: 100, differs: true, count: 5 },
+      { label: "Other models", used: 15, differs: false, count: 2 },
+    ]);
+
+    // When Flash shares the exact same percent and reset as Gemini, both collapse into one "Gemini models" bar.
+    const sameQuota = twentyWindows.map((w) =>
+      w.name.includes("flash") ? { ...w, remainingPercent: 76, resetAt: r3h } : w,
+    );
+    const collapsed = U.groupQuotaWindows(sameQuota, "antigravity", NOW);
+    expect(collapsed.map((g) => ({ label: g.label, count: g.count }))).toEqual([
+      { label: "Gemini models", count: 13 },
+      { label: "Claude models", count: 5 },
+      { label: "Other models", count: 2 },
+    ]);
+
+    const stripHtml = U.quotaHealthStrip(
+      {
+        items: [
+          {
+            providerId: "prv_agy",
+            slug: "antigravity",
+            name: "Antigravity",
+            type: "antigravity",
+            enabled: true,
+            accounts: [
+              { id: "acc_a1", label: "Cara Google", email: "cara@example.com", planType: "pro", disabled: false, quota: { windows: twentyWindows, fetchedAt: new Date(NOW).toISOString(), source: "poll" } },
+            ],
+          },
+        ],
+      },
+      NOW,
+    );
+    expect(stripHtml).toContain("Gemini models");
+    expect(stripHtml).toContain("24% used");
+    expect(stripHtml).toContain("Gemini Flash models");
+    expect(stripHtml).toContain("10% used");
+    expect(stripHtml).toContain("Claude models");
+    expect(stripHtml).toContain("100% used");
+    expect(stripHtml).toContain("Show each model (5)");
+    expect(stripHtml).toContain("claude-opus-5-5-high");
+    expect(stripHtml).toContain("Other models");
+    expect(stripHtml).not.toContain("% left");
+  });
 });
 
 describe("dashboard runtime execution: every admin tab and provider type renders with zero ReferenceErrors", () => {
@@ -937,7 +1020,8 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     expect(viewEl.innerHTML).toContain('data-provider-type="claude"');
     expect(viewEl.innerHTML).toContain('data-provider-type="codex"');
     expect(viewEl.innerHTML).toContain('data-provider-type="antigravity"');
-    expect(viewEl.innerHTML).toContain("New chats go to the account with the most room. A chat stays with its account.");
+    // No provider has 2+ accounts yet, so the pool-balance sentence is hidden.
+    expect(viewEl.innerHTML).not.toContain("New chats go to the account with the most room. A chat stays with its account.");
     expect(viewEl.innerHTML).toContain("OpenRouter");
     expect(viewEl.innerHTML).not.toContain("test-ag-secret");
     expect(viewEl.innerHTML).not.toContain("sk-or-test-key");
@@ -1297,23 +1381,28 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 4)); };
     await flush();
 
-    // 1. All 3 cards render even though Codex has no provider row yet.
+    // 1. All 3 cards render even though Codex has no provider row yet; pool sentence appears ONCE at the top.
     const rendered = viewEl.innerHTML;
     expect(rendered).toContain('data-provider-type="claude"');
     expect(rendered).toContain('data-provider-type="codex"');
     expect(rendered).toContain('data-provider-type="antigravity"');
     expect(rendered).toContain("No Codex account yet.");
-    // Plain states, XSS escaping, running now / chats in 24 h, resets in 2 h.
+    expect(rendered.split("New chats go to the account with the most room. A chat stays with its account.").length - 1).toBe(1);
+    // Plain states, XSS escaping, running now / chats in 24 h, resets in 2 h, unified % used, Try again now, Details.
     expect(rendered).toContain("Ana &lt;img src=x&gt;Work");
     expect(rendered).not.toContain("<img src=x>");
     expect(rendered).toContain(">Ready<");
     expect(rendered).toContain(`>Resting until ${restClock}<`);
     expect(rendered).toContain(`>Claude models rest until ${restClock}<`);
     expect(rendered).toContain(">Sign in again<");
+    expect(rendered).toContain(">Try again now<");
+    expect(rendered).toContain("<summary>Details</summary>");
     expect(rendered).toContain(">Off<");
     expect(rendered).toContain("2 running now");
     expect(rendered).toContain("9 chats in 24 h");
     expect(rendered).toContain("resets in 2 h");
+    expect(rendered).toContain("20% used");
+    expect(rendered).not.toContain("% left");
     expect(rendered).toContain("Add another account");
 
     const click = async (dataset: Record<string, string>) => {
@@ -1352,5 +1441,206 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     await click({ act: "acct-delete", prov: "prv_claude", acct: "acc_ana", type: "claude", last: "1" });
     expect(viewEl.innerHTML).toContain("Last Claude account removed.");
     expect(viewEl.innerHTML).toContain("No Claude account yet.");
+  });
+
+  test("real Part A Hub engine end-to-end: add second Codex account, both rest, Try again now, remove one, and byAccount usage", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "helm-hub-pool-e2e-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+
+    let codexStatus = 200;
+    let exchangeSeq = 0;
+    const makeJwt = (payload: Record<string, unknown>) =>
+      `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+
+    const hub = createHubServer({
+      dataDir,
+      publicUrl: "https://hub.test",
+      env: {},
+      log: () => {},
+      fetch: async (req) => {
+        const url = req.url;
+        if (url.includes("auth.openai.com/oauth/token")) {
+          exchangeSeq += 1;
+          const email = exchangeSeq === 1 ? "ana@example.com" : "ben@example.com";
+          const acctId = exchangeSeq === 1 ? "acct_ana" : "acct_ben";
+          const idToken = makeJwt({
+            email,
+            "https://api.openai.com/auth": { chatgpt_account_id: acctId, chatgpt_plan_type: "plus" },
+          });
+          return Response.json({
+            access_token: `tok_${acctId}`,
+            refresh_token: `ref_${acctId}`,
+            id_token: idToken,
+            expires_in: 3600,
+          });
+        }
+        if (url.includes("/wham/usage")) {
+          return Response.json({
+            plan_type: "plus",
+            rate_limit: {
+              primary_window: { used_percent: 30, reset_at: Math.floor(Date.now() / 1000) + 7200 },
+              secondary_window: { used_percent: 15, reset_at: Math.floor(Date.now() / 1000) + 345600 },
+            },
+          });
+        }
+        if (url.includes("/backend-api/codex/responses")) {
+          if (codexStatus === 429) {
+            return Response.json(
+              { error: { type: "usage_limit_reached", resets_in_seconds: 1800 } },
+              { status: 429, headers: { "retry-after": "1800" } },
+            );
+          }
+          const sse = [
+            `data: ${JSON.stringify({ type: "response.output_text.done", text: "ok" })}\n\n`,
+            `data: ${JSON.stringify({ type: "response.completed", response: { id: "resp_1", model: "gpt-5.3-codex", usage: { input_tokens: 1200, output_tokens: 200, input_tokens_details: { cached_tokens: 800 } } } })}\n\n`,
+          ].join("");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        return Response.json({ error: `unexpected fetch ${url}` }, { status: 500 });
+      },
+    });
+    cleanups.push(() => hub.close());
+
+    const createdUser = await call(hub, "POST", "/api/admin/users", {
+      key: hub.adminKey,
+      body: { email: "user@example.com", name: "User One", role: "person" },
+    });
+    const userKey = await acceptInvite(hub, createdUser.json.invite.url);
+
+    // Drive the exact inline dashboard script against real Part A routes!
+    const html = renderDashboardHtml();
+    const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? "";
+    const viewEl = { id: "view", innerHTML: "", querySelectorAll: () => [] };
+    const providersRootEl = { id: "providers-root", innerHTML: "" };
+    const rootEl = { id: "app", innerHTML: "" };
+    const toastEl = { id: "toast", textContent: "", classList: { add() {}, remove() {} } };
+    const listeners: Record<string, ((ev: unknown) => void)[]> = {};
+    const storage = new Map<string, string>([["helm-hub-key", hub.adminKey]]);
+    let callbackUrlValue = "";
+    let labelInputValue = "";
+
+    const win: Record<string, unknown> = {
+      location: { origin: "https://hub.test", hash: "#providers" },
+      sessionStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      navigator: { onLine: true, clipboard: { writeText: async () => {} } },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => { (listeners[type] ??= []).push(fn); },
+      history: { replaceState: () => {} },
+      confirm: () => true,
+      fetch: async (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) =>
+        hub.app.request(path, { method: init?.method ?? "GET", headers: new Headers(init?.headers), body: init?.body }),
+      setTimeout, clearTimeout, encodeURIComponent, decodeURIComponent, URL, URLSearchParams, Date, Math, JSON,
+      Object, Array, Number, String, Boolean, RegExp, Error, Promise, Set, Map, Intl, parseInt, parseFloat, isFinite, isNaN,
+    };
+    win.window = win;
+    win.self = win;
+    win.globalThis = win;
+    win.document = {
+      documentElement: { setAttribute() {}, removeAttribute() {} },
+      getElementById: (id: string) => {
+        if (id === "app") return rootEl;
+        if (id === "view") return viewEl;
+        if (id === "providers-root") return providersRootEl;
+        if (id === "toast") return toastEl;
+        return null;
+      },
+      querySelector: (sel: string) => {
+        if (sel.includes("data-oauth-callback")) return { value: callbackUrlValue };
+        if (sel.includes("data-oauth-label")) return { value: labelInputValue };
+        return null;
+      },
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: (ev: unknown) => void) => { (listeners[type] ??= []).push(fn); },
+    };
+
+    vm.runInContext(script, vm.createContext(win));
+    const flush = async () => { for (let i = 0; i < 18; i++) await new Promise((r) => setTimeout(r, 5)); };
+    await flush();
+
+    const click = async (dataset: Record<string, string>) => {
+      const target = { dataset, closest: (sel: string) => (sel.includes("[data-act]") ? target : null) };
+      for (const fn of listeners.click ?? []) fn({ target, preventDefault() {} });
+      await flush();
+    };
+    const extractStateParam = (markup: string) => {
+      const m = /state=([A-Za-z0-9._~%-]+)/.exec(markup);
+      return m ? decodeURIComponent(m[1]!) : "";
+    };
+
+    // 1. Fresh Hub: 3 empty cards, no pool sentence yet.
+    expect(viewEl.innerHTML).toContain("No Codex account yet.");
+    expect(viewEl.innerHTML).not.toContain("New chats go to the account with the most room.");
+
+    // 2. Add first Codex account (ana@example.com) through real OAuth start/complete.
+    await click({ act: "prov-add-open", type: "codex", prov: "" });
+    const state1 = extractStateParam(providersRootEl.innerHTML);
+    expect(state1.length).toBeGreaterThan(5);
+    callbackUrlValue = `http://localhost:1455/auth/callback?code=c1&state=${encodeURIComponent(state1)}`;
+    labelInputValue = "Ana Codex";
+    await click({ act: "oauth-complete", type: "codex" });
+    expect(viewEl.innerHTML).toContain("Ana Codex");
+    expect(viewEl.innerHTML).toContain("ana@example.com");
+    expect(viewEl.innerHTML).not.toContain("New chats go to the account with the most room.");
+
+    // 3. Add SECOND Codex account (ben@example.com) -> pool sentence appears ONCE at top!
+    const codexProv = hub.store.getProviderBySlug("codex")!;
+    await click({ act: "prov-add-open", type: "codex", prov: codexProv.id });
+    const state2 = extractStateParam(providersRootEl.innerHTML);
+    callbackUrlValue = `http://localhost:1455/auth/callback?code=c2&state=${encodeURIComponent(state2)}`;
+    labelInputValue = "Ben Codex";
+    await click({ act: "oauth-complete", type: "codex" });
+    expect(viewEl.innerHTML).toContain("Ben Codex");
+    expect(viewEl.innerHTML).toContain("ben@example.com");
+    expect(viewEl.innerHTML.split("New chats go to the account with the most room. A chat stays with its account.").length - 1).toBe(1);
+
+    // 4. Send real chats to /p/codex -> verify chats in 24 h + real byAccount usage analytics!
+    const r1 = await call(hub, "POST", "/p/codex/v1/responses", {
+      key: userKey,
+      headers: { "x-helm-chat": "thr_chat_1" },
+      body: { model: "gpt-5.3-codex", input: "hello 1" },
+    });
+    expect(r1.status).toBe(200);
+    const r2 = await call(hub, "POST", "/p/codex/v1/responses", {
+      key: userKey,
+      headers: { "x-helm-chat": "thr_chat_2" },
+      body: { model: "gpt-5.3-codex", input: "hello 2" },
+    });
+    expect(r2.status).toBe(200);
+
+    await click({ act: "refresh" });
+    expect(viewEl.innerHTML).toContain("1 chat in 24 h");
+
+    const analytics = await call(hub, "GET", "/api/usage/analytics", { key: hub.adminKey });
+    expect(analytics.status).toBe(200);
+    expect(analytics.json.byAccount.length).toBe(2);
+    const usageHtml = loadUsageDashboard().render(analytics.json, { total: 0, limit: 25, offset: 0, rows: [] }, { range: "30d", filters: {}, metric: "tokens", isAdmin: true });
+    expect(usageHtml).toContain("Usage by account");
+    expect(usageHtml).toContain("Ana Codex");
+    expect(usageHtml).toContain("Ben Codex");
+
+    // 5. Both Codex accounts hit 429 -> both rest -> dashboard shows Resting until HH:MM + Try again now + None ready!
+    codexStatus = 429;
+    const busy = await call(hub, "POST", "/p/codex/v1/responses", {
+      key: userKey,
+      headers: { "x-helm-chat": "thr_chat_3" },
+      body: { model: "gpt-5.3-codex", input: "hello 3" },
+    });
+    expect(busy.status).toBe(429);
+    await click({ act: "refresh" });
+    expect(viewEl.innerHTML).toContain("None ready");
+    expect(viewEl.innerHTML.match(/Resting until \d\d:\d\d/g)?.length).toBe(2);
+    expect(viewEl.innerHTML).toContain("Try again now");
+
+    // 6. Click "Try again now" on one resting account -> becomes Ready again!
+    const accts = hub.store.listProviderAccounts(codexProv.id);
+    await click({ act: "acct-clear-cooldown", prov: codexProv.id, acct: accts[0]!.id });
+    expect(viewEl.innerHTML).toContain("1 ready");
+
+    // 7. Remove one Codex account -> only 1 remains -> pool sentence hides again!
+    await click({ act: "acct-remove-ask", key: `codex:${accts[1]!.id}` });
+    expect(providersRootEl.innerHTML).toContain("Chats using this account will move to another Codex account.");
+    await click({ act: "acct-delete", prov: codexProv.id, acct: accts[1]!.id, type: "codex", last: "0" });
+    expect(hub.store.listProviderAccounts(codexProv.id)).toHaveLength(1);
+    expect(viewEl.innerHTML).not.toContain("New chats go to the account with the most room.");
   });
 });
