@@ -612,7 +612,9 @@ describe("stand-in selection rules", () => {
     for (const bad of ["/var/home/ann", "/var/home/ann/.ssh", "/var/home/ben/Helm/Cloud", "/var/lib/x"]) {
       expect({ bad, valid: isValidCloudRoot(bad, "/var/home/ann") }).toEqual({ bad, valid: undefined });
     }
-    expect(isValidCloudRoot(localCloud, fakeHome, { allowedRoots: [localCloud] })).toBe(localCloud);
+    // A folder the person chose in Settings counts outside home too, but never one of the system's.
+    expect(isValidCloudRoot("/data/shop/cloud", fakeHome, { allowedRoots: ["/data/shop"] })).toBe("/data/shop/cloud");
+    expect(isValidCloudRoot("/etc/shop/cloud", fakeHome, { allowedRoots: ["/etc/shop"] })).toBeUndefined();
 
     // 2. Traversal and symlinks escaping localCloud are refused; normal and in-root paths succeed.
     expect(resolveInsideCloudRoot(localCloud, "project-a", work)).toBe(join(localCloud, "project-a"));
@@ -678,6 +680,10 @@ describe("stand-in selection rules", () => {
     });
     receiver.settings.set(`run_pod.${victimPod}`, { harnesses: ["codex-acp"], cloudFolder: "/Users", folders: ["/Users/alice/private"], alwaysOn: true });
 
+    // The Cloud folder is inside this person's home, wherever the test's folders are (CI keeps them in /dev/shm).
+    const homeBefore = process.env.HOME;
+    process.env.HOME = work;
+    cleanups.push(() => { process.env.HOME = homeBefore; });
     const computers = new Computers({
       core: receiver,
       canRun: (cfg) => cfg.provider === "acp" && cfg.acpPreset === "claude-acp",
