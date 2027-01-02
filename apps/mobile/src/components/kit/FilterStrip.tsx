@@ -1,5 +1,6 @@
 import { Pressable, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import { radius, space, useThemeColors } from "../../lib/theme";
+import { useInsideSheet } from "./Sheet";
 import { Text } from "./Text";
 
 export interface FilterOption<T extends string> {
@@ -28,6 +29,7 @@ export function FilterStrip<T extends string>({
   style,
 }: FilterStripProps<T>) {
   const c = useThemeColors();
+  const inSheet = useInsideSheet();
 
   const items = options.map((option) => {
     const selected = option.value === value;
@@ -44,7 +46,9 @@ export function FilterStrip<T extends string>({
         style={({ pressed }) => [
           styles.item,
           {
-            backgroundColor: selected ? c.surface : pressed ? c.press : "transparent",
+            backgroundColor: selected ? (inSheet ? c.accentSoft : c.surface) : pressed ? c.press : inSheet ? c.canvas : "transparent",
+            borderColor: inSheet && !selected ? c.line : "transparent",
+            borderWidth: inSheet ? StyleSheet.hairlineWidth : 0,
             borderRadius: radius.sm,
           },
         ]}
@@ -52,7 +56,7 @@ export function FilterStrip<T extends string>({
         <Text
           variant="meta"
           weight={selected ? "semibold" : "medium"}
-          tone={selected ? "default" : "muted"}
+          tone={selected ? (inSheet ? "accent" : "default") : "muted"}
           numberOfLines={1}
         >
           {text}

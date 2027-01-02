@@ -7,8 +7,8 @@ import {
   type AgentRole, type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
-  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, IconButton, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
-  type StatusTone,
+  Button, DelayedSpinner, EmptyState, ErrorLine, Field, FilterStrip, Icon, IconButton, Menu, OfflineBanner, Row, ScreenHeader, Section, Sheet, StatusDot, Text,
+  type MenuItem, type StatusTone,
 } from "../../src/components/kit";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
@@ -119,6 +119,7 @@ export default function AppsScreen() {
   const [busy, setBusy] = useState<string>();
   const [actionError, setActionError] = useState<unknown>();
   const [notice, setNotice] = useState<string>();
+  const [scheduleMenu, setScheduleMenu] = useState<TriggerView>();
 
   usePolled(() => (apps ?? []).map((app) => timeAgo(app.updatedAt)).join());
 
@@ -395,14 +396,6 @@ export default function AppsScreen() {
         }
         trailing={
           <View style={styles.schedActions}>
-            <Button
-              size="sm"
-              label="Run now"
-              tone="secondary"
-              disabled={!online || Boolean(busy)}
-              loading={busy === `sched-run-${item.id}`}
-              onPress={() => void runScheduleNow(item)}
-            />
             {!past ? (
               <Switch
                 accessibilityLabel={`${item.name} enabled`}
@@ -413,9 +406,17 @@ export default function AppsScreen() {
                 trackColor={{ false: c.surface, true: c.okSoft }}
               />
             ) : null}
+            <IconButton
+              icon="more"
+              size="sm"
+              accessibilityLabel={`Actions for ${item.name}`}
+              loading={busy === `sched-run-${item.id}`}
+              onPress={() => setScheduleMenu(item)}
+            />
           </View>
         }
         onPress={() => router.push(`/schedule/${item.id}` as Href)}
+        onLongPress={() => setScheduleMenu(item)}
       />
     );
   };
@@ -645,6 +646,37 @@ export default function AppsScreen() {
           )}
         </View>
       </ScrollView>
+
+      <Menu
+        open={Boolean(scheduleMenu)}
+        onClose={() => setScheduleMenu(undefined)}
+        title={scheduleMenu?.name}
+        items={
+          scheduleMenu
+            ? ([
+                {
+                  key: "run",
+                  label: "Run now",
+                  icon: "play",
+                  disabled: !online || Boolean(busy),
+                  onPress: () => void runScheduleNow(scheduleMenu),
+                },
+                {
+                  key: "edit",
+                  label: "Edit schedule",
+                  icon: "edit",
+                  onPress: () => router.push(`/schedule/${scheduleMenu.id}` as Href),
+                },
+                {
+                  key: "chat",
+                  label: "Open chat",
+                  icon: "chats",
+                  onPress: () => router.push(`/thread/${scheduleMenu.threadId}` as Href),
+                },
+              ] satisfies MenuItem[])
+            : []
+        }
+      />
 
       <Sheet
         open={newAppOpen}

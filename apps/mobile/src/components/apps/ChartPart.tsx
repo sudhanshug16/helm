@@ -3,7 +3,7 @@ import { readField, type ComponentId, type StudioWidgetComponent } from "@helm/p
 import { radius, space, useTheme, useThemeColors } from "../../lib/theme";
 import { Text } from "../kit";
 import { PartErrorCard } from "./PartErrorCard";
-import { connectionForSlot, displayValue, formatNumber, sourceRows, toNumber, toneColor, type MobileAppHost } from "./types";
+import { connectionForSlot, displayValue, formatNumber, humanizeValue, sourceRows, toNumber, toneColor, type MobileAppHost } from "./types";
 
 type ChartWidget = Extract<
   StudioWidgetComponent,
@@ -60,8 +60,14 @@ export function ChartPart({
     .map((row, index) => {
       const rawLabel = widget.labelField ? readField(row, widget.labelField) : undefined;
       const rawVal = widget.valueField ? readField(row, widget.valueField) : undefined;
+      const labelText =
+        rawLabel !== undefined && rawLabel !== null && rawLabel !== ""
+          ? typeof rawLabel === "string" && /^[a-z0-9]+(?:[_-][a-z0-9]+)*$/.test(rawLabel.trim())
+            ? humanizeValue(rawLabel)
+            : displayValue(rawLabel)
+          : `#${index + 1}`;
       return {
-        label: rawLabel !== undefined && rawLabel !== null && rawLabel !== "" ? displayValue(rawLabel) : `#${index + 1}`,
+        label: labelText,
         value: toNumber(rawVal) ?? 0,
       };
     })

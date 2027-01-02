@@ -798,7 +798,7 @@ export default function AppInUseScreen() {
   }));
 
   return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: c.canvas }} edges={["top", "left", "right"]}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: c.canvas }} edges={footActions.length > 0 ? ["top", "left", "right"] : ["top", "left", "right", "bottom"]}>
       {/* Compact header: NEVER hides or clips the app title even at 360–390px */}
       <View
         style={{

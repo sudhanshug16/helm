@@ -61,7 +61,7 @@ export const THEME_MODE_KEY = "helm.theme.mode";
 export const darkColors: ThemeColors = {
   canvas: "#090a0d",
   surface: "#13161d",
-  sheet: "#13161d",
+  sheet: "#161a23",
   bubble: "#171a22",
   code: "#0c0e12",
   press: "#1a1e27",

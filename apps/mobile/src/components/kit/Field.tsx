@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { StyleSheet, TextInput, View, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
 import { layout, radius, space, typeScale, useThemeColors } from "../../lib/theme";
 import { IconButton } from "./IconButton";
+import { useInsideSheet } from "./Sheet";
 import { Text } from "./Text";
 
 export interface FieldProps extends TextInputProps {
@@ -35,6 +36,7 @@ export function Field({
   ...props
 }: FieldProps) {
   const c = useThemeColors();
+  const inSheet = useInsideSheet();
   const [focused, setFocused] = useState(false);
   const showClear = Boolean(onClear && typeof value === "string" && value.length > 0);
 
@@ -49,9 +51,9 @@ export function Field({
         style={[
           styles.box,
           {
-            backgroundColor: c.surface,
+            backgroundColor: inSheet ? c.canvas : c.surface,
             borderRadius: radius.sm,
-            borderColor: error ? c.danger : focused ? c.lineStrong : "transparent",
+            borderColor: error ? c.danger : focused ? c.lineStrong : inSheet ? c.line : "transparent",
             minHeight: multiline ? 88 : layout.minHit,
             alignItems: multiline ? "flex-start" : "center",
           },

@@ -255,7 +255,7 @@ export default function CloudFilesScreen() {
   ] : [];
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right"]}>
+    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right", "bottom"]}>
       <ScreenHeader
         back
         title={dir ? parts.at(-1) ?? "Files" : "Files"}

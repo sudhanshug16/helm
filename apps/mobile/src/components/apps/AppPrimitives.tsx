@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { radius, space, useThemeColors, type ThemeColors } from "../../lib/theme";
 import { Text } from "../kit";
+import { useInsideSheet } from "../kit/Sheet";
 import type { BadgeTone } from "./types";
 
 function badgePalette(c: ThemeColors, tone: BadgeTone): { bg: string; ink: string } {
@@ -45,6 +46,7 @@ export function AppOptionPill({
   onPress?: () => void;
 }) {
   const c = useThemeColors();
+  const inSheet = useInsideSheet();
   return (
     <Pressable
       accessibilityRole="button"
@@ -56,13 +58,15 @@ export function AppOptionPill({
       style={({ pressed }) => [
         styles.pill,
         {
-          backgroundColor: selected ? c.primary : pressed ? c.press : c.surface,
+          backgroundColor: selected ? c.accentSoft : pressed ? c.press : inSheet ? c.canvas : c.surface,
+          borderColor: inSheet && !selected ? c.line : "transparent",
+          borderWidth: inSheet ? StyleSheet.hairlineWidth : 0,
           borderRadius: radius.sm,
           opacity: disabled ? 0.45 : 1,
         },
       ]}
     >
-      <Text variant="meta" weight="medium" numberOfLines={1} tone={selected ? "primaryInk" : "default"}>
+      <Text variant="meta" weight={selected ? "semibold" : "medium"} numberOfLines={1} tone={selected ? "accent" : "default"}>
         {label}
       </Text>
     </Pressable>

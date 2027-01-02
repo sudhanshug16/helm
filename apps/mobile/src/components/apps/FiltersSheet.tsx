@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, View } from "react-native";
 import type { ComponentId, QueryId, StudioFiltersComponent } from "@helm/protocol";
 import { radius, space, useThemeColors } from "../../lib/theme";
 import { Button, Field, Icon, Sheet, Text } from "../kit";
+import { AppOptionPill } from "./AppPrimitives";
 import { searchA11yLabel, searchPlaceholder, type InputValues, type MobileAppHost } from "./types";
 
 /**
@@ -132,26 +133,13 @@ export function FiltersPart({
       : "Filters";
 
   const pillOption = (label: string, selected: boolean, onPress: () => void, disabled = false) => (
-    <Pressable
+    <AppOptionPill
       key={label}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ selected, disabled }}
+      label={label}
+      selected={selected}
       disabled={disabled}
       onPress={onPress}
-      style={({ pressed }) => [
-        styles.pill,
-        {
-          backgroundColor: selected ? c.primary : pressed ? c.press : c.surface,
-          borderRadius: radius.sm,
-          opacity: disabled ? 0.45 : 1,
-        },
-      ]}
-    >
-      <Text variant="meta" weight="medium" tone={selected ? "primaryInk" : "muted"}>
-        {label}
-      </Text>
-    </Pressable>
+    />
   );
 
   return (
@@ -289,12 +277,6 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: space.xs,
-  },
-  pill: {
-    minHeight: 36,
-    paddingHorizontal: 12,
-    alignItems: "center",
-    justifyContent: "center",
   },
   activePill: {
     flexDirection: "row",
