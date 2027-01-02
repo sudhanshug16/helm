@@ -5,7 +5,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { PairExchangeResult, parsePhonePairInput, type HubInvite, type PairCodePayload } from "@helm/protocol";
 import { Button, ErrorLine, Field, Icon, ScreenHeader, Text } from "../src/components/kit";
 import { getPhoneDeviceName, getPhoneIdentity } from "../src/lib/device-name";
-import { changePod, usePods } from "../src/lib/helm";
+import { changePod, pod } from "../src/lib/helm";
 import { HubJoin } from "../src/lib/hub-join";
 import { layout, space, useThemeColors } from "../src/lib/theme";
 
@@ -22,7 +22,6 @@ type PendingTarget =
 export default function JoinScreen() {
   const c = useThemeColors();
   const router = useRouter();
-  const { pod } = usePods();
   const { link, code } = useLocalSearchParams<{ link?: string; code?: string }>();
   const [text, setText] = useState("");
   const [asked, setAsked] = useState<PendingTarget>();

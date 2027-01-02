@@ -10,7 +10,7 @@ import {
 import { OfflineStrip } from "../src/components/TaskPrimitives";
 import { canUseFiles, pickFiles, saveToPhone, uploadToCloud } from "../src/lib/device-files";
 import { freeName, mimeTypeOf } from "../src/lib/file-names";
-import { usePods } from "../src/lib/helm";
+import { pod, useConnection, useSavedPods } from "../src/lib/helm";
 import type { PodClient } from "../src/lib/pod-client";
 import { layout, radius, space, useThemeColors } from "../src/lib/theme";
 
@@ -34,7 +34,8 @@ async function listFolder(pod: PodClient, dir: string): Promise<WorkspaceFileEnt
 export default function CloudFilesScreen() {
   const router = useRouter();
   const c = useThemeColors();
-  const { connection, pod, pods } = usePods();
+  const connection = useConnection();
+  const pods = useSavedPods();
   const online = connection.state === "online";
 
   const [dir, setDir] = useState("");

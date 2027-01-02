@@ -26,7 +26,7 @@ import {
   Button, DelayedSpinner, EmptyState, ErrorLine, Icon, IconButton, Menu, Text, type MenuItem,
 } from "../../src/components/kit";
 import { resolveAppDraftCompany, tagAppDraftsCompany } from "../../src/lib/drafts";
-import { errorText, useHelm, usePolled } from "../../src/lib/helm";
+import { errorText, pod, useConnection, usePolled } from "../../src/lib/helm";
 import { layout, radius, space, useThemeColors } from "../../src/lib/theme";
 
 /** Find an app page that already shows a single record for `(connection, resource)` along with its id param name. */
@@ -63,7 +63,7 @@ export default function AppInUseScreen() {
   const c = useThemeColors();
   const params = useLocalSearchParams<{ id: string; change?: string; prompt?: string }>();
   const appId = String(params.id ?? "") as AppId;
-  const { connection, pod } = useHelm();
+  const connection = useConnection();
   const online = connection.state === "online";
 
   const [summary, setSummary] = useState<AppSummary>();

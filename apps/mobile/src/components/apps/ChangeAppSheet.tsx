@@ -6,7 +6,7 @@ import {
   pageAllComponentIds,
   type AppDoc, type ComponentId, type PageId, type StudioComponent, type ThreadId,
 } from "@helm/protocol";
-import { outbox, useHelm } from "../../lib/helm";
+import { outbox, pod } from "../../lib/helm";
 import { layout, radius, space, useThemeColors } from "../../lib/theme";
 import { ThreadConversation } from "../chat";
 import { Button, DelayedSpinner, ErrorLine, FilterStrip, Text } from "../kit";
@@ -91,7 +91,6 @@ export function ChangeAppSheet({
   onClose: () => void;
 }) {
   const c = useThemeColors();
-  const { pod } = useHelm();
   const [threadId, setThreadId] = useState<ThreadId>();
   const [creating, setCreating] = useState(false);
   const [undoing, setUndoing] = useState(false);

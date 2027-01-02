@@ -13,7 +13,7 @@ import {
 } from "../../src/components/kit";
 import { ciSummary, TASK_STATUS_LABEL } from "../../src/components/TaskPrimitives";
 import { RunOnSheet } from "../../src/components/ComposerSheets";
-import { useActiveRuns, useHelm, usePodNames, useToday } from "../../src/lib/helm";
+import { pod, useActiveRuns, useConnection, usePodNames, useSavedPods, useToday } from "../../src/lib/helm";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { layout, radius, space, useThemeColors } from "../../src/lib/theme";
 
@@ -63,7 +63,8 @@ export default function TaskDetail() {
   const params = useLocalSearchParams<{ id: string }>();
   const taskId = String(params.id ?? "") as TaskId;
   const c = useThemeColors();
-  const { pod, connection, pods } = useHelm();
+  const connection = useConnection();
+  const pods = useSavedPods();
   const podNamesById = usePodNames();
   useToday();
   const live = connection.state === "online";

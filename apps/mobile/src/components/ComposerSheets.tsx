@@ -3,7 +3,7 @@ import { StyleSheet, Switch, View } from "react-native";
 import { formatComputerFacts, resolveComputerFacts, type ComputerFacts, type PodNode, type RunComputer, type RunOn } from "@helm/protocol";
 import type { LocalFile } from "../lib/outbox";
 import { MAX_ATTACHMENT_BYTES, pickFiles } from "../lib/device-files";
-import { errorText, useHelm, usePodNames } from "../lib/helm";
+import { errorText, pod, useConnection, usePodNames, useSavedPods } from "../lib/helm";
 import { resolveMobilePodLabel } from "../lib/stream-store";
 import { space, useThemeColors } from "../lib/theme";
 import { ErrorLine, Icon, Row, Sheet, StatusDot } from "./kit";
@@ -17,7 +17,8 @@ export function RunOnSheet({ visible, value, onPick, onClose, noun = "chat" }: {
   noun?: "chat" | "task" | "schedule";
 }) {
   const c = useThemeColors();
-  const { pod, connection, pods } = useHelm();
+  const connection = useConnection();
+  const pods = useSavedPods();
   const names = usePodNames();
   const live = connection.state === "online";
   const [computers, setComputers] = useState<RunComputer[]>(() => pod.cached("mesh.pods.list", {})?.computers ?? []);
