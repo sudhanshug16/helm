@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { Image, Platform, Pressable, Switch, Text, TextInput, View } from "react-native";
+import { Image, Platform, Pressable, StyleSheet, Switch, View } from "react-native";
 import {
   appActionId, readField,
   type AppFormComponent, type AppFormField, type ComponentId, type StudioRow,
 } from "@helm/protocol";
 import { pickFiles } from "../../lib/device-files";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
-import { useThemeColors } from "../../lib/theme";
-import { Banner, Button, Chip, Feedback, ListRow, ModalSheet, useUi } from "../ui";
+import { layout, radius, space, useThemeColors } from "../../lib/theme";
+import { Button, ErrorLine, Field, Icon, Row, Sheet, Text } from "../kit";
+import { AppNotice, AppOptionPill } from "./AppPrimitives";
 import { displayValue, present, searchA11yLabel, searchPlaceholder, sourceRows, type MobileAppHost } from "./types";
 
 interface AttachedMedia {
@@ -20,10 +21,6 @@ interface AttachedMedia {
 
 const MAX_FORM_PHOTO_BYTES = 10 * 1024 * 1024;
 
-/**
- * Pick a photo from the camera or library (works on both web mobile browsers via
- * `<input type="file" accept="image/*" capture="environment">` and native via expo-document-picker).
- */
 function pickWebFile(options: { accept: string; capture?: string }): Promise<AttachedMedia | undefined> {
   return new Promise((resolve) => {
     if (typeof document === "undefined") {
@@ -36,11 +33,7 @@ function pickWebFile(options: { accept: string; capture?: string }): Promise<Att
     if (options.capture) input.setAttribute("capture", options.capture);
     input.onchange = () => {
       const file = input.files?.[0];
-      if (!file) {
-        resolve(undefined);
-        return;
-      }
-      if (file.size > MAX_FORM_PHOTO_BYTES) {
+      if (!file || file.size > MAX_FORM_PHOTO_BYTES) {
         resolve(undefined);
         return;
       }
@@ -63,9 +56,6 @@ function pickWebFile(options: { accept: string; capture?: string }): Promise<Att
   });
 }
 
-/**
- * Record picker modal for `record` form fields (`lookup: { connection, resource, labelField, valueField }`).
- */
 function RecordPickerSheet({
   visible,
   field,
@@ -81,7 +71,6 @@ function RecordPickerSheet({
   onSelect: (value: string | number, label: string) => void;
   onClose: () => void;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const [search, setSearch] = useState("");
   const [rows, setRows] = useState<StudioRow[]>([]);
@@ -105,34 +94,35 @@ function RecordPickerSheet({
   const labelKey = field.lookup?.labelField ?? "name";
 
   return (
-    <ModalSheet visible={visible} onClose={onClose} title={`Choose ${field.label}`}>
-      <TextInput
+    <Sheet open={visible} onClose={onClose} title={`Choose ${field.label}`} scrollable>
+      <Field
         value={search}
         onChangeText={setSearch}
         placeholder={searchPlaceholder(field.label)}
-        placeholderTextColor={c.muted}
+        accessibilityLabel={searchA11yLabel(field.label)}
         autoCapitalize="none"
         autoCorrect={false}
-        style={s.input}
-        accessibilityLabel={searchA11yLabel(field.label)}
+        leading={<Icon name="search" size={16} color={c.subtle} />}
+        onClear={() => setSearch("")}
       />
       {host.offline ? (
-        <Banner tone="gold" title="You're offline" body="You need to be online to search for records." />
+        <AppNotice tone="warn" title="You're offline" body="You need to be online to search for records." />
       ) : null}
-      {error ? <Feedback text={error} error /> : null}
-      {loading ? <Text style={s.muted}>Loading…</Text> : null}
-      {!loading && rows.length === 0 ? <Text style={s.muted}>No matches found.</Text> : null}
-      <View style={{ gap: 8 }}>
+      {error ? <ErrorLine error={error} /> : null}
+      {loading ? <Text variant="meta" tone="muted">Loading…</Text> : null}
+      {!loading && rows.length === 0 ? <Text variant="meta" tone="muted">No matches found.</Text> : null}
+      <View>
         {rows.map((row, idx) => {
           const val = readField(row, valueKey);
           const lbl = displayValue(readField(row, labelKey));
           const idVal = typeof val === "number" || typeof val === "string" ? val : String(idx);
           const isPicked = String(selectedValue ?? "") === String(idVal);
           return (
-            <ListRow
+            <Row
               key={String(idVal)}
+              inset={false}
               title={lbl}
-              right={isPicked ? <Text style={{ color: c.accent, fontWeight: "800" }}>✓</Text> : undefined}
+              trailing={isPicked ? <Icon name="check" size={16} color={c.accent} /> : undefined}
               onPress={() => {
                 onSelect(idVal, lbl);
                 onClose();
@@ -141,15 +131,14 @@ function RecordPickerSheet({
           );
         })}
       </View>
-    </ModalSheet>
+    </Sheet>
   );
 }
 
 /**
- * Thumb- and keyboard-friendly mobile form:
- * - Big 46px+ touch targets, clear field labels, required markers, help text, and server errors right beside each field.
- * - Supports text, textarea, number, boolean, date, datetime, select, multiselect, record picker, file, and camera/library photos.
- * - Offline: clearly disables submit and never silently queues writes.
+ * Flat thumb-friendly mobile form:
+ * - Fields sit directly on canvas without an enclosing card box.
+ * - Preserves typed drafts across reloads and shows server field errors beside each field.
  */
 export function FormPart({
   host,
@@ -160,7 +149,6 @@ export function FormPart({
   cid: ComponentId;
   component: AppFormComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const recordRow = component.record ? sourceRows(host.pageData?.sources[component.record])?.[0] : undefined;
   const savedValues = useMemo(() => {
@@ -317,9 +305,9 @@ export function FormPart({
   }
 
   return (
-    <View style={[s.panel, { gap: 14 }]}>
-      {component.title ? <Text style={s.subheading}>{component.title}</Text> : null}
-      {component.description ? <Text style={s.muted}>{component.description}</Text> : null}
+    <View style={styles.root}>
+      {component.title ? <Text variant="title" weight="semibold">{component.title}</Text> : null}
+      {component.description ? <Text variant="meta" tone="muted">{component.description}</Text> : null}
 
       {component.fields.map((field) => {
         const val = values[field.name];
@@ -327,89 +315,102 @@ export function FormPart({
         const attached = media[field.name];
         const hasRemoteChange = Object.prototype.hasOwnProperty.call(remoteChanges, field.name);
         const remoteValue = hasRemoteChange ? remoteChanges[field.name] : undefined;
+        const fieldLabel = field.required ? `${field.label} *` : field.label;
 
         return (
-          <View key={field.id} style={{ gap: 6 }}>
-            <View style={s.row}>
-              <Text style={s.label}>
-                {field.label}
-                {field.required ? <Text style={{ color: c.red }}> *</Text> : null}
-              </Text>
-            </View>
-            {field.help ? <Text style={s.muted}>{field.help}</Text> : null}
-
+          <View key={field.id} style={styles.fieldGroup}>
             {field.input === "boolean" ? (
-              <View style={[s.spread, { backgroundColor: c.bg, borderRadius: 12, borderWidth: 1, borderColor: err ? c.red : c.line, paddingHorizontal: 12, minHeight: 46 }]}>
-                <Text style={s.body}>{val === true ? "Yes" : "No"}</Text>
-                <Switch
-                  accessibilityLabel={field.label}
-                  value={val === true}
-                  onValueChange={(on) => setValue(field.name, on)}
-                  thumbColor={val === true ? c.green : c.muted}
-                  trackColor={{ false: c.line, true: c.greenDark }}
-                />
-              </View>
+              <>
+                <Text variant="meta" weight="medium" tone="muted">{fieldLabel}</Text>
+                {field.help ? <Text variant="caption" tone="subtle">{field.help}</Text> : null}
+                <View style={[styles.switchBox, { backgroundColor: c.surface, borderRadius: radius.sm, borderColor: err ? c.danger : "transparent", borderWidth: err ? 1 : 0 }]}>
+                  <Text variant="body">{val === true ? "Yes" : "No"}</Text>
+                  <Switch
+                    accessibilityLabel={field.label}
+                    value={val === true}
+                    onValueChange={(on) => setValue(field.name, on)}
+                    thumbColor={val === true ? c.ok : c.subtle}
+                    trackColor={{ false: c.canvas, true: c.okSoft }}
+                  />
+                </View>
+                {err ? <Text accessibilityLiveRegion="polite" variant="caption" tone="danger">{err}</Text> : null}
+              </>
             ) : field.input === "select" || field.input === "multiselect" ? (
-              <View style={s.actions}>
-                {(field.options ?? []).map((opt) => {
-                  const multi = field.input === "multiselect";
-                  const arr = Array.isArray(val) ? val : [];
-                  const selected = multi
-                    ? arr.some((item) => String(item) === String(opt.value))
-                    : present(val) && String(val) === String(opt.value);
-                  return (
-                    <Chip
-                      key={String(opt.value)}
-                      label={opt.label}
-                      selected={selected}
-                      onPress={() => {
-                        if (multi) {
-                          setValue(
-                            field.name,
-                            selected ? arr.filter((item) => String(item) !== String(opt.value)) : [...arr, opt.value],
-                          );
-                        } else {
-                          setValue(field.name, selected ? undefined : opt.value);
-                        }
-                      }}
-                    />
-                  );
-                })}
-              </View>
+              <>
+                <Text variant="meta" weight="medium" tone="muted">{fieldLabel}</Text>
+                {field.help ? <Text variant="caption" tone="subtle">{field.help}</Text> : null}
+                <View style={styles.wrapRow}>
+                  {(field.options ?? []).map((opt) => {
+                    const multi = field.input === "multiselect";
+                    const arr = Array.isArray(val) ? val : [];
+                    const selected = multi
+                      ? arr.some((item) => String(item) === String(opt.value))
+                      : present(val) && String(val) === String(opt.value);
+                    return (
+                      <AppOptionPill
+                        key={String(opt.value)}
+                        label={opt.label}
+                        selected={selected}
+                        onPress={() => {
+                          if (multi) {
+                            setValue(
+                              field.name,
+                              selected ? arr.filter((item) => String(item) !== String(opt.value)) : [...arr, opt.value],
+                            );
+                          } else {
+                            setValue(field.name, selected ? undefined : opt.value);
+                          }
+                        }}
+                      />
+                    );
+                  })}
+                </View>
+                {err ? <Text accessibilityLiveRegion="polite" variant="caption" tone="danger">{err}</Text> : null}
+              </>
             ) : field.input === "record" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Choose ${field.label}`}
-                onPress={() => setPickerField(field)}
-                style={[
-                  s.input,
-                  {
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    borderColor: err ? c.red : c.line,
-                  },
-                ]}
-              >
-                <Text style={{ color: present(val) ? c.text : c.muted, fontSize: 15, flex: 1 }} numberOfLines={1}>
-                  {present(val) ? recordLabels[field.name] ?? String(val) : (field.placeholder ?? `Choose ${field.label.toLowerCase()}…`)}
-                </Text>
-                <Text style={{ color: c.muted, fontSize: 18 }}>›</Text>
-              </Pressable>
+              <>
+                <Text variant="meta" weight="medium" tone="muted">{fieldLabel}</Text>
+                {field.help ? <Text variant="caption" tone="subtle">{field.help}</Text> : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Choose ${field.label}`}
+                  unstable_pressDelay={0}
+                  onPress={() => setPickerField(field)}
+                  style={({ pressed }) => [
+                    styles.pickerBox,
+                    {
+                      backgroundColor: pressed ? c.press : c.surface,
+                      borderRadius: radius.sm,
+                      borderWidth: err ? 1 : 0,
+                      borderColor: err ? c.danger : "transparent",
+                    },
+                  ]}
+                >
+                  <Text variant="body" tone={present(val) ? "default" : "subtle"} numberOfLines={1} style={styles.flex1}>
+                    {present(val) ? recordLabels[field.name] ?? String(val) : (field.placeholder ?? `Choose ${field.label.toLowerCase()}…`)}
+                  </Text>
+                  <Icon name="chevron-right" size={16} color={c.subtle} />
+                </Pressable>
+                {err ? <Text accessibilityLiveRegion="polite" variant="caption" tone="danger">{err}</Text> : null}
+              </>
             ) : field.input === "photo" ? (
-              <View style={{ gap: 8 }}>
+              <>
+                <Text variant="meta" weight="medium" tone="muted">{fieldLabel}</Text>
+                {field.help ? <Text variant="caption" tone="subtle">{field.help}</Text> : null}
                 {attached?.uri ? (
-                  <View style={[s.panelClear, { padding: 10, gap: 8 }]}>
+                  <View style={[styles.mediaBox, { backgroundColor: c.surface, borderRadius: radius.md }]}>
                     <Image
                       accessibilityLabel={field.label}
                       source={{ uri: attached.uri }}
                       resizeMode="cover"
-                      style={{ width: "100%", height: 180, borderRadius: 10, backgroundColor: c.panelAlt }}
+                      style={[styles.photoPreview, { borderRadius: radius.sm, backgroundColor: c.canvas }]}
                     />
-                    <View style={s.spread}>
-                      <Text numberOfLines={1} style={[s.muted, { flex: 1 }]}>{attached.name}</Text>
-                      <View style={s.row}>
-                        <Button size="sm" label="Retake" onPress={() => setPhotoPrompt(field)} />
+                    <View style={styles.spread}>
+                      <Text variant="caption" tone="muted" numberOfLines={1} style={styles.flex1}>
+                        {attached.name}
+                      </Text>
+                      <View style={styles.inlineRow}>
+                        <Button size="sm" tone="secondary" label="Retake" onPress={() => setPhotoPrompt(field)} />
                         <Button
                           size="sm"
                           tone="danger"
@@ -427,10 +428,10 @@ export function FormPart({
                     </View>
                   </View>
                 ) : (
-                  <View style={s.actions}>
+                  <View style={styles.wrapRow}>
                     <Button
                       label="Take photo"
-                      tone="normal"
+                      tone="secondary"
                       onPress={() => void pickPhotoOrFile(field, "camera")}
                       accessibilityLabel={`Take photo for ${field.label}`}
                     />
@@ -442,12 +443,15 @@ export function FormPart({
                     />
                   </View>
                 )}
-              </View>
+                {err ? <Text accessibilityLiveRegion="polite" variant="caption" tone="danger">{err}</Text> : null}
+              </>
             ) : field.input === "file" ? (
-              <View style={{ gap: 8 }}>
+              <>
+                <Text variant="meta" weight="medium" tone="muted">{fieldLabel}</Text>
+                {field.help ? <Text variant="caption" tone="subtle">{field.help}</Text> : null}
                 {attached ? (
-                  <View style={[s.spread, s.panelClear, { padding: 10 }]}>
-                    <Text numberOfLines={1} style={[s.body, { flex: 1 }]}>{attached.name}</Text>
+                  <View style={[styles.fileBox, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+                    <Text variant="body" numberOfLines={1} style={styles.flex1}>{attached.name}</Text>
                     <Button
                       size="sm"
                       tone="danger"
@@ -463,56 +467,57 @@ export function FormPart({
                     />
                   </View>
                 ) : (
-                  <View style={{ alignItems: "flex-start" }}>
-                    <Button label="Choose file" onPress={() => void pickPhotoOrFile(field, "file")} />
-                  </View>
+                  <Button label="Choose file" tone="secondary" style={styles.selfStart} onPress={() => void pickPhotoOrFile(field, "file")} />
                 )}
-              </View>
+                {err ? <Text accessibilityLiveRegion="polite" variant="caption" tone="danger">{err}</Text> : null}
+              </>
             ) : (
-              <TextInput
+              <Field
+                label={fieldLabel}
+                hint={field.help}
+                error={err}
                 value={val === undefined || val === null ? "" : String(val)}
                 onChangeText={(text) => setValue(field.name, text)}
                 placeholder={
                   field.placeholder
                   ?? (field.input === "date" ? "YYYY-MM-DD" : field.input === "datetime" ? "YYYY-MM-DD HH:MM" : field.label)
                 }
-                placeholderTextColor={c.muted}
                 keyboardType={field.input === "number" ? "decimal-pad" : "default"}
                 multiline={field.input === "textarea"}
                 autoCapitalize={field.input === "text" || field.input === "textarea" ? "sentences" : "none"}
                 accessibilityLabel={field.label}
-                style={[
-                  s.input,
-                  { borderColor: err ? c.red : c.line },
-                  field.input === "textarea" ? { minHeight: 96, textAlignVertical: "top" } : null,
-                ]}
               />
             )}
 
             {hasRemoteChange ? (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+              <View style={styles.remoteRow}>
+                <Text variant="caption" tone="muted" numberOfLines={1} style={styles.flexShrink}>
                   Updated elsewhere: {formatRemoteFieldValue(remoteValue)}
                 </Text>
                 <Pressable accessibilityRole="button" accessibilityLabel={`Use updated ${field.label}`} hitSlop={6} onPress={() => useRemoteValue(field.name)}>
-                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+                  <Text variant="caption" weight="semibold" tone="accent">Use it</Text>
                 </Pressable>
               </View>
             ) : null}
-
-            {err ? <Text accessibilityLiveRegion="polite" style={s.error}>{err}</Text> : null}
           </View>
         );
       })}
 
-      <Feedback {...formNotice} />
+      {formNotice ? (
+        formNotice.error ? (
+          <ErrorLine error={formNotice.text} />
+        ) : (
+          <Text variant="meta" tone="ok">{formNotice.text}</Text>
+        )
+      ) : null}
 
       {host.offline ? (
-        <Text style={[s.muted, { color: c.gold }]}>You're offline. Submitting this form needs your computer online.</Text>
+        <Text variant="meta" tone="warn">You&apos;re offline. Submitting this form needs your computer online.</Text>
       ) : null}
 
       <Button
         tone="primary"
+        fullWidth
         label={component.submitLabel ?? "Submit"}
         disabled={host.offline}
         onPress={submit}
@@ -532,20 +537,96 @@ export function FormPart({
         />
       ) : null}
 
-      <ModalSheet
-        visible={Boolean(photoPrompt)}
+      <Sheet
+        open={Boolean(photoPrompt)}
         onClose={() => setPhotoPrompt(undefined)}
         title={photoPrompt ? `Photo: ${photoPrompt.label}` : "Add photo"}
       >
-        <ListRow
-          title="Take a photo with camera"
-          onPress={() => photoPrompt && void pickPhotoOrFile(photoPrompt, "camera")}
-        />
-        <ListRow
-          title="Choose from photo library"
-          onPress={() => photoPrompt && void pickPhotoOrFile(photoPrompt, "library")}
-        />
-      </ModalSheet>
+        <View>
+          <Row
+            inset={false}
+            title="Take a photo with camera"
+            onPress={() => photoPrompt && void pickPhotoOrFile(photoPrompt, "camera")}
+          />
+          <Row
+            inset={false}
+            title="Choose from photo library"
+            onPress={() => photoPrompt && void pickPhotoOrFile(photoPrompt, "library")}
+          />
+        </View>
+      </Sheet>
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  root: {
+    gap: space.md,
+  },
+  fieldGroup: {
+    gap: space.xs,
+  },
+  switchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: space.md,
+    minHeight: layout.minHit,
+  },
+  pickerBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: space.md,
+    minHeight: layout.minHit,
+    gap: space.sm,
+  },
+  wrapRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.xs,
+  },
+  mediaBox: {
+    padding: space.sm,
+    gap: space.sm,
+  },
+  photoPreview: {
+    width: "100%",
+    height: 180,
+  },
+  fileBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    gap: space.sm,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  inlineRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  remoteRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  flexShrink: {
+    flexShrink: 1,
+  },
+  selfStart: {
+    alignSelf: "flex-start",
+  },
+});

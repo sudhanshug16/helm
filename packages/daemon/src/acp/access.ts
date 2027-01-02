@@ -7,13 +7,13 @@
  *
  * What `helm hub setup` or a Cloud Pod wrote there for terminals is the Hub's, not a login of the computer's own.
  */
-import { HARNESS_LABEL, isHubKey, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
+import { HARNESS_LABEL, HUB_CHAT_HEADER, isHubKey, normalizeHubChatHeader, type AcpPreset, type HubAgentMode, type PodHarness } from "@helm/protocol";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolveHomeDir } from "../util/home-dir";
 import { dirname, join } from "node:path";
-import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
+import { beforeHubSetup, stripHelmChatHeaders, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
 import { stripHelmSecretsEnv } from "./bare-session";
@@ -45,8 +45,13 @@ export type HubAgentProvider = { ready: true; url: string; apiKey: string; unrea
 export interface HubAgents {
   /** `never` as well while no Hub is connected. */
   agentMode(): HubAgentMode;
-  /** `undefined` when this pod is not connected to a Hub. `maxAgeMs`: how old the Hub's last answer may be. `prefer`: the slug to take as long as it is ready. */
-  agentProvider(type: HubAgentType, maxAgeMs: number, prefer?: string): Promise<HubAgentProvider | undefined>;
+  /** `undefined` when this pod is not connected to a Hub. `maxAgeMs`: how old the Hub's last answer may be. */
+  agentProvider(type: HubAgentType, maxAgeMs: number): Promise<HubAgentProvider | undefined>;
+}
+
+export interface HarnessLaunchOptions {
+  /** Helm thread id to send in `x-helm-chat` when talking to the connected Hub. */
+  chatId?: string;
 }
 
 export interface HarnessLaunch {
@@ -55,6 +60,8 @@ export interface HarnessLaunch {
   login: string;
   /** The Hub key (in memory inside helmd only, never exposed to `agy` which receives a scoped loopback proxy token); a process started with an older one has to go. */
   key?: string;
+  /** Chat id baked into this Hub launch (process env or loopback proxy grant), when per-chat. */
+  chatId?: string;
   env: Env;
   /** Extra arguments. */
   args: string[];
@@ -62,8 +69,38 @@ export interface HarnessLaunch {
   release?: () => void;
 }
 
-/** Same login and same key: a process started with one can go on serving the other. */
-export const sameLaunch = (a: HarnessLaunch, b: HarnessLaunch): boolean => a.login === b.login && a.key === b.key;
+/** Same login, key, and per-chat scope: a process started with one can go on serving the other. */
+export const sameLaunch = (a: HarnessLaunch, b: HarnessLaunch): boolean => a.login === b.login && a.key === b.key && a.chatId === b.chatId;
+
+/** Merge one header into Claude Code's newline-separated `ANTHROPIC_CUSTOM_HEADERS`, keeping the user's own lines. */
+export function withAnthropicCustomHeader(existing: string | undefined, name: string, value: string): string {
+  const target = name.toLowerCase();
+  const kept = (existing ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => {
+      if (!line) return false;
+      const colon = line.indexOf(":");
+      return colon < 0 || line.slice(0, colon).trim().toLowerCase() !== target;
+    });
+  kept.push(`${name}: ${value}`);
+  return kept.join("\n");
+}
+
+/** Merge one header into Gemini CLI's comma-separated `GEMINI_CLI_CUSTOM_HEADERS`, keeping the user's own entries. */
+export function withGeminiCustomHeader(existing: string | undefined, name: string, value: string): string {
+  const target = name.toLowerCase();
+  const kept = (existing ?? "")
+    .split(/,(?=\s*[^,:]+:)/)
+    .map((entry) => entry.trim())
+    .filter((entry) => {
+      if (!entry) return false;
+      const colon = entry.indexOf(":");
+      return colon < 0 || entry.slice(0, colon).trim().toLowerCase() !== target;
+    });
+  kept.push(`${name}: ${value}`);
+  return kept.join(", ");
+}
 
 /** Hub provider type behind each harness. OpenCode has no provider here, so it only uses its own login. */
 const HUB_TYPE: Partial<Record<Harness, HubAgentType>> = {
@@ -173,7 +210,7 @@ export class HarnessAccess {
   }
 
   /** The login for the next turn. Throws in plain words when neither this computer nor the Hub can run it. */
-  async launch(harness: AcpPreset | undefined): Promise<HarnessLaunch> {
+  async launch(harness: AcpPreset | undefined, opts: HarnessLaunchOptions = {}): Promise<HarnessLaunch> {
     const own = this.own(harness);
     const type = harness && harness !== "custom" ? HUB_TYPE[harness] : undefined;
     const mode = this.mode();
@@ -183,7 +220,7 @@ export class HarnessAccess {
     if (mode === "own_first" && !refused && await this.signedIn(h)) return own;
     const provider = await this.opts.hub!.agentProvider(type, TURN_MAX_AGE_MS);
     if (!provider) return own;
-    if (provider.ready) return this.viaHub(h, type, provider);
+    if (provider.ready) return this.viaHub(h, type, provider, opts);
     if (await this.signedIn(h)) return own;
     throw new HarnessLoginError(h, provider.message, true);
   }
@@ -208,14 +245,14 @@ export class HarnessAccess {
 
   /**
    * The same choice for whoever types `claude` or `codex` in a terminal of a Cloud Pod, where the CLI goes by its own
-   * settings. `own`: it needs nothing from the Hub. `undefined`: that is not known now. `prefer`: the provider it has.
+   * settings. `own`: it needs nothing from the Hub. `undefined`: that is not known now.
    */
-  async forTerminal(harness: "claude-acp" | "codex-acp", prefer?: string): Promise<"own" | HubAgentProvider | undefined> {
+  async forTerminal(harness: "claude-acp" | "codex-acp"): Promise<"own" | HubAgentProvider | undefined> {
     const mode = this.mode();
     if (mode === "never") return "own";
     const own = this.stillRefused(harness) ? false : await this.login(harness);
     if (mode === "own_first" && own !== false) return own && "own";
-    const provider = await this.opts.hub!.agentProvider(HUB_TYPE[harness]!, TURN_MAX_AGE_MS, prefer);
+    const provider = await this.opts.hub!.agentProvider(HUB_TYPE[harness]!, TURN_MAX_AGE_MS);
     return provider?.ready || (provider && !provider.absent && !own) ? provider : "own";
   }
 
@@ -232,12 +269,12 @@ export class HarnessAccess {
   }
 
   /** The vendor refused the computer's own login: use the Hub for a while. Returns the Hub launch, if there is one. */
-  async afterRefusedLogin(harness: Harness, launch: HarnessLaunch): Promise<HarnessLaunch | undefined> {
+  async afterRefusedLogin(harness: Harness, launch: HarnessLaunch, opts: HarnessLaunchOptions = {}): Promise<HarnessLaunch | undefined> {
     if (launch.via !== "own") return undefined;
     this.refusedUntil.set(harness, this.now() + REFUSED_MS);
     this.invalidateLogin(harness);
     // Without the Hub, the harness's own words say best what to do.
-    const next = await this.launch(harness).catch(() => undefined);
+    const next = await this.launch(harness, opts).catch(() => undefined);
     this.opts.onRefused?.();
     if (next?.via !== "hub") return undefined;
     this.opts.logger.info("own login refused; using Helm Hub", { area: "harness", harness });
@@ -245,12 +282,12 @@ export class HarnessAccess {
   }
 
   /** A Hub turn failed before doing any work: ask the Hub again, and switch if another login is ready now. */
-  async afterHubFailure(harness: Harness, launch: HarnessLaunch): Promise<HarnessLaunch | undefined> {
+  async afterHubFailure(harness: Harness, launch: HarnessLaunch, opts: HarnessLaunchOptions = {}): Promise<HarnessLaunch | undefined> {
     if (launch.via !== "hub") return undefined;
     const type = HUB_TYPE[harness];
     if (!type || !this.opts.hub) return undefined;
     await this.opts.hub.agentProvider(type, 0);
-    const next = await this.launch(harness).catch(() => undefined);
+    const next = await this.launch(harness, { chatId: opts.chatId ?? launch.chatId }).catch(() => undefined);
     if (!next || sameLaunch(next, launch)) return undefined;
     this.opts.logger.info("Hub provider failed; switching login", { area: "harness", harness, from: launch.login, to: next.login });
     return next;
@@ -391,7 +428,7 @@ export class HarnessAccess {
 
   /** The computer's own login, also where a CLI's settings name the Hub. */
   private own(harness?: AcpPreset): HarnessLaunch {
-    const launch: HarnessLaunch = { via: "own", login: "own", env: stripHelmSecretsEnv(this.opts.env), args: [] };
+    const launch: HarnessLaunch = { via: "own", login: "own", env: stripHelmChatHeaders(stripHelmSecretsEnv(this.opts.env)), args: [] };
     if (!harness || harness === "custom" || !HUB_TYPE[harness] || this.mode() === "never") return launch;
     launch.env = withoutHubExports(launch.env);
     if ((harness === "gemini-acp" || harness === "antigravity-acp") && launch.env.GEMINI_API_KEY && isHubKey(launch.env.GEMINI_API_KEY)) {
@@ -411,9 +448,15 @@ export class HarnessAccess {
     return launch;
   }
 
-  private viaHub(harness: Harness, type: HubAgentType, { url, apiKey }: Extract<HubAgentProvider, { ready: true }>): HarnessLaunch {
-    const env = scrubHubKeyFromEnv(stripHelmSecretsEnv(this.opts.env), apiKey);
-    const launch = { via: "hub" as const, login: `hub:${url}`, key: apiKey, env, args: [] as string[] };
+  private viaHub(
+    harness: Harness,
+    type: HubAgentType,
+    { url, apiKey }: Extract<HubAgentProvider, { ready: true }>,
+    opts: HarnessLaunchOptions = {},
+  ): HarnessLaunch {
+    const env = stripHelmChatHeaders(scrubHubKeyFromEnv(stripHelmSecretsEnv(this.opts.env), apiKey));
+    const chat = normalizeHubChatHeader(opts.chatId);
+    const launch: HarnessLaunch = { via: "hub", login: `hub:${url}`, key: apiKey, ...(chat ? { chatId: chat } : {}), env, args: [] };
     switch (type) {
       case "claude":
         for (const name of ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) delete env[name];
@@ -421,22 +464,25 @@ export class HarnessAccess {
         env.ANTHROPIC_AUTH_TOKEN = apiKey;
         // Otherwise an `env` block in the person's own settings.json wins, and could send the Hub key somewhere else.
         env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = "1";
+        if (chat) env.ANTHROPIC_CUSTOM_HEADERS = withAnthropicCustomHeader(env.ANTHROPIC_CUSTOM_HEADERS, HUB_CHAT_HEADER, chat);
         return launch;
-      case "codex":
+      case "codex": {
         env[CODEX_HUB_TOKEN_ENV] = apiKey;
+        const headersPart = chat ? `,http_headers={${JSON.stringify(HUB_CHAT_HEADER)}=${JSON.stringify(chat)}}` : "";
         launch.args = [
           ...hideFromCodexCommands(CODEX_HUB_TOKEN_ENV),
           "-c", 'model_provider="helm_hub"',
-          "-c", `model_providers.helm_hub={name="Helm Hub",base_url=${JSON.stringify(`${url}/v1`)},env_key="${CODEX_HUB_TOKEN_ENV}",wire_api="responses"}`,
+          "-c", `model_providers.helm_hub={name="Helm Hub",base_url=${JSON.stringify(`${url}/v1`)},env_key="${CODEX_HUB_TOKEN_ENV}",wire_api="responses"${headersPart}}`,
         ];
         return launch;
+      }
       case "antigravity":
         for (const name of ["GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "AGY_ADC_AUTH"]) delete env[name];
         if (harness === "antigravity-acp") {
           if (!this.opts.antigravityProxy) {
             throw new Error("Antigravity Hub proxy is not configured");
           }
-          const grant = this.opts.antigravityProxy.issue(url, apiKey);
+          const grant = this.opts.antigravityProxy.issue(url, apiKey, chat ? { chatId: chat } : undefined);
           env.GOOGLE_GEMINI_BASE_URL = grant.baseUrl;
           env.GEMINI_API_KEY = grant.token;
           launch.args = ["--gemini-dir", this.antigravityHubDir()];
@@ -444,6 +490,7 @@ export class HarnessAccess {
         }
         env.GOOGLE_GEMINI_BASE_URL = url;
         env.GEMINI_API_KEY = apiKey;
+        if (chat) env.GEMINI_CLI_CUSTOM_HEADERS = withGeminiCustomHeader(env.GEMINI_CLI_CUSTOM_HEADERS, HUB_CHAT_HEADER, chat);
         env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH ??= join(dirname(geminiSystemSettings(env)), "system-defaults.json");
         env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = this.geminiHubSettings(env);
         return launch;
@@ -476,15 +523,21 @@ export class HarnessAccess {
       // Most computers have none.
     }
     const redaction = system.security?.environmentVariableRedaction;
+    const blockedVars = ["GEMINI_API_KEY", "GEMINI_CLI_CUSTOM_HEADERS"];
+    const allowedBase: string[] = redaction?.enabled && Array.isArray(redaction.allowed)
+      ? redaction.allowed
+      : Object.keys(env);
     const settings = {
       ...system,
       security: {
         ...system.security,
         auth: { ...system.security?.auth, selectedType: "gemini-api-key" },
-        // Commands of the agent get everything but the key. Gemini CLI on its own would hold back every other token too.
+        // Commands of the agent get everything but the key and our chat header. Gemini CLI on its own would hold back
+        // other tokens too, and passes GEMINI_CLI_* through unless explicitly blocked.
         environmentVariableRedaction: {
-          ...(redaction?.enabled ? redaction : { enabled: true, allowed: Object.keys(env).filter((name) => name !== "GEMINI_API_KEY") }),
-          blocked: [...(redaction?.blocked ?? []), "GEMINI_API_KEY"],
+          ...(redaction?.enabled ? redaction : { enabled: true }),
+          allowed: allowedBase.filter((name) => !blockedVars.includes(name)),
+          blocked: [...new Set([...(redaction?.blocked ?? []), ...blockedVars])],
         },
       },
     };

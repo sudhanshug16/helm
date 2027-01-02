@@ -1,4 +1,4 @@
-import { isHubKey, type HubAgentMode, type InternalCloudProvider, type ModelProvider } from "@helm/protocol";
+import { HUB_CHAT_HEADER, isHubKey, normalizeHubChatHeader, type HubAgentMode, type InternalCloudProvider, type ModelProvider } from "@helm/protocol";
 import { isLoginError } from "../acp/access";
 import type { SecretStore } from "../secrets";
 import { estimateCostUsd, DEFAULT_PRICING, type Price } from "./pricing";
@@ -95,8 +95,13 @@ export class LlmRouter {
     let res;
     let shown = false;
     const watched: LlmRequest = { ...req, ...(req.onTextDelta && { onTextDelta: (delta: string) => { shown = true; req.onTextDelta!(delta); } }) };
+    const chat = cred.viaHub ? normalizeHubChatHeader(req.chatId) : undefined;
+    const extraHeaders = chat ? { [HUB_CHAT_HEADER]: chat } : undefined;
     try {
-      res = await provider.complete(cred.baseUrl ? { ...watched, config: { ...req.config, baseUrl: cred.baseUrl } } : watched, { apiKey: cred.apiKey, fetch: this.fetchImpl });
+      res = await provider.complete(
+        cred.baseUrl ? { ...watched, config: { ...req.config, baseUrl: cred.baseUrl } } : watched,
+        { apiKey: cred.apiKey, fetch: this.fetchImpl, ...(extraHeaders ? { extraHeaders } : {}) },
+      );
     } catch (e) {
       if (req.signal?.aborted) throw e;
       if (!cred.viaHub) {
@@ -107,7 +112,7 @@ export class LlmRouter {
         if (!retried && this.credential(req.config).viaHub) return this.completeAttempt(req, true);
         throw e;
       }
-      // The Hub knows better than a status code why it stopped the request, and may have another provider ready now.
+      // The Hub knows better than a status code why it stopped the request, and may have another route ready now.
       await this.opts.hub?.refreshLlm(0);
       // Not once a part of the answer is shown: it would stand there twice.
       if (!retried && !shown) {
@@ -117,8 +122,8 @@ export class LlmRouter {
         }
       }
       const now = this.opts.hub?.llmRoute(req.config.provider as HubProxiedLlmProvider);
-      const reason = now?.ready ? now.unreachable : now?.message;
-      throw reason ? new LlmError(reason, undefined, req.config.provider) : e;
+      const reason = (now?.ready ? now.unreachable : now?.message) ?? (e instanceof LlmError ? e.hubMessage : undefined);
+      throw reason ? new LlmError(reason, e instanceof LlmError ? e.status : undefined, req.config.provider) : e;
     }
     return { ...res, costUsd: estimateCostUsd(res.model || req.config.model, res.usage, this.pricing) };
   }

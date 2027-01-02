@@ -150,7 +150,9 @@ test("Schedules tab renders active schedules, waits notice, missed reason, past 
   screen.labelled("Past (1)")[0]!.press!();
   await until(() => screen!.text().includes("Call dentist"));
 
-  // Run now calls triggers.runNow.
+  // Run now lives inside the schedule row menu (keeps titles readable at large text) and calls triggers.runNow.
+  screen.labelled("Actions for Morning briefing")[0]!.press!();
+  await until(() => screen!.labelled("Run now").length > 0);
   screen.labelled("Run now")[0]!.press!();
   await until(() => ranNow.length === 1);
   expect(ranNow).toEqual([active.id]);

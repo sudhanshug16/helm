@@ -53,9 +53,13 @@ const reason = (error: unknown) => error instanceof Error ? error.message : "Cou
  * pods: each would start a run for it. When it is unknown whether a pod got it, only that pod is asked again, unless
  * another one already has the message.
  */
+const EMPTY_OUTBOX: readonly OutboxEntry[] = [];
+
 export class ChatOutbox {
   private entries: readonly OutboxEntry[];
+  private byThread = new Map<string, readonly OutboxEntry[]>();
   private listeners = new Set<() => void>();
+  private threadListeners = new Map<string, Set<() => void>>();
   private flushing = false;
   private pausedUntil = 0;
   private off?: () => void;
@@ -63,13 +67,54 @@ export class ChatOutbox {
   constructor(private readonly pod: OutboxPod, private readonly store: ChatStore, private readonly files: OutboxFiles) {
     // The app was closed during an attempt.
     this.entries = store.outbox().map((entry) => entry.state === "sending" ? { ...entry, state: "waiting" } : entry);
+    this.rebuildByThread();
   }
 
   getEntries = () => this.entries;
+  getThreadEntries = (threadId: string | undefined): readonly OutboxEntry[] =>
+    threadId ? (this.byThread.get(threadId) ?? EMPTY_OUTBOX) : EMPTY_OUTBOX;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
+  subscribeThread = (threadId: string | undefined, listener: () => void) => {
+    if (!threadId) return () => undefined;
+    let set = this.threadListeners.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.threadListeners.set(threadId, set);
+    }
+    set.add(listener);
+    return () => {
+      set!.delete(listener);
+      if (set!.size === 0) this.threadListeners.delete(threadId);
+    };
+  };
+
+  private rebuildByThread(): Set<string> {
+    const grouped = new Map<string, OutboxEntry[]>();
+    for (const entry of this.entries) {
+      let list = grouped.get(entry.threadId);
+      if (!list) {
+        list = [];
+        grouped.set(entry.threadId, list);
+      }
+      list.push(entry);
+    }
+    const changed = new Set<string>();
+    const allIds = new Set([...this.byThread.keys(), ...grouped.keys()]);
+    for (const id of allIds) {
+      const prev = this.byThread.get(id) ?? EMPTY_OUTBOX;
+      const next = grouped.get(id) ?? EMPTY_OUTBOX;
+      const same = prev.length === next.length && prev.every((item, i) => item === next[i]);
+      if (!same) {
+        if (next.length) this.byThread.set(id, next);
+        else this.byThread.delete(id);
+        changed.add(id);
+      }
+    }
+    return changed;
+  }
 
   start() {
     // Also runs after every health check, so a lost attempt is repeated within seconds.
@@ -122,7 +167,11 @@ export class ChatOutbox {
 
   private set(entries: readonly OutboxEntry[]) {
     this.entries = entries;
+    const changedThreads = this.rebuildByThread();
     this.listeners.forEach((listener) => listener());
+    for (const threadId of changedThreads) {
+      this.threadListeners.get(threadId)?.forEach((listener) => listener());
+    }
   }
 
   private patch(id: MessageId, patch: Partial<OutboxEntry>) {

@@ -154,7 +154,7 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     };
 
     const hub = makeHub({ fetch: fakeFetch });
-    const member = await createUser(hub, "member@example.com", { allowedProviders: ["claude-team", "codex"] });
+    const member = await createUser(hub, "member@example.com", { allowedProviders: ["claude", "codex"] });
 
     // 1. Validation & provider CRUD
     expect(
@@ -172,27 +172,51 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     });
     expect(pClaude.status).toBe(201);
     expect(HubProviderSummarySchema.parse(pClaude.json.provider)).toMatchObject({
-      slug: "claude-team",
-      endpointUrl: "https://hub.test/p/claude-team",
+      slug: "claude",
+      name: "Claude",
+      endpointUrl: "https://hub.test/p/claude",
       protocol: "anthropic",
     });
 
-    // Duplicate slug -> 409
-    expect(
-      (await call(hub, "POST", "/api/admin/providers", { key: hub.adminKey, body: { slug: "claude-team", type: "claude" } })).status,
-    ).toBe(409);
+    // Pooled type POST again -> returns existing row (200), never a second one.
+    const pClaudeAgain = await call(hub, "POST", "/api/admin/providers", { key: hub.adminKey, body: { type: "claude" } });
+    expect(pClaudeAgain.status).toBe(200);
+    expect(pClaudeAgain.json.provider.id).toBe(pClaude.json.provider.id);
+
+    // Pooled slug & name cannot be changed via PATCH.
+    expect((await call(hub, "PATCH", "/api/admin/providers/claude", { key: hub.adminKey, body: { slug: "claude-2" } })).status).toBe(400);
+    expect((await call(hub, "PATCH", "/api/admin/providers/claude", { key: hub.adminKey, body: { name: "Renamed" } })).status).toBe(400);
 
     const pCodex = await call(hub, "POST", "/api/admin/providers", {
       key: hub.adminKey,
-      body: { slug: "codex-main", name: "Codex", type: "codex" },
+      body: { type: "codex" },
     });
     expect(pCodex.status).toBe(201);
+
+    // Zero-config Antigravity provider works out of the box using built-in default desktop client.
+    const pAgyDefault = await call(hub, "POST", "/api/admin/providers", {
+      key: hub.adminKey,
+      body: { type: "antigravity" },
+    });
+    expect(pAgyDefault.status).toBe(201);
+    const defaultStart = await call(hub, "POST", "/api/admin/providers/antigravity/oauth/start", {
+      key: hub.adminKey,
+    });
+    expect(defaultStart.status).toBe(200);
+    expect(String(defaultStart.json.authorizeUrl)).toContain("accounts.google.com/o/oauth2/v2/auth");
+
+    // Partial custom override (clientId without clientSecret) returns 400.
+    const partialStart = await call(hub, "POST", "/api/admin/providers/antigravity/oauth/start", {
+      key: hub.adminKey,
+      body: { oauthClientId: "only-id" },
+    });
+    expect(partialStart.status).toBe(400);
+    expect(String(partialStart.json.error)).toMatch(/both client ID and client secret/i);
+    expect((await call(hub, "DELETE", "/api/admin/providers/antigravity", { key: hub.adminKey })).status).toBe(200);
 
     const pAgy = await call(hub, "POST", "/api/admin/providers", {
       key: hub.adminKey,
       body: {
-        slug: "agy-main",
-        name: "Antigravity",
         type: "antigravity",
         config: {
           clientVariant: "consumer",
@@ -203,6 +227,8 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     });
     expect(pAgy.status).toBe(201);
     expect(pAgy.json.provider).toMatchObject({
+      slug: "antigravity",
+      name: "Antigravity",
       configSummary: {
         clientVariant: "consumer",
         oauthClientId: "test-agy-oauth-client-id",
@@ -211,38 +237,12 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     });
 
     // PATCH with blank oauthClientSecret preserves the stored secret.
-    const patchedAgy = await call(hub, "PATCH", "/api/admin/providers/agy-main", {
+    const patchedAgy = await call(hub, "PATCH", "/api/admin/providers/antigravity", {
       key: hub.adminKey,
       body: { config: { oauthClientSecret: "" } },
     });
     expect(patchedAgy.status).toBe(200);
-    expect(hub.store.getProviderBySlug("agy-main")?.config.oauthClientSecret).toBe("test-agy-oauth-secret-xyz");
-
-    // Zero-config Antigravity provider works out of the box using built-in default desktop client.
-    const pAgyDefault = await call(hub, "POST", "/api/admin/providers", {
-      key: hub.adminKey,
-      body: { slug: "agy-default", name: "Antigravity Default", type: "antigravity" },
-    });
-    expect(pAgyDefault.status).toBe(201);
-    const defaultStart = await call(hub, "POST", "/api/admin/providers/agy-default/oauth/start", {
-      key: hub.adminKey,
-    });
-    expect(defaultStart.status).toBe(200);
-    expect(String(defaultStart.json.authorizeUrl)).toContain("accounts.google.com/o/oauth2/v2/auth");
-    expect((await call(hub, "DELETE", "/api/admin/providers/agy-default", { key: hub.adminKey })).status).toBe(200);
-
-    // Partial custom override (clientId without clientSecret) returns 400.
-    const pAgyPartial = await call(hub, "POST", "/api/admin/providers", {
-      key: hub.adminKey,
-      body: { slug: "agy-partial", name: "Antigravity Partial", type: "antigravity", config: { oauthClientId: "only-id" } },
-    });
-    expect(pAgyPartial.status).toBe(201);
-    const partialStart = await call(hub, "POST", "/api/admin/providers/agy-partial/oauth/start", {
-      key: hub.adminKey,
-    });
-    expect(partialStart.status).toBe(400);
-    expect(String(partialStart.json.error)).toMatch(/both client ID and client secret/i);
-    expect((await call(hub, "DELETE", "/api/admin/providers/agy-partial", { key: hub.adminKey })).status).toBe(200);
+    expect(hub.store.getProviderBySlug("antigravity")?.config.oauthClientSecret).toBe("test-agy-oauth-secret-xyz");
 
     const pCompat = await call(hub, "POST", "/api/admin/providers", {
       key: hub.adminKey,
@@ -281,38 +281,38 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     expect(hub.store.getProviderBySlug("or-compat")?.config).toMatchObject({ baseUrl: "https://typed.example/v1", apiKey: "typed-key", headers: {} });
     await moveCompat({ baseUrl: "https://openrouter.ai/api/v1", apiKey: "sk-or-secret-key-999", headers: { "X-Secret": "hdr-secret-abc" } });
 
-    // 2. Member `GET /api/providers` respects `allowedProviders` (matches slug "claude-team" + type "codex").
+    // 2. Member `GET /api/providers` respects `allowedProviders`.
     const memberProviders = await call(hub, "GET", "/api/providers", { key: member.key });
     expect(memberProviders.status).toBe(200);
-    expect((memberProviders.json.items as Json[]).map((p) => p.slug).sort()).toEqual(["claude-team", "codex-main"]);
+    expect((memberProviders.json.items as Json[]).map((p) => p.slug).sort()).toEqual(["claude", "codex"]);
 
     // 3. Claude OAuth start -> state mismatch rejected -> valid `code#state` succeeds -> replay rejected.
-    const cStart = await call(hub, "POST", "/api/admin/providers/claude-team/oauth/start", {
+    const cStart = await call(hub, "POST", "/api/admin/providers/claude/oauth/start", {
       key: hub.adminKey,
       body: { label: "Claude Seat 1" },
     });
     expect(cStart.status).toBe(200);
     expect(cStart.json).toMatchObject({ callbackPort: 54545, callbackPath: "/callback", providerType: "claude" });
 
-    const cMissingStateUrl = await call(hub, "POST", "/api/admin/providers/claude-team/oauth/complete", {
+    const cMissingStateUrl = await call(hub, "POST", "/api/admin/providers/claude/oauth/complete", {
       key: hub.adminKey,
       body: { sessionId: cStart.json.sessionId, callbackUrl: "http://localhost:54545/callback?code=claude_code_xyz" },
     });
     expect(cMissingStateUrl.status).toBe(400);
 
-    const cMissingStateCode = await call(hub, "POST", "/api/admin/providers/claude-team/oauth/complete", {
+    const cMissingStateCode = await call(hub, "POST", "/api/admin/providers/claude/oauth/complete", {
       key: hub.adminKey,
       body: { sessionId: cStart.json.sessionId, code: "claude_code_xyz" },
     });
     expect(cMissingStateCode.status).toBe(400);
 
-    const cWrongState = await call(hub, "POST", "/api/admin/providers/claude-team/oauth/complete", {
+    const cWrongState = await call(hub, "POST", "/api/admin/providers/claude/oauth/complete", {
       key: hub.adminKey,
       body: { sessionId: cStart.json.sessionId, code: "claude_code_xyz#wrong_state" },
     });
     expect(cWrongState.status).toBe(400);
 
-    const cDone = await call(hub, "POST", "/api/admin/providers/claude-team/oauth/complete", {
+    const cDone = await call(hub, "POST", "/api/admin/providers/claude/oauth/complete", {
       key: hub.adminKey,
       body: { sessionId: cStart.json.sessionId, code: `claude_code_xyz#${cStart.json.state}` },
     });
@@ -329,7 +329,7 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     // Replaying consumed session -> 400
     expect(
       (
-        await call(hub, "POST", "/api/admin/providers/claude-team/oauth/complete", {
+        await call(hub, "POST", "/api/admin/providers/claude/oauth/complete", {
           key: hub.adminKey,
           body: { sessionId: cStart.json.sessionId, code: `claude_code_xyz#${cStart.json.state}` },
         })
@@ -337,10 +337,10 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     ).toBe(400);
 
     // 4. Codex OAuth start -> complete with full redirect URL.
-    const xStart = await call(hub, "POST", "/api/admin/providers/codex-main/oauth/start", { key: hub.adminKey });
+    const xStart = await call(hub, "POST", "/api/admin/providers/codex/oauth/start", { key: hub.adminKey });
     expect(xStart.status).toBe(200);
     expect(xStart.json).toMatchObject({ callbackPort: 1455, callbackPath: "/auth/callback", providerType: "codex" });
-    const xDone = await call(hub, "POST", "/api/admin/providers/codex-main/oauth/complete", {
+    const xDone = await call(hub, "POST", "/api/admin/providers/codex/oauth/complete", {
       key: hub.adminKey,
       body: {
         sessionId: xStart.json.sessionId,
@@ -355,10 +355,10 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     });
 
     // 5. Antigravity OAuth start -> complete with loadCodeAssist + onboardUser poll + quota poll.
-    const aStart = await call(hub, "POST", "/api/admin/providers/agy-main/oauth/start", { key: hub.adminKey });
+    const aStart = await call(hub, "POST", "/api/admin/providers/antigravity/oauth/start", { key: hub.adminKey });
     expect(aStart.status).toBe(200);
     expect(aStart.json).toMatchObject({ callbackPort: 51121, callbackPath: "/oauth-callback", providerType: "antigravity" });
-    const aDone = await call(hub, "POST", "/api/admin/providers/agy-main/oauth/complete", {
+    const aDone = await call(hub, "POST", "/api/admin/providers/antigravity/oauth/complete", {
       key: hub.adminKey,
       body: {
         sessionId: aStart.json.sessionId,
@@ -376,13 +376,13 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
 
     // 6. Account patch and delete.
     const seatId = hub.store.createProviderAccount({
-      providerId: hub.store.getProviderBySlug("claude-team")!.id,
+      providerId: hub.store.getProviderBySlug("claude")!.id,
       label: "Second Seat",
       email: "second@example.com",
       accessToken: "second_at_secret",
       refreshToken: "second_rt_secret",
     }).id;
-    const patchedAcc = await call(hub, "PATCH", `/api/admin/providers/claude-team/accounts/${seatId}`, {
+    const patchedAcc = await call(hub, "PATCH", `/api/admin/providers/claude/accounts/${seatId}`, {
       key: hub.adminKey,
       body: { label: "Renamed Seat", disabled: true },
     });
@@ -392,7 +392,7 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     // 7. Strict secret non-leakage check across every admin & member endpoint!
     const allAdminProviders = await call(hub, "GET", "/api/admin/providers", { key: hub.adminKey });
     const allStats = await call(hub, "GET", "/api/admin/providers/stats?refresh=1", { key: hub.adminKey });
-    const singleRefresh = await call(hub, "POST", "/api/admin/providers/claude-team/stats/refresh", { key: hub.adminKey });
+    const singleRefresh = await call(hub, "POST", "/api/admin/providers/claude/stats/refresh", { key: hub.adminKey });
     const overview = await call(hub, "GET", "/api/admin/usage/overview?days=30", { key: hub.adminKey });
     expect(allAdminProviders.status).toBe(200);
     expect(allStats.status).toBe(200);
@@ -420,7 +420,7 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
       expect(combined).not.toContain(secret);
     }
 
-    expect((await call(hub, "DELETE", `/api/admin/providers/claude-team/accounts/${seatId}`, { key: hub.adminKey })).status).toBe(200);
+    expect((await call(hub, "DELETE", `/api/admin/providers/claude/accounts/${seatId}`, { key: hub.adminKey })).status).toBe(200);
     expect((await call(hub, "DELETE", "/api/admin/providers/or-compat", { key: hub.adminKey })).status).toBe(200);
     expect(hub.store.getProviderBySlug("or-compat")).toBeNull();
   });
@@ -555,7 +555,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
     const alice = await createUser(hub, "alice@example.com", { name: "Alice" });
 
     // Seed providers + accounts directly.
-    const claudeProv = hub.store.createProvider({ slug: "claude-team", name: "Claude", type: "claude" });
+    const claudeProv = hub.store.createProvider({ slug: "claude", name: "Claude", type: "claude" });
     const claudeAcc = hub.store.createProviderAccount({
       providerId: claudeProv.id,
       label: "seat-1",
@@ -570,7 +570,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
       },
     });
 
-    const codexProv = hub.store.createProvider({ slug: "codex-main", name: "Codex", type: "codex" });
+    const codexProv = hub.store.createProvider({ slug: "codex", name: "Codex", type: "codex" });
     const codexAcc = hub.store.createProviderAccount({
       providerId: codexProv.id,
       email: "x@example.com",
@@ -578,7 +578,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
       accessToken: "codex_live_at",
     });
 
-    const agyProv = hub.store.createProvider({ slug: "agy", name: "Antigravity", type: "antigravity" });
+    const agyProv = hub.store.createProvider({ slug: "antigravity", name: "Antigravity", type: "antigravity" });
     const agyAcc = hub.store.createProviderAccount({
       providerId: agyProv.id,
       email: "a@example.com",
@@ -594,34 +594,34 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
     });
 
     // 1. Claude SSE + passive quota header merge (preserves cached extraUsage & 7d_opus!)
-    const cRes = await call(hub, "POST", "/p/claude-team/v1/messages", {
+    const cRes = await call(hub, "POST", "/p/claude/v1/messages", {
       key: alice.key,
       body: { model: "claude-sonnet-4-6", stream: true, messages: [{ role: "user", content: "hi" }] },
     });
     expect(cRes.status).toBe(200);
     expect(cRes.text).toContain("Hello");
-    expect(cRes.headers.get("x-helm-hub-provider")).toBe("claude-team");
+    expect(cRes.headers.get("x-helm-hub-provider")).toBe("claude");
     expect(cRes.headers.get("x-helm-hub-upstream")).toBe("native:claude");
     const updatedClaudeAcc = hub.store.getProviderAccount(claudeAcc.id)!;
     expect(updatedClaudeAcc.quota?.windows.find((w) => w.name === "5h")?.usedPercent).toBe(42);
     expect(updatedClaudeAcc.quota?.windows.find((w) => w.name === "7d_opus")?.usedPercent).toBe(12);
     expect(updatedClaudeAcc.quota?.extraUsage?.enabled).toBe(true);
 
-    const cModels = await call(hub, "GET", "/p/claude-team/v1/models", { key: alice.key });
+    const cModels = await call(hub, "GET", "/p/claude/v1/models", { key: alice.key });
     expect(cModels.status).toBe(200);
     expect((cModels.json.data as Json[]).map((m) => m.id)).toEqual(["claude-opus-5-6"]);
 
     // 2. Codex LIVE `/v1/models` (adapted OpenAI list) + native `?client_version=` raw passthrough + non-streaming buffered SSE.
-    const xModels = await call(hub, "GET", "/p/codex-main/v1/models", { key: alice.key });
+    const xModels = await call(hub, "GET", "/p/codex/v1/models", { key: alice.key });
     expect(xModels.status).toBe(200);
     expect(xModels.json.object).toBe("list");
     expect((xModels.json.data as Json[]).map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-5.3-codex"]);
 
-    const xModelsRaw = await call(hub, "GET", "/p/codex-main/v1/models?client_version=0.165.0", { key: alice.key });
+    const xModelsRaw = await call(hub, "GET", "/p/codex/v1/models?client_version=0.165.0", { key: alice.key });
     expect(xModelsRaw.status).toBe(200);
     expect((xModelsRaw.json.models as Json[])[0]).toMatchObject({ slug: "gpt-6.3-astra", prefer_websockets: true });
 
-    const xNonStream = await call(hub, "POST", "/p/codex-main/v1/responses", {
+    const xNonStream = await call(hub, "POST", "/p/codex/v1/responses", {
       key: alice.key,
       body: { model: "gpt-5.3-codex", stream: false, input: "hello" },
     });
@@ -630,14 +630,14 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
     expect(hub.store.getProviderAccount(codexAcc.id)?.quota?.windows.find((w) => w.name === "primary")?.usedPercent).toBe(37);
 
     // 3. Antigravity SSE unwrapping (auth via ?key= query param!) + 503 host fallback + models adaptation.
-    const aSse = await call(hub, "POST", `/p/agy/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=${alice.key}`, {
+    const aSse = await call(hub, "POST", `/p/antigravity/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=${alice.key}`, {
       body: { contents: [{ role: "user", parts: [{ text: "hello" }] }] },
     });
     expect(aSse.status).toBe(200);
     expect(aSse.text).toContain('"text":"part1"');
     expect(aSse.text).not.toContain('"response":');
 
-    const aUnary = await call(hub, "POST", "/p/agy/v1beta/models/gemini-2.5-pro:generateContent", {
+    const aUnary = await call(hub, "POST", "/p/antigravity/v1beta/models/gemini-2.5-pro:generateContent", {
       key: alice.key,
       body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
     });
@@ -645,7 +645,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
     expect(agyGenerateAttempts).toBe(2);
     expect(aUnary.json.candidates[0].content.parts[0].text).toBe("fallback-ok");
 
-    const aModelsGem = await call(hub, "GET", "/p/agy/v1beta/models", { key: alice.key });
+    const aModelsGem = await call(hub, "GET", "/p/antigravity/v1beta/models", { key: alice.key });
     expect(aModelsGem.status).toBe(200);
     expect((aModelsGem.json.models as Json[]).map((m) => m.name)).toEqual([
       "models/gemini-2.5-pro",
@@ -653,7 +653,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
       "models/gemini-4-neon-high",
     ]);
 
-    const aModelsOai = await call(hub, "GET", "/p/agy/v1/models", { key: alice.key });
+    const aModelsOai = await call(hub, "GET", "/p/antigravity/v1/models", { key: alice.key });
     expect(aModelsOai.status).toBe(200);
     expect((aModelsOai.json.data as Json[]).map((m) => m.id)).toEqual([
       "gemini-2.5-pro",
@@ -662,7 +662,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
     ]);
 
     // Antigravity 404 self-heal: `agy` sends `gemini-4-neon` + `thinkingLevel: "HIGH"` -> resolves live to `gemini-4-neon-high`.
-    const aNeon = await call(hub, "POST", "/p/agy/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", {
+    const aNeon = await call(hub, "POST", "/p/antigravity/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", {
       key: alice.key,
       body: {
         contents: [{ role: "user", parts: [{ text: "hi" }] }],
@@ -685,7 +685,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
     const logs = await call(hub, "GET", "/api/usage/logs?limit=50", { key: hub.adminKey });
     expect(logs.status).toBe(200);
     const rows = logs.json.rows as Json[];
-    expect(rows.find((r) => r.provider === "claude-team")).toMatchObject({
+    expect(rows.find((r) => r.provider === "claude")).toMatchObject({
       accountId: claudeAcc.id,
       upstream: "native:claude",
       inputTokens: 1700,
@@ -693,7 +693,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
       cacheWriteTokens: 200,
       outputTokens: 150,
     });
-    expect(rows.find((r) => r.provider === "codex-main")).toMatchObject({
+    expect(rows.find((r) => r.provider === "codex")).toMatchObject({
       accountId: codexAcc.id,
       upstream: "native:codex",
       model: "gpt-5.3-codex",
@@ -702,7 +702,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
       outputTokens: 300,
       reasoningTokens: 100,
     });
-    const agySseLog = rows.find((r) => r.provider === "agy" && r.inputTokens === 1500);
+    const agySseLog = rows.find((r) => r.provider === "antigravity" && r.inputTokens === 1500);
     expect(agySseLog).toMatchObject({
       accountId: agyAcc.id,
       upstream: "native:antigravity",
@@ -866,7 +866,7 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
       upstreamKeys: { anthropic: "sk-direct-anthropic" },
       upstreamBases: { anthropic: "http://anthropic.fake" },
     });
-    const prov = hub.store.createProvider({ slug: "claude-team", name: "Claude", type: "claude" });
+    const prov = hub.store.createProvider({ slug: "claude", name: "Claude", type: "claude" });
     hub.store.createProviderAccount({
       providerId: prov.id,
       email: "c@example.com",
@@ -883,7 +883,7 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
     expect(zeroUser.userId.startsWith("usr_")).toBe(true);
 
     // 1. First request succeeds ($0.00 < $0.05) and logs $0.06 spend; non-blocking budget headers present.
-    const first = await call(hub, "POST", "/p/claude-team/v1/messages", {
+    const first = await call(hub, "POST", "/p/claude/v1/messages", {
       key: user.key,
       body: { model: "claude-sonnet-4-6", messages: [] },
     });
@@ -893,8 +893,8 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
     expect(first.headers.get("x-helm-budget-7d-limit")).toBe("1");
     expect(upstreamCalls).toBe(1);
 
-    // 2. Second request on `/p/claude-team/*` is blocked BEFORE touching upstream!
-    const blockedNative = await call(hub, "POST", "/p/claude-team/v1/messages", {
+    // 2. Second request on `/p/claude/*` is blocked BEFORE touching upstream!
+    const blockedNative = await call(hub, "POST", "/p/claude/v1/messages", {
       key: user.key,
       body: { model: "claude-sonnet-4-6", messages: [] },
     });
@@ -928,7 +928,7 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
     expect(patched.status).toBe(200);
     expect(patched.json.user).toMatchObject({ limit5hUsd: 5.0, limitWeeklyUsd: 0.05 });
 
-    const blockedWeekly = await call(hub, "POST", "/p/claude-team/v1/messages", {
+    const blockedWeekly = await call(hub, "POST", "/p/claude/v1/messages", {
       key: user.key,
       body: { model: "claude-sonnet-4-6", messages: [] },
     });
@@ -988,21 +988,21 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
     };
 
     const hub = makeHub({ fetch: fakeFetch });
-    const restricted = await createUser(hub, "restricted@example.com", { allowedProviders: ["p:only-this"] });
-    const pEnabled = hub.store.createProvider({ slug: "only-this", name: "Allowed", type: "claude" });
-    hub.store.createProvider({ slug: "forbidden", name: "Forbidden", type: "claude" });
-    hub.store.createProvider({ slug: "disabled-one", name: "Disabled", type: "claude", enabled: false });
+    const restricted = await createUser(hub, "restricted@example.com", { allowedProviders: ["p:claude"] });
+    const pEnabled = hub.store.createProvider({ slug: "claude", name: "Claude", type: "claude" });
+    hub.store.createProvider({ slug: "codex", name: "Codex", type: "codex" });
+    hub.store.createProvider({ slug: "antigravity", name: "Antigravity", type: "antigravity", enabled: false });
 
     // Unknown slug -> 404
     expect((await call(hub, "POST", "/p/does-not-exist/v1/messages", { key: restricted.key, body: {} })).status).toBe(404);
     // Disabled provider -> 503
-    expect((await call(hub, "POST", "/p/disabled-one/v1/messages", { key: restricted.key, body: {} })).status).toBe(503);
+    expect((await call(hub, "POST", "/p/antigravity/v1/messages", { key: restricted.key, body: {} })).status).toBe(503);
     // Bootstrap admin key has no user identity -> 403
-    expect((await call(hub, "POST", "/p/only-this/v1/messages", { key: hub.adminKey, body: {} })).status).toBe(403);
+    expect((await call(hub, "POST", "/p/claude/v1/messages", { key: hub.adminKey, body: {} })).status).toBe(403);
     // Disallowed provider -> 403
-    expect((await call(hub, "POST", "/p/forbidden/v1/messages", { key: restricted.key, body: {} })).status).toBe(403);
+    expect((await call(hub, "POST", "/p/codex/v1/messages", { key: restricted.key, body: {} })).status).toBe(403);
     // Allowed provider with no active accounts -> 503
-    expect((await call(hub, "POST", "/p/only-this/v1/messages", { key: restricted.key, body: {} })).status).toBe(503);
+    expect((await call(hub, "POST", "/p/claude/v1/messages", { key: restricted.key, body: {} })).status).toBe(503);
 
     // Manual token refresh endpoint rotates tokens and never exposes raw secrets in JSON response.
     const acc = hub.store.createProviderAccount({
@@ -1011,7 +1011,7 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
       accessToken: "at_before",
       refreshToken: "rt_before",
     });
-    const refreshed = await call(hub, "POST", `/api/admin/providers/only-this/accounts/${acc.id}/refresh`, {
+    const refreshed = await call(hub, "POST", `/api/admin/providers/claude/accounts/${acc.id}/refresh`, {
       key: hub.adminKey,
     });
     expect(refreshed.status).toBe(200);

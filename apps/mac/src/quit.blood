@@ -4,10 +4,21 @@ namespace helm.quit
 @derive(Copy, Eq)
 priv enum Step { Runs, Asks, Ends, Gone }
 
+/// What `"updated"` carries when restarting into a replacement app on disk.
+@derive(std.Json)
+pub struct Restart {
+    pub window: bool = false
+    pub target: str = ""
+}
+
 pub struct State {
     priv step: Step = .Runs
     /// Helm starts again afterwards.
     priv again: bool = false
+    /// Reopen the setup window after restarting.
+    priv show_window: bool = false
+    /// Path to launch on restart (empty means `config.path` / `APPIMAGE`).
+    priv target: str = ""
     priv over: bool = false
 }
 pub fn State.new() -> State { State {} }
@@ -23,11 +34,28 @@ priv const LONGEST_MS: u64 = 25_000
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     match msg.kind {
         "menu" | "quit" => ask(mut app, false)
-        "restart" => ask(mut app, true)
+        "restart" => { app.quit.show_window = helm.setup.is_open(app); ask(mut app, true) }
         // From macOS, as at a logout, or an update that is in place: never held up by a question.
         "ending" => { forget(mut app); end(mut app) }
-        // The new version is in place, and is what starts again.
-        "updated" => { app.quit.again = true; end(mut app) }
+        // The new version is in place, and is what starts again. If it cannot be launched, stay running and tell updates.
+        "updated" => {
+            let req = if msg.data.is_empty() { Restart { window: helm.setup.is_open(app) } }
+                else { std.json.decode<Restart>(msg.data) catch { std.json.Bad { .. } => Restart { window: helm.setup.is_open(app) } } }
+            match can_relaunch(app.config, req.target) {
+                .Ok(t) => {
+                    app.quit.again = true
+                    app.quit.show_window = req.window
+                    app.quit.target = t
+                    end(mut app)
+                }
+                .Err(why) => {
+                    helm.log.warn(app.config, "app", "could not restart into updated app", "{\"error\":${helm.quote(why)}}")
+                    if app.quit.step == .Runs || app.quit.step == .Asks {
+                        app.tell("updates", "restart-failed", why)
+                    }
+                }
+            }
+        }
         "chats" => {
             if app.quit.step != .Asks { return }
             app.cancel("quit", "unknown")
@@ -48,7 +76,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         }
         // helmd has ended.
         "stopped" => {
-            if app.quit.again { relaunch(app.config) }
+            if app.quit.again { relaunch(app.config, app.quit.target, app.quit.show_window) }
             helm.log.info(app.config, "app", "ended", "")
             app.quit.over = true
             helm.Mac.exit()
@@ -124,26 +152,71 @@ pub fn chat_of(found: str) -> str {
     } catch { std.json.Bad { .. } => "" }
 }
 
-/// A shell that outlives the app waits for its end, then opens it again without bringing Ardia up.
-priv fn relaunch(config: helm.Config) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+/// The path that `relaunch` will execute.
+pub fn relaunch_target(config: helm.Config, explicit: str) -> str {
+    if !explicit.is_empty() { return explicit.clone() }
+    if std.os.target() is .Linux {
+        let appimage = helm.engine.env_value(config.env, "APPIMAGE")
+        if !appimage.is_empty() { return appimage }
+    }
+    config.path.clone()
+}
+
+/// Command-line flags passed to the relaunched app: quiet when no window was open, plus `--helm-setup` when the setup window was open.
+pub fn relaunch_args(show_window: bool) -> Vec<str> {
+    if show_window { ["--helm-quiet", "--helm-setup"] } else { ["--helm-quiet"] }
+}
+
+/// Checks before quitting that the app on disk can actually be launched. If not, the running app stays alive.
+pub fn can_relaunch(config: helm.Config, explicit: str) -> Result<str, str> needs { std.sys.Fs } {
+    let target = relaunch_target(config, explicit)
+    if target.is_empty() { return .Err("No app path to restart.") }
+    if std.os.target() is .Windows {
+        let st = std.sys.Fs.stat(target) catch { std.sys.IoError { kind, .. } => return .Err("Updated app missing (${std.text.show(kind)}).") }
+        if st.kind != .File { return .Err("Updated app isn't an executable file.") }
+        let pe = std.bytes.Bytes.new()
+        try {
+            let fd = std.sys.Fs.open(target, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.read_at(fd, 0, 2, mut pe)?
+        } catch { std.sys.IoError { kind, .. } => return .Err("Updated app can't be read (${std.text.show(kind)}).") }
+        if pe.len() < 2 || pe.byte(0) != 77 || pe.byte(1) != 90 { return .Err("Updated app isn't a Windows executable.") }
+        return .Ok(target)
+    }
+    if !(std.sys.Fs.exists("/bin/sh") ?? false) { return .Err("/bin/sh is missing.") }
+    if std.os.target() is .Linux {
+        let st = std.sys.Fs.stat(target) catch { std.sys.IoError { kind, .. } => return .Err("Updated app missing (${std.text.show(kind)}).") }
+        if st.kind != .File || (st.mode & 73) == 0 { return .Err("Updated app isn't executable.") }
+        return .Ok(target)
+    }
+    if !(std.sys.Fs.exists("/usr/bin/open") ?? false) { return .Err("/usr/bin/open is missing.") }
+    let plist = "$target/Contents/Info.plist"
+    if !(std.sys.Fs.exists(plist) ?? false) { return .Err("Updated app is missing Info.plist.") }
+    let exe = "$target/Contents/MacOS/Helm"
+    let st = std.sys.Fs.stat(exe) catch { std.sys.IoError { kind, .. } => return .Err("Updated app executable missing (${std.text.show(kind)}).") }
+    if st.kind != .File || (st.mode & 73) == 0 { return .Err("Updated app isn't executable.") }
+    .Ok(target)
+}
+
+/// A shell that outlives the app waits for its end, then opens it again (quietly, or with the setup window if it was open).
+priv fn relaunch(config: helm.Config, explicit: str, show_window: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let target = relaunch_target(config, explicit)
+    let flags = relaunch_args(show_window)
     let c = if std.os.target() is .Windows {
         // The old instance already marked app.lock with 'e' (helm_ends), so the new helm.exe waits
         // in helm_only_one until the old process exits, then cleans up helm.exe.old on startup.
-        let p = std.sys.command(config.path)
-        p.args.push("--helm-quiet")
+        let p = std.sys.command(target)
+        for a in flags { p.args.push(a.clone()) }
         p
     } else {
         let p = std.sys.command("/bin/sh")
-        let target = if std.os.target() is .Linux {
-            let appimage = helm.engine.env_value(config.env, "APPIMAGE")
-            if !appimage.is_empty() { appimage } else { config.path.clone() }
-        } else { config.path.clone() }
         let script = match std.os.target() {
             // Strip AppImage mount variables so the new binary mounts fresh.
-            .Linux => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; if [ -n \"$$APPDIR\" ]; then for k in LD_LIBRARY_PATH XDG_DATA_DIRS; do eval v=\\$$$$k; if [ -n \"$$v\" ]; then out=; IFS=:; for p in $$v; do case \"$$p\" in \"$$APPDIR\"*) ;; *) out=\"$${out:+$$out:}$$p\" ;; esac; done; unset IFS; export \"$$k=$$out\"; fi; done; fi; unset APPIMAGE APPDIR ARGV0 OWD; exec \"$$2\" --helm-quiet"
-            _ => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; exec /usr/bin/open -n \"$$2\" --args --helm-quiet"
+            .Linux => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; if [ -n \"$$APPDIR\" ]; then for k in LD_LIBRARY_PATH XDG_DATA_DIRS; do eval v=\\$$$$k; if [ -n \"$$v\" ]; then out=; IFS=:; for p in $$v; do case \"$$p\" in \"$$APPDIR\"*) ;; *) out=\"$${out:+$$out:}$$p\" ;; esac; done; unset IFS; export \"$$k=$$out\"; fi; done; fi; unset APPIMAGE APPDIR ARGV0 OWD; target=$$2; shift 2; exec \"$$target\" \"$$@\""
+            _ => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; target=$$2; shift 2; exec /usr/bin/open -n \"$$target\" --args \"$$@\""
         }
         for a in ["-c", script, "helm-restart", "${std.sys.Process.pid()}", target] { p.args.push(a.clone()) }
+        for a in flags { p.args.push(a.clone()) }
         p
     }
     let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }

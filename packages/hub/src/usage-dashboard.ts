@@ -531,8 +531,99 @@ var HelmUsage = (function () {
     ));
   }
 
-  function logsCard(logs, ui) {
+  function accountsLookup(data, ui) {
+    var map = {};
+    var stats = ui && ui.providerStats;
+    var items = Array.isArray(stats) ? stats : (stats && Array.isArray(stats.items) ? stats.items : []);
+    items.forEach(function (p) {
+      (p.accounts || []).forEach(function (a) {
+        if (!a || !a.id) return;
+        map[a.id] = {
+          label: a.label || a.email || a.id,
+          email: a.email || null,
+          planType: a.planType || (a.quota && a.quota.planType) || "",
+          disabled: !!a.disabled,
+          chats: Number(a.chats || 0),
+          inUse: Number(a.inUse || 0)
+        };
+      });
+    });
+    ((data && data.byAccount) || []).forEach(function (r) {
+      if (!r || !r.accountId) return;
+      if (!map[r.accountId]) {
+        map[r.accountId] = { label: r.accountLabel || r.accountEmail || r.accountId, email: r.accountEmail || null, planType: "", disabled: false, chats: 0, inUse: 0 };
+      }
+    });
+    return map;
+  }
+
+  function providerOrderKey(p) {
+    if (p === "claude") return "0_claude";
+    if (p === "codex") return "1_codex";
+    if (p === "antigravity") return "2_antigravity";
+    return "3_" + String(p || "");
+  }
+
+  function accountsCard(data, ui) {
+    if (!ui || !ui.isAdmin) return "";
+    var rows = data && Array.isArray(data.byAccount) ? data.byAccount : [];
+    if (!rows.length) return "";
+    var meta = accountsLookup(data, ui);
+    var groups = {};
+    rows.forEach(function (r) {
+      var key = String(r.provider || "other");
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(r);
+    });
+    var keys = Object.keys(groups).sort(function (a, b) {
+      return providerOrderKey(a).localeCompare(providerOrderKey(b));
+    });
+    var trs = [];
+    keys.forEach(function (prov) {
+      var list = groups[prov].slice().sort(function (a, b) {
+        return tokensOf(b) - tokensOf(a) || (b.requests || 0) - (a.requests || 0);
+      });
+      var pTok = list.reduce(function (s, r) { return s + tokensOf(r); }, 0);
+      var pReq = list.reduce(function (s, r) { return s + (r.requests || 0); }, 0);
+      var pCost = list.reduce(function (s, r) { return s + (r.estimatedCostUsd || 0); }, 0);
+      var pName = providerTitle(prov);
+      trs.push('<tr class="u-acct-group"' + xf({ provider: prov }) + '>' +
+        '<td colspan="2">' + badge(esc(pName), providerTone(prov)) +
+        ' <span class="muted u-small">' + int(list.length) + (list.length === 1 ? " account" : " accounts") + "</span></td>" +
+        '<td class="num u-strong">' + int(pReq) + "</td>" +
+        '<td class="num u-strong">' + compact(pTok) + "</td>" +
+        '<td class="muted u-small">share in ' + esc(pName) + "</td>" +
+        '<td class="num muted">' + DASH + "</td>" +
+        '<td class="num u-strong">' + usd(pCost) + "</td></tr>");
+      list.forEach(function (r) {
+        var info = r.accountId ? meta[r.accountId] : null;
+        var label = r.accountLabel || (info && info.label) || r.accountEmail || "Unassigned";
+        var email = r.accountEmail || (info && info.email) || "";
+        var plan = (info && info.planType) ? info.planType : "";
+        var tok = tokensOf(r);
+        var share = pTok > 0 ? tok / pTok : (pReq > 0 ? (r.requests || 0) / pReq : 0);
+        trs.push("<tr" + xf({ provider: prov }) + '>' +
+          '<td colspan="2" class="u-acct-indent"><div class="u-strong">' + esc(label) +
+          (plan ? " " + badge(esc(plan), "") : "") +
+          (info && info.disabled ? " " + badge("Off", "") : "") + "</div>" +
+          (email && email !== label ? '<div class="muted u-small">' + esc(email) + "</div>" : "") + "</td>" +
+          '<td class="num">' + int(r.requests) + (r.errors ? ' <span class="u-err" title="errors">' + int(r.errors) + "\u2717</span>" : "") + "</td>" +
+          '<td class="num" title="' + esc(int(r.inputTokens) + " in / " + int(r.outputTokens) + " out") + '">' + compact(tok) + "</td>" +
+          '<td class="u-sharecell">' + shareBar(share, 1) + '<span class="muted u-small">' + pct(share, 0) + "</span></td>" +
+          '<td class="num">' + hitPill(r.cacheHitRate) + "</td>" +
+          '<td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>");
+      });
+    });
+    return card("Usage by account", rows.length + (rows.length === 1 ? " account" : " accounts"), table(
+      [{ label: "Provider & account" }, { label: "" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Share" }, { label: "Cache hit", num: true }, { label: "Est. cost", num: true }],
+      trs,
+      "No account usage in this range"
+    ));
+  }
+
+  function logsCard(logs, ui, data) {
     if (!logs) return card("Recent requests", null, '<div class="empty">Loading\u2026</div>');
+    var acctMap = (ui && ui.isAdmin) ? accountsLookup(data, ui) : {};
     var rows = logs.rows || [];
     var from = logs.total ? logs.offset + 1 : 0, to = logs.offset + rows.length;
     var pager = '<span class="muted u-small">Showing ' + int(from) + "\u2013" + int(to) + " of " + int(logs.total) + "</span>" +
@@ -543,9 +634,11 @@ var HelmUsage = (function () {
         { label: "Cache", num: true, title: "cache hit % of input; hover for read / write" }, { label: "Latency", num: true }, { label: "Est. cost", num: true }],
       rows.map(function (r) {
         var cache = r.cacheReadTokens || r.cacheWriteTokens ? hitPill(r.cacheHitRate) : '<span class="muted">' + DASH + "</span>";
+        var acctInfo = r.accountId ? acctMap[r.accountId] : null;
         return '<tr><td class="u-time" title="' + esc(r.createdAt) + '">' + esc(localStamp(r.createdAt)) + "</td>" +
           '<td><div>' + esc(r.userName) + "</div>" + (ui.isAdmin ? '<div class="muted u-small">' + esc(r.email) + "</div>" : "") + "</td>" +
-          '<td class="u-model"><span class="badge u-prov">' + esc(r.provider) + '</span> <span class="mono">' + esc(r.model || DASH) + "</span>" + (r.kind !== "llm" ? ' <span class="muted u-small">' + esc(r.kind) + "</span>" : "") + "</td>" +
+          '<td class="u-model"><div><span class="badge u-prov">' + esc(r.provider) + '</span> <span class="mono">' + esc(r.model || DASH) + "</span>" + (r.kind !== "llm" ? ' <span class="muted u-small">' + esc(r.kind) + "</span>" : "") + "</div>" +
+            (acctInfo ? '<div class="muted u-small">' + esc(acctInfo.label) + "</div>" : "") + "</td>" +
           "<td>" + (r.serviceTier ? badge(esc(r.serviceTier), "accent") : '<span class="muted">' + DASH + "</span>") + "</td>" +
           "<td>" + (r.upstream ? badge(esc(upstreamLabel(r.upstream)), r.upstream === "cliproxyapi" || isNativeUpstream(r.upstream) ? "accent" : "") : '<span class="muted">' + DASH + "</span>") + "</td>" +
           "<td>" + badge(String(r.statusCode), statusTone(r.statusCode)) + "</td>" +
@@ -633,21 +726,141 @@ var HelmUsage = (function () {
     ) + "</div>";
   }
 
+  function windowUsedPercent(w, now) {
+    if (!w) return 0;
+    var t = now == null ? Date.now() : now;
+    if (w.resetAt && Date.parse(w.resetAt) <= t) return 0;
+    if (w.usedPercent != null && isFinite(Number(w.usedPercent))) {
+      return Math.min(100, Math.max(0, Math.round(Number(w.usedPercent))));
+    }
+    if (w.remainingPercent != null && isFinite(Number(w.remainingPercent))) {
+      return Math.min(100, Math.max(0, Math.round(100 - Number(w.remainingPercent))));
+    }
+    return 0;
+  }
+  function resetBucketMinute(iso) {
+    if (!iso) return "";
+    var ms = Date.parse(iso);
+    if (!isFinite(ms)) return String(iso);
+    return String(Math.round(ms / 60000));
+  }
+  function antigravityModelGroup(name) {
+    var m = String(name || "").trim().toLowerCase();
+    if (!m) return "other";
+    if (m.indexOf("claude") >= 0) return "claude";
+    if (m.indexOf("flash") >= 0) return "gemini-flash";
+    if (m.indexOf("gemini") >= 0) return "gemini";
+    if (m.indexOf("gpt") >= 0 || m.indexOf("codex") >= 0 || /^o[1-9]\b/.test(m)) return "gpt";
+    return "other";
+  }
+  function modelGroupTitle(group) {
+    var raw = String(group || "").trim();
+    var g = raw.toLowerCase();
+    if (!g || g === "*" || g === "all" || g === "account") return "";
+    if (g === "claude") return "Claude models";
+    if (g === "gemini") return "Gemini models";
+    if (g === "gemini-flash" || g === "gemini_flash") return "Gemini Flash models";
+    if (g === "gemini-pro" || g === "gemini_pro") return "Gemini Pro models";
+    if (g === "gpt") return "GPT models";
+    if (g === "codex" || g === "openai") return "Codex models";
+    if (g === "opus") return "Opus models";
+    if (g === "sonnet") return "Sonnet models";
+    if (g === "haiku") return "Haiku models";
+    if (g === "other") return "Other models";
+    var clean = raw.replace(/[_-]+/g, " ").trim();
+    clean = clean.charAt(0).toUpperCase() + clean.slice(1);
+    return /\bmodels?$/i.test(clean) ? clean : clean + " models";
+  }
+  function groupQuotaWindows(windows, providerType, now) {
+    var wins = Array.isArray(windows) ? windows : [];
+    var t = now == null ? Date.now() : now;
+    if (providerType !== "antigravity") {
+      return wins.map(function (w) {
+        return {
+          key: w.name || "",
+          label: w.label || w.name || "Window",
+          usedPercent: windowUsedPercent(w, t),
+          resetAt: w.resetAt || null,
+          status: w.status || "",
+          differs: false,
+          count: 1,
+          models: []
+        };
+      });
+    }
+    var buckets = {};
+    wins.forEach(function (w) {
+      var grp = antigravityModelGroup(w.name || w.label);
+      if (!buckets[grp]) buckets[grp] = [];
+      buckets[grp].push({
+        name: w.name || "",
+        label: w.label || w.name || "Model",
+        usedPercent: windowUsedPercent(w, t),
+        resetAt: w.resetAt || null,
+        resetMin: resetBucketMinute(w.resetAt),
+        status: w.status || ""
+      });
+    });
+    // Fold Gemini Flash into Gemini models when every window across both shares the same usage and reset time.
+    if (buckets.gemini && buckets["gemini-flash"]) {
+      var combined = buckets.gemini.concat(buckets["gemini-flash"]);
+      var ref = combined[0];
+      var allSame = combined.every(function (m) {
+        return m.usedPercent === ref.usedPercent && m.resetMin === ref.resetMin;
+      });
+      if (allSame) {
+        buckets.gemini = combined;
+        delete buckets["gemini-flash"];
+      }
+    }
+    var order = ["gemini", "gemini-flash", "claude", "gpt", "other"];
+    var out = [];
+    order.forEach(function (grp) {
+      var list = buckets[grp];
+      if (!list || !list.length) return;
+      var sorted = list.slice().sort(function (a, b) {
+        if (b.usedPercent !== a.usedPercent) return b.usedPercent - a.usedPercent;
+        var ta = a.resetAt ? Date.parse(a.resetAt) : 0;
+        var tb = b.resetAt ? Date.parse(b.resetAt) : 0;
+        if (tb !== ta) return tb - ta;
+        return a.label.localeCompare(b.label);
+      });
+      var first = sorted[0];
+      var differs = sorted.some(function (m) {
+        return m.usedPercent !== first.usedPercent || m.resetMin !== first.resetMin;
+      });
+      out.push({
+        key: grp,
+        label: modelGroupTitle(grp),
+        usedPercent: first.usedPercent,
+        resetAt: first.resetAt,
+        status: first.status,
+        differs: differs,
+        count: sorted.length,
+        models: sorted
+      });
+    });
+    return out;
+  }
+
   function quotaWindowMini(w, providerType, now) {
-    var isAntigravity = providerType === "antigravity" && w.remainingPercent != null;
-    var pctNum = isAntigravity
-      ? Number(w.remainingPercent)
-      : (w.usedPercent != null ? Number(w.usedPercent) : (w.remainingPercent != null ? Math.max(0, 100 - Number(w.remainingPercent)) : 0));
-    var clamped = Math.min(100, Math.max(0, Math.round(pctNum)));
-    var barCol = isAntigravity
-      ? (clamped <= 0 ? COLORS.error : clamped <= 20 ? COLORS.write : COLORS.read)
-      : budgetColor(pctNum);
-    var suffix = isAntigravity ? clamped + "% left" : clamped + "% used";
+    var clamped = w.usedPercent != null ? Math.min(100, Math.max(0, Math.round(Number(w.usedPercent)))) : windowUsedPercent(w, now);
+    var barCol = budgetColor(clamped);
+    var suffix = clamped + "% used";
     var reset = resetIn(w.resetAt, now);
+    var moreHtml = w.differs && Array.isArray(w.models) && w.models.length > 1
+      ? '<details class="u-qmodels"><summary>Show each model (' + w.models.length + ')</summary><div class="u-qmodels-list">' +
+          w.models.map(function (m) {
+            var mr = resetIn(m.resetAt, now);
+            return '<div class="u-qmodel-row"><span class="mono">' + esc(m.label) + '</span><span><b>' + m.usedPercent + '% used</b>' + (mr ? ' <span class="muted">(' + esc(mr) + ')</span>' : "") + "</span></div>";
+          }).join("") +
+        "</div></details>"
+      : "";
     return '<div class="u-qwin">' +
       '<div class="u-qwin-top"><span>' + esc(w.label || w.name) + '</span><span class="u-qwin-val">' + esc(suffix) + "</span></div>" +
       '<div class="u-bar"><span style="width:' + Math.max(clamped > 0 ? 2 : 0, clamped) + "%;background:" + barCol + '"></span></div>' +
-      (reset ? '<div class="muted u-small">resets in ' + esc(reset) + "</div>" : "") + "</div>";
+      (reset ? '<div class="muted u-small">resets in ' + esc(reset) + "</div>" : "") +
+      moreHtml + "</div>";
   }
 
   function quotaHealthStrip(providerStats, now) {
@@ -664,23 +877,34 @@ var HelmUsage = (function () {
         return;
       }
       accounts.forEach(function (a) {
-        var inCooldown = a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs;
+        var activeLimits = (Array.isArray(a.limits) ? a.limits : []).filter(function (l) {
+          return l && l.until && Date.parse(l.until) > nowMs;
+        });
+        var inCooldown = (a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs) || activeLimits.length > 0;
         var qErr = a.lastError || (a.quota && a.quota.error) || "";
         var stBadge = a.disabled ? badge("disabled", "danger")
           : inCooldown ? badge("cooldown", "warn")
           : qErr ? badge("error", "danger")
           : badge("active", "ok");
         var plan = a.planType || (a.quota && a.quota.planType) || "";
-        var wins = (a.quota && Array.isArray(a.quota.windows)) ? a.quota.windows : [];
-        var winHtml = wins.length
-          ? '<div class="u-qwins">' + wins.slice(0, 4).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
-          : (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : '<div class="muted u-small">No quota snapshot yet</div>');
+        var isKey = a.kind === "api_key";
+        var rawWins = (a.quota && Array.isArray(a.quota.windows)) ? a.quota.windows : [];
+        var wins = groupQuotaWindows(rawWins, p.type, nowMs);
+        var winHtml = isKey
+          ? '<div class="muted u-small">Company API key</div>' + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
+          : wins.length
+            ? '<div class="u-qwins">' + wins.slice(0, 5).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
+            : (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : '<div class="muted u-small">No quota snapshot yet</div>');
+        var actMeta = (a.inUse || a.chats)
+          ? '<div class="muted u-small">' + int(a.inUse || 0) + " running now" + DOT + int(a.chats || 0) + (Number(a.chats || 0) === 1 ? " chat in 24 h" : " chats in 24 h") + "</div>"
+          : "";
         cards.push('<div class="u-qh-card"><div class="u-qh-head">' +
           badge(esc(providerTitle(p.type)), providerTone(p.type)) +
           ' <span class="u-strong">' + esc(a.label || a.email || p.slug) + "</span>" +
           (plan ? " " + badge(esc(plan), "") : "") +
           '<span class="spacer"></span>' + stBadge + "</div>" +
           (a.email && a.label && a.email !== a.label ? '<div class="muted u-small">' + esc(a.email) + "</div>" : "") +
+          actMeta +
           winHtml + "</div>");
       });
     });
@@ -722,10 +946,12 @@ var HelmUsage = (function () {
     html += filterBar(ui, data);
     if (!data) return html + '<div class="empty">Loading\u2026</div>';
     html += quotaNote(data) + kpis(data) + chartsRow(data, ui);
+    var acctHtml = accountsCard(data, ui);
+    if (acctHtml) html += '<div class="u-gap"></div>' + acctHtml;
     html += '<div class="u-gap"></div>' + usersCard(data, ui) + '<div class="u-gap"></div>' + modelsCard(data) + '<div class="u-gap"></div>';
     html += '<div class="grid two">' + splitCard("Service tiers", data.byServiceTier || [], "serviceTier", tierLabel, "serviceTier", "No requests") +
       splitCard("Upstream routing", data.byUpstream || [], "upstream", upstreamLabel, "upstream", "No requests") + "</div>";
-    html += '<div class="u-gap"></div><div id="u-logs">' + logsCard(logs, ui) + "</div>";
+    html += '<div class="u-gap"></div><div id="u-logs">' + logsCard(logs, ui, data) + "</div>";
     return html;
   }
 
@@ -780,10 +1006,11 @@ var HelmUsage = (function () {
   return {
     COLORS: COLORS, RANGES: RANGES, FILTERS: FILTERS,
     esc: esc, int: int, compact: compact, usd: usd, ago: ago, resetIn: resetIn, pct: pct, msLabel: msLabel, hitTone: hitTone, statusTone: statusTone, upstreamLabel: upstreamLabel,
+    windowUsedPercent: windowUsedPercent, modelGroupTitle: modelGroupTitle, groupQuotaWindows: groupQuotaWindows,
     rangeBounds: rangeBounds, buildQuery: buildQuery, stateToHash: stateToHash, hashToState: hashToState,
     timeOfDay: timeOfDay, csvCell: csvCell, logsCsv: logsCsv, CSV_COLUMNS: CSV_COLUMNS,
     timeseriesSvg: timeseriesSvg, timeOfDaySvg: timeOfDaySvg,
-    birdseyeCard: birdseyeCard, quotaHealthStrip: quotaHealthStrip, memberBudgetBanner: memberBudgetBanner,
+    birdseyeCard: birdseyeCard, quotaHealthStrip: quotaHealthStrip, memberBudgetBanner: memberBudgetBanner, accountsCard: accountsCard,
     render: render, logsCard: logsCard, paintCharts: paintCharts, attachTooltips: attachTooltips, hideTip: hideTip
   };
 })();
@@ -839,6 +1066,8 @@ export const USAGE_DASHBOARD_STYLE = `
 .u-table tr.u-xf { cursor: pointer; }
 .u-table tr.u-xf:hover td, .u-table tr.u-xf:focus td { background: rgba(143, 179, 255, 0.05); }
 .u-table tr.u-xf:focus { outline: none; }
+.u-table tr.u-acct-group td { background: var(--bg-raised); font-size: 12.5px; }
+.u-table td.u-acct-indent { padding-left: 26px; }
 .u-strong { font-weight: 600; }
 .u-small { font-size: 11.5px; }
 .u-share { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; min-width: 60px; flex: 1 1 60px; }
@@ -863,6 +1092,10 @@ export const USAGE_DASHBOARD_STYLE = `
 .u-qwin { display: grid; gap: 3px; }
 .u-qwin-top { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-2); }
 .u-qwin-val { font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
+.u-qmodels { margin-top: 2px; }
+.u-qmodels summary { font-size: 11px; color: var(--accent); cursor: pointer; min-height: 22px; margin-top: 0; }
+.u-qmodels-list { display: grid; gap: 3px; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); font-size: 11px; }
+.u-qmodel-row { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
 .u-mb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 12px; padding: 14px 16px; }
 .u-mb-box { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; }
 .u-mb-lbl { color: var(--text-3); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
@@ -904,6 +1137,18 @@ export interface UsageDashboardApi {
   pct(rate: number | null, digits?: number): string;
   statusTone(code: number): string;
   upstreamLabel(u: string): string;
+  windowUsedPercent(w: unknown, now?: number): number;
+  modelGroupTitle(group: string): string;
+  groupQuotaWindows(windows: unknown[], providerType: string, now?: number): Array<{
+    key: string;
+    label: string;
+    usedPercent: number;
+    resetAt: string | null;
+    status: string;
+    differs: boolean;
+    count: number;
+    models: Array<{ name: string; label: string; usedPercent: number; resetAt: string | null }>;
+  }>;
   buildQuery(range: string, filters: Record<string, string>, extra?: Record<string, string | number>, now?: number): string;
   stateToHash(range: string, filters: Record<string, string>): string;
   hashToState(hash: string): { range: string; filters: Record<string, string> };
@@ -923,6 +1168,7 @@ export interface UsageDashboardApi {
   birdseyeCard(overview: unknown, ui?: { isAdmin?: boolean; now?: number }): string;
   quotaHealthStrip(providerStats: unknown, now?: number): string;
   memberBudgetBanner(me: unknown, now?: number): string;
+  accountsCard(data: unknown, ui?: { isAdmin?: boolean; providerStats?: unknown }): string;
   render(data: unknown, logs: unknown, ui: UsageDashboardUi): string;
 }
 

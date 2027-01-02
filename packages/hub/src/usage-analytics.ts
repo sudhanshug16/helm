@@ -3,6 +3,7 @@ import type {
   HubBirdseyeUsageOverview,
   HubUsageAnalytics,
   HubUsageBucket,
+  HubUsageByAccount,
   HubUsageByModel,
   HubUsageByUser,
   HubUsageCounters,
@@ -173,6 +174,23 @@ export function usageAnalytics(db: Database, f: UsageFilter, opts: AnalyticsOpti
      GROUP BY provider, model, kind ORDER BY cost DESC, (SUM(input_tokens) + SUM(output_tokens)) DESC`,
   ).map((r) => ({ provider: r.provider, model: r.model, kind: r.kind, ...toCounters(r), avgLatencyMs: ms(r.avg_latency) }));
 
+  const byAccount: HubUsageByAccount[] | undefined = opts.userScope
+    ? undefined
+    : all<UsageAggRow & { provider: string; account_id: string | null; label: string | null; email: string | null }>(
+        `SELECT l.provider, l.account_id, MAX(a.label) AS label, MAX(a.email) AS email, ${USAGE_AGG_SQL}
+         FROM hub_usage_logs l LEFT JOIN hub_provider_accounts a ON a.id = l.account_id
+         WHERE ${lw.sql} AND l.account_id IS NOT NULL
+         GROUP BY l.provider, l.account_id
+         ORDER BY l.provider ASC, cost DESC, (SUM(l.input_tokens) + SUM(l.output_tokens)) DESC`,
+        lw.params,
+      ).map((r) => ({
+        provider: r.provider,
+        accountId: r.account_id,
+        accountLabel: r.label || r.email || r.account_id || UNSPECIFIED,
+        accountEmail: r.email ?? null,
+        ...toCounters(r),
+      }));
+
   const userRows = all<
     UsageAggRow & {
       user_id: string;
@@ -293,6 +311,7 @@ export function usageAnalytics(db: Database, f: UsageFilter, opts: AnalyticsOpti
     byModel,
     byServiceTier,
     byUpstream,
+    ...(byAccount ? { byAccount } : {}),
     filterOptions: usageFilterOptions(db, f, opts.userScope),
   };
 }
@@ -348,7 +367,14 @@ interface LogDbRow {
 }
 
 /** Individual request rows, newest first. */
-export function usageLogs(db: Database, f: UsageFilter, limit: number, offset: number): HubUsageLogs {
+export function usageLogs(
+  db: Database,
+  f: UsageFilter,
+  limit: number,
+  offset: number,
+  opts: { includeAccountId?: boolean } = {},
+): HubUsageLogs {
+  const includeAccountId = opts.includeAccountId !== false;
   const w = whereFor(f);
   const total = (db.query(`SELECT COUNT(*) AS n FROM hub_usage_logs WHERE ${w.sql}`).get(w.params) as { n: number }).n;
   const rows = db
@@ -376,7 +402,7 @@ export function usageLogs(db: Database, f: UsageFilter, limit: number, offset: n
         model: r.model,
         serviceTier: r.service_tier,
         upstream: r.upstream,
-        ...(r.account_id ? { accountId: r.account_id } : {}),
+        ...(includeAccountId && r.account_id ? { accountId: r.account_id } : {}),
         statusCode: r.status_code,
         requests: r.requests,
         inputTokens: r.input_tokens,

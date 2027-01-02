@@ -6,10 +6,22 @@ namespace helm.updates
 priv enum Step {
     None
     Downloading
-    /// It is here, and waits for a recording to end.
+    /// It is here, and waits for a recording or dictation to end.
     Waiting
     /// The app doesn't end now.
     Installing
+    /// A newer version is already on disk; waits for a recording or dictation to end, then restarts.
+    Restarting
+}
+
+/// What is installed on disk in this app's own place right now.
+@derive(std.Json, Eq)
+pub struct Disk {
+    pub version: str = ""
+    /// Unique signature of the files on disk (`version|...`). A failed restart retries only after this changes.
+    pub stamp: str = ""
+    /// On Linux AppImage: the executable's `modified:len` signature so manual replacements are detected without polling subprocesses.
+    pub file_sig: str = ""
 }
 
 @derive(Copy, Eq)
@@ -33,6 +45,13 @@ pub struct State {
     priv step: Step = .None
     /// The one on its way.
     priv want: helm.install.Want = helm.install.Want {}
+    /// A newer version already found on disk.
+    priv disk: Disk = Disk {}
+    /// Stamp of a disk version we already tried to restart into (in this run or the previous one via `restarted-for`).
+    priv tried_disk: str = ""
+    /// Last seen Linux AppImage file signature (`modified:len`).
+    priv disk_file_sig: str = ""
+    priv checking_disk: bool = false
     priv ending: bool = false
 }
 pub fn State.new() -> State { State {} }
@@ -79,8 +98,27 @@ pub fn is_deb(c: helm.Config) -> bool {
     std.os.target() is .Linux && target(c).is_empty() && c.install_kind == "deb"
 }
 
-/// No recording may begin now: a restart follows.
-pub fn under_way(app: helm.App) -> bool { app.updates.step == .Installing }
+/// Where this app lives on disk for restart-on-replace checks. Includes `.deb` and released custom install paths.
+pub fn watch_path(c: helm.Config) -> str {
+    let t = target(c)
+    if !t.is_empty() { return t }
+    if is_deb(c) && !c.path.is_empty() { return c.path.clone() }
+    if c.bundle == helm.RELEASED && !c.path.is_empty() {
+        match std.os.target() {
+            .Windows => if c.path.len() >= 4 && std.text.eq_ignore_ascii_case(c.path[c.path.len() - 4..c.path.len()], ".exe") { return c.path.clone() }
+            .Linux => {
+                let appimage = helm.engine.env_value(c.env, "APPIMAGE")
+                if std.path.is_abs(appimage) && appimage.ends_with(".AppImage") { return appimage }
+            }
+            _ => if c.path.ends_with(".app") { return c.path.clone() }
+        }
+    }
+    ""
+}
+
+/// No recording or dictation may begin now: an install or restart follows.
+pub fn under_way(app: helm.App) -> bool { app.updates.step == .Installing || app.updates.step == .Restarting }
+priv fn busy(app: helm.App) -> bool { helm.clips.busy(app) || helm.dictation.busy(app) }
 
 /// What helmd wants to know from an app that listens to its events, as the end of the address (`ClientUpdateRegistration`).
 /// Only then "Update entire network" and automatic updates reach this app. `pod`: helmd's id, from its `/health`.
@@ -93,12 +131,37 @@ pub fn registration(c: helm.Config, pod: str) -> str {
 /// `status` and `command` are helmd's events `system.update.status` and `system.update.client_command`, for whoever hears them.
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     let deb = is_deb(app.config)
-    if target(app.config).is_empty() && !deb { return }
+    let can_install = !target(app.config).is_empty()
+    let watch = watch_path(app.config)
+    if !can_install && !deb && watch.is_empty() { return }
     match msg.kind {
-        "started" => if !deb { app.work("updates", "tidy", "") }
+        "started" => {
+            load_restarted(mut app)
+            if !watch.is_empty() { app.updates.disk_file_sig = stat_sig(watch) }
+            if can_install { app.work("updates", "tidy", "") }
+            app.after(LOOK_MS, "updates", "look", "")
+        }
         "link" => if msg.data == "up" { app.tell("updates", "look", "") }
-        "look" => { app.work_long("updates", "status", ""); app.after(LOOK_MS, "updates", "look", "") }
+        "look" => {
+            app.work_long("updates", "status", "")
+            check_disk(mut app)
+            app.after(LOOK_MS, "updates", "look", "")
+        }
         "status" => take(mut app, msg.data)
+        "disk" => handle_disk(mut app, msg.data)
+        "restart" => {
+            if app.updates.step != .Restarting { return }
+            if app.updates.ending { app.updates.step = .None; app.menu_changed(); return }
+            if busy(app) { app.after(500, "updates", "restart", ""); return }
+            app.updates.tried_disk = app.updates.disk.stamp.clone()
+            save_restarted(app, app.updates.disk.stamp)
+            app.tell("quit", "updated", std.json.encode(helm.quit.Restart { window: helm.setup.is_open(app), target: watch }))
+        }
+        "restart-failed" => {
+            app.updates.step = .None
+            app.menu_changed()
+            helm.log.warn(app.config, "app", "could not restart into newer app on disk; continuing", "{\"version\":${helm.quote(app.updates.disk.version)},\"error\":${helm.quote(msg.data)}}")
+        }
         "open" => if app.updates.step == .None && !app.updates.ending && app.updates.check == .None && is_stale(app) {
             app.updates.check = .Quiet
             app.work_long("updates", "check", "")
@@ -112,7 +175,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
                     if idle { app.work_long("updates", "check", "") }
                 }
             }
-            "install" => if !deb && app.updates.step == .None && !app.updates.ending {
+            "install" => if can_install && app.updates.step == .None && !app.updates.ending {
                 let idle = app.updates.check == .None
                 if idle || app.updates.check == .Quiet {
                     app.updates.check = .Install
@@ -151,7 +214,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
                 .None => {}
             }
         }
-        "command" => if !deb {
+        "command" => if can_install {
             match command_for(msg.data, app.config) {
                 .Ok(want) => begin(mut app, want)
                 .Err(why) => failed(mut app, why)
@@ -169,11 +232,11 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
             app.updates.step = .Waiting
             app.tell("updates", "go", "")
         }
-        // A restart must not cut a recording short.
+        // A restart must not cut a recording or dictation short.
         "go" => {
             if app.updates.step != .Waiting { return }
             if app.updates.ending { helm.log.info(app.config, "app", "Helm is quitting; the update was not installed", ""); app.updates.step = .None; return }
-            if helm.clips.busy(app) { app.after(500, "updates", "go", ""); return }
+            if busy(app) { app.after(500, "updates", "go", ""); return }
             app.updates.step = .Installing
             app.hold("updates")
             helm.log.info(app.config, "app", "installing the update", "{\"version\":${helm.quote(app.updates.want.version)}}")
@@ -184,7 +247,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
                 helm.log.info(app.config, "app", "update installed", "{\"version\":${helm.quote(app.updates.want.version)}}")
                 // Before the end is told: a release while the app ends lets it go on at once.
                 app.release("updates")
-                app.tell("quit", "updated", "")
+                app.tell("quit", "updated", std.json.encode(helm.quit.Restart { window: helm.setup.is_open(app), target: watch }))
                 return
             }
             failed(mut app, msg.data)
@@ -201,6 +264,7 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
         "status" => helm.helmd.rpc(config, "system.update_status", "{}", 35_000).unwrap_or("")
         // helmd itself gives up after half a minute.
         "check" => helm.helmd.rpc(config, "system.update_check", "{}", 40_000).unwrap_or("")
+        "disk" => provide { helm.install.Tools.Live } { std.json.encode(read_disk(config, job.data)) }
         _ => provide { helm.install.Tools.Live } {
             let w = job.data.split(" ")
             let want = helm.install.Want {
@@ -221,6 +285,151 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
             } catch { helm.install.Failed { why } => why }
         }
     }
+}
+
+// --- Watching the app on disk -------------------------------------------------------------------------------------------
+
+priv fn check_disk(mut app: helm.App) {
+    if app.updates.checking_disk || app.updates.ending || watch_path(app.config).is_empty() { return }
+    if app.updates.step == .Downloading || app.updates.step == .Waiting || app.updates.step == .Installing { return }
+    app.updates.checking_disk = true
+    app.work("updates", "disk", app.updates.disk_file_sig)
+}
+
+priv fn handle_disk(mut app: helm.App, json: str) needs { helm.Quick } {
+    app.updates.checking_disk = false
+    let d = std.json.decode<Disk>(json) catch { std.json.Bad { .. } => Disk {} }
+    if !d.file_sig.is_empty() { app.updates.disk_file_sig = d.file_sig.clone() }
+    if !is_newer(d.version, app.config.version) {
+        if app.updates.step == .Restarting {
+            app.updates.step = .None
+            app.updates.disk = Disk {}
+            app.menu_changed()
+        }
+        return
+    }
+    if app.updates.ending || d.stamp.is_empty() || d.stamp == app.updates.tried_disk { return }
+    if app.updates.step != .None {
+        if app.updates.step == .Restarting { app.updates.disk = d }
+        return
+    }
+    app.updates.step = .Restarting
+    app.updates.disk = d
+    app.menu_changed()
+    helm.log.info(app.config, "app", "newer app found on disk; restarting", "{\"running\":${helm.quote(app.config.version)},\"disk\":${helm.quote(app.updates.disk.version)}}")
+    app.tell("updates", "restart", "")
+}
+
+priv fn restarted_path(c: helm.Config) -> str { if c.own.is_empty() { "" } else { "${c.own}/restarted-for" } }
+
+priv fn save_restarted(app: helm.App, stamp: str) needs { std.sys.Fs } {
+    let p = restarted_path(app.config)
+    if p.is_empty() || stamp.is_empty() { return }
+    let _: Option<()> = try helm.ardia.write_private(p, "${app.config.version}\n$stamp")
+}
+
+priv fn load_restarted(mut app: helm.App) needs { std.sys.Fs } {
+    let p = restarted_path(app.config)
+    if p.is_empty() { return }
+    let text = std.sys.Fs.read_text(p) catch { _ => return }
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.trim().clone()) }
+    if lines.len() >= 2 && lines[0] == app.config.version && !lines[1].is_empty() {
+        app.updates.tried_disk = lines[1].clone()
+    } else {
+        let _: Option<()> = try std.sys.Fs.remove(p)
+    }
+}
+
+priv fn stat_sig(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "0:0" }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "0:0" }
+    "${st.modified.ns}:${st.len}"
+}
+
+priv fn parent_dir(path: str) -> str {
+    let cut = path.len() - helm.lock.name(path).len()
+    let dir = path[0..cut].clone()
+    if dir.ends_with("/") || dir.ends_with("\\") { dir[0..dir.len() - 1].clone() } else { dir }
+}
+
+priv fn clean_appimage_env(env: [str]) -> Vec<str> {
+    let appdir = helm.engine.env_value(env, "APPDIR")
+    let out: Vec<str> = []
+    for e in env {
+        let eq = e.find("=") catch { NotFound {} => continue }
+        let key = e[0..eq]
+        if key == "APPIMAGE" || key == "APPDIR" || key == "ARGV0" || key == "OWD" { continue }
+        if !appdir.is_empty() && (key == "LD_LIBRARY_PATH" || key == "XDG_DATA_DIRS") {
+            let val = e[eq + 1..e.len()].clone()
+            let kept: Vec<str> = []
+            for p in val.split(":") {
+                if !p.is_empty() && !p.starts_with(appdir) { kept.push(p.clone()) }
+            }
+            out.push("$key=${std.text.join(kept, ":")}")
+        } else {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Reads the version installed on disk in this app's own place, and a change-stamp so failed restarts retry only after a disk change.
+pub fn read_disk(config: helm.Config, prev_file_sig: str) -> Disk needs { helm.install.Tools, std.sys.Fs } {
+    let path = watch_path(config)
+    if path.is_empty() { return Disk {} }
+    if std.os.target() is .Windows {
+        let ver_file = "${parent_dir(path)}/resources/VERSION"
+        let version = bare((std.sys.Fs.read_text(ver_file) ?? "").trim())
+        if version.is_empty() { return Disk {} }
+        return Disk { version: version.clone(), stamp: "$version|${stat_sig(ver_file)}|${stat_sig(path)}" }
+    }
+    if std.os.target() is .Linux {
+        if is_deb(config) {
+            let ver_file = "${parent_dir(path)}/resources/VERSION"
+            let raw = (std.sys.Fs.read_text(ver_file) ?? "").trim().clone()
+            if raw.is_empty() && !config.resources.is_empty() {
+                ver_file = "${config.resources}/VERSION"
+                raw = (std.sys.Fs.read_text(ver_file) ?? "").trim().clone()
+            }
+            let version = bare(raw)
+            if version.is_empty() { return Disk {} }
+            return Disk { version: version.clone(), stamp: "$version|${stat_sig(ver_file)}|${stat_sig(path)}" }
+        }
+        let file_sig = stat_sig(path)
+        if file_sig == "0:0" { return Disk {} }
+        let version = ""
+        let marker_sig = "0:0"
+        if !config.home.is_empty() && path == "${config.home}/.local/bin/Helm.AppImage" {
+            let marker = "${config.home}/.helm/desktop-version"
+            let raw = (std.sys.Fs.read_text(marker) ?? "").trim().clone()
+            if !raw.is_empty() {
+                version = bare(raw)
+                marker_sig = stat_sig(marker)
+            }
+        }
+        // If someone replaced the AppImage directly without updating desktop-version (or at a custom path), ask the new file once.
+        if !is_newer(version, config.version) && !prev_file_sig.is_empty() && file_sig != prev_file_sig {
+            let r = helm.install.Tools.run(path, ["--helm-version", "--helm-quiet"], clean_appimage_env(config.env), 10)
+            if r.code == 0 {
+                let probed = bare(r.out.trim())
+                if !probed.is_empty() { version = probed }
+            }
+        }
+        return Disk {
+            version: version.clone()
+            stamp: if version.is_empty() { "" } else { "$version|$marker_sig|$file_sig" }
+            file_sig
+        }
+    }
+    // macOS: read CFBundleShortVersionString from the app bundle's Info.plist.
+    let plist = "$path/Contents/Info.plist"
+    if !(std.sys.Fs.exists(plist) ?? false) { return Disk {} }
+    let r = helm.install.Tools.run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", plist.clone()], [], 30)
+    if r.code != 0 { return Disk {} }
+    let version = bare(r.out.trim())
+    if version.is_empty() { return Disk {} }
+    Disk { version: version.clone(), stamp: "$version|${stat_sig(plist)}|${stat_sig("$path/Contents/MacOS/Helm")}" }
 }
 /// Neither a repository, version nor sha256 has a space in it.
 priv fn job(want: helm.install.Want) -> str {
@@ -252,6 +461,7 @@ priv fn say(mut app: helm.App, text: str) needs { helm.Quick } {
 /// The one line about updates. A `.deb` install tells the person that `apt` updates it.
 pub fn menu(app: helm.App) -> Vec<helm.Item> {
     let u = app.updates
+    if u.step == .Restarting { return [helm.Item.read("Restarting into ${u.disk.version}…")] }
     if is_deb(app.config) {
         if !u.found.version.is_empty() { return [helm.Item.read("Helm ${u.found.version} is out — update with apt")] }
         return [helm.Item.read("Updates are managed by apt")]
@@ -281,7 +491,10 @@ priv struct Status {
     @std.Json(rename: "desktopPlatforms") platforms: Option<Vec<str>> = .None
     pods: Vec<Pod> = []
 }
-@derive(std.Json) priv struct Pod { phase: str = "" }
+@derive(std.Json) priv struct Pod {
+    phase: str = ""
+    @std.Json(rename: "desktopVersion") desktop_version: str = ""
+}
 
 /// None for a state of only one pod, which comes as the same event and says nothing about this app.
 priv fn status(json: str) -> Option<Status> {
@@ -295,12 +508,20 @@ priv fn check_failed(json: str) -> bool {
 }
 
 priv fn take(mut app: helm.App, json: str) {
-    let .Some(s) = status(json) else { return }
+    let .Some(s) = status(json) else {
+        // A single-pod status event from this computer's helmd can report a newer desktopVersion right after installDesktop.
+        let dv = std.json.Cursor.new(json).str_or("desktopVersion", "") ?? ""
+        if is_newer(dv, app.config.version) { check_disk(mut app) }
+        return
+    }
     if !s.checked_at.is_empty() {
         if !app.updates.seen_checked.is_empty() && s.checked_at != app.updates.seen_checked {
             app.updates.checked_at = .Some(app.now)
         }
         app.updates.seen_checked = s.checked_at.clone()
+    }
+    if s.pods.len() > 0 && is_newer(s.pods[0].desktop_version, app.config.version) {
+        check_disk(mut app)
     }
     if s.latest.is_empty() && s.pods.len() > 0 && s.pods[0].phase == "error" { return }
     let new = is_newer(s.latest, app.config.version) && (is_deb(app.config) || fits(s, app.config))

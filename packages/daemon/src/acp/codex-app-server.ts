@@ -22,7 +22,9 @@
  */
 import {
   ACP_DEFAULT_MODEL,
+  HUB_CHAT_HEADER,
   newId,
+  normalizeHubChatHeader,
   toolCallText,
   type AcpModelOption,
   type AgentRole,
@@ -712,6 +714,7 @@ export class CodexAppServerRunner {
     }
     const model = req.model && req.model !== ACP_DEFAULT_MODEL ? req.model : undefined;
     const mcpServers = await this.userMcpServerNames(conn, this.internalCwd);
+    const chat = conn.login.via === "hub" ? normalizeHubChatHeader(req.chatId) : undefined;
     const started = await conn.proc.request<CodexThreadStartResponse>("thread/start", {
       cwd: this.internalCwd,
       ...(model ? { model } : {}),
@@ -720,7 +723,10 @@ export class CodexAppServerRunner {
       // In memory only: no rollout under ~/.codex/sessions, nothing to resume or leak into history.
       ephemeral: true,
       developerInstructions: `${req.system}\n\nAnswer directly from the request text. Do not run commands, read files, search the web, or call any tool.`,
-      config: codexInternalConfig(mcpServers),
+      config: {
+        ...codexInternalConfig(mcpServers),
+        ...(chat ? { [`model_providers.helm_hub.http_headers.${HUB_CHAT_HEADER}`]: chat } : {}),
+      },
     }, { timeoutMs: this.timeout() });
     const codexThreadId = started?.thread?.id;
     if (!codexThreadId) throw new Error("Codex: thread/start returned no thread id");
@@ -1172,8 +1178,9 @@ export class CodexAppServerRunner {
     return this.openThread(conn, input, cwd, key);
   }
 
-  private threadParams(input: AcpTurnInput, cwd: string): Record<string, unknown> {
+  private threadParams(input: AcpTurnInput, cwd: string, login: HarnessLaunch): Record<string, unknown> {
     const model = input.role.modelConfig.model;
+    const chat = login.via === "hub" ? normalizeHubChatHeader(input.thread.id) : undefined;
     return {
       cwd,
       ...(model && model !== ACP_DEFAULT_MODEL ? { model } : {}),
@@ -1187,12 +1194,13 @@ export class CodexAppServerRunner {
           bearer_token_env_var: CODEX_MCP_TOKEN_ENV,
           http_headers: { "X-Helm-Thread": input.thread.id },
         },
+        ...(chat ? { [`model_providers.helm_hub.http_headers.${HUB_CHAT_HEADER}`]: chat } : {}),
       },
     };
   }
 
   private async openThread(conn: Conn, input: AcpTurnInput, cwd: string, key: string, resume?: Session): Promise<Session> {
-    const params = this.threadParams(input, cwd);
+    const params = this.threadParams(input, cwd, conn.login);
     const res = resume
       ? await conn.proc.request<CodexThreadStartResponse>("thread/resume", { threadId: resume.codexThreadId, ...params, excludeTurns: true }, { timeoutMs: this.timeout() })
       : await conn.proc.request<CodexThreadStartResponse>("thread/start", params, { timeoutMs: this.timeout() });

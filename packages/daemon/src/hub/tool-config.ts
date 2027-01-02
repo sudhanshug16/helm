@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { HUB_CHAT_HEADER } from "@helm/protocol";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { resolveHomeDir as resolveEnvHomeDir } from "../util/home-dir";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import type { HarnessAccess, HubAgents } from "../acp/access";
 
 export type CodingTool = "claude" | "codex" | "antigravity" | "openai";
@@ -158,22 +159,108 @@ export function cliToolsStatePath(opts: ToolConfigOptions = {}): string {
   return join(dataDir, "cli-tools-state.json");
 }
 
+/** Mode for a file that holds the Hub key: at most 0o600, never wider than its previous mode. */
+function secretFileMode(existingMode?: number): number {
+  return existingMode !== undefined ? existingMode & 0o600 : 0o600;
+}
+
 /** Keeps what the file had: its mode, unless `mode` says another, and the link that a shell profile often is. */
-function writeAtomic(path: string, content: string, mode?: number): void {
+function writeAtomic(path: string, content: string, mode?: number | { maxMode: number }): void {
   mkdirSync(dirname(path), { recursive: true });
   const file = existsSync(path) ? realpathSync(path) : path;
-  mode ??= existsSync(file) ? statSync(file).mode & 0o777 : undefined;
+  const existingMode = existsSync(file) ? statSync(file).mode & 0o777 : undefined;
+  const resolvedMode =
+    typeof mode === "object"
+      ? existingMode !== undefined
+        ? existingMode & mode.maxMode
+        : mode.maxMode
+      : mode ?? existingMode;
   const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try {
-    writeFileSync(tmp, content, mode !== undefined ? { mode } : undefined);
-    if (mode !== undefined) {
+    writeFileSync(tmp, content, resolvedMode !== undefined ? { mode: resolvedMode } : undefined);
+    if (resolvedMode !== undefined) {
+      try {
+        chmodSync(tmp, resolvedMode);
+      } catch {
+        // best effort on platforms without POSIX modes
+      }
+    }
+    renameSync(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+function isPathInsideDir(targetPath: string, rootDir: string): boolean {
+  const rel = relative(rootDir, targetPath);
+  if (!rel || rel === "." || rel === "..") return false;
+  if (rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel)) return false;
+  return true;
+}
+
+interface VerifiedTarget {
+  target: string;
+  stat: Stats;
+}
+
+/**
+ * Resolve `filePath` to its real file path and verify it is a regular file inside `homeDir` that belongs
+ * to the current user (and if reached via a symlink, the symlink also belongs to the current user).
+ * Returns `null` when missing, dangling, outside `homeDir`, not a regular file, or owned by someone else.
+ */
+function resolveSafeTargetInHome(filePath: string, homeDir: string): VerifiedTarget | null {
+  let realHome: string;
+  let linkStat: Stats;
+  let target: string;
+  let targetStat: Stats;
+  try {
+    realHome = realpathSync(homeDir);
+    linkStat = lstatSync(filePath);
+    target = realpathSync(filePath);
+    targetStat = statSync(target);
+  } catch {
+    return null;
+  }
+  if (!targetStat.isFile()) return null;
+  if (!isPathInsideDir(target, realHome)) return null;
+  if (process.platform !== "win32" && typeof process.getuid === "function") {
+    const uid = process.getuid();
+    if (targetStat.uid !== uid) return null;
+    if (linkStat.isSymbolicLink() && linkStat.uid !== uid) return null;
+  }
+  return { target, stat: targetStat };
+}
+
+/**
+ * Atomically replace a key-bearing file inside `homeDir` with mode `<= 0o600` (never wider than before),
+ * re-checking right before `renameSync` that `filePath` still resolves to the exact same regular file
+ * inside `homeDir` owned by the current user.
+ */
+function writeSecretAtomicCheckedInHome(filePath: string, homeDir: string, initial: VerifiedTarget, content: string): boolean {
+  let mode = secretFileMode(initial.stat.mode & 0o777);
+  const tmp = `${initial.target}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, content, { mode });
+    try {
+      chmodSync(tmp, mode);
+    } catch {
+      // best effort on platforms without POSIX modes
+    }
+    const verified = resolveSafeTargetInHome(filePath, homeDir);
+    if (!verified || verified.target !== initial.target || verified.stat.dev !== initial.stat.dev || verified.stat.ino !== initial.stat.ino) {
+      return false;
+    }
+    const finalMode = secretFileMode(verified.stat.mode & 0o777);
+    if (finalMode !== mode) {
+      mode = finalMode;
       try {
         chmodSync(tmp, mode);
       } catch {
         // best effort on platforms without POSIX modes
       }
     }
-    renameSync(tmp, file);
+    renameSync(tmp, verified.target);
+    return true;
   } finally {
     rmSync(tmp, { force: true });
   }
@@ -196,7 +283,7 @@ export function loadCliToolsState(opts: ToolConfigOptions = {}): CliToolsState {
 function saveCliToolsState(state: CliToolsState, opts: ToolConfigOptions = {}): void {
   const file = cliToolsStatePath(opts);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeAtomic(file, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+  writeAtomic(file, `${JSON.stringify(state, null, 2)}\n`, { maxMode: 0o600 });
 }
 
 function readJsonObject(file: string): { exists: boolean; data: Record<string, unknown> } {
@@ -652,7 +739,7 @@ export function setupClaude(input: ToolSetupInput): ToolSetupResult {
   }
 
   if (!dryRun) {
-    writeAtomic(settingsFile, `${JSON.stringify(nextSettings, null, 2)}\n`, 0o600);
+    writeAtomic(settingsFile, `${JSON.stringify(nextSettings, null, 2)}\n`, { maxMode: 0o600 });
     if (!existingClaudeJson.exists || needsOnboardingUpdate) {
       writeAtomic(claudeJsonFile, `${JSON.stringify(nextClaudeJson, null, 2)}\n`);
     }
@@ -790,7 +877,7 @@ export function setupCodex(input: ToolSetupInput): ToolSetupResult {
   ];
 
   if (!dryRun) {
-    writeAtomic(configFile, updated.content, 0o600);
+    writeAtomic(configFile, updated.content, { maxMode: 0o600 });
     state.tools.codex = {
       providerSlug: input.slug,
       providerUrl,
@@ -939,7 +1026,7 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
         HELM_BLOCK_END,
       ].join("\n"),
     });
-    if (!dryRun) writeAtomic(shellProfile, nextProfile);
+    if (!dryRun) writeAtomic(shellProfile, nextProfile, { maxMode: 0o600 });
     shellNeedsReload = env.GEMINI_API_KEY !== input.apiKey || env.GOOGLE_GEMINI_BASE_URL !== providerUrl;
   } else {
     warnings.push(
@@ -1081,7 +1168,7 @@ export function setupOpenAi(input: ToolSetupInput): ToolSetupResult {
       ].join("\n"),
     });
     if (!dryRun) {
-      writeAtomic(shellProfile, nextProfile);
+      writeAtomic(shellProfile, nextProfile, { maxMode: 0o600 });
       state.tools.openai = {
         providerSlug: input.slug,
         providerUrl,
@@ -1181,22 +1268,453 @@ export function unsetupTool(tool: CodingTool, input: ToolUnsetupInput = {}): Too
 /** A key that stands where `helm hub setup` put one, still next to the address it put there. */
 export interface ToolKey { tool: CodingTool; file: string; providerUrl: string; key: string }
 
-const KEY_NAME = { codex: "experimental_bearer_token", antigravity: "GEMINI_API_KEY", openai: "OPENAI_API_KEY" } as const;
-const quoteOf = (tool: CodingTool) => tool === "codex" ? tomlQuote : shellDoubleQuote;
-const blockOf = (tool: CodingTool): RegExp => {
-  const [start, end] = tool === "openai" ? [HELM_OPENAI_BLOCK_START, HELM_OPENAI_BLOCK_END] : [HELM_BLOCK_START, HELM_BLOCK_END];
-  return new RegExp(`^${escapeRegExp(start)}\\r?\\n[\\s\\S]*?^${escapeRegExp(end)}`, "m");
-};
+interface ValueSpan {
+  start: number;
+  end: number;
+  value: string;
+}
+
+/**
+ * Parse RFC 8259 JSON to locate the exact character span `[start, end]` (including quotes) and decoded value
+ * of the string at `targetPath` (e.g. `["env", "ANTHROPIC_BASE_URL"]`). Returns `null` on invalid JSON or
+ * when the path does not resolve to a string. Follows `JSON.parse` last-key-wins semantics on duplicates.
+ */
+function findJsonStringValueSpan(text: string, targetPath: readonly string[]): ValueSpan | null {
+  let i = 0;
+  const n = text.length;
+  let found: ValueSpan | null = null;
+
+  const skipWs = () => {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i++;
+      else break;
+    }
+  };
+
+  const readString = (): ValueSpan => {
+    const start = i;
+    if (text.charCodeAt(i) !== 0x22) throw new Error("Expected string");
+    i++;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 0x22) {
+        i++;
+        return { start, end: i, value: JSON.parse(text.slice(start, i)) as string };
+      }
+      if (c === 0x5c) {
+        i += 2;
+        if (i > n) throw new Error("Unterminated escape");
+        continue;
+      }
+      if (c < 0x20) throw new Error("Unescaped control char");
+      i++;
+    }
+    throw new Error("Unterminated string");
+  };
+
+  const parseValue = (depth: number, onPath: boolean): void => {
+    skipWs();
+    if (i >= n) throw new Error("Unexpected EOF");
+    const c = text.charCodeAt(i);
+    if (c === 0x7b) {
+      i++;
+      skipWs();
+      if (text.charCodeAt(i) === 0x7d) {
+        i++;
+        return;
+      }
+      while (true) {
+        skipWs();
+        const key = readString();
+        skipWs();
+        if (text.charCodeAt(i) !== 0x3a) throw new Error("Expected ':'");
+        i++;
+        const childOnPath = onPath && depth < targetPath.length && key.value === targetPath[depth];
+        if (childOnPath) found = null;
+        if (childOnPath && depth === targetPath.length - 1) {
+          skipWs();
+          if (text.charCodeAt(i) === 0x22) {
+            found = readString();
+          } else {
+            parseValue(depth + 1, false);
+          }
+        } else {
+          parseValue(depth + 1, childOnPath);
+        }
+        skipWs();
+        const next = text.charCodeAt(i);
+        if (next === 0x2c) {
+          i++;
+          continue;
+        }
+        if (next === 0x7d) {
+          i++;
+          return;
+        }
+        throw new Error("Expected ',' or '}'");
+      }
+    }
+    if (c === 0x5b) {
+      i++;
+      skipWs();
+      if (text.charCodeAt(i) === 0x5d) {
+        i++;
+        return;
+      }
+      while (true) {
+        parseValue(depth + 1, false);
+        skipWs();
+        const next = text.charCodeAt(i);
+        if (next === 0x2c) {
+          i++;
+          continue;
+        }
+        if (next === 0x5d) {
+          i++;
+          return;
+        }
+        throw new Error("Expected ',' or ']'");
+      }
+    }
+    if (c === 0x22) {
+      readString();
+      return;
+    }
+    const start = i;
+    while (i < n) {
+      const ch = text.charCodeAt(i);
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d || ch === 0x2c || ch === 0x7d || ch === 0x5d) break;
+      i++;
+    }
+    JSON.parse(text.slice(start, i));
+  };
+
+  try {
+    parseValue(0, true);
+    skipWs();
+    if (i !== n) return null;
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse Codex `config.toml` lexically to locate the exact string-literal span `[start, end]` and decoded
+ * value of `model_providers.helm.<targetKey>` inside Helm's `# >>> helm-hub >>> ... # <<< helm-hub <<<`
+ * managed block. Ignores other providers, comments, and fake markers inside multiline strings.
+ */
+function findCodexProviderValueSpan(text: string, targetKey: string): ValueSpan | null {
+  try {
+    Bun.TOML.parse(text);
+  } catch {
+    return null;
+  }
+
+  const n = text.length;
+  let i = 0;
+  let inHelmBlock = false;
+  let currentTable: string[] = [];
+  let isArrayTable = false;
+  let found: ValueSpan | null = null;
+
+  const isWs = (ch: string | undefined) => ch === " " || ch === "\t";
+  const skipWs = () => {
+    while (i < n && isWs(text[i])) i++;
+  };
+  const skipToEol = () => {
+    while (i < n && text[i] !== "\n") i++;
+    if (i < n && text[i] === "\n") i++;
+  };
+
+  const scanString = (): { start: number; end: number } | null => {
+    const start = i;
+    const quote = text[i];
+    if (quote !== '"' && quote !== "'") return null;
+    const triple = text.slice(i, i + 3) === quote.repeat(3);
+    if (triple) {
+      i += 3;
+      while (i < n) {
+        if (quote === '"' && text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote && text[i + 1] === quote && text[i + 2] === quote) {
+          i += 3;
+          let extra = 0;
+          while (i < n && text[i] === quote && extra < 2) {
+            i++;
+            extra++;
+          }
+          return { start, end: i };
+        }
+        i++;
+      }
+      return null;
+    }
+    i++;
+    while (i < n && text[i] !== "\n" && text[i] !== "\r") {
+      if (quote === '"' && text[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (text[i] === quote) {
+        i++;
+        return { start, end: i };
+      }
+      i++;
+    }
+    return null;
+  };
+
+  const parseKeyPart = (): string | null => {
+    skipWs();
+    if (i >= n) return null;
+    if (text[i] === '"' || text[i] === "'") {
+      const span = scanString();
+      if (!span) return null;
+      try {
+        const parsed = Bun.TOML.parse(`k = ${text.slice(span.start, span.end)}`) as { k?: unknown };
+        return typeof parsed.k === "string" ? parsed.k : null;
+      } catch {
+        return null;
+      }
+    }
+    const start = i;
+    while (i < n && /[A-Za-z0-9_-]/.test(text[i]!)) i++;
+    return i > start ? text.slice(start, i) : null;
+  };
+
+  const parseDottedKey = (): string[] | null => {
+    const first = parseKeyPart();
+    if (first === null) return null;
+    const parts = [first];
+    while (true) {
+      skipWs();
+      if (text[i] !== ".") break;
+      i++;
+      const next = parseKeyPart();
+      if (next === null) return null;
+      parts.push(next);
+    }
+    return parts;
+  };
+
+  const skipNested = (open: string, close: string): boolean => {
+    if (text[i] !== open) return false;
+    let depth = 0;
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '"' || ch === "'") {
+        if (!scanString()) return false;
+        continue;
+      }
+      if (ch === "#") {
+        while (i < n && text[i] !== "\n") i++;
+        continue;
+      }
+      if (ch === open) depth++;
+      else if (ch === close) {
+        depth--;
+        i++;
+        if (depth === 0) return true;
+        continue;
+      }
+      i++;
+    }
+    return false;
+  };
+
+  while (i < n) {
+    skipWs();
+    if (i >= n) break;
+    const ch = text[i];
+    if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 2;
+      else i++;
+      continue;
+    }
+    if (ch === "#") {
+      const start = i;
+      while (i < n && text[i] !== "\n") i++;
+      const comment = text.slice(start, i).trim();
+      if (comment === HELM_BLOCK_START) inHelmBlock = true;
+      else if (comment === HELM_BLOCK_END) inHelmBlock = false;
+      if (i < n && text[i] === "\n") i++;
+      continue;
+    }
+    if (ch === "[") {
+      const doubleBracket = text[i + 1] === "[";
+      i += doubleBracket ? 2 : 1;
+      const tableKeys = parseDottedKey();
+      skipWs();
+      if (!tableKeys) return null;
+      if (doubleBracket) {
+        if (text[i] !== "]" || text[i + 1] !== "]") return null;
+        i += 2;
+        isArrayTable = true;
+        currentTable = tableKeys;
+      } else {
+        if (text[i] !== "]") return null;
+        i++;
+        isArrayTable = false;
+        currentTable = tableKeys;
+      }
+      skipToEol();
+      continue;
+    }
+
+    const keyParts = parseDottedKey();
+    if (!keyParts) return null;
+    skipWs();
+    if (text[i] !== "=") return null;
+    i++;
+    skipWs();
+    if (i >= n) return null;
+
+    const fullPath = isArrayTable ? [] : [...currentTable, ...keyParts];
+    const matchesTarget =
+      inHelmBlock &&
+      !isArrayTable &&
+      fullPath.length === 3 &&
+      fullPath[0] === "model_providers" &&
+      fullPath[1] === "helm" &&
+      fullPath[2] === targetKey;
+
+    if (text[i] === '"' || text[i] === "'") {
+      const span = scanString();
+      if (!span) return null;
+      if (matchesTarget) {
+        try {
+          const parsed = Bun.TOML.parse(`v = ${text.slice(span.start, span.end)}`) as { v?: unknown };
+          if (typeof parsed.v === "string") {
+            found = { start: span.start, end: span.end, value: parsed.v };
+          }
+        } catch {
+          return null;
+        }
+      }
+      skipToEol();
+      continue;
+    }
+    if (text[i] === "[") {
+      if (!skipNested("[", "]")) return null;
+      skipToEol();
+      continue;
+    }
+    if (text[i] === "{") {
+      if (!skipNested("{", "}")) return null;
+      skipToEol();
+      continue;
+    }
+    skipToEol();
+  }
+
+  return found;
+}
+
+function parseShellQuotedToken(line: string, offset: number): ValueSpan | null {
+  const quote = line[offset];
+  if (quote === '"') {
+    let value = "";
+    let j = offset + 1;
+    while (j < line.length) {
+      const ch = line[j]!;
+      if (ch === "\\") {
+        if (j + 1 >= line.length) return null;
+        const next = line[j + 1]!;
+        value += next === "\\" || next === '"' || next === "$" || next === "`" ? next : ch + next;
+        j += 2;
+        continue;
+      }
+      if (ch === '"') {
+        if (!/^\s*(?:#.*)?$/.test(line.slice(j + 1))) return null;
+        return { start: offset, end: j + 1, value };
+      }
+      value += ch;
+      j++;
+    }
+    return null;
+  }
+  if (quote === "'") {
+    const end = line.indexOf("'", offset + 1);
+    if (end < 0 || !/^\s*(?:#.*)?$/.test(line.slice(end + 1))) return null;
+    return { start: offset, end: end + 1, value: line.slice(offset + 1, end) };
+  }
+  return null;
+}
+
+/**
+ * Parse a shell profile line-by-line to locate the exact quoted value span `[start, end]` of `varName`
+ * (`export VAR="..."` or fish `set -gx VAR "..."`) inside a complete `startMarker` .. `endMarker` managed
+ * block. Ignores lines outside the block and commented lines inside it.
+ */
+function findShellManagedValueSpan(text: string, startMarker: string, endMarker: string, varName: string): ValueSpan | null {
+  const lines: Array<{ start: number; text: string }> = [];
+  let pos = 0;
+  while (pos <= text.length) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl < 0 ? text.length : nl;
+    const raw = text.slice(pos, end);
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    lines.push({ start: pos, text: line });
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+
+  let idx = 0;
+  while (idx < lines.length) {
+    if (lines[idx]!.text.trim() !== startMarker) {
+      idx++;
+      continue;
+    }
+    // Require a matching closing marker before treating this as a managed block.
+    let endIdx = -1;
+    for (let k = idx + 1; k < lines.length; k++) {
+      const trimmed = lines[k]!.text.trim();
+      if (trimmed === endMarker) {
+        endIdx = k;
+        break;
+      }
+      if (trimmed === startMarker) break;
+    }
+    if (endIdx < 0) {
+      idx++;
+      continue;
+    }
+    for (let k = idx + 1; k < endIdx; k++) {
+      const { start: lineStart, text: line } = lines[k]!;
+      if (/^\s*(?:#|$)/.test(line)) continue;
+      const posix = /^(\s*export\s+)([A-Za-z_][A-Za-z0-9_]*)(=)/.exec(line);
+      const fish = posix ? null : /^(\s*set\s+(?:-[A-Za-z]+\s+)+)([A-Za-z_][A-Za-z0-9_]*)(\s+)/.exec(line);
+      const m = posix ?? fish;
+      if (!m || m[2] !== varName) continue;
+      const token = parseShellQuotedToken(line, m[0].length);
+      if (token) return { start: lineStart + token.start, end: lineStart + token.end, value: token.value };
+    }
+    idx = endIdx + 1;
+  }
+  return null;
+}
 
 function keyIn(tool: CodingTool, text: string, providerUrl: string): string | undefined {
   if (tool === "claude") {
     const { env } = JSON.parse(text) as { env?: Record<string, unknown> };
     return env?.ANTHROPIC_BASE_URL === providerUrl && typeof env.ANTHROPIC_AUTH_TOKEN === "string" ? env.ANTHROPIC_AUTH_TOKEN : undefined;
   }
-  const block = blockOf(tool).exec(text)?.[0];
-  if (!block?.includes(quoteOf(tool)(providerUrl))) return undefined;
-  // TOML, sh and fish: `name = "…"`, `export NAME="…"`, `set -gx NAME "…"`.
-  return new RegExp(`${KEY_NAME[tool]}[\\s=]+"((?:[^"\\\\]|\\\\.)*)"`).exec(block)?.[1]?.replace(/\\(.)/g, "$1");
+  if (tool === "codex") {
+    const url = findCodexProviderValueSpan(text, "base_url");
+    if (url?.value !== providerUrl) return undefined;
+    return findCodexProviderValueSpan(text, "experimental_bearer_token")?.value;
+  }
+  const [startMarker, endMarker, urlVar, keyVar] =
+    tool === "openai"
+      ? [HELM_OPENAI_BLOCK_START, HELM_OPENAI_BLOCK_END, "OPENAI_BASE_URL", "OPENAI_API_KEY"]
+      : [HELM_BLOCK_START, HELM_BLOCK_END, "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"];
+  const url = findShellManagedValueSpan(text, startMarker, endMarker, urlVar);
+  if (url?.value !== providerUrl) return undefined;
+  return findShellManagedValueSpan(text, startMarker, endMarker, keyVar)?.value;
 }
 
 /** The keys in the files that `helm hub setup` wrote. Not in it: a tool that was not set up by it, or points somewhere else by now. */
@@ -1221,16 +1739,38 @@ export function readToolKeys(opts: ToolConfigOptions, failed?: (file: string, er
 }
 
 /** Puts `newKey` in the place of each of these keys. Nothing else in the files changes. Returns the changed files. */
-export function replaceToolKeys(keys: readonly ToolKey[], newKey: string, failed: (file: string, error: Error) => void): string[] {
+export function replaceToolKeys(
+  keys: readonly ToolKey[],
+  newKey: string,
+  failed: (file: string, error: Error) => void,
+  opts: ToolConfigOptions = {},
+): string[] {
+  const home = resolveHomeDir(opts);
   const changed = new Set<string>();
   for (const { tool, file, key } of keys) {
     try {
-      const text = readFileSync(file, "utf8");
-      const quote = quoteOf(tool);
-      writeAtomic(file, tool === "claude"
-        ? text.replace(new RegExp(`("ANTHROPIC_AUTH_TOKEN"\\s*:\\s*)${escapeRegExp(JSON.stringify(key))}`), (_, name: string) => name + JSON.stringify(newKey))
-        : text.replace(blockOf(tool), (block) => block.replaceAll(quote(key), () => quote(newKey))));
-      changed.add(file);
+      const initial = resolveSafeTargetInHome(file, home);
+      if (!initial) continue;
+      const text = readFileSync(initial.target, "utf8");
+      let span: ValueSpan | null = null;
+      let replacement: string;
+      if (tool === "claude") {
+        span = findJsonStringValueSpan(text, ["env", "ANTHROPIC_AUTH_TOKEN"]);
+        replacement = JSON.stringify(newKey);
+      } else if (tool === "codex") {
+        span = findCodexProviderValueSpan(text, "experimental_bearer_token");
+        replacement = tomlQuote(newKey);
+      } else {
+        const [startMarker, endMarker, varName] =
+          tool === "openai"
+            ? [HELM_OPENAI_BLOCK_START, HELM_OPENAI_BLOCK_END, "OPENAI_API_KEY"]
+            : [HELM_BLOCK_START, HELM_BLOCK_END, "GEMINI_API_KEY"];
+        span = findShellManagedValueSpan(text, startMarker, endMarker, varName);
+        replacement = shellDoubleQuote(newKey);
+      }
+      if (!span || span.value !== key) continue;
+      const next = text.slice(0, span.start) + replacement + text.slice(span.end);
+      if (writeSecretAtomicCheckedInHome(file, home, initial, next)) changed.add(file);
     } catch (error) {
       failed(file, error as Error);
     }
@@ -1243,6 +1783,44 @@ const EXPORTED = [
   ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"], ["OPENAI_BASE_URL", "OPENAI_API_KEY"], ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
 ] as const;
 
+const isHelmChatHeaderEntry = (entry: string): boolean => {
+  const colon = entry.indexOf(":");
+  return colon >= 0 && entry.slice(0, colon).trim().toLowerCase() === HUB_CHAT_HEADER;
+};
+
+/**
+ * Remove any `x-helm-chat` header entry from `ANTHROPIC_CUSTOM_HEADERS`, `GEMINI_CLI_CUSTOM_HEADERS`,
+ * and any other `*_CUSTOM_HEADERS` env var while preserving all of the user's own header entries.
+ * Deletes the variable if no headers remain.
+ */
+export function stripHelmChatHeaders<T extends Record<string, string | undefined>>(env: T): T {
+  const out = { ...env };
+  for (const name of Object.keys(out)) {
+    if (!/_CUSTOM_HEADERS$/i.test(name)) continue;
+    const raw = out[name];
+    if (typeof raw !== "string") continue;
+    const newlineOnly = name.toUpperCase() === "ANTHROPIC_CUSTOM_HEADERS";
+    const kept = newlineOnly
+      ? raw
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && !isHelmChatHeaderEntry(line))
+      : raw
+          .split(/\r?\n/)
+          .map((line) =>
+            line
+              .split(/,(?=\s*[^,:]+:)/)
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0 && !isHelmChatHeaderEntry(entry))
+              .join(", "),
+          )
+          .filter((line) => line.length > 0);
+    if (kept.length > 0) (out as Record<string, string | undefined>)[name] = kept.join("\n");
+    else delete out[name];
+  }
+  return out;
+}
+
 /**
  * Every Hub key that `helm hub setup` left on this computer: in the tools' files, and in an environment that came from the
  * shell profile, beside the address of a Hub. It may be an older one than Helm has, and look like the key of any vendor.
@@ -1252,9 +1830,9 @@ export function setupHubKeys(env: Record<string, string | undefined>): string[] 
   return [...exported, ...(env.HOME ?? env.USERPROFILE ? readToolKeys({ env }).map(({ key }) => key) : [])];
 }
 
-/** The environment without what `helm hub setup` put in the shell profile. */
+/** The environment without what `helm hub setup` put in the shell profile or inherited Helm chat headers. */
 export function withoutHubExports(env: Record<string, string | undefined>): Record<string, string | undefined> {
-  const out = { ...env };
+  const out = stripHelmChatHeaders(env);
   for (const [address, ...keys] of EXPORTED) if (extractSlugFromHubPath(env[address])) for (const name of [address, ...keys]) delete out[name];
   return out;
 }
@@ -1282,11 +1860,78 @@ export function beforeHubSetup(opts: ToolConfigOptions): { claude?: Record<strin
 const HARNESS = { claude: "claude-acp", codex: "codex-acp" } as const;
 
 /**
- * Keeps the CLIs that people use in a terminal on a provider of the Hub that this person may use and that answers. In a
- * Cloud Pod this sets up Claude Code and Codex, and gives them back what they had when somebody signs in to them there.
- * Elsewhere it only changes what `helm hub setup` wrote with the same key, when that provider can't be used any more.
- * In their settings files rather than in `ANTHROPIC_*` / `OPENAI_*`, because Codex ignores those and programs that run
- * already would keep them. A file that can't be read is left alone, for `failed` to report.
+ * Replace ONLY the provider URL at its exact parsed position in a Helm-managed config file, keeping formatting,
+ * comments, key order, symlinks inside `$HOME`, and the pre-Helm restore record in `cli-tools-state.json`.
+ * Never follows links outside `$HOME` or owned by another user (re-checked right before atomic replace),
+ * tightens permissions to `<= 0o600` (never wider than before), and never copies the Hub key into a new file.
+ * Returns true when the file was updated.
+ */
+export function replaceToolProviderUrl(
+  entry: Pick<ToolKey, "tool" | "file" | "providerUrl">,
+  newSlug: string,
+  newUrl: string,
+  opts: ToolConfigOptions = {},
+): boolean {
+  if (entry.providerUrl === newUrl) return false;
+  const home = resolveHomeDir(opts);
+  const initial = resolveSafeTargetInHome(entry.file, home);
+  if (!initial) return false;
+
+  const text = readFileSync(initial.target, "utf8");
+  let span: ValueSpan | null = null;
+  let replacement: string;
+  if (entry.tool === "claude") {
+    span = findJsonStringValueSpan(text, ["env", "ANTHROPIC_BASE_URL"]);
+    replacement = JSON.stringify(newUrl);
+  } else if (entry.tool === "codex") {
+    span = findCodexProviderValueSpan(text, "base_url");
+    replacement = tomlQuote(newUrl);
+  } else {
+    const [startMarker, endMarker, varName] =
+      entry.tool === "openai"
+        ? [HELM_OPENAI_BLOCK_START, HELM_OPENAI_BLOCK_END, "OPENAI_BASE_URL"]
+        : [HELM_BLOCK_START, HELM_BLOCK_END, "GOOGLE_GEMINI_BASE_URL"];
+    span = findShellManagedValueSpan(text, startMarker, endMarker, varName);
+    replacement = shellDoubleQuote(newUrl);
+  }
+  if (!span || span.value !== entry.providerUrl) return false;
+  const next = text.slice(0, span.start) + replacement + text.slice(span.end);
+  if (next === text) return false;
+
+  if (entry.tool === "claude") {
+    try {
+      const parsed = JSON.parse(next) as { env?: Record<string, unknown> };
+      if (parsed?.env?.ANTHROPIC_BASE_URL !== newUrl) return false;
+    } catch {
+      return false;
+    }
+  } else if (entry.tool === "codex") {
+    try {
+      const parsed = Bun.TOML.parse(next) as { model_providers?: { helm?: { base_url?: unknown } } };
+      if (parsed?.model_providers?.helm?.base_url !== newUrl) return false;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!writeSecretAtomicCheckedInHome(entry.file, home, initial, next)) return false;
+
+  const state = loadCliToolsState(opts);
+  const saved = state.tools[entry.tool];
+  if (saved) {
+    saved.providerSlug = newSlug;
+    saved.providerUrl = newUrl;
+    saved.updatedAt = new Date().toISOString();
+    saveCliToolsState(state, opts);
+  }
+  return true;
+}
+
+/**
+ * Keeps the CLIs that people use in a terminal on the Hub's pooled `/p/<type>` provider. In a Cloud Pod this sets up
+ * Claude Code and Codex, and gives them back what they had when somebody signs in to them there. Elsewhere, where a
+ * file written by Helm still holds an old `/p/<old-slug>` address of the same Hub, it corrects only that address once
+ * in place (keeping format, comments and permissions). Files Helm did not write are left alone.
  */
 export async function keepToolsOnHub(opts: {
   env: Record<string, string | undefined>;
@@ -1301,18 +1946,25 @@ export async function keepToolsOnHub(opts: {
       const slug = extractSlugFromHubPath(hubSetup(tool, { env })?.providerUrl);
       const inPod = env.HELM_CLOUD_POD === "1" && tool !== "antigravity";
       if (!inPod && (!slug || hub.agentMode() === "never")) return;
-      const next = inPod ? await access.forTerminal(HARNESS[tool], slug) : await hub.agentProvider(tool, 10_000, slug);
+      const next = inPod ? await access.forTerminal(HARNESS[tool]) : await hub.agentProvider(tool, 10_000);
       // Read again: the person may have changed it meanwhile.
       const now = hubSetup(tool, { env });
       if (next === "own") {
         if (now && unsetupTool(tool, { env, keepOnboarding: true }).changed) opts.changed(tool, null);
         return;
       }
-      const to = next?.ready ? next : inPod ? next?.at : undefined;
+      const to = next?.ready ? next : next?.at;
       if (!to) return;
-      const cut = to.url.lastIndexOf("/p/"), hubUrl = to.url.slice(0, cut), ours = now?.key === to.apiKey && now.providerUrl.startsWith(`${hubUrl}/p/`);
-      if (ours ? [to.url, `${to.url}/v1`].includes(now.providerUrl) : !inPod) return;
-      setupTool(tool, { env, hubUrl, slug: to.url.slice(cut + 3), apiKey: to.apiKey, ...(tool === "antigravity" && { shellProfile: now?.file }) });
+      const cut = to.url.lastIndexOf("/p/"), hubUrl = to.url.slice(0, cut), targetSlug = to.url.slice(cut + 3);
+      const targetUrl = tool === "codex" ? `${to.url}/v1` : to.url;
+      const ours = now?.key === to.apiKey && now.providerUrl.startsWith(`${hubUrl}/p/`);
+      if (ours) {
+        if (now.providerUrl === targetUrl) return;
+        if (replaceToolProviderUrl(now, targetSlug, targetUrl, { env })) opts.changed(tool, to.url);
+        return;
+      }
+      if (!inPod) return;
+      setupTool(tool, { env, hubUrl, slug: targetSlug, apiKey: to.apiKey });
       opts.changed(tool, to.url);
     } catch (error) {
       opts.failed(tool, error as Error);

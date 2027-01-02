@@ -202,6 +202,14 @@ export async function runUpdateCli(args: string[], deps: UpdateCliDeps = {}): Pr
         force: parsed.force || !!targetVersion,
       });
       out(`Updated Helm Desktop (and bundled helm CLI) v${currentVersion} -> ${release.tag} (${desktop.path}).`);
+      const running = deps.probeLocalDaemon
+        ? await deps.probeLocalDaemon()
+        : await defaultProbeLocalDaemon(env, fetchImpl);
+      if (running && running.version !== release.version) {
+        out(
+          `Note: local helmd v${running.version} is still running on 127.0.0.1:${running.port} — restart it to pick up ${release.tag}.`,
+        );
+      }
       return 0;
     }
 

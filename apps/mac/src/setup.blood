@@ -34,7 +34,7 @@ pub struct State {
     pub done: bool = false
     pub ardia_found: bool = false
     priv view: View = View {}
-    priv open: bool = false
+    pub open: bool = false
     /// It came up because something was missing: then it also closes by itself.
     priv closes_itself: bool = false
     /// Something was set up in this window, not only waited out.
@@ -58,6 +58,8 @@ pub struct State {
     priv drawn: str = ""
 }
 pub fn State.new() -> State { State {} }
+/// True while Helm's setup window is open.
+pub fn is_open(app: helm.App) -> bool { app.setup.open }
 
 @derive(std.Json) priv struct Look { runs: bool = false, taken: bool = false, found: bool = false, in_place: bool = false }
 @derive(std.Json) priv struct Put { saved: helm.ardia.Saved = helm.ardia.Saved {}, what: str = "", why: str = "" }
@@ -69,6 +71,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "started" => {
             app.setup.quiet_since = app.now
             app.setup.at_work = true
+            if app.config.open_setup { app.setup.show_next = true }
             app.work("setup", "kept", std.json.encode(app.ardia.saved))
             begin(mut app, !msg.data.is_empty())
         }

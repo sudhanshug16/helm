@@ -5,10 +5,36 @@ test "only a program called helmd counts as one" {
     assert is_helmd("C:\\Program Files\\Helm\\bin\\helmd.exe")
     assert is_helmd("helmd.exe")
     assert is_helmd("helmd\n")
+    assert is_helmd("C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\resources\\bin\\helmd.exe.old")
+    assert is_helmd("C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\resources\\bin\\helmd.exe.4321.old")
+    assert !is_helmd("helmd.exe.foo.old")
     assert !is_helmd("helmd-other")
     assert !is_helmd("C:\\opt\\helmd\\node.exe")
     assert !is_helmd("/opt/helmd/node")
     assert !is_helmd("")
+}
+
+test "bundled helmd is distinguished from standalone CLI helmd" {
+    let mac = helm.Config { path: "/Applications/Helm.app", resources: "/Applications/Helm.app/Contents/Resources" }
+    assert is_bundled(mac, "/Applications/Helm.app/Contents/Resources/bin/helmd")
+    assert is_bundled(mac, "/tmp/Helm Test.app/Contents/Resources/bin/helmd")
+    assert is_bundled(mac, "helmd")
+    assert !is_bundled(mac, "/Users/a/.local/bin/helmd")
+    assert !is_bundled(mac, "/opt/homebrew/bin/helmd")
+    let linux = helm.Config { path: "/usr/lib/helm/helm", resources: "/usr/lib/helm/resources" }
+    assert is_bundled(linux, "/usr/lib/helm/resources/bin/helmd")
+    assert is_bundled(linux, "/tmp/.mount_Helm123/usr/bin/resources/bin/helmd")
+    assert !is_bundled(linux, "/home/a/.local/bin/helmd")
+    let win = helm.Config { path: "C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\helm.exe", resources: "C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\resources" }
+    assert is_bundled(win, "C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\resources\\bin\\helmd.exe")
+    assert is_bundled(win, "C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\resources\\bin\\helmd.exe.old")
+    assert !is_bundled(win, "C:\\Users\\a\\.local\\bin\\helmd.exe")
+}
+
+test "health parses version, active runs, and active jobs" {
+    assert parse_health("{\"service\":\"helmd\",\"version\":\"0.2.28\",\"activeRuns\":2,\"activeJobs\":1}") == Health { version: "0.2.28", active_runs: 2, active_jobs: 1 }
+    assert parse_health("{\"service\":\"helmd\",\"version\":\"0.2.28\"}") == Health { version: "0.2.28", active_runs: 0, active_jobs: 0 }
+    assert parse_health("bad") == Health {}
 }
 
 test "the program that has the port" {

@@ -1526,6 +1526,12 @@ export const RpcMethods = {
     "Edit the owner's last message in a chat while keeping previous versions readable, and optionally send it again.",
   ),
   "threads.markRead": method(z.object({ threadId: ThreadId }), Ok, "Reset unread count."),
+  "threads.markUnread": method(z.object({ threadId: ThreadId }), Ok, "Mark an active thread as unread."),
+  "threads.rename": method(
+    z.object({ threadId: ThreadId, title: z.string().trim().max(200) }),
+    z.object({ thread: Thread }),
+    "Rename a thread, keeping its last-activity time.",
+  ),
   "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread (also clears its unread count)."),
   "threads.unarchive": method(
     z.object({ threadId: ThreadId }),

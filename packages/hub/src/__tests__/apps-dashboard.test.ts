@@ -285,6 +285,23 @@ describe("Company Setup dashboard module (HelmSetup)", () => {
     expect(editorHtml).toContain("(admins only)");
     expect(editorHtml).toMatch(/data-setup-lock="[^"]+"[^>]*disabled/);
   });
+
+  test("renders Shared AI providers card and AI box in first-minute preview with zero jargon", () => {
+    const providers = [
+      { id: "p1", slug: "claude", name: "Claude", type: "claude", enabled: true, activeAccountCount: 2, accounts: [{ id: "a1", disabled: false }, { id: "a2", disabled: false }] },
+      { id: "p2", slug: "codex", name: "Codex", type: "codex", enabled: false, activeAccountCount: 1, accounts: [{ id: "a3", disabled: false }] },
+      { id: "p3", slug: "openrouter", name: "OpenRouter", type: "openai_compatible", enabled: true, activeAccountCount: 0, accounts: [] },
+    ];
+    const html = S.render(baseState({ providers, previewOpen: true, previewRole: "person" }), helpers);
+    expect(html).toContain("Shared AI");
+    expect(html).toContain("2 accounts ready");
+    expect(html).toContain("Paused");
+    expect(html).toContain("No account yet");
+    expect(html).toContain("OpenRouter");
+    expect(html).toContain("Manage AI accounts");
+    expect(html).toContain("AI they can use");
+    expect(stripTags(html)).not.toMatch(BANNED_JARGON);
+  });
 });
 
 describe("Company Apps & Approvals dashboard module (HelmApps)", () => {
@@ -503,6 +520,39 @@ describe("People & Roles dashboard module (HelmPeople)", () => {
     expect(html).toContain("Laundry Orders Desk");
     expect(html).toContain("Owns: Old Paper Manifest");
     expect(html).toContain('data-act="people-takeover-app"');
+  });
+
+  test("renders allowed AI providers as named checkboxes and reads checked values cleanly", () => {
+    const providers = [
+      { id: "p1", slug: "claude", name: "Claude", type: "claude" },
+      { id: "p4", slug: "openrouter", name: "OpenRouter", type: "openai_compatible" },
+    ];
+    const allHtml = P.providerCheckboxes(providers, [], "data-prov-check-for", "usr_1", helpers);
+    expect(allHtml).toContain("Claude");
+    expect(allHtml).toContain("Codex");
+    expect(allHtml).toContain("Antigravity");
+    expect(allHtml).toContain("OpenRouter");
+    expect((allHtml.match(/ checked/g) || []).length).toBe(4);
+    expect(stripTags(allHtml)).not.toMatch(BANNED_JARGON);
+
+    const subsetHtml = P.providerCheckboxes(providers, ["claude", "openrouter"], "data-prov-check-for", "usr_1", helpers);
+    expect((subsetHtml.match(/ checked/g) || []).length).toBe(2);
+    expect(P.providerNames(["claude", "openrouter"], providers)).toBe("Claude, OpenRouter");
+
+    expect(P.readProviderCheckboxes([
+      { value: "claude", checked: true },
+      { value: "codex", checked: true },
+      { value: "antigravity", checked: true },
+    ])).toEqual({ ok: true, value: [] });
+    expect(P.readProviderCheckboxes([
+      { value: "claude", checked: true },
+      { value: "codex", checked: false },
+      { value: "antigravity", checked: true },
+    ])).toEqual({ ok: true, value: ["claude", "antigravity"] });
+    expect(P.readProviderCheckboxes([
+      { value: "claude", checked: false },
+      { value: "codex", checked: false },
+    ]).ok).toBe(false);
   });
 });
 

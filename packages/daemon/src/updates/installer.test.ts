@@ -119,8 +119,6 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
     run: async (command, args) => {
       calls.push([command, ...args]);
       if (command === "/usr/bin/xattr") throw new Error("No such xattr: com.apple.quarantine");
-      // Stop before the macOS-only atomic swap; everything up to it ran through the hooks.
-      if (command === "/usr/bin/pgrep") throw new Error("stop here");
       if (command === "/usr/bin/ditto") await appAt(args[1]!);
       if (command.endsWith("PlistBuddy")) {
         if (args[2] === join(target, "Contents/Info.plist")) return "0.1.0";
@@ -131,11 +129,11 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
     },
   });
   const asset = { name: `Helm_${VERSION}_aarch64.dmg`, url: "https://example.invalid/Helm.dmg" };
-  // On Linux the swap itself (libSystem renamex_np) is unavailable, so the install fails after the xattr step.
   await installer.installDesktop(release, asset, new Map(), { path: target, version: "0.1.0", kind: "app" }, () => {}).catch(() => {});
   const xattr = calls.filter(([command]) => command === "/usr/bin/xattr");
   expect(xattr).toEqual([["/usr/bin/xattr", "-dr", "com.apple.quarantine", join(root, ".Helm.app.helm-update", "Helm.app")]]);
-  expect(calls.some(([command]) => command === "/usr/bin/pgrep")).toBe(true);
+  // Never SIGTERM or launch the desktop app from helmd; the running app detects the swap on disk and restarts itself.
+  expect(calls.some(([command]) => command === "/usr/bin/pgrep" || command === "/usr/bin/open")).toBe(false);
 });
 
 test("the Mac app installer verifies version, minimum macOS, and developer signature before swapping", async () => {
@@ -152,7 +150,6 @@ test("the Mac app installer verifies version, minimum macOS, and developer signa
         if (command === "/usr/bin/ditto") await appAt(args[1]!);
         if (command === "/usr/bin/codesign" && !signature) throw new Error("failed to satisfy specified code requirement");
         if (command === "/usr/bin/xattr") throw new Error("it goes in");
-        if (command === "/usr/bin/pgrep") return "";
         if (command.endsWith("PlistBuddy")) {
           if (args[2] === join(target, "Contents/Info.plist")) return "0.1.0";
           return args[1]!.includes("LSMinimumSystemVersion") ? minOs : version;

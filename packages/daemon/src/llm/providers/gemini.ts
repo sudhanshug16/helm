@@ -107,7 +107,7 @@ export class GeminiProvider implements LlmProvider {
     const model = cfg.model.replace(/^models\//, "");
     const res = await ctx.fetch(`${base}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": ctx.apiKey },
+      headers: { ...ctx.extraHeaders, "content-type": "application/json", "x-goog-api-key": ctx.apiKey },
       body: JSON.stringify(body),
       signal: req.signal,
     });

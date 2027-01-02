@@ -484,7 +484,7 @@ export class HelmDaemon {
       env, clientVersion: HELMD_VERSION, logger: this.logger,
       hub: {
         agentMode: () => this.hubClient.agentMode(),
-        agentProvider: (type, maxAgeMs, prefer) => this.hubClient.agentProvider(type, maxAgeMs, prefer),
+        agentProvider: (type, maxAgeMs) => this.hubClient.agentProvider(type, maxAgeMs),
       },
       antigravityProxy: this.antigravityProxy,
       dataDir: this.config.dataDir,

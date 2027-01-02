@@ -4,6 +4,8 @@ import {
   Server,
 } from "lucide-react";
 import {
+  HUB_POOLED_PROVIDER_NAMES,
+  isPooledProviderType,
   toPlainError,
   type HubAgentMode, type HubCloudFolderStatus, type HubCloudPod, type HubCloudRegionInfo, type HubConfigPatch, type HubFleetSyncStatus, type HubIdentity, type HubStatus, type IssueReport, type IssueStatus,
 } from "@helm/protocol";
@@ -511,7 +513,12 @@ export function HubSettings({ initial, api: apiOverride, mode = "full", onStatus
           description="Send dictation audio to the Hub's transcription proxy instead of a local key." />
         <div className="flex flex-wrap items-center gap-2 text-xs text-fg-3">
           <span>Allowed providers:</span>
-          {identity?.allowedProviders.length ? identity.allowedProviders.map((provider) => <Pill key={provider} tone="info">{provider}</Pill>)
+          {identity?.allowedProviders.length
+            ? identity.allowedProviders.map((provider) => (
+              <Pill key={provider} tone="info">
+                {isPooledProviderType(provider) ? HUB_POOLED_PROVIDER_NAMES[provider] : provider}
+              </Pill>
+            ))
             : <span className="text-fg-2">{identity ? "All" : "—"}</span>}
           <span className="ml-auto">Monthly usage limit: <span className="text-fg-2 tnum">{identity ? identity.monthlyTokenLimit ? formatInt(identity.monthlyTokenLimit) : "Unlimited" : "—"}</span></span>
         </div>

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Switch, Text, TextInput, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Switch, View, useWindowDimensions } from "react-native";
 import {
   appActionId, AutomationUiSpecSchema, filterBlocksSpecForDeclaredActions, isStudioRecordWidget,
   LEGACY_BLOCKS_BUTTONS_CTA, LEGACY_BLOCKS_BUTTONS_NOTICE, readField, resolveStudioProps, studioWidgetOptions,
@@ -8,11 +8,11 @@ import {
   type StudioLink, type StudioRecordWidget, type StudioRow, type StudioWidgetComponent,
 } from "@helm/protocol";
 import { parseDate } from "../../lib/dates";
-import { useThemeColors } from "../../lib/theme";
+import { layout, radius, space, useThemeColors } from "../../lib/theme";
 import { MarkdownText, NativeBlocksView } from "../chat";
-import { Banner, Button, Chip, EmptyState, ModalSheet, StatusDot, monoFont, useUi } from "../ui";
-import { ChevronRightIcon } from "../Icons";
+import { Button, EmptyState, Field, FilterStrip, Icon, Sheet, StatusDot, Text } from "../kit";
 import { RecordCommentsPart, RecordHistoryPart } from "./ActivityParts";
+import { AppBadge, AppNotice, AppOptionPill } from "./AppPrimitives";
 import { ChartPart } from "./ChartPart";
 import { CodePartSlot } from "./CodePartSlot";
 import { DetailPart } from "./DetailPart";
@@ -44,34 +44,36 @@ function InlineValue({
   link?: StudioLink;
   row?: StudioRow;
 }) {
-  const c = useThemeColors();
   const text = displayValue(value, format);
   if (link && text !== "—") {
     const resolved = host.resolve(link, row, value);
     if (resolved.kind === "page" || resolved.kind === "url" || resolved.kind === "record") {
       return (
         <Pressable accessibilityRole="link" hitSlop={6} onPress={() => host.follow(link, row, value)}>
-          <Text style={{ color: c.accent, fontSize: 14, fontWeight: "700", textDecorationLine: "underline" }}>{text}</Text>
+          <Text variant="meta" weight="medium" tone="accent" style={styles.underline}>
+            {text}
+          </Text>
         </Pressable>
       );
     }
   }
   if (format === "badge" && text !== "—") {
-    return <Chip label={text} tone={badgeToneFor(value)} selected />;
+    return <AppBadge label={text} tone={badgeToneFor(value)} />;
   }
   return (
-    <Text selectable style={{ color: text === "—" ? c.muted : c.text, fontSize: 14, fontFamily: format === "mono" ? monoFont : undefined }}>
+    <Text selectable variant="meta" tone={text === "—" ? "muted" : "default"} mono={format === "mono"}>
       {text}
     </Text>
   );
 }
 
 function KeyValue({ label, children }: { label: string; children: ReactNode }) {
-  const c = useThemeColors();
   return (
-    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
-      <Text style={{ color: c.muted, fontSize: 13, width: 104, flexShrink: 0 }} numberOfLines={2}>{label}</Text>
-      <View style={{ flex: 1, alignItems: "flex-start", minWidth: 0 }}>{children}</View>
+    <View style={styles.kvRow}>
+      <Text variant="meta" tone="muted" numberOfLines={2} style={styles.kvLabel}>
+        {label}
+      </Text>
+      <View style={styles.kvValue}>{children}</View>
     </View>
   );
 }
@@ -82,7 +84,7 @@ function LinkButton({
   label,
   row,
   value,
-  tone = "normal",
+  tone = "secondary",
   size = "md",
 }: {
   host: MobileAppHost;
@@ -90,24 +92,23 @@ function LinkButton({
   label: string;
   row?: StudioRow;
   value?: unknown;
-  tone?: "normal" | "primary" | "accent" | "danger";
+  tone?: "secondary" | "primary" | "accent" | "danger";
   size?: "sm" | "md";
 }) {
-  const s = useUi();
   const resolved = host.resolve(link, row, value);
   if (resolved.kind === "disabled") {
     return (
-      <View style={s.row}>
+      <View style={styles.inlineRow}>
         <Button size={size} label={label} disabled onPress={() => undefined} />
-        <Text style={s.muted}>{resolved.reason}</Text>
+        <Text variant="meta" tone="muted">{resolved.reason}</Text>
       </View>
     );
   }
   if (resolved.kind === "site") {
     return (
-      <View style={s.row}>
+      <View style={styles.inlineRow}>
         <Button size={size} label={label} disabled onPress={() => undefined} />
-        <Text style={s.muted}>Opens on your computer</Text>
+        <Text variant="meta" tone="muted">Opens on your computer</Text>
       </View>
     );
   }
@@ -132,9 +133,8 @@ function SourceNotice({
   query: QueryId | undefined;
   noun: string;
 }) {
-  const s = useUi();
   const c = useThemeColors();
-  if (!query) return <Text style={s.muted}>Nothing connected to {noun} yet.</Text>;
+  if (!query) return <Text variant="meta" tone="muted">Nothing connected to {noun} yet.</Text>;
   const queryDef = host.doc.queries[query];
   const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
   const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
@@ -142,14 +142,14 @@ function SourceNotice({
   const state = host.pageData?.sources[query];
   if (!state) {
     return host.loading ? (
-      <View style={s.row}>
-        <ActivityIndicator size="small" color={c.muted} />
-        <Text style={s.muted}>Loading {noun}…</Text>
+      <View style={styles.inlineRow}>
+        <ActivityIndicator size="small" color={c.subtle} />
+        <Text variant="meta" tone="muted">Loading {noun}…</Text>
       </View>
     ) : host.offline ? (
-      <Text style={s.muted}>You're offline — reconnect to load {noun}.</Text>
+      <Text variant="meta" tone="muted">You&apos;re offline — reconnect to load {noun}.</Text>
     ) : (
-      <Text style={s.muted}>No {noun} loaded yet.</Text>
+      <Text variant="meta" tone="muted">No {noun} loaded yet.</Text>
     );
   }
   if (state.status !== "ok") {
@@ -165,9 +165,8 @@ function isStatWidget(comp: AppDoc["components"][ComponentId] | undefined): comp
 }
 
 /**
- * Compact horizontal row of KPI stat tiles:
- * - 2–3 numbers sit side-by-side in a single ~64px row at 360–390px normal text so the first record stays above the fold.
- * - At large text (1.3×) or with 4+ numbers, stays a single compact horizontal swipeable strip instead of stacking 300px tall.
+ * Compact horizontal row of flat KPI stat tiles (`c.surface`, no borders).
+ * Fits 2–3 numbers side-by-side at 360–412 px; falls back to an inline horizontal strip at 1.3× or 4+ tiles.
  */
 function StatStrip({
   host,
@@ -176,16 +175,31 @@ function StatStrip({
   host: MobileAppHost;
   items: { cid: ComponentId; widget: StatWidget }[];
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const { width, fontScale } = useWindowDimensions();
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
-  // Available inner width inside the 14px-padded page.
-  const innerWidth = Math.max(280, Math.min(width, 620) - 28);
-  const gap = 8;
-  // Stat labels wrap cleanly up to 2 lines so 3 KPI tiles sit side-by-side at 360–390px without clipping.
-  const minTileWidth = Math.ceil((items.length <= 2 ? 124 : 96) * Math.min(scale, 1.3));
-  const fitsSideBySide = items.length <= 3 && (items.length * minTileWidth + (items.length - 1) * gap) <= innerWidth;
+  const innerWidth = Math.max(280, Math.min(width, layout.maxContentWidth) - space.gutter * 2);
+  const gap = space.sm;
+
+  const errored: { cid: ComponentId; widget: StatWidget; query: QueryId; state: NonNullable<NonNullable<MobileAppHost["pageData"]>["sources"][QueryId]> }[] = [];
+  const healthy: { cid: ComponentId; widget: StatWidget }[] = [];
+  for (const item of items) {
+    const query = item.widget.query;
+    const state = query ? host.pageData?.sources[query] : undefined;
+    const rows = sourceRows(state);
+    const queryDef = query ? host.doc.queries[query] : undefined;
+    const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
+    const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
+    const waitingForConn = Boolean(connMatch && connMatch.state !== "matched");
+    if (query && !rows && !waitingForConn && state && state.status !== "ok") {
+      errored.push({ cid: item.cid, widget: item.widget, query, state });
+    } else {
+      healthy.push(item);
+    }
+  }
+
+  const minTileWidth = Math.ceil((healthy.length <= 2 ? 124 : 96) * Math.min(scale, 1.3));
+  const fitsSideBySide = healthy.length <= 3 && (healthy.length * minTileWidth + Math.max(0, healthy.length - 1) * gap) <= innerWidth;
 
   const renderTile = ({ cid, widget }: { cid: ComponentId; widget: StatWidget }) => {
     const query = widget.query;
@@ -205,14 +219,6 @@ function StatStrip({
     const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
     const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
     const waitingForConn = Boolean(connMatch && connMatch.state !== "matched");
-
-    if (query && !rows && !waitingForConn && state && state.status !== "ok") {
-      return (
-        <View key={cid} style={{ width: fitsSideBySide ? undefined : Math.max(220, innerWidth * 0.78), flex: fitsSideBySide ? 1 : undefined, minWidth: 0 }}>
-          <PartErrorCard host={host} state={state} queryId={query} componentId={cid} noun={widget.label} />
-        </View>
-      );
-    }
 
     const raw = waitingForConn
       ? undefined
@@ -246,65 +252,79 @@ function StatStrip({
       <View
         key={cid}
         style={[
-          s.panel,
+          styles.statTile,
           {
+            backgroundColor: c.surface,
+            borderRadius: radius.md,
             flex: fitsSideBySide ? 1 : undefined,
             minWidth: fitsSideBySide ? 0 : ownWidth,
-            borderRadius: 14,
-            paddingHorizontal: 11,
-            paddingVertical: 9,
-            gap: 4,
-            justifyContent: "space-between",
           },
         ]}
       >
-        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 5, minWidth: 0 }}>
-          {showDot ? <View style={{ marginTop: 4 }}><StatusDot tone={toneOf(widget.tone)} size={6} /></View> : null}
-          <Text numberOfLines={2} style={{ color: c.muted, fontSize: 12, lineHeight: 15, flexShrink: 1 }}>
+        <View style={styles.statLabelRow}>
+          {showDot ? (
+            <View style={styles.statDotWrap}>
+              <StatusDot tone={toneOf(widget.tone)} size={6} />
+            </View>
+          ) : null}
+          <Text variant="caption" tone="muted" numberOfLines={2} style={styles.flexShrink}>
             {widget.label}
           </Text>
         </View>
         <Text
+          variant="empty"
+          weight="semibold"
+          tabular
           numberOfLines={1}
           adjustsFontSizeToFit
           minimumFontScale={0.75}
-          style={{ fontSize: 22, fontWeight: "800", letterSpacing: -0.6, color: waitingForConn ? c.muted : ink, lineHeight: 26, fontVariant: ["tabular-nums"] }}
+          style={{ color: waitingForConn ? c.muted : ink }}
         >
           {formattedVal}
-          {!waitingForConn && widget.unit ? <Text style={{ fontSize: 12, color: c.muted, fontWeight: "600" }}> {widget.unit}</Text> : null}
+          {!waitingForConn && widget.unit ? (
+            <Text variant="caption" tone="muted" weight="medium"> {widget.unit}</Text>
+          ) : null}
         </Text>
         {snapshotLabel ? (
-          <Text numberOfLines={1} style={[s.muted, { fontSize: 11, marginTop: 2 }]}>{snapshotLabel}</Text>
+          <Text variant="caption" tone="subtle" numberOfLines={1}>
+            {snapshotLabel}
+          </Text>
         ) : null}
       </View>
     );
   };
 
-  if (fitsSideBySide) {
-    return (
-      <View style={{ flexDirection: "row", alignItems: "stretch", gap }}>
-        {items.map(renderTile)}
-      </View>
-    );
-  }
-
-  return (
+  const healthyNode = healthy.length === 0 ? null : fitsSideBySide ? (
+    <View style={[styles.statRow, { gap }]}>
+      {healthy.map(renderTile)}
+    </View>
+  ) : (
     <ScrollView
       horizontal
       showsHorizontalScrollIndicator={false}
-      contentContainerStyle={{ gap, paddingRight: 4, alignItems: "stretch" }}
+      contentContainerStyle={[styles.statScroll, { gap }]}
     >
-      {items.map(renderTile)}
+      {healthy.map(renderTile)}
     </ScrollView>
+  );
+
+  if (errored.length === 0) return healthyNode;
+
+  return (
+    <View style={styles.smallGap}>
+      {healthyNode}
+      {errored.map(({ cid, widget, query, state }) => (
+        <PartErrorCard key={cid} host={host} state={state} queryId={query} componentId={cid} noun={widget.label} />
+      ))}
+    </View>
   );
 }
 
-/** Render a sequence of parts, automatically grouping consecutive `stat` widgets into one compact `StatStrip`. */
 function PartList({
   host,
   ids,
   depth = 0,
-  gap = 12,
+  gap = space.md,
 }: {
   host: MobileAppHost;
   ids: readonly ComponentId[];
@@ -340,69 +360,66 @@ function PartList({
 /* Containers (section, tabs, columns, dialog)                              */
 /* ------------------------------------------------------------------------ */
 
+/** Flat section separated by space and a quiet heading — never wraps children in a second card. */
 function SectionContainer({ host, component, depth }: { host: MobileAppHost; component: AppSectionComponent; depth: number }) {
-  const s = useUi();
   const c = useThemeColors();
   const [collapsed, setCollapsed] = useState(Boolean(component.collapsed));
 
   return (
-    <View style={[s.panel, { padding: 14, gap: 12 }]}>
+    <View style={styles.sectionBlock}>
       {component.title || component.collapsible ? (
         <Pressable
           disabled={!component.collapsible}
           accessibilityRole={component.collapsible ? "button" : undefined}
           accessibilityState={component.collapsible ? { expanded: !collapsed } : undefined}
           onPress={() => component.collapsible && setCollapsed((prev) => !prev)}
-          style={s.spread}
+          style={styles.spread}
         >
-          <View style={{ flex: 1, gap: 2 }}>
-            {component.title ? <Text style={[s.label, { fontSize: 16 }]}>{component.title}</Text> : null}
-            {component.description ? <Text style={s.muted}>{component.description}</Text> : null}
+          <View style={styles.flex1}>
+            {component.title ? <Text variant="row" weight="semibold">{component.title}</Text> : null}
+            {component.description ? <Text variant="meta" tone="muted">{component.description}</Text> : null}
           </View>
           {component.collapsible ? (
-            <Text style={{ color: c.muted, fontSize: 16, fontWeight: "700" }}>{collapsed ? "▸" : "▾"}</Text>
+            <Icon name={collapsed ? "chevron-right" : "chevron-down"} size={16} color={c.subtle} />
           ) : null}
         </Pressable>
       ) : null}
 
       {!collapsed ? (
-        <PartList host={host} ids={component.children} depth={depth + 1} gap={12} />
+        <PartList host={host} ids={component.children} depth={depth + 1} gap={space.md} />
       ) : null}
     </View>
   );
 }
 
 function TabsContainer({ host, component, depth }: { host: MobileAppHost; component: AppTabsComponent; depth: number }) {
-  const s = useUi();
-  const [activeId, setActiveId] = useState(component.tabs[0]?.id);
+  const [activeId, setActiveId] = useState(component.tabs[0]?.id ?? "");
   const currentTab = component.tabs.find((t) => t.id === activeId) ?? component.tabs[0];
 
   return (
-    <View style={{ gap: 12 }}>
-      {component.label ? <Text style={s.label}>{component.label}</Text> : null}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-        {component.tabs.map((tab) => (
-          <Chip
-            key={tab.id}
-            label={tab.icon ? `${tab.icon} ${tab.label}` : tab.label}
-            selected={tab.id === currentTab?.id}
-            tone="accent"
-            onPress={() => setActiveId(tab.id)}
-          />
-        ))}
-      </ScrollView>
+    <View style={styles.sectionBlock}>
+      {component.label ? <Text variant="meta" weight="medium" tone="muted">{component.label}</Text> : null}
+      <FilterStrip
+        scrollable
+        options={component.tabs.map((tab) => ({
+          value: tab.id,
+          label: tab.icon ? `${tab.icon} ${tab.label}` : tab.label,
+        }))}
+        value={currentTab?.id ?? ""}
+        onChange={setActiveId}
+        style={styles.noPad}
+      />
       {currentTab ? (
         currentTab.children.length === 0 ? (
-          <Text style={s.muted}>Nothing on this tab yet.</Text>
+          <Text variant="meta" tone="muted">Nothing on this tab yet.</Text>
         ) : (
-          <PartList host={host} ids={currentTab.children} depth={depth + 1} gap={12} />
+          <PartList host={host} ids={currentTab.children} depth={depth + 1} gap={space.md} />
         )
       ) : null}
     </View>
   );
 }
 
-/** On phone widths, stat-only columns become one compact horizontal strip; other columns stack cleanly vertically. */
 function ColumnsContainer({ host, component, depth }: { host: MobileAppHost; component: AppColumnsComponent; depth: number }) {
   const statItems: { cid: ComponentId; widget: StatWidget }[] = [];
   let allSingleStats = component.columns.length > 0;
@@ -423,31 +440,29 @@ function ColumnsContainer({ host, component, depth }: { host: MobileAppHost; com
     return <StatStrip host={host} items={statItems} />;
   }
   return (
-    <View style={{ gap: 12 }}>
+    <View style={styles.sectionBlock}>
       {component.columns.map((col) => (
-        <PartList key={col.id} host={host} ids={col.children} depth={depth + 1} gap={12} />
+        <PartList key={col.id} host={host} ids={col.children} depth={depth + 1} gap={space.md} />
       ))}
     </View>
   );
 }
 
-/** On phone, a dialog opens as a full-height sheet. */
 function DialogContainer({ host, component, depth }: { host: MobileAppHost; component: AppDialogComponent; depth: number }) {
-  const s = useUi();
   const [open, setOpen] = useState(false);
-  const tone = component.triggerTone === "danger" ? "danger" : component.triggerTone === "accent" ? "primary" : "normal";
+  const tone = component.triggerTone === "danger" ? "danger" : component.triggerTone === "accent" ? "primary" : "secondary";
 
   return (
-    <View style={{ alignItems: "flex-start" }}>
+    <View style={styles.selfStart}>
       <Button tone={tone} label={component.triggerLabel ?? component.title} onPress={() => setOpen(true)} />
-      <ModalSheet visible={open} onClose={() => setOpen(false)} title={component.title}>
-        {component.description ? <Text style={s.muted}>{component.description}</Text> : null}
-        <View style={{ gap: 12 }}>
+      <Sheet open={open} onClose={() => setOpen(false)} title={component.title} scrollable>
+        {component.description ? <Text variant="meta" tone="muted">{component.description}</Text> : null}
+        <View style={styles.sectionBlock}>
           {component.children.map((childId) => (
             <PartNode key={childId} host={host} cid={childId} depth={depth + 1} />
           ))}
         </View>
-      </ModalSheet>
+      </Sheet>
     </View>
   );
 }
@@ -471,26 +486,22 @@ function DraftInput({
   multiline?: boolean;
   label: string;
 }) {
-  const s = useUi();
-  const c = useThemeColors();
   const [text, setText] = useState(value);
   useEffect(() => setText(value), [value]);
   const commit = (typed: string) => { if (typed !== value) onCommit(typed); };
   return (
-    <TextInput
+    <Field
       value={text}
       onChangeText={setText}
       onSubmitEditing={(e) => commit(e.nativeEvent.text)}
       onBlur={() => commit(text)}
       placeholder={placeholder}
-      placeholderTextColor={c.muted}
       keyboardType={keyboardType}
       multiline={multiline}
       autoCapitalize="none"
       autoCorrect={false}
       returnKeyType={multiline ? "default" : "search"}
       accessibilityLabel={label}
-      style={[s.input, multiline && { minHeight: 84, textAlignVertical: "top" }]}
     />
   );
 }
@@ -501,7 +512,6 @@ function rowLabel(row: StudioRow, field: string | undefined, fallback: string) {
 }
 
 function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: ComponentId; widget: StudioRecordWidget }) {
-  const s = useUi();
   const c = useThemeColors();
   const [pick, setPick] = useState(0);
   const [open, setOpen] = useState<number>();
@@ -509,7 +519,7 @@ function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: Com
   const rows = sourceRows(state);
 
   if (!rows) return <SourceNotice host={host} cid={cid} query={widget.query} noun={widget.label} />;
-  if (rows.length === 0) return <Text style={s.muted}>Nothing to show.</Text>;
+  if (rows.length === 0) return <Text variant="meta" tone="muted">Nothing to show.</Text>;
 
   const link = widget.link;
   const follow = (row: StudioRow) => (link ? () => host.follow(link, row) : undefined);
@@ -527,7 +537,7 @@ function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: Com
         .sort((a, b) => (widget.kind === "timeline" ? (b.time || 0) - (a.time || 0) : (a.time || 0) - (b.time || 0)));
       let lastDay = "";
       return (
-        <View style={[s.panel, { padding: 14, gap: 8 }]}>
+        <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
           {dated.map(({ row, time }, index) => {
             const valid = Number.isFinite(time);
             const day = valid ? new Date(time).toDateString() : "No date";
@@ -541,13 +551,23 @@ function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: Com
                 : new Date(time).toLocaleString()
               : "—";
             return (
-              <View key={index} style={{ gap: 4 }}>
-                {header ? <Text style={[s.label, { color: c.accent, marginTop: index ? 6 : 0 }]}>{header}</Text> : null}
-                <Pressable disabled={!onPress} onPress={onPress} style={{ flexDirection: "row", gap: 10, alignItems: "flex-start" }}>
-                  <View style={{ paddingTop: 6 }}><StatusDot tone={widget.kind === "timeline" ? "violet" : "accent"} /></View>
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text style={[s.body, onPress ? { color: c.accent, fontWeight: "700" } : null]}>{rowLabel(row, widget.labelField, `Entry ${index + 1}`)}</Text>
-                    <Text style={s.muted}>{when}{present(category) ? ` · ${displayValue(category)}` : ""}</Text>
+              <View key={index} style={styles.tightGap}>
+                {header ? (
+                  <Text variant="meta" weight="semibold" tone="accent" style={index ? styles.daySpacer : undefined}>
+                    {header}
+                  </Text>
+                ) : null}
+                <Pressable disabled={!onPress} onPress={onPress} style={styles.timelineRow}>
+                  <View style={styles.dotTop}>
+                    <StatusDot tone="accent" size={7} />
+                  </View>
+                  <View style={styles.flex1}>
+                    <Text variant="body" weight={onPress ? "semibold" : "regular"} tone={onPress ? "accent" : "default"}>
+                      {rowLabel(row, widget.labelField, `Entry ${index + 1}`)}
+                    </Text>
+                    <Text variant="caption" tone="muted">
+                      {when}{present(category) ? ` · ${displayValue(category)}` : ""}
+                    </Text>
                   </View>
                 </Pressable>
               </View>
@@ -560,46 +580,70 @@ function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: Com
       const current = rows[Math.min(pick, rows.length - 1)]!;
       const headline = widget.valueField ? readField(current, widget.valueField) : undefined;
       return (
-        <View style={[s.panel, { padding: 14, gap: 10 }]}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+        <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.hScrollRow}>
             {rows.map((row, index) => (
-              <Chip key={index} label={rowLabel(row, widget.labelField, `Tab ${index + 1}`)} selected={index === pick} onPress={() => setPick(index)} />
+              <AppOptionPill
+                key={index}
+                label={rowLabel(row, widget.labelField, `Tab ${index + 1}`)}
+                selected={index === pick}
+                onPress={() => setPick(index)}
+              />
             ))}
           </ScrollView>
-          {present(headline) ? <Text style={s.subheading}>{displayValue(headline)}</Text> : null}
+          {present(headline) ? <Text variant="row" weight="semibold">{displayValue(headline)}</Text> : null}
           {widget.categoryField ? (
-            <View style={{ alignItems: "flex-start" }}><InlineValue host={host} value={readField(current, widget.categoryField)} format="badge" /></View>
+            <View style={styles.selfStart}>
+              <InlineValue host={host} value={readField(current, widget.categoryField)} format="badge" />
+            </View>
           ) : null}
           {fields(current).map(([key, value]) => (
             <KeyValue key={key} label={humanizeValue(key)}><InlineValue host={host} value={value} /></KeyValue>
           ))}
-          {link ? <View style={{ alignItems: "flex-start" }}><LinkButton host={host} link={link} label="Open" row={current} size="sm" /></View> : null}
+          {link ? (
+            <View style={styles.selfStart}>
+              <LinkButton host={host} link={link} label="Open" row={current} size="sm" />
+            </View>
+          ) : null}
         </View>
       );
     }
     case "accordion":
       return (
-        <View style={{ gap: 8 }}>
+        <View style={[styles.hairlineList, { borderTopColor: c.line }]}>
           {rows.map((row, index) => {
             const expanded = open === index;
             const summary = widget.valueField ? readField(row, widget.valueField) : undefined;
             const badge = widget.categoryField ? readField(row, widget.categoryField) : undefined;
             return (
-              <View key={index} style={[s.panel, { padding: 12, gap: 8 }]}>
-                <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setOpen(expanded ? undefined : index)} style={s.spread}>
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text style={s.label}>{rowLabel(row, widget.labelField, `Item ${index + 1}`)}</Text>
-                    {present(summary) ? <Text style={s.muted} numberOfLines={expanded ? undefined : 1}>{displayValue(summary)}</Text> : null}
+              <View key={index} style={[styles.accordionItem, { borderBottomColor: c.line }]}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded }}
+                  onPress={() => setOpen(expanded ? undefined : index)}
+                  style={styles.spread}
+                >
+                  <View style={styles.flex1}>
+                    <Text variant="body" weight="medium">{rowLabel(row, widget.labelField, `Item ${index + 1}`)}</Text>
+                    {present(summary) ? (
+                      <Text variant="meta" tone="muted" numberOfLines={expanded ? undefined : 1}>
+                        {displayValue(summary)}
+                      </Text>
+                    ) : null}
                   </View>
-                  {present(badge) ? <Chip label={displayValue(badge, "badge")} tone={badgeToneFor(badge)} selected /> : null}
-                  <Text style={{ color: c.muted, fontSize: 16 }}>{expanded ? "▾" : "▸"}</Text>
+                  {present(badge) ? <AppBadge label={displayValue(badge, "badge")} tone={badgeToneFor(badge)} /> : null}
+                  <Icon name={expanded ? "chevron-down" : "chevron-right"} size={15} color={c.subtle} />
                 </Pressable>
                 {expanded ? (
-                  <View style={{ gap: 6 }}>
+                  <View style={styles.accordionBody}>
                     {fields(row).map(([key, value]) => (
                       <KeyValue key={key} label={humanizeValue(key)}><InlineValue host={host} value={value} /></KeyValue>
                     ))}
-                    {link ? <View style={{ alignItems: "flex-start" }}><LinkButton host={host} link={link} label="Open" row={row} size="sm" /></View> : null}
+                    {link ? (
+                      <View style={styles.selfStart}>
+                        <LinkButton host={host} link={link} label="Open" row={row} size="sm" />
+                      </View>
+                    ) : null}
                   </View>
                 ) : null}
               </View>
@@ -617,9 +661,13 @@ function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: Com
         tags.set(lbl, { count: (prior?.count ?? 0) + (count ?? (widget.valueField ? 0 : 1)), row: prior?.row ?? row });
       }
       return (
-        <View style={s.actions}>
+        <View style={styles.wrapRow}>
           {[...tags.entries()].map(([lbl, { count, row }]) => (
-            <Chip key={lbl} label={count ? `${lbl} · ${formatNumber(count)}` : lbl} tone="accent" selected onPress={follow(row)} />
+            <AppOptionPill
+              key={lbl}
+              label={count ? `${lbl} · ${formatNumber(count)}` : lbl}
+              onPress={follow(row)}
+            />
           ))}
         </View>
       );
@@ -638,17 +686,28 @@ function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: Com
       }
       const language = widget.kind === "codeViewer" && widget.categoryField ? readField(current, widget.categoryField) : undefined;
       return (
-        <View style={{ gap: 8 }}>
+        <View style={styles.smallGap}>
           {rows.length > 1 ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.hScrollRow}>
               {rows.map((row, index) => (
-                <Chip key={index} label={rowLabel(row, widget.labelField, `Record ${index + 1}`)} selected={index === pick} onPress={() => setPick(index)} />
+                <AppOptionPill
+                  key={index}
+                  label={rowLabel(row, widget.labelField, `Record ${index + 1}`)}
+                  selected={index === pick}
+                  onPress={() => setPick(index)}
+                />
               ))}
             </ScrollView>
           ) : null}
-          {present(language) ? <View style={{ alignItems: "flex-start" }}><Chip label={displayValue(language)} /></View> : null}
-          <ScrollView horizontal style={{ backgroundColor: c.bg, borderRadius: 12, borderWidth: 1, borderColor: c.line }} contentContainerStyle={{ padding: 12 }}>
-            <Text selectable style={{ fontFamily: monoFont, fontSize: 12, color: c.text }}>{text.slice(0, 20_000) || "(empty)"}</Text>
+          {present(language) ? <AppBadge label={displayValue(language)} /> : null}
+          <ScrollView
+            horizontal
+            style={[styles.codeSurface, { backgroundColor: c.code, borderRadius: radius.sm }]}
+            contentContainerStyle={styles.codePad}
+          >
+            <Text selectable variant="caption" mono>
+              {text.slice(0, 20_000) || "(empty)"}
+            </Text>
           </ScrollView>
         </View>
       );
@@ -657,7 +716,6 @@ function RecordWidgetView({ host, cid, widget }: { host: MobileAppHost; cid: Com
 }
 
 function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: ComponentId; widget: StudioWidgetComponent }) {
-  const s = useUi();
   const c = useThemeColors();
 
   if (widget.kind === "map") return <MapPart host={host} cid={cid} widget={widget} />;
@@ -669,8 +727,8 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
   }
   if (isStudioRecordWidget(widget)) {
     return (
-      <View style={{ gap: 8 }}>
-        <Text style={s.label}>{widget.label}</Text>
+      <View style={styles.smallGap}>
+        <Text variant="row" weight="semibold">{widget.label}</Text>
         <RecordWidgetView host={host} cid={cid} widget={widget} />
       </View>
     );
@@ -693,14 +751,14 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
     case "switch":
     case "checkbox":
       return (
-        <View style={[s.panel, s.spread, { padding: 14 }]}>
-          <Text style={s.label}>{widget.label}</Text>
+        <View style={[styles.surface, styles.spread, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+          <Text variant="body" weight="medium">{widget.label}</Text>
           <Switch
             accessibilityLabel={widget.label}
             value={value === true}
             onValueChange={(on) => set(on ? true : undefined)}
-            thumbColor={value === true ? c.green : c.muted}
-            trackColor={{ false: c.line, true: c.greenDark }}
+            thumbColor={value === true ? c.ok : c.subtle}
+            trackColor={{ false: c.canvas, true: c.okSoft }}
           />
         </View>
       );
@@ -724,8 +782,8 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
                 ? "#336699"
                 : widget.label;
       return (
-        <View style={{ gap: 6 }}>
-          <Text style={s.label}>{widget.label}</Text>
+        <View style={styles.fieldGap}>
+          <Text variant="meta" weight="medium" tone="muted">{widget.label}</Text>
           <DraftInput
             label={widget.label}
             value={typeof value === "string" ? value : ""}
@@ -744,14 +802,14 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
         host.setInputs(cid, Object.keys(next).length ? next : undefined);
       };
       return (
-        <View style={{ gap: 6 }}>
-          <Text style={s.label}>{widget.label}</Text>
-          <View style={s.row}>
-            <View style={{ flex: 1 }}>
+        <View style={styles.fieldGap}>
+          <Text variant="meta" weight="medium" tone="muted">{widget.label}</Text>
+          <View style={styles.inlineRow}>
+            <View style={styles.flex1}>
               <DraftInput label={`${widget.label} from`} value={typeof values?.start === "string" ? values.start : ""} placeholder="From YYYY-MM-DD" onCommit={(text) => commit("start", text)} />
             </View>
-            <Text style={s.muted}>to</Text>
-            <View style={{ flex: 1 }}>
+            <Text variant="meta" tone="muted">to</Text>
+            <View style={styles.flex1}>
               <DraftInput label={`${widget.label} to`} value={typeof values?.end === "string" ? values.end : ""} placeholder="To YYYY-MM-DD" onCommit={(text) => commit("end", text)} />
             </View>
           </View>
@@ -762,10 +820,10 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
     case "slider": {
       const range = [widget.min !== undefined ? `min ${widget.min}` : "", widget.max !== undefined ? `max ${widget.max}` : ""].filter(Boolean).join(" · ");
       return (
-        <View style={{ gap: 6 }}>
-          <View style={s.spread}>
-            <Text style={s.label}>{widget.label}</Text>
-            {range ? <Text style={s.muted}>{range}</Text> : null}
+        <View style={styles.fieldGap}>
+          <View style={styles.spread}>
+            <Text variant="meta" weight="medium" tone="muted">{widget.label}</Text>
+            {range ? <Text variant="caption" tone="subtle">{range}</Text> : null}
           </View>
           <DraftInput
             label={widget.label}
@@ -786,15 +844,15 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       const max = Math.max(1, Math.min(10, Math.round(widget.max ?? 5)));
       const current = typeof value === "number" ? value : 0;
       return (
-        <View style={{ gap: 6 }}>
-          <Text style={s.label}>{widget.label}</Text>
-          <View style={s.row}>
+        <View style={styles.fieldGap}>
+          <Text variant="meta" weight="medium" tone="muted">{widget.label}</Text>
+          <View style={styles.inlineRow}>
             {Array.from({ length: max }, (_, idx) => idx + 1).map((n) => (
               <Pressable key={n} accessibilityRole="button" accessibilityLabel={`${n} of ${max}`} hitSlop={4} onPress={() => set(n === current ? undefined : n)}>
-                <Text style={{ fontSize: 28, color: n <= current ? c.gold : c.line }}>★</Text>
+                <Text variant="empty" style={{ color: n <= current ? c.warn : c.lineStrong }}>★</Text>
               </Pressable>
             ))}
-            <Text style={s.muted}>{current ? `${current} of ${max}` : "Any"}</Text>
+            <Text variant="meta" tone="muted">{current ? `${current} of ${max}` : "Any"}</Text>
           </View>
         </View>
       );
@@ -803,21 +861,30 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
     case "radio":
     case "segmented":
     case "multiselect": {
-      if (notice) return <View style={{ gap: 6 }}><Text style={s.label}>{widget.label}</Text>{notice}</View>;
+      if (notice) {
+        return (
+          <View style={styles.fieldGap}>
+            <Text variant="meta" weight="medium" tone="muted">{widget.label}</Text>
+            {notice}
+          </View>
+        );
+      }
       const options = studioWidgetOptions(widget, rows ?? []);
       const multi = widget.kind === "multiselect";
       const list = Array.isArray(value) ? value : [];
       return (
-        <View style={{ gap: 6 }}>
-          <Text style={s.label}>{widget.label}</Text>
-          {options.length === 0 ? <Text style={s.muted}>No choices.</Text> : (
-            <View style={s.actions}>
+        <View style={styles.fieldGap}>
+          <Text variant="meta" weight="medium" tone="muted">{widget.label}</Text>
+          {options.length === 0 ? (
+            <Text variant="meta" tone="muted">No choices.</Text>
+          ) : (
+            <View style={styles.wrapRow}>
               {options.map((opt) => {
                 const selected = multi
                   ? list.some((entry) => String(entry) === String(opt.value))
                   : value !== undefined && value !== null && !Array.isArray(value) && String(value) === String(opt.value);
                 return (
-                  <Chip
+                  <AppOptionPill
                     key={String(opt.value)}
                     label={opt.label}
                     selected={selected}
@@ -841,30 +908,42 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       if (notice) return notice;
       const text = bound === undefined ? widget.text : widget.kind === "badge" ? humanizeValue(displayValue(bound)) : displayValue(bound);
       if (widget.kind === "heading") {
-        return <Text style={{ fontSize: 16, fontWeight: "700", lineHeight: 22, letterSpacing: -0.2, color: toneColor(c, widget.tone) }}>{text}</Text>;
+        return <Text variant="row" weight="semibold" style={{ color: toneColor(c, widget.tone) }}>{text}</Text>;
       }
       if (widget.kind === "markdown") return text.trim() ? <MarkdownText text={text} /> : null;
-      if (widget.kind === "badge") return <View style={{ alignItems: "flex-start" }}><Chip label={text || "—"} tone={toneOf(widget.tone)} selected /></View>;
-      return <Banner tone={toneOf(widget.tone ?? "accent")} title={widget.label} body={text} />;
+      if (widget.kind === "badge") return <AppBadge label={text || "—"} tone={toneOf(widget.tone)} />;
+      return <AppNotice tone={toneOf(widget.tone ?? "accent")} title={widget.label} body={text} />;
     }
     case "divider":
-      return <View style={{ paddingVertical: Math.round((widget.height ?? 8) / 2) }}><View style={{ height: 1, backgroundColor: c.line }} /></View>;
+      return (
+        <View style={{ paddingVertical: Math.round((widget.height ?? 8) / 2) }}>
+          <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: c.line }} />
+        </View>
+      );
     case "spacer":
       return <View style={{ height: widget.height ?? 20 }} />;
     case "button": {
-      const tone = widget.tone === "danger" ? "danger" : widget.tone === "accent" ? "primary" : "normal";
+      const tone = widget.tone === "danger" ? "danger" : widget.tone === "accent" ? "primary" : "secondary";
       if (widget.action === "refresh") {
-        return <View style={{ alignItems: "flex-start" }}><Button tone={tone} label={`↻ ${widget.label}`} loading={host.loading} disabled={host.offline} onPress={host.refresh} /></View>;
+        return (
+          <View style={styles.selfStart}>
+            <Button tone={tone} icon="refresh" label={widget.label} loading={host.loading} disabled={host.offline} onPress={host.refresh} />
+          </View>
+        );
       }
       if (widget.action === "reset") {
         const active = Object.keys(host.entry.state.inputs ?? {}).length > 0;
-        return <View style={{ alignItems: "flex-start" }}><Button tone={tone} label={widget.label} disabled={!active} onPress={host.reset} /></View>;
+        return (
+          <View style={styles.selfStart}>
+            <Button tone={tone} label={widget.label} disabled={!active} onPress={host.reset} />
+          </View>
+        );
       }
       if (widget.action === "tool") {
         const declared = widget.actionId ? host.doc.actions?.[widget.actionId] : widget.toolAction;
         const actionKey = appActionId({ kind: "button", componentId: cid, component: widget });
         return (
-          <View style={{ alignItems: "flex-start" }}>
+          <View style={styles.selfStart}>
             <Button
               tone={tone}
               label={widget.label}
@@ -884,9 +963,15 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
           </View>
         );
       }
-      return widget.link
-        ? <View style={{ alignItems: "flex-start" }}><LinkButton host={host} link={widget.link} label={widget.label} tone={tone} /></View>
-        : <View style={{ alignItems: "flex-start" }}><Button label={widget.label} disabled onPress={() => undefined} /></View>;
+      return widget.link ? (
+        <View style={styles.selfStart}>
+          <LinkButton host={host} link={widget.link} label={widget.label} tone={tone} />
+        </View>
+      ) : (
+        <View style={styles.selfStart}>
+          <Button label={widget.label} disabled onPress={() => undefined} />
+        </View>
+      );
     }
     case "progress":
     case "stat": {
@@ -901,22 +986,31 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       const max = widget.max ?? 100;
       const percent = n === undefined ? 0 : Math.max(0, Math.min(100, (n / max) * 100));
       return (
-        <View style={[s.panel, { padding: 14, gap: 8 }]}>
-          <View style={s.spread}>
-            <Text style={s.label}>{widget.label}</Text>
-            <Text style={s.muted}>{n === undefined ? "—" : formatNumber(n)} / {formatNumber(max)}{widget.unit ? ` ${widget.unit}` : ""}</Text>
+        <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+          <View style={styles.spread}>
+            <Text variant="body" weight="medium">{widget.label}</Text>
+            <Text variant="meta" tone="muted" tabular>
+              {n === undefined ? "—" : formatNumber(n)} / {formatNumber(max)}{widget.unit ? ` ${widget.unit}` : ""}
+            </Text>
           </View>
-          <View accessibilityRole="progressbar" style={{ height: 8, borderRadius: 4, backgroundColor: c.panelAlt, overflow: "hidden" }}>
-            <View style={{ width: `${percent}%`, height: "100%", borderRadius: 4, backgroundColor: toneColor(c, widget.tone ?? "accent") }} />
+          <View accessibilityRole="progressbar" style={[styles.progressTrack, { backgroundColor: c.canvas, borderRadius: radius.full }]}>
+            <View style={{ width: `${percent}%`, height: "100%", borderRadius: radius.full, backgroundColor: toneColor(c, widget.tone ?? "accent") }} />
           </View>
-          {snapshotLabel ? <Text style={[s.muted, { fontSize: 11 }]}>{snapshotLabel}</Text> : null}
+          {snapshotLabel ? <Text variant="caption" tone="subtle">{snapshotLabel}</Text> : null}
         </View>
       );
     }
     case "list":
     case "cards":
     case "kanban": {
-      if (notice) return <View style={{ gap: 6 }}><Text style={s.label}>{widget.label}</Text>{notice}</View>;
+      if (notice) {
+        return (
+          <View style={styles.fieldGap}>
+            <Text variant="row" weight="semibold">{widget.label}</Text>
+            {notice}
+          </View>
+        );
+      }
       const items = (rows ?? []).map((row, idx) => ({
         row,
         idx,
@@ -924,31 +1018,43 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
         value: widget.valueField ? readField(row, widget.valueField) : undefined,
         category: widget.categoryField ? readField(row, widget.categoryField) : undefined,
       }));
-      const renderItem = (entry: (typeof items)[number], compact = false) => {
+      const renderItem = (entry: (typeof items)[number], flat = false) => {
         const onPress = link ? () => host.follow(link, entry.row) : undefined;
         return (
           <Pressable
             key={entry.idx}
             disabled={!onPress}
+            unstable_pressDelay={0}
             onPress={onPress}
-            style={({ pressed }) => [compact ? s.panelClear : s.panel, { padding: 12, gap: 5, opacity: pressed ? 0.75 : 1 }]}
+            style={({ pressed }) => [
+              flat ? styles.flatListRow : styles.cardItem,
+              flat
+                ? { borderBottomColor: c.line, backgroundColor: pressed ? c.press : "transparent" }
+                : { backgroundColor: pressed ? c.press : c.surface, borderRadius: radius.md },
+            ]}
           >
-            <View style={s.spread}>
-              <Text style={[s.label, { flex: 1, fontSize: 15 }]} numberOfLines={2}>{entry.label}</Text>
+            <View style={styles.spread}>
+              <Text variant="body" weight="medium" numberOfLines={2} style={styles.flex1}>
+                {entry.label}
+              </Text>
               {widget.kind !== "kanban" && present(entry.category) ? (
-                <Chip label={displayValue(entry.category, "badge")} tone={badgeToneFor(entry.category)} selected />
+                <AppBadge label={displayValue(entry.category, "badge")} tone={badgeToneFor(entry.category)} />
               ) : null}
-              {onPress ? <ChevronRightIcon size={15} color={c.muted} /> : null}
+              {onPress ? <Icon name="chevron-right" size={15} color={c.subtle} /> : null}
             </View>
-            {present(entry.value) ? <Text style={s.muted} numberOfLines={3}>{displayValue(entry.value)}</Text> : null}
+            {present(entry.value) ? (
+              <Text variant="meta" tone="muted" numberOfLines={3}>
+                {displayValue(entry.value)}
+              </Text>
+            ) : null}
           </Pressable>
         );
       };
       if (items.length === 0) {
         return (
-          <View style={s.panel}>
-            <Text style={s.label}>{widget.label}</Text>
-            <EmptyState title="Nothing here yet" body={widget.emptyText ?? "Nothing to show right now."} />
+          <View style={styles.smallGap}>
+            <Text variant="row" weight="semibold">{widget.label}</Text>
+            <Text variant="meta" tone="muted">{widget.emptyText ?? "Nothing to show right now."}</Text>
           </View>
         );
       }
@@ -959,16 +1065,16 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
           lanes.set(lane, [...(lanes.get(lane) ?? []), entry]);
         }
         return (
-          <View style={{ gap: 8 }}>
-            <Text style={[s.label, { fontSize: 15 }]}>{widget.label}</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }}>
+          <View style={styles.smallGap}>
+            <Text variant="row" weight="semibold">{widget.label}</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.kanbanScroll}>
               {[...lanes.entries()].map(([lane, entries]) => (
-                <View key={lane} style={{ width: 248, gap: 8, backgroundColor: c.panelAlt, borderRadius: 16, borderWidth: 1, borderColor: c.line, padding: 10 }}>
-                  <View style={s.spread}>
-                    <Text style={s.label}>{lane}</Text>
-                    <Text style={s.muted}>{entries.length}</Text>
+                <View key={lane} style={[styles.kanbanLane, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+                  <View style={styles.spread}>
+                    <Text variant="meta" weight="semibold">{lane}</Text>
+                    <Text variant="caption" tone="subtle" tabular>{entries.length}</Text>
                   </View>
-                  {entries.map((entry) => renderItem(entry))}
+                  {entries.map((entry) => renderItem(entry, true))}
                 </View>
               ))}
             </ScrollView>
@@ -976,9 +1082,17 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
         );
       }
       return (
-        <View style={{ gap: 8 }}>
-          <Text style={[s.label, { fontSize: 15 }]}>{widget.label}</Text>
-          {items.map((entry) => renderItem(entry, widget.kind === "list"))}
+        <View style={styles.smallGap}>
+          <Text variant="row" weight="semibold">{widget.label}</Text>
+          {widget.kind === "list" ? (
+            <View style={[styles.hairlineList, { borderTopColor: c.line }]}>
+              {items.map((entry) => renderItem(entry, true))}
+            </View>
+          ) : (
+            <View style={styles.smallGap}>
+              {items.map((entry) => renderItem(entry, false))}
+            </View>
+          )}
         </View>
       );
     }
@@ -986,10 +1100,9 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
 }
 
 function CustomPart({ host, cid, instance }: { host: MobileAppHost; cid: ComponentId; instance: StudioCustomComponent }) {
-  const s = useUi();
   const c = useThemeColors();
   const definition = host.doc.definitions?.[instance.definitionId];
-  if (!definition) return <Text style={s.muted}>Part definition is missing.</Text>;
+  if (!definition) return <Text variant="meta" tone="muted">Part definition is missing.</Text>;
   const state = instance.query ? host.pageData?.sources[instance.query] : undefined;
   const rows = sourceRows(state);
   if (instance.query && !rows) return <SourceNotice host={host} cid={cid} query={instance.query} noun={definition.name.toLowerCase()} />;
@@ -997,19 +1110,22 @@ function CustomPart({ host, cid, instance }: { host: MobileAppHost; cid: Compone
   const horizontal = definition.layout !== "stack";
   const grid = definition.layout === "grid" ? { minWidth: "44%" as const, flexGrow: 1 } : horizontal ? { flexShrink: 1 } : {};
   return (
-    <View style={[s.panel, { padding: 14, gap: 10, flexDirection: horizontal ? "row" : "column", flexWrap: horizontal ? "wrap" : "nowrap" }]}>
+    <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md, flexDirection: horizontal ? "row" : "column", flexWrap: horizontal ? "wrap" : "nowrap" }]}>
       {definition.parts.map((part, idx) => {
         const raw = part.prop ? props[part.prop] : undefined;
         const text = raw === undefined || raw === null ? part.label ?? "" : displayValue(raw);
         switch (part.kind) {
-          case "heading": return <Text key={idx} style={[s.subheading, grid, { color: toneColor(c, part.tone) }]}>{text}</Text>;
-          case "text": return <Text key={idx} style={[s.body, grid]}>{text}</Text>;
-          case "badge": return <View key={idx} style={grid}><Chip label={text || "—"} tone={toneOf(part.tone)} selected /></View>;
+          case "heading":
+            return <Text key={idx} variant="row" weight="semibold" style={[grid, { color: toneColor(c, part.tone) }]}>{text}</Text>;
+          case "text":
+            return <Text key={idx} variant="body" style={grid}>{text}</Text>;
+          case "badge":
+            return <View key={idx} style={grid}><AppBadge label={text || "—"} tone={toneOf(part.tone)} /></View>;
           case "stat":
             return (
-              <View key={idx} style={[{ gap: 2 }, grid]}>
-                {part.label ? <Text style={s.muted}>{part.label}</Text> : null}
-                <Text style={{ fontSize: 24, fontWeight: "800", color: toneColor(c, part.tone) }}>
+              <View key={idx} style={[styles.tightGap, grid]}>
+                {part.label ? <Text variant="caption" tone="muted">{part.label}</Text> : null}
+                <Text variant="empty" weight="semibold" tabular style={{ color: toneColor(c, part.tone) }}>
                   {typeof raw === "number" ? formatNumber(raw) : (raw === undefined || raw === null ? "—" : displayValue(raw))}
                 </Text>
               </View>
@@ -1018,18 +1134,24 @@ function CustomPart({ host, cid, instance }: { host: MobileAppHost; cid: Compone
             const n = toNumber(raw) ?? 0;
             const max = part.max ?? 100;
             return (
-              <View key={idx} style={[{ gap: 4, minWidth: 120 }, grid]}>
-                <Text style={s.muted}>{part.label ? `${part.label} · ` : ""}{formatNumber(n)} / {formatNumber(max)}</Text>
-                <View style={{ height: 8, borderRadius: 4, backgroundColor: c.panelAlt, overflow: "hidden" }}>
-                  <View style={{ width: `${Math.max(0, Math.min(100, (n / max) * 100))}%`, height: "100%", backgroundColor: toneColor(c, part.tone ?? "accent") }} />
+              <View key={idx} style={[styles.tightGap, { minWidth: 120 }, grid]}>
+                <Text variant="caption" tone="muted" tabular>
+                  {part.label ? `${part.label} · ` : ""}{formatNumber(n)} / {formatNumber(max)}
+                </Text>
+                <View style={[styles.progressTrack, { backgroundColor: c.canvas, borderRadius: radius.full }]}>
+                  <View style={{ width: `${Math.max(0, Math.min(100, (n / max) * 100))}%`, height: "100%", borderRadius: radius.full, backgroundColor: toneColor(c, part.tone ?? "accent") }} />
                 </View>
               </View>
             );
           }
           case "alert":
-            return <View key={idx} style={{ width: "100%" }}><Banner tone={toneOf(part.tone ?? "accent")} title={part.label ?? text} body={part.label ? text : undefined} /></View>;
+            return (
+              <View key={idx} style={styles.fullWidth}>
+                <AppNotice tone={toneOf(part.tone ?? "accent")} title={part.label ?? text} body={part.label ? text : undefined} />
+              </View>
+            );
           case "divider":
-            return <View key={idx} style={{ height: 1, width: "100%", backgroundColor: c.line }} />;
+            return <View key={idx} style={{ height: StyleSheet.hairlineWidth, width: "100%", backgroundColor: c.line }} />;
           case "spacer":
             return <View key={idx} style={{ height: 12, width: 12 }} />;
         }
@@ -1043,7 +1165,7 @@ function CustomPart({ host, cid, instance }: { host: MobileAppHost; cid: Compone
 /* ------------------------------------------------------------------------ */
 
 function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: ComponentId; component: AppBlocksComponent }) {
-  const s = useUi();
+  const c = useThemeColors();
   const state = component.query ? host.pageData?.sources[component.query] : undefined;
 
   const parsedBase = state?.data ? AutomationUiSpecSchema.safeParse(state.data) : null;
@@ -1054,25 +1176,25 @@ function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: Compon
   if (!activeSpec) {
     if (!state) {
       return host.loading ? (
-        <View style={[s.panel, { padding: 16, alignItems: "center" }]}><ActivityIndicator /></View>
+        <View style={styles.loadingPad}><ActivityIndicator color={c.subtle} /></View>
       ) : (
-        <Text style={s.muted}>{component.emptyText ?? "Nothing to show yet."}</Text>
+        <Text variant="meta" tone="muted">{component.emptyText ?? "Nothing to show yet."}</Text>
       );
     }
     if (state.status !== "ok") {
-      const hasPendingConn = Boolean(host.pageData?.connections.some((c) => c.state !== "matched"));
+      const hasPendingConn = Boolean(host.pageData?.connections.some((conn) => conn.state !== "matched"));
       if (state.errorKind === "not_signed_in" && hasPendingConn) {
         return null;
       }
       return <PartErrorCard host={host} state={state} {...(component.query ? { queryId: component.query } : {})} componentId={cid} noun={component.title ?? "live page"} />;
     }
-    return <Text style={s.muted}>{component.emptyText ?? "Nothing to show yet."}</Text>;
+    return <Text variant="meta" tone="muted">{component.emptyText ?? "Nothing to show yet."}</Text>;
   }
 
   const blockParams: Record<string, unknown> = { ...host.params, ...(host.inputs(cid) ?? {}) };
 
   return (
-    <View style={{ gap: 10 }}>
+    <View style={styles.smallGap}>
       <NativeBlocksView
         spec={activeSpec}
         params={blockParams}
@@ -1101,11 +1223,12 @@ function BlocksPart({ host, cid, component }: { host: MobileAppHost; cid: Compon
         }}
       />
       {filtered?.hasUndeclaredActions ? (
-        <View style={[s.panel, { padding: 12, gap: 8 }]}>
-          <Text style={s.body}>{LEGACY_BLOCKS_BUTTONS_NOTICE}</Text>
-          <View style={{ alignItems: "flex-start" }}>
+        <View style={[styles.surface, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+          <Text variant="body">{LEGACY_BLOCKS_BUTTONS_NOTICE}</Text>
+          <View style={styles.selfStart}>
             <Button
               size="sm"
+              tone="secondary"
               label={LEGACY_BLOCKS_BUTTONS_CTA}
               onPress={() => {
                 const names = filtered.removedActions.length ? ` (${filtered.removedActions.join(", ")})` : "";
@@ -1162,7 +1285,6 @@ export function AppPageRenderer({ host }: { host: MobileAppHost }) {
       />
     );
   }
-  // Show one calm connection question per unique non-matched slot at the top of the page.
   const pendingConnections: NonNullable<typeof host.pageData>["connections"] = [];
   const seenSlots = new Set<string>();
   for (const conn of host.pageData?.connections ?? []) {
@@ -1171,7 +1293,6 @@ export function AppPageRenderer({ host }: { host: MobileAppHost }) {
     pendingConnections.push(conn);
   }
 
-  // Skip a leading heading widget that repeats the app name already shown in the phone header.
   const visibleIds = page.components.filter((cid, idx) => {
     if (idx !== 0) return true;
     const comp = host.doc.components[cid];
@@ -1182,7 +1303,7 @@ export function AppPageRenderer({ host }: { host: MobileAppHost }) {
   });
 
   return (
-    <View style={{ gap: 12 }}>
+    <View style={styles.sectionBlock}>
       {pendingConnections.map((conn) => (
         <ConnectionPromptCard
           key={conn.slot}
@@ -1192,7 +1313,155 @@ export function AppPageRenderer({ host }: { host: MobileAppHost }) {
           onRefresh={host.refresh}
         />
       ))}
-      <PartList host={host} ids={visibleIds} gap={12} />
+      <PartList host={host} ids={visibleIds} gap={space.md} />
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  sectionBlock: {
+    gap: space.md,
+  },
+  smallGap: {
+    gap: space.sm,
+  },
+  fieldGap: {
+    gap: space.xs,
+  },
+  tightGap: {
+    gap: space.xxs,
+  },
+  surface: {
+    padding: space.gutter,
+    gap: space.md,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  inlineRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  wrapRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.xs,
+  },
+  hScrollRow: {
+    gap: space.xs,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  flexShrink: {
+    flexShrink: 1,
+  },
+  selfStart: {
+    alignSelf: "flex-start",
+  },
+  fullWidth: {
+    width: "100%",
+  },
+  noPad: {
+    paddingHorizontal: 0,
+  },
+  underline: {
+    textDecorationLine: "underline",
+  },
+  kvRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: space.sm,
+  },
+  kvLabel: {
+    width: 104,
+    flexShrink: 0,
+  },
+  kvValue: {
+    flex: 1,
+    alignItems: "flex-start",
+    minWidth: 0,
+  },
+  statRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
+  },
+  statScroll: {
+    paddingRight: space.xxs,
+    alignItems: "stretch",
+  },
+  statTile: {
+    paddingHorizontal: space.md,
+    paddingVertical: 10,
+    gap: space.xxs,
+    justifyContent: "space-between",
+  },
+  statLabelRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 5,
+    minWidth: 0,
+  },
+  statDotWrap: {
+    marginTop: 5,
+  },
+  daySpacer: {
+    marginTop: space.xs,
+  },
+  timelineRow: {
+    flexDirection: "row",
+    gap: space.sm,
+    alignItems: "flex-start",
+  },
+  dotTop: {
+    paddingTop: 7,
+  },
+  hairlineList: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  accordionItem: {
+    paddingVertical: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: space.sm,
+  },
+  accordionBody: {
+    gap: space.xs,
+    paddingTop: space.xs,
+  },
+  codeSurface: {
+    maxWidth: "100%",
+  },
+  codePad: {
+    padding: space.md,
+  },
+  progressTrack: {
+    height: 7,
+    overflow: "hidden",
+  },
+  flatListRow: {
+    paddingVertical: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: space.xxs,
+  },
+  cardItem: {
+    padding: space.md,
+    gap: space.xxs,
+  },
+  kanbanScroll: {
+    gap: space.sm,
+  },
+  kanbanLane: {
+    width: 248,
+    padding: space.md,
+    gap: space.sm,
+  },
+  loadingPad: {
+    padding: space.gutter,
+    alignItems: "center",
+  },
+});
