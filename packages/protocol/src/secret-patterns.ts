@@ -30,13 +30,30 @@ export function looksRandom(body: string): boolean {
     seg.length >= 24 || (seg.length >= 6 && /\d/.test(seg) && /[a-z]/.test(seg)) || (seg.length >= 8 && /^\d+$/.test(seg)));
 }
 
+/** An ordinary word of a sentence, such as "follow" or "expired". Keys have digits, signs or capitals inside. */
+const PLAIN_WORD = /^[A-Za-z]?[a-z]{0,19}(?:['\u2019-][a-z]{1,12})?[.!?:]?$/;
+
 /**
  * What follows `Basic` or `Bearer`: a credential, or the next word of a sentence ("Basic information",
- * "Bearer bonds")? Credentials have digits, capitals inside or several of them, signs, or are long.
+ * "Basic JavaScript", "Bearer bonds")? A Basic one is readable text in base64, which words are not.
  */
 function looksCredential(scheme: string, value: string): boolean {
-  // "Bearer" hardly ever starts a sentence: a longer word behind it goes as well.
-  return (/^bearer$/i.test(scheme) && value.length >= 10) || /[0-9_=+/~]/.test(value) || /[a-z][A-Z]/.test(value) || (value.length >= 6 && /^[A-Z]{2}/.test(value)) || value.length >= 24;
+  if (value.length >= 24) return true;
+  if (/^bearer$/i.test(scheme)) return value.length >= 10 || !PLAIN_WORD.test(value);
+  if (value.endsWith("=")) return true;
+  if (PLAIN_WORD.test(value) || !/^[A-Za-z0-9+/]{6,}$/.test(value)) return false;
+  return /^[\x20-\x7e]+$/.test(atob(value.slice(0, value.length - (value.length % 4 === 1 ? 1 : 0))));
+}
+
+/**
+ * `name: value` without quotes: in "Error with token: expired" or "Forgot password: follow the link" the
+ * value is a word. A plain word alone behind a password stays hidden, since people do choose those.
+ */
+function hideAssigned(match: string, name: string, offset: number, whole: string): string {
+  const value = match.slice(name.length);
+  const sentence = /[:=][ \t]+$/.test(name) && PLAIN_WORD.test(value);
+  if (sentence && (!/passw(?:or)?d["']?[ \t]*[:=][ \t]+$/i.test(name) || /^[ \t]+[A-Za-z]/.test(whole.slice(offset + match.length)))) return match;
+  return `${name}${REDACTED}`;
 }
 
 const PEM_BEGIN = "-----BEGIN ";
@@ -105,6 +122,7 @@ const CANONICAL_SECRET_RULES: readonly SecretRule[] = [
   // Provider / platform API keys
   [/\bsk-(?:ant-|proj-|live-|test-|svcacct-|or-v1-)?[A-Za-z0-9_-]{8,}/g, `sk-${REDACTED}`, "sk-"],
   [/\bpk_(?:live_|test_)?[A-Za-z0-9_-]{8,}/g, REDACTED, "pk_"],
+  [/\b(?:(?:sk|rk)_(?:live|test)_|whsec_)[A-Za-z0-9+/=]{8,}/g, REDACTED, "_"],
   [/\bglpat-[A-Za-z0-9_-]{8,}/g, REDACTED, "glpat-"],
   [/\bgithub_pat_[A-Za-z0-9_]{8,}/g, REDACTED, "github_pat_"],
   [/\b(?:ghp|gho|ghu|ghs|ghr|gsk|xoxb|xoxp|xoxd|xoxa|xoxr|xapp|pat|npm|pypi)_[A-Za-z0-9_-]{8,}/g, (m) => {
@@ -126,7 +144,7 @@ const CANONICAL_SECRET_RULES: readonly SecretRule[] = [
   // Unquoted inline credential assignments (`password: SECRET`, `api_key=SECRET`, `token: SECRET`)
   [
     /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,48}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token|authorization|signature)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?(?:(?:Bearer|Basic)[ \t]{1,16})?)(?!\[redacted|(?:Bearer|Basic)\b)[^\s"',}&;)\r\n]{6,}/gi,
-    `$1${REDACTED}`,
+    hideAssigned as never,
   ],
 ];
 
@@ -136,7 +154,7 @@ const CANONICAL_SECRET_RULES: readonly SecretRule[] = [
  */
 const TRUNCATED_SECRET_TAIL_RULES: readonly SecretRule[] = [
   // Truncated URL credentials cut BEFORE or RIGHT AT `@` (e.g. `https://alice:SUPERSECRET_PA` or `https://alice:SECRET@`; preserves port numbers like `:4242`)
-  [/\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>`/?#@:]{1,64}):(?!\d{1,5}$)[^\s"'<>`/?#@]+@?$/i, `$1:${REDACTED}`, "://"],
+  [/\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>`/?#@:[]{1,64}):(?!\d{1,5}$)[^\s"'<>`/?#@]+@?$/i, `$1:${REDACTED}`, "://"],
   // Truncated Authorization headers
   [/\b(Bearer|Basic)[ \t]{1,16}(?!\[redacted)([A-Za-z0-9._~+/=-]+)$/i, (m, scheme: string, value: string) => (looksCredential(scheme, value) ? `${scheme} ${REDACTED}` : m)],
   // Truncated JWT (cut mid-header, mid-payload, or before signature)
@@ -149,6 +167,7 @@ const TRUNCATED_SECRET_TAIL_RULES: readonly SecretRule[] = [
   // Truncated provider / platform / AWS keys at end of string
   [/\bsk-(?:ant-|proj-|live-|test-|svcacct-|or-v1-)?[A-Za-z0-9_-]{3,}$/, `sk-${REDACTED}`, "sk-"],
   [/\bpk_(?:live_|test_)?[A-Za-z0-9_-]{3,}$/, REDACTED, "pk_"],
+  [/\b(?:(?:sk|rk)_(?:live|test)_|whsec_)[A-Za-z0-9+/=]{3,}$/, REDACTED, "_"],
   [/\bglpat-[A-Za-z0-9_-]{3,}$/, REDACTED, "glpat-"],
   [/\bgithub_pat_[A-Za-z0-9_]{3,}$/, REDACTED, "github_pat_"],
   [/\b(?:ghp|gho|ghu|ghs|ghr|xoxb|xoxp|xoxd|xoxa|xoxr|xapp)_[A-Za-z0-9_-]{3,}$/, REDACTED, "_"],
@@ -159,7 +178,7 @@ const TRUNCATED_SECRET_TAIL_RULES: readonly SecretRule[] = [
   // Truncated inline secret assignment at end of string (short value or unclosed quote)
   [
     /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,48}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token|authorization|signature)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?(?:(?:Bearer|Basic)[ \t]{1,16})?)(?!\[redacted|(?:Bearer|Basic)\b)[^\s"',}&;)\r\n]+$/i,
-    `$1${REDACTED}`,
+    hideAssigned as never,
   ],
 ];
 
