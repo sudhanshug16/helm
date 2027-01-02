@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { DarkTheme, DefaultTheme, ThemeProvider as NavigationThemeProvider, type Theme } from "@react-navigation/native";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { StyleSheet } from "react-native";
+import { Platform, StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { HelmSession } from "../src/lib/helm";
@@ -34,7 +34,22 @@ function ThemedNavigation() {
   return (
     <NavigationThemeProvider value={theme}>
       <StatusBar style={scheme === "dark" ? "light" : "dark"} />
-      <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.bg } }} />
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: colors.bg },
+          gestureEnabled: true,
+          fullScreenGestureEnabled: true,
+          animation: Platform.OS === "android" ? "default" : "slide_from_right",
+        }}
+      >
+        <Stack.Screen name="(tabs)" options={{ animation: "none" }} />
+        <Stack.Screen name="thread/[id]" options={{ gestureEnabled: true }} />
+        <Stack.Screen name="thread/new" options={{ gestureEnabled: true }} />
+        <Stack.Screen name="settings" options={{ gestureEnabled: true }} />
+        <Stack.Screen name="device" options={{ gestureEnabled: true }} />
+        <Stack.Screen name="pods" options={{ gestureEnabled: true }} />
+      </Stack>
     </NavigationThemeProvider>
   );
 }

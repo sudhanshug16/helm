@@ -60,7 +60,10 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     web: { bundler: "metro", output: "single", favicon: "./assets/favicon.png" },
   }, (mod) => {
     const application = mod.modResults.manifest.application?.[0];
-    if (application) application.$["android:usesCleartextTraffic"] = "true";
+    if (application) {
+      application.$["android:usesCleartextTraffic"] = "true";
+      application.$["android:enableOnBackInvokedCallback"] = "true";
+    }
     return mod;
   });
 };
