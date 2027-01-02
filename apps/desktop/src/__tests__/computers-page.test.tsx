@@ -272,4 +272,82 @@ describe("Settings › Computers: Hub phones, cross-computer phones, container f
     expect(notifications.at(-1)).toContain("will be signed out when it is back");
     expect(container.textContent).toContain("Will sign out when Mac Studio is back.");
   });
+
+  test("keeps two phones with the same name separate without clientId so signing one out leaves the other in", async () => {
+    const calls: { method: string; params: Record<string, unknown> }[] = [];
+    let directDevices: PairedDevice[] = [
+      {
+        id: "dev_direct_op13",
+        name: "OnePlus 13",
+        kind: "phone",
+        podId: POD_AIR,
+        podName: "MacBook Air",
+        createdAt: "2027-01-01T10:00:00.000Z",
+        lastUsedAt: new Date(Date.now() - 15 * 60_000).toISOString(),
+      },
+    ];
+    let hubDevices: HubDevice[] = [
+      {
+        id: "key_hub_op13",
+        label: "OnePlus 13",
+        kind: "device",
+        deviceKind: "phone",
+        prefix: "hk_op13",
+        createdAt: "2027-01-01T09:00:00.000Z",
+        lastUsedAt: new Date(Date.now() - 3 * 60_000).toISOString(),
+      },
+    ];
+
+    useHelmStore.setState({
+      connectedPodId: POD_AIR,
+      podNames: { [POD_AIR]: "MacBook Air" },
+      computers: [{ podId: POD_AIR, online: true }],
+      notLoaded: [],
+      notify: () => {},
+      callSystem: (async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "mesh.status") {
+          return { podId: POD_AIR, podName: "MacBook Air", mode: "solo", advertiseUrl: "http://127.0.0.1:4242", pods: [], peers: [], computerFacts: {} };
+        }
+        if (method === "browser.status") {
+          return { ardia: { connected: false, delegatedTabs: 0 }, managed: { available: true, running: false }, peers: [], tabs: [] };
+        }
+        if (method === "mesh.devices.list") return { devices: directDevices };
+        if (method === "hub.devices.list") return { connected: true, hubHost: "hub.acme.test", devices: hubDevices };
+        if (method === "hub.status") return { connected: true };
+        if (method === "hub.devices.signOut") {
+          hubDevices = hubDevices.filter((d) => d.id !== params.id);
+          return { ok: true };
+        }
+        if (method === "mesh.devices.remove") {
+          directDevices = directDevices.filter((d) => d.id !== params.id);
+          return { ok: true, removed: true, devices: directDevices };
+        }
+        return {};
+      }) as never,
+    });
+
+    const { container } = await dom.mount(<SettingsLayout tab="pods" onSelect={() => {}} />);
+    await settle();
+
+    const phoneRows = [...container.querySelectorAll("[data-phone-row]")];
+    expect(phoneRows).toHaveLength(2);
+    expect(phoneRows[0]!.textContent).toContain("OnePlus 13");
+    expect(phoneRows[0]!.textContent).toContain("through hub.acme.test");
+    expect(phoneRows[1]!.textContent).toContain("OnePlus 13");
+    expect(phoneRows[1]!.textContent).toContain("through MacBook Air");
+
+    // Sign out only the Hub phone -> leaves the direct OnePlus 13 signed in!
+    await click(phoneRows[0]!.querySelector<HTMLElement>('[aria-label="Sign out OnePlus 13"]')!);
+    await click(button(phoneRows[0]!, "Sign out?"));
+    await settle();
+
+    expect(calls.filter((c) => c.method === "hub.devices.signOut")).toEqual([{ method: "hub.devices.signOut", params: { id: "key_hub_op13" } }]);
+    expect(calls.filter((c) => c.method === "mesh.devices.remove")).toEqual([]);
+
+    const remaining = [...container.querySelectorAll("[data-phone-row]")];
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]!.textContent).toContain("OnePlus 13");
+    expect(remaining[0]!.textContent).toContain("through MacBook Air");
+  });
 });
