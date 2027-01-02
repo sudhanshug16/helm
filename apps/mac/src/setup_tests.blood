@@ -104,3 +104,18 @@ test "link reconnects schedule sync-token so helm.json follows a rotated owner t
         assert jobs2[0].to == "setup" && jobs2[0].kind == "sync-token"
     }
 }
+
+test "restarting with --helm-setup reopens the setup window on started without leaving quiet mode" {
+    let app = helm.App.new(helm.Config { quiet: true, open_setup: true })
+    provide { helm.Quick } {
+        hear(mut app, helm.Msg { to: "*", kind: "started", data: "quiet" })
+        assert app.setup.show_next
+        assert app.setup.quiet
+    }
+    let quiet_app = helm.App.new(helm.Config { quiet: true, open_setup: false })
+    provide { helm.Quick } {
+        hear(mut quiet_app, helm.Msg { to: "*", kind: "started", data: "quiet" })
+        assert !quiet_app.setup.show_next
+        assert quiet_app.setup.quiet
+    }
+}

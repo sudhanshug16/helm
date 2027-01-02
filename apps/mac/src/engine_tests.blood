@@ -65,3 +65,26 @@ test "only lines that look like trouble are kept from helmd's log" {
     assert lines.len() == 2
     assert error_lines("error 1\nerror 2\nerror 3\nerror 4\nerror 5\nerror 6")[0] == "error 2"
 }
+
+test "newer app upgrades an idle unowned bundled helmd once, never while busy, never standalone, and never downgrades" {
+    let c = helm.Config { version: "1.3.0", path: "/Applications/Helm.app", resources: "/Applications/Helm.app/Contents/Resources" }
+    let bundled = Option.Some(helm.helmd.Holder { pid: 42, command: "/Applications/Helm.app/Contents/Resources/bin/helmd", trusted: true })
+    let standalone = Option.Some(helm.helmd.Holder { pid: 43, command: "/Users/a/.local/bin/helmd", trusted: true })
+    let older = helm.helmd.Health { version: "1.2.0", active_runs: 0, active_jobs: 0 }
+
+    // App 1.3.0 + unowned bundled helmd 1.2.0 + idle -> upgrade!
+    assert should_upgrade_helmd(c, false, bundled.clone(), older.clone(), true, "")
+    // Busy with an active run or automation job -> wait!
+    assert !should_upgrade_helmd(c, false, bundled.clone(), helm.helmd.Health { active_runs: 1, ..older.clone() }, true, "")
+    assert !should_upgrade_helmd(c, false, bundled.clone(), helm.helmd.Health { active_jobs: 1, ..older.clone() }, true, "")
+    // Already tried for 1.2.0 -> never loop!
+    assert !should_upgrade_helmd(c, false, bundled.clone(), older.clone(), true, "1.2.0")
+    // Standalone CLI helmd -> never touch!
+    assert !should_upgrade_helmd(c, false, standalone, older.clone(), true, "")
+    // Owned helmd, or app without bundled helmd -> nothing!
+    assert !should_upgrade_helmd(c, true, bundled.clone(), older.clone(), true, "")
+    assert !should_upgrade_helmd(c, false, bundled.clone(), older.clone(), false, "")
+    // Same or newer helmd (e.g. helmd new, app old) -> never downgrade!
+    assert !should_upgrade_helmd(c, false, bundled.clone(), helm.helmd.Health { version: "1.3.0" }, true, "")
+    assert !should_upgrade_helmd(c, false, bundled, helm.helmd.Health { version: "1.4.0" }, true, "")
+}

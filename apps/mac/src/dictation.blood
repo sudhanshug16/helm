@@ -133,7 +133,7 @@ pub struct State {
     priv front: str = ""
     priv screens: helm.pill.Screens = helm.pill.Screens {}
 
-    priv stage: Stage = .Idle
+    pub stage: Stage = .Idle
     priv take: Take = Take {}
     /// Counts what native is asked, so that an old answer is known.
     priv count: u64 = 0
@@ -151,6 +151,9 @@ pub struct State {
     priv todo: Vec<Do> = []
 }
 pub fn State.new() -> State { State {} }
+
+/// From the key press until dictation finishes, or while a recording retry runs. An update waits for it.
+pub fn busy(app: helm.App) -> bool { app.dictation.stage != .Idle || !app.dictation.retrying.is_empty() }
 
 /// The last word is often still on its way when the key is pressed. Less when it was quiet already.
 priv const DRAIN_MS: u64 = 380
@@ -349,6 +352,7 @@ priv fn press(mut app: helm.App, what: str, to: str, name: str) {
         .Listens => if what != "start" { stop(mut app, false) }
         .Idle => {
             if what == "stop" { return }
+            if helm.updates.under_way(app) { notice(mut app, "Helm is finishing an update and will restart in a moment.", ""); return }
             // Without helmd nothing can be written down. Said at once, not after someone has talked for a minute.
             if !app.link.up && app.engine.facts.phase != .Ready { notice(mut app, "Dictation needs Helm's engine, which isn't running.", ""); return }
             begin(mut app, to, name)

@@ -242,6 +242,8 @@ priv linear struct Runner {
     restart: bool
     /// When a helmd was started, in the last minute.
     starts: Vec<u64>
+    /// Running bundled helmd version we already tried to replace with this newer app's helmd (prevents loops).
+    upgraded_helmd: str
 }
 
 /// What one look found, before it is judged.
@@ -365,6 +367,24 @@ priv fn Runner.start(mut r: Runner) -> bool needs { std.sys.Process, std.sys.Fs,
     true
 }
 
+/// True when a running unowned bundled helmd is strictly older than this app (which ships a newer bundled helmd),
+/// has no active runs or automation jobs, and hasn't already been restarted for that version.
+pub fn should_upgrade_helmd(
+    config: helm.Config, owned: bool, holder: Option<helm.helmd.Holder>, health: helm.helmd.Health,
+    has_bundled: bool, tried_ver: str,
+) -> bool {
+    if owned || !has_bundled || config.version.is_empty() || health.version.is_empty() { return false }
+    if !helm.updates.is_newer(config.version, health.version) { return false }
+    if health.version == tried_ver { return false }
+    if health.active_runs > 0 || health.active_jobs > 0 { return false }
+    if holder is .Some(h) { h.trusted && helm.helmd.is_bundled(config, h.command) } else { false }
+}
+
+priv fn Runner.bundled_binary(r: Runner) -> str {
+    let exe = if std.os.target() is .Windows { "helmd.exe" } else { "helmd" }
+    "${r.config.resources}/bin/$exe"
+}
+
 /// helmd up, or the reason why not. Never a second one beside one that has the port.
 priv fn Runner.ensure(mut r: Runner) -> Found needs { helm.engine.Needs } {
     let own = r.alive()
@@ -375,7 +395,32 @@ priv fn Runner.ensure(mut r: Runner) -> Found needs { helm.engine.Needs } {
         // else started can have ended since the last look.
         if own { return Found { port, holder: .None, missing: false } }
         h = helm.helmd.holder(r.config.port)
-        if h is .Some(known) { if known.trusted { return Found { port, holder: .None, missing: false } } }
+        if h is .Some(known) {
+            if known.trusted {
+                // App is newer than a running unowned bundled helmd (e.g. after app update when helmd had self-restarted earlier):
+                // once helmd has no active runs or jobs, replace it with this app's bundled helmd (at most once per old version).
+                if !r.closing && !r.config.version.is_empty() && helm.helmd.is_bundled(r.config, known.command) &&
+                    (std.sys.Fs.exists(r.bundled_binary()) ?? false)
+                {
+                    if (try helm.helmd.send(r.config.port, "/health", "", "", 2000)) is .Ok(ans) && helm.helmd.is_health(ans) {
+                        let basic = helm.helmd.parse_health(ans.body)
+                        if helm.updates.is_newer(r.config.version, basic.version) && basic.version != r.upgraded_helmd {
+                            if helm.helmd.token_for(r.config, .Some(known.clone())) is .Some(tok) {
+                                if (try helm.helmd.send(r.config.port, "/health", tok, "", 2000)) is .Ok(auth) && helm.helmd.is_health(auth) {
+                                    let full = helm.helmd.parse_health(auth.body)
+                                    if should_upgrade_helmd(r.config, false, .Some(known.clone()), full, true, r.upgraded_helmd) {
+                                        r.upgraded_helmd = full.version.clone()
+                                        r.log("info", "restarting older bundled helmd", "{\"running\":${helm.quote(full.version)},\"app\":${helm.quote(r.config.version)},\"pid\":${known.pid}}")
+                                        return r.force()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Found { port, holder: .None, missing: false }
+            }
+        }
         port = .Other
     }
     if port == .Other || (port == .Silent && !own) {
@@ -491,7 +536,7 @@ priv fn Runner.judge(mut r: Runner, found: Found) -> Facts needs { helm.engine.N
 pub fn run(config: helm.Config, times: Times, move orders: std.sync.Receiver<Order>) needs { helm.engine.Needs } {
     let r = Runner {
         config: config.clone(), times: times.clone(), orders: move orders, child: .None, facts: Facts {}, failures: 0, linked: false
-        link_lost: now_ms(), misses: 0, running: false, closing: false, again: false, restart: false, starts: []
+        link_lost: now_ms(), misses: 0, running: false, closing: false, again: false, restart: false, starts: [], upgraded_helmd: ""
     }
     while !r.closing {
         let force = r.restart

@@ -15,7 +15,10 @@ priv fn configure() -> Result<Config, str> needs { Mac, std.sys.Env, std.sys.Clo
     }
     c.since = std.sys.Clock.now() / 1_000_000
     for v in std.sys.Env.vars_bytes() { c.env.push("${std.text.from_utf8_lossy(v.key)}=${std.text.from_utf8_lossy(v.value)}") }
-    for a in std.os.args() { if a == "--helm-quiet" { c.quiet = true } }
+    for a in std.os.args() {
+        if a == "--helm-quiet" { c.quiet = true }
+        if a == "--helm-setup" { c.open_setup = true; c.quiet = true }
+    }
     let is_test = c.bundle != RELEASED
     let tmp = match std.os.target() {
         .Windows => std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? std.sys.Env.var("TMPDIR") ?? "C:/Windows/Temp"
@@ -174,6 +177,12 @@ priv fn slow(config: Config, jobs: std.sync.Receiver<Job>) needs { Quick, http.C
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Mac, Natives, Core.Live, std.sys.Threads.Live, http.LiteralLookup, tls.Disabled } {
+        for a in std.os.args() {
+            if a == "--helm-version" {
+                let _: Option<()> = try std.sys.Stdio.write_out("${bundle("version")}\n")
+                return 0
+            }
+        }
         let config = match configure() {
             .Ok(c) => c
             .Err(why) => { std.sys.Stdio.eprintln(why); return 1 }

@@ -200,3 +200,299 @@ test "a whole answer of helmd's is understood" {
     let whole = "{\"repo\":\"o/r\",\"autoUpdate\":false,\"latestVersion\":\"1.3.0\",\"releaseTag\":\"v1.3.0\",\"releaseUrl\":\"https://github.com/o/r/releases/tag/v1.3.0\",\"releaseNotes\":\"## New\\n* \\u00e4 \\\"b\\\"\",\"checkedAt\":\"2026-01-01T00:00:00.000Z\",\"desktopPlatforms\":[\"darwin-arm64\",\"linux-x64\",\"linux-arm64\",\"win32-x64\"],\"pods\":[{\"podId\":\"p\",\"podName\":\"Mac\",\"baseUrl\":\"http://127.0.0.1:4242\",\"daemonVersion\":\"1.2.0\",\"desktopInstalled\":true,\"updateAvailable\":true,\"phase\":\"available\",\"availableComponents\":[\"desktop\"]}],\"clients\":[{\"clientId\":\"app-p\",\"clientKind\":\"desktop\",\"canSelfUpdate\":true}]}"
     assert answer(whole, "1.2.0").starts_with("Helm 1.3.0 is out. You can update")
 }
+
+// --- On-disk replacement detection & safe restart tests -----------------------------------------------------------------
+
+/// Writes a trial app in `dir` matching the host OS layout, optionally with a broken (missing/non-executable) binary.
+priv fn write_trial_bundle(dir: str, version: str, launchable: bool) -> helm.Config needs { std.sys.Fs, std.sys.Process } {
+    let own = "$dir/own"
+    let _: Option<()> = try std.sys.Fs.make_dir_all(own)
+    match std.os.target() {
+        .Windows => {
+            let prog = "$dir/Helm"
+            let _: Option<()> = try std.sys.Fs.make_dir_all("$prog/resources")
+            let _: Option<()> = try std.sys.write_text("$prog/resources/VERSION", "$version\n")
+            let exe = "$prog/helm.exe"
+            if launchable { let _: Option<()> = try std.sys.write_text(exe, "MZtrial-$version") }
+            else { let _: Option<()> = try std.sys.Fs.remove(exe) }
+            helm.Config { version: "1.2.0", bundle: "dev.helm.windows.test", home: dir.clone(), own, path: exe, arch: "x64", env: ["HELM_UPDATE_FROM=http://127.0.0.1:1"] }
+        }
+        .Linux => {
+            let _: Option<()> = try std.sys.Fs.make_dir_all("$dir/.local/bin")
+            let _: Option<()> = try std.sys.Fs.make_dir_all("$dir/.helm")
+            let appimage = "$dir/.local/bin/Helm.AppImage"
+            let _: Option<()> = try std.sys.write_text(appimage, "#!/bin/sh\necho $version\n")
+            let mode = if launchable { "0755" } else { "0644" }
+            let c = std.sys.command("/bin/chmod")
+            for a in [mode, appimage.clone()] { c.args.push(a.clone()) }
+            let _ = try std.sys.Process.run_status(c)
+            let _: Option<()> = try std.sys.write_text("$dir/.helm/desktop-version", "$version\n")
+            helm.Config { version: "1.2.0", bundle: "dev.helm.linux.test", home: dir.clone(), own, path: appimage.clone(), arch: "x64", install_kind: "appimage", env: ["APPIMAGE=$appimage", "HELM_UPDATE_FROM=http://127.0.0.1:1"] }
+        }
+        _ => {
+            let app = "$dir/Helm.app"
+            let _: Option<()> = try std.sys.Fs.make_dir_all("$app/Contents/MacOS")
+            let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>$version</string></dict></plist>\n"
+            let _: Option<()> = try std.sys.write_text("$app/Contents/Info.plist", plist)
+            let exe = "$app/Contents/MacOS/Helm"
+            if launchable {
+                let _: Option<()> = try std.sys.write_text(exe, "#!/bin/sh\necho $version\n")
+                let c = std.sys.command("/bin/chmod")
+                for a in ["0755", exe.clone()] { c.args.push(a.clone()) }
+                let _ = try std.sys.Process.run_status(c)
+            } else {
+                let _: Option<()> = try std.sys.Fs.remove(exe)
+            }
+            helm.Config { version: "1.2.0", bundle: "dev.helm.mac.test", home: dir.clone(), own, path: app, env: ["HELM_UPDATE_FROM=http://127.0.0.1:1"] }
+        }
+    }
+}
+
+priv fn drain(mut app: helm.App) needs { helm.Quick } {
+    while app.next() is .Some(m) {
+        if m.to == "updates" { hear(mut app, m) }
+        else if m.to == "quit" { helm.quit.hear(mut app, m) }
+    }
+}
+
+priv fn run_disk_look(mut app: helm.App) needs { helm.Quick } {
+    hear(mut app, helm.Msg { to: "updates", kind: "link", data: "up" })
+    drain(mut app)
+    let jobs = app.take_jobs()
+    let ran = false
+    for j in jobs {
+        if j.to == "updates" && j.kind == "disk" {
+            let out = provide { helm.install.Tools.Live } { std.json.encode(read_disk(app.config, j.data)) }
+            hear(mut app, helm.Msg { to: "updates", kind: "disk", data: out })
+            drain(mut app)
+            ran = true
+        }
+    }
+    assert ran
+}
+
+test "newer trial bundle on disk restarts quietly when quiet, reopens setup window when open, and ignores same or older" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-disk-restart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Same version (1.2.0) and older (1.1.0) on disk -> does nothing.
+        let cfg = write_trial_bundle(dir.path(), "1.2.0", true)
+        let app = helm.App.new(cfg.clone())
+        run_disk_look(mut app)
+        assert app.updates.step == .None && app.take_orders().is_empty()
+
+        let _ = write_trial_bundle(dir.path(), "1.1.0", true)
+        run_disk_look(mut app)
+        assert app.updates.step == .None && app.take_orders().is_empty()
+
+        // Newer version (1.3.0) on disk with no window open -> quiet restart (--helm-quiet).
+        let _ = write_trial_bundle(dir.path(), "1.3.0", true)
+        run_disk_look(mut app)
+        assert !app.take_orders().is_empty()
+        assert helm.quit.relaunch_args(false) == ["--helm-quiet"]
+        let guard = std.sys.Fs.read_text("${cfg.own}/restarted-for")?
+        assert guard.starts_with("1.2.0\n1.3.0|")
+
+        // Newer version (1.3.0) on disk with setup window open -> restarts with window flag (--helm-quiet --helm-setup).
+        let dir2 = std.r#test.TempDir.with_prefix("helm-disk-window")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        let cfg2 = write_trial_bundle(dir2.path(), "1.3.0", true)
+        let app2 = helm.App.new(cfg2)
+        app2.setup.open = true
+        hear(mut app2, helm.Msg { to: "updates", kind: "link", data: "up" })
+        // Step up to the quit message and inspect the Restart payload.
+        while app2.next() is .Some(m) {
+            if m.to == "updates" { hear(mut app2, m) }
+        }
+        let jobs2 = app2.take_jobs()
+        let disk_out = ""
+        for j in jobs2 { if j.kind == "disk" { disk_out = provide { helm.install.Tools.Live } { std.json.encode(read_disk(app2.config, j.data)) } } }
+        hear(mut app2, helm.Msg { to: "updates", kind: "disk", data: disk_out })
+        let saw_window = false
+        while app2.next() is .Some(m) {
+            if m.to == "updates" { hear(mut app2, m) }
+            else if m.to == "quit" && m.kind == "updated" {
+                let req = std.json.decode<helm.quit.Restart>(m.data)?
+                assert req.window
+                saw_window = true
+            }
+        }
+        assert saw_window
+    }
+}
+
+test "disk restart waits for an active recording or dictation, and blocks new ones while waiting" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-disk-busy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = write_trial_bundle(dir.path(), "1.3.0", true)
+
+        // 1. Active clip recording holds off the restart until it ends.
+        let app = helm.App.new(cfg.clone())
+        app.clips.phase = .Recording
+        run_disk_look(mut app)
+        assert app.updates.step == .Restarting
+        assert under_way(app)
+        assert labels(app) == ["Restarting into 1.3.0… (off)"]
+        assert app.take_orders().is_empty()
+        // Still busy 500ms later -> still waits.
+        app.now += 500
+        drain(mut app)
+        assert app.updates.step == .Restarting && app.take_orders().is_empty()
+        // Recording ends -> next tick restarts.
+        app.clips.phase = .Idle
+        app.now += 500
+        drain(mut app)
+        assert !app.take_orders().is_empty()
+
+        // 2. Active dictation also holds off the restart until it ends.
+        let dir2 = std.r#test.TempDir.with_prefix("helm-disk-dict")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        let cfg2 = write_trial_bundle(dir2.path(), "1.3.0", true)
+        let app2 = helm.App.new(cfg2)
+        app2.dictation.stage = .Listens
+        run_disk_look(mut app2)
+        assert app2.updates.step == .Restarting && app2.take_orders().is_empty()
+        app2.now += 500
+        drain(mut app2)
+        assert app2.updates.step == .Restarting && app2.take_orders().is_empty()
+        app2.dictation.stage = .Idle
+        app2.now += 500
+        drain(mut app2)
+        assert !app2.take_orders().is_empty()
+    }
+}
+
+test "failed restart keeps running, never loops on the same disk state, and retries only after the next disk change" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-disk-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Broken 1.3.0 bundle (missing/non-executable binary) -> restart fails cleanly and app goes on.
+        let cfg = write_trial_bundle(dir.path(), "1.3.0", false)
+        let app = helm.App.new(cfg.clone())
+        run_disk_look(mut app)
+        assert app.updates.step == .None
+        assert app.take_orders().is_empty()
+        assert !app.updates.tried_disk.is_empty()
+
+        // Another look with nothing changed on disk -> does not try again.
+        let first_tried = app.updates.tried_disk.clone()
+        run_disk_look(mut app)
+        assert app.updates.step == .None && app.take_orders().is_empty()
+        assert app.updates.tried_disk == first_tried
+
+        // Next change on disk (valid 1.4.0 bundle) -> tries again and restarts.
+        let _ = write_trial_bundle(dir.path(), "1.4.0", true)
+        run_disk_look(mut app)
+        assert !app.take_orders().is_empty()
+    }
+}
+
+test "restarted-for guard prevents a restart loop when the relaunched process is still the old version" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-disk-loop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = write_trial_bundle(dir.path(), "1.3.0", true)
+
+        // First process (1.2.0) restarts for 1.3.0 and records restarted-for.
+        let first = helm.App.new(cfg.clone())
+        run_disk_look(mut first)
+        assert !first.take_orders().is_empty()
+
+        // Second process comes up STILL as 1.2.0 (e.g. stale marker or broken swap) -> loads guard and does NOT loop.
+        let second = helm.App.new(cfg.clone())
+        hear(mut second, helm.Msg { to: "updates", kind: "started", data: "quiet" })
+        let _ = second.take_jobs()
+        run_disk_look(mut second)
+        assert second.updates.step == .None && second.take_orders().is_empty()
+
+        // Once disk changes to 1.4.0, it tries again.
+        let _ = write_trial_bundle(dir.path(), "1.4.0", true)
+        run_disk_look(mut second)
+        assert !second.take_orders().is_empty()
+
+        // When the new 1.4.0 process actually starts, it clears the guard file.
+        let third = helm.App.new(helm.Config { version: "1.4.0", ..cfg.clone() })
+        hear(mut third, helm.Msg { to: "updates", kind: "started", data: "quiet" })
+        assert !(std.sys.Fs.exists("${cfg.own}/restarted-for") ?? true)
+    }
+}
+
+test "update status reporting a newer local desktopVersion triggers a disk check immediately" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-disk-status")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = helm.App.new(trial(dir.path()))
+
+        // Single-pod status event (emitted by helmd right after installDesktop).
+        hear(mut app, helm.Msg { to: "updates", kind: "status", data: "{\"podId\":\"p\",\"desktopVersion\":\"1.3.0\",\"phase\":\"up_to_date\"}" })
+        let jobs = app.take_jobs()
+        assert jobs.len() == 1 && jobs[0].kind == "disk"
+
+        // Full mesh status event with pods[0].desktopVersion newer than running app.
+        let app2 = helm.App.new(trial(dir.path()))
+        hear(mut app2, helm.Msg { to: "updates", kind: "status", data: "{\"repo\":\"o/r\",\"latestVersion\":\"1.3.0\",\"pods\":[{\"phase\":\"up_to_date\",\"desktopVersion\":\"1.3.0\"}]}" })
+        let jobs2 = app2.take_jobs()
+        assert jobs2.len() == 1 && jobs2[0].kind == "disk"
+    }
+}
+
+@target(os: "linux")
+test "Linux deb install stays managed by apt and still restarts when VERSION on disk is newer" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-deb-restart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/helm/resources")?
+        std.sys.Fs.make_dir_all("${dir.path()}/own")?
+        let exe = "${dir.path()}/helm/helm"
+        std.sys.write_text(exe, "#!/bin/sh\necho 1.3.0\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        for a in ["0755", exe.clone()] { chmod.args.push(a.clone()) }
+        let _ = std.sys.Process.run_status(chmod)?
+        std.sys.write_text("${dir.path()}/helm/resources/VERSION", "1.3.0\n")?
+
+        let cfg = helm.Config {
+            version: "1.2.0", bundle: helm.RELEASED, own: "${dir.path()}/own", path: exe,
+            resources: "${dir.path()}/helm/resources", arch: "x64", install_kind: "deb",
+        }
+        assert is_deb(cfg) && target(cfg).is_empty() && watch_path(cfg) == cfg.path
+        let app = helm.App.new(cfg)
+        assert labels(app) == ["Updates are managed by apt (off)"]
+        run_disk_look(mut app)
+        assert !app.take_orders().is_empty()
+    }
+}
+
+@target(os: "linux")
+test "Linux AppImage replaced directly on disk without updating desktop-version is detected via --helm-version" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-appimage-manual")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/opt")?
+        std.sys.Fs.make_dir_all("${dir.path()}/own")?
+        let appimage = "${dir.path()}/opt/Helm.AppImage"
+        std.sys.write_text(appimage, "#!/bin/sh\necho 1.2.0\n")?
+        let chmod1 = std.sys.command("/bin/chmod")
+        for a in ["0755", appimage.clone()] { chmod1.args.push(a.clone()) }
+        let _ = std.sys.Process.run_status(chmod1)?
+
+        let cfg = helm.Config {
+            version: "1.2.0", bundle: "dev.helm.linux.test", home: dir.path().clone(), own: "${dir.path()}/own",
+            path: appimage.clone(), arch: "x64", install_kind: "appimage",
+            env: ["APPIMAGE=$appimage", "HELM_UPDATE_FROM=http://127.0.0.1:1"],
+        }
+        let app = helm.App.new(cfg)
+        hear(mut app, helm.Msg { to: "updates", kind: "started", data: "quiet" })
+        let _ = app.take_jobs()
+        // Unchanged file -> no restart.
+        run_disk_look(mut app)
+        assert app.updates.step == .None && app.take_orders().is_empty()
+
+        // Manually replace AppImage with a newer version (different size & mtime) without touching desktop-version.
+        std.sys.write_text(appimage, "#!/bin/sh\n# replaced manually\necho 1.5.0\n")?
+        run_disk_look(mut app)
+        assert !app.take_orders().is_empty()
+    }
+}

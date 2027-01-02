@@ -309,6 +309,7 @@ describe("helm update CLI", () => {
       env: {},
       releases: fakeReleases,
       installer: fakeInstaller,
+      probeLocalDaemon: async () => ({ version: "0.1.126", port: 4399 }),
       stdout: (l) => out.push(l),
       stderr: (l) => err.push(l),
     });
@@ -318,6 +319,7 @@ describe("helm update CLI", () => {
     expect(calls).toEqual(["installDesktop:Helm_0.1.127_aarch64.dmg:/Applications/Helm.app:force=false"]);
     expect(out.join("\n")).toContain("macOS code signing stays intact");
     expect(out.join("\n")).toContain("Updated Helm Desktop (and bundled helm CLI) v0.1.126 -> v0.1.127");
+    expect(out.join("\n")).toContain("local helmd v0.1.126 is still running on 127.0.0.1:4399");
 
     // Non-/Applications bundle refuses cleanly without touching bundle internals.
     const customErr: string[] = [];

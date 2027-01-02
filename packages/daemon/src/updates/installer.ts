@@ -1,6 +1,6 @@
 import { execFile, spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, readFileSync, realpathSync, readdirSync } from "node:fs";
+import { createWriteStream, existsSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readlink, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolveHomeDir } from "../util/home-dir";
@@ -235,7 +235,6 @@ export class UpdateInstaller {
     const mount = join(stage, "mount");
     await mkdir(mount);
     await this.run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, download]);
-    let pids: number[] = [];
     try {
       await withUpdateLock(target, { platform: this.os, run: this.run }, async (lock) => {
         const installedVersion = existsSync(join(target, "Contents/Info.plist"))
@@ -247,10 +246,9 @@ export class UpdateInstaller {
         await checkMacApp(this.run, { installed: target, next: app, version: release.version });
         // Only drop quarantine: clearing every xattr can strip data a signed bundle depends on.
         await this.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app]).catch(() => "");
-        const pattern = `^${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/Contents/MacOS/`;
-        pids = (await this.run("/usr/bin/pgrep", ["-f", pattern]).catch(() => ""))
-          .split(/\s+/).map(Number).filter((pid) => pid > 0);
         // Darwin's RENAME_SWAP publishes the entire bundle in a single filesystem operation.
+        // Do not SIGTERM the running app here: it may own this helmd or be recording/dictating,
+        // and it watches its own bundle on disk to restart cleanly into the new version itself.
         const { dlopen, FFIType } = await import("bun:ffi");
         const lib = dlopen("/usr/lib/libSystem.B.dylib", {
           renamex_np: { args: [FFIType.cstring, FFIType.cstring, FFIType.u32], returns: FFIType.int },
@@ -265,14 +263,9 @@ export class UpdateInstaller {
     } finally {
       await this.run("/usr/bin/hdiutil", ["detach", mount]).catch(() => this.run("/usr/bin/hdiutil", ["detach", "-force", mount]));
     }
-    if (pids.length) {
-      stopDesktop(pids);
-      await this.detached("/usr/bin/open", ["-n", "-a", target]);
-    }
   }
 
   private async installAppImage(release: Release, target: string, download: string, force = false): Promise<void> {
-    let pids: number[] = [];
     await withUpdateLock(target, { platform: this.os, run: this.run }, async (lock) => {
       const installed = await this.desktop();
       if (!force && installed?.version && !isNewerVersion(release.version, installed.version)) return;
@@ -285,17 +278,12 @@ export class UpdateInstaller {
       try {
         const version = join(markerStage, "version");
         await writeFile(version, `${release.version}\n`, { mode: 0o600 });
-        pids = appImageProcesses(target);
         await rename(staged, target);
         await rename(version, marker);
       } finally {
         await rm(markerStage, { recursive: true, force: true });
       }
     });
-    if (pids.length) {
-      stopDesktop(pids);
-      await this.detached(target, [], { env: appImageEnvironment(this.env) });
-    }
   }
 
   private async restartDaemon(target: string): Promise<void> {
@@ -412,24 +400,6 @@ async function extractBinary(archive: string, member: string, path: string, os: 
 
 function readOptional(path: string): string | undefined {
   try { return readFileSync(path, "utf8").trim() || undefined; } catch { return undefined; }
-}
-
-function appImageProcesses(target: string): number[] {
-  const pids = readdirSync("/proc").filter((entry) => /^\d+$/.test(entry));
-  return pids.filter((pid) => readOptional(`/proc/${pid}/environ`)?.split("\0").includes(`APPIMAGE=${target}`)).map(Number);
-}
-
-function stopDesktop(pids: number[]): void {
-  for (const pid of pids) {
-    try { process.kill(pid, "SIGTERM"); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-  }
-}
-
-export function appImageEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const copy = { ...env };
-  for (const key of ["APPIMAGE", "APPDIR", "ARGV0", "OWD"]) delete copy[key];
-  return copy;
 }
 
 function windowsArgument(arg: string): string {
