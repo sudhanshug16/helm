@@ -687,8 +687,9 @@ export class OpLogEngine {
     const state = this.db.get<{ tbl: string }>("SELECT tbl FROM sync_entity_state WHERE entity_id = ?", op.entityId);
     if (state && state.tbl !== payload.table) return `entity ${op.entityId} belongs to ${state.tbl}`;
     if (payload.table === "settings") {
-      const key = typeof payload.fields.key === "string"
-        ? payload.fields.key
+      const fields = payload.fields as Record<string, unknown>;
+      const key = typeof fields.key === "string"
+        ? fields.key
         : op.entityId.startsWith("set:") ? op.entityId.slice(4) : undefined;
       if (key) {
         for (const prefix of SELF_AUTHORED_SETTING_PREFIXES) {

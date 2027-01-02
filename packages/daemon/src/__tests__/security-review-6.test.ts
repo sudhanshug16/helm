@@ -19,9 +19,7 @@ import {
   CLAIM_EPOCHS,
   DEFAULT_HUB_API_KEY_REF,
   newId,
-  NOBODY,
   type AgentRole,
-  type ModelConfig,
   type PodId,
 } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -34,10 +32,10 @@ import { ANTIGRAVITY_PROXY_PREFIX, AntigravityHubProxy } from "../acp/antigravit
 import { probeAcpModels } from "../acp/models";
 import { newCursor, promptTurn } from "../acp/prompt";
 import { toLlmHistory } from "../agents/runtime";
-import { allowsStandIn, Computers, standInConfig } from "../continuity/computers";
+import { allowsStandIn, Computers } from "../continuity/computers";
 import { HTTP_ROUTE_SCOPES } from "../rpc/access";
 import { createLogger, silentLogger } from "../util/log";
-import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until } from "./helpers";
 import { installFakeCli, makeMember } from "./hub-helper";
 
 const FAST = { beatMs: 120, idleBeatMs: 200, silentMs: 1_500, gapMs: 10_000 };
@@ -72,7 +70,7 @@ function setLogin(home: string, tool: Tool, state: Login): void {
 
 function makeDirectApiRole(overrides: Partial<AgentRole> = {}): AgentRole {
   return {
-    id: newId("role"),
+    id: newId("agent"),
     kind: "permanent",
     slug: "restricted-triage",
     name: "Restricted Triage",
@@ -81,7 +79,9 @@ function makeDirectApiRole(overrides: Partial<AgentRole> = {}): AgentRole {
     modelConfig: { provider: "anthropic", model: "claude-sonnet-4-6" },
     allowedTools: [],
     allowedMcpServers: [],
-    enabled: true,
+    defaultDomain: "hybrid",
+    autoArchiveSideChats: true,
+    isDefaultPack: false,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     ...overrides,
@@ -99,7 +99,7 @@ function rawTcpRequest(port: number, payload: string, timeoutMs = 1500): Promise
       sock.destroy();
       resolve(Buffer.concat(chunks).toString("utf8"));
     }, timeoutMs);
-    sock.on("data", (d) => chunks.push(d));
+    sock.on("data", (d) => chunks.push(typeof d === "string" ? Buffer.from(d) : d));
     sock.on("end", () => {
       clearTimeout(timer);
       resolve(Buffer.concat(chunks).toString("utf8"));
@@ -164,7 +164,6 @@ describe("Round 6 Area A — Failing Security Proofs (Stand-in AI)", () => {
       title: "Outside webhook triage",
       kind: "side_chat",
       roleId: restricted.id,
-      fromOutside: true,
     });
     t.daemon.core.replyToThread(thread.id, {
       authorType: "team_member",
@@ -960,7 +959,7 @@ describe("Round 6 — Soundness Proofs (Verified Controls)", () => {
     mkdirSync(dataDir, { recursive: true });
 
     const t = await startDaemon({
-      config: { podName: "iso-mac", dataDir, dbPath: join(dataDir, "helm.db"), authToken: "owner-real-secret-token" },
+      config: { podName: "iso-mac", dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: "owner-real-secret-token" },
       env: { HOME: work, HELM_DATA_DIR: dataDir, HELM_TAILSCALE: "0" },
     });
     cleanups.push(() => t.stop());

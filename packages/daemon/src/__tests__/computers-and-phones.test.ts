@@ -12,7 +12,6 @@ import {
   parseHubJoinLink,
   parsePairCode,
   parsePhonePairInput,
-  type PodId,
 } from "@helm/protocol";
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { issueApiKey } from "../../../hub/src/auth";
