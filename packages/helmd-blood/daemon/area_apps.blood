@@ -31,5 +31,11 @@ pub fn area_apps_rpc(
     {
         return apps_runtime_rpc_dispatch(mut st, ctx, ws_hub)
     }
+    if m == "apps.catalogue" || m == "apps.install" || m == "apps.sharePreview"
+        || m == "apps.share" || m == "apps.updateCheck" || m == "apps.resolveConflict"
+        || m.starts_with("company.setup.") || m.starts_with("company.approvals.")
+    {
+        return apps_company_sync_rpc_dispatch(mut st, ctx, ws_hub)
+    }
     AloneRpcDispatch.Unhandled
 }
