@@ -1,0 +1,140 @@
+namespace helmd_protocol
+
+pub const HELMD_VERSION: str = "0.1.0"
+pub const HELM_CORE_VERSION: str = "0.1.0"
+pub const PROTOCOL_VERSION: u64 = 1u64
+pub const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// Unauthenticated GET /health and GET /api/health wire payload.
+@derive(std.Json, Eq)
+pub struct HealthBase {
+    pub ok: bool
+    pub service: str
+    @std.Json(rename: "podId") pub pod_id: str
+    pub version: str
+    @std.Json(rename: "coreVersion") pub core_version: str
+    @std.Json(rename: "protocolVersion") pub protocol_version: u64
+    @std.Json(rename: "uptimeSec") pub uptime_sec: u64
+}
+
+/// RPC `system.health` result payload.
+@derive(std.Json, Eq)
+pub struct SystemHealthResult {
+    pub ok: bool
+    @std.Json(rename: "podId") pub pod_id: str
+    pub version: str
+    @std.Json(rename: "protocolVersion") pub protocol_version: u64
+    @std.Json(rename: "uptimeSec") pub uptime_sec: u64
+}
+
+/// Replicated QuietTimeConfig stored under `settings.key = 'quiet_time'`.
+@derive(std.Json, Eq)
+pub struct QuietTimeConfig {
+    pub enabled: bool = false
+    @std.Json(rename: "startHour") pub start_hour: i64 = 22i64
+    @std.Json(rename: "endHour") pub end_hour: i64 = 8i64
+    pub timezone: str = "UTC"
+    @std.Json(rename: "mutedEventKinds") pub muted_event_kinds: Vec<str> = []
+    @std.Json(rename: "allowUrgentBypass") pub allow_urgent_bypass: bool = true
+}
+
+pub fn QuietTimeConfig.default() -> QuietTimeConfig {
+    QuietTimeConfig {}
+}
+
+pub fn QuietTimeConfig.validate(c: QuietTimeConfig) -> Option<str> {
+    if c.start_hour < 0i64 || c.start_hour > 23i64 {
+        return .Some("startHour must be between 0 and 23")
+    }
+    if c.end_hour < 0i64 || c.end_hour > 23i64 {
+        return .Some("endHour must be between 0 and 23")
+    }
+    if c.enabled && c.start_hour == c.end_hour {
+        return .Some("startHour and endHour must differ when quiet time is enabled")
+    }
+    if c.timezone.len() == 0u64 || c.timezone.len() > 128u64 {
+        return .Some("quiet time requires a valid timezone")
+    }
+    .None
+}
+
+@derive(std.Json, Eq)
+pub struct QuietTimeWrap {
+    pub config: QuietTimeConfig
+}
+
+/// Replicated RunPlacement stored under `settings.key = 'run_placement'`.
+@derive(std.Json, Eq)
+pub struct RunPlacement {
+    pub order: Vec<str> = ["here"]
+    pub off: Vec<str> = []
+}
+
+pub fn RunPlacement.default() -> RunPlacement {
+    RunPlacement {}
+}
+
+priv fn is_crockford_b32(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) ||
+    (b >= 65u8 && b <= 72u8) ||
+    (b >= 74u8 && b <= 75u8) ||
+    (b >= 77u8 && b <= 78u8) ||
+    (b >= 80u8 && b <= 84u8) ||
+    (b >= 86u8 && b <= 90u8)
+}
+
+priv fn is_valid_pod_id(s: str) -> bool {
+    if s.len() != 30u64 { return false }
+    if !s.starts_with("pod_") { return false }
+    for i in 4u64..30u64 {
+        if !is_crockford_b32(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn RunPlacement.validate(p: RunPlacement) -> Option<str> {
+    for i in 0u64..p.order.len() {
+        let item = p.order[i].clone()
+        if item != "here" && !is_valid_pod_id(item) {
+            return .Some("runPlacement.order entries must be 'here' or a valid pod_ id")
+        }
+    }
+    for i in 0u64..p.off.len() {
+        let item = p.off[i].clone()
+        if !is_valid_pod_id(item) {
+            return .Some("runPlacement.off entries must be valid pod_ ids")
+        }
+    }
+    .None
+}
+
+@derive(std.Json, Eq)
+pub struct RunPlacementWrap {
+    pub placement: RunPlacement
+}
+
+@derive(std.Json, Eq)
+pub struct RpcErrorBody {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json, Eq)
+pub struct RpcErrResponse {
+    pub id: str
+    pub ok: bool
+    pub error: RpcErrorBody
+}
+
+pub fn rpc_error_json(id: str, code: str, message: str) -> str {
+    std.json.encode(RpcErrResponse {
+        id: id.clone(),
+        ok: false,
+        error: RpcErrorBody { code: code.clone(), message: message.clone() },
+    })
+}
+
+pub fn rpc_ok_raw(id: str, result_json: str) -> str {
+    let escaped_id = std.json.encode(id)
+    "{\"id\":${escaped_id},\"ok\":true,\"result\":${result_json}}"
+}

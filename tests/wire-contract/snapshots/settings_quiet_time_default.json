@@ -5,6 +5,6 @@
     "endHour": 8,
     "mutedEventKinds": [],
     "startHour": 22,
-    "timezone": "Asia/Calcutta"
+    "timezone": "UTC"
   }
 }

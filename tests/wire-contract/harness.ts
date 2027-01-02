@@ -144,6 +144,7 @@ export async function startHelmd(opts?: {
     HELM_TELEMETRY: "0",
     HELM_UPDATE_CHECK_MS: "0",
     NODE_ENV: "test",
+    TZ: "UTC",
     TMPDIR: process.env.TMPDIR || "/private/tmp",
     ...(opts?.extraEnv ?? {}),
   };

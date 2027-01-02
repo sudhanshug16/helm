@@ -1,0 +1,26 @@
+Package {
+    name: "helmd_sqlite"
+    caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["hdb_*"]
+        common: Link {
+            c_sources: ["vendor/sqlite3.c", "shim.c"]
+            include_dirs: ["vendor"]
+            c_flags: [
+                "-O2"
+                "-DSQLITE_ENABLE_FTS5"
+                "-DSQLITE_ENABLE_JSON1"
+                "-DSQLITE_THREADSAFE=1"
+                "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1"
+                "-DSQLITE_OMIT_LOAD_EXTENSION"
+            ]
+        }
+        linux: Link {
+            libs: ["dl", "m"]
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            ld_flags: ["-pthread"]
+        }
+    }
+}

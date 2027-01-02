@@ -1,0 +1,346 @@
+namespace helmd_blood
+
+priv const BASE32: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+priv fn pad_left(s: str, width: u64, ch: str) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out = "${ch}${out}"
+    }
+    out
+}
+
+priv fn u16_hex4(n: u64) -> str {
+    let b: [u8; 2] = [((n >> 8u64) & 255u64).to_u8(), (n & 255u64).to_u8()]
+    std.enc.hex_str(b)
+}
+
+priv fn random_op_id() -> str needs { std.sys.Random } {
+    let raw_res = try std.sys.Random.bytes(26u64)
+    let raw: Vec<u8> = match raw_res {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(29u64)
+    out.push_str("op_")
+    for i in 0u64..26u64 {
+        let b: u8 = if i < raw.len() { raw[i] } else { 0u8 }
+        let idx = (b & 31u8).to_u64()
+        out.push_byte(BASE32.byte(idx))
+    }
+    out.to_str() ?? "op_00000000000000000000000000"
+}
+
+priv fn read_pod_id(db: helmd_sqlite.Db) -> str needs { helmd_sqlite.NativeDb } {
+    db.query_text("SELECT value FROM local_meta WHERE key = ?1", "pod_id") ?? "pod_00000000000000000000000000"
+}
+
+priv fn parse_hlc_wall_counter(hlc: str) -> (i64, u64) {
+    let parts = hlc.split(".")
+    if parts.len() < 2u64 { return (0i64, 0u64) }
+    let w = std.num.parse_i64(parts[0]) ?? 0i64
+    // Parse 4-char hex counter
+    let hex_s = parts[1].clone()
+    let c: u64 = 0u64
+    for i in 0u64..hex_s.len() {
+        let b = hex_s.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            0u64
+        }
+        c = (c << 4u64) | d
+    }
+    (w, c)
+}
+
+priv fn canonical_quiet_time_json(c: helmd_protocol.QuietTimeConfig) -> str {
+    // Alphabetical keys matching canonicalJson: allowUrgentBypass, enabled, endHour, mutedEventKinds, startHour, timezone
+    let muted = std.json.encode(c.muted_event_kinds)
+    let tz = std.json.encode(c.timezone)
+    "{\"allowUrgentBypass\":${c.allow_urgent_bypass},\"enabled\":${c.enabled},\"endHour\":${c.end_hour},\"mutedEventKinds\":${muted},\"startHour\":${c.start_hour},\"timezone\":${tz}}"
+}
+
+priv fn canonical_run_placement_json(p: helmd_protocol.RunPlacement) -> str {
+    // Alphabetical keys: off, order
+    let off_j = std.json.encode(p.off)
+    let ord_j = std.json.encode(p.order)
+    "{\"off\":${off_j},\"order\":${ord_j}}"
+}
+
+/// Validates an IANA timezone name against the system TZif database (plus UTC/Etc/UTC).
+priv fn is_valid_iana_tz(tz: str) -> bool needs { std.sys.Fs } {
+    if tz == "UTC" || tz == "Etc/UTC" || tz == "GMT" { return true }
+    try {
+        let _ = time.load_system(tz)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Commit a replicated setting row into `op_log`, `sync_entity_state`, and `settings` with valid HLC + SHA-256 chain.
+priv fn commit_setting(db: helmd_sqlite.Db, key: str, value_json: str) -> bool needs { helmd_sqlite.NativeDb, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let pod_id = read_pod_id(db)
+    let now_ts = std.sys.Clock.wall()
+    let now_ms = now_ts.ns / 1_000_000i64
+    let created_at = std.time.format_rfc3339(now_ts)
+
+    let last_seq: i64 = 0i64
+    let prev_hash: str = helmd_protocol.GENESIS_HASH
+    let last_wall: i64 = 0i64
+    let last_cnt: u64 = 0u64
+    if db.last_op(pod_id) is .Some(lo) {
+        last_seq = lo.pod_seq
+        prev_hash = lo.hash
+        let (lw, lc) = parse_hlc_wall_counter(lo.hlc)
+        last_wall = lw
+        last_cnt = lc
+    }
+
+    let next_seq = last_seq + 1i64
+    let (wall_ms, counter): (i64, u64) = if now_ms > last_wall {
+        (now_ms, 0u64)
+    } else {
+        (last_wall, last_cnt + 1u64)
+    }
+    let hlc = "${pad_left(std.text.show(wall_ms), 13u64, "0")}.${u16_hex4(counter)}.${pod_id}"
+    let op_id = random_op_id()
+    let entity_id = "setting:${key}"
+
+    // Canonical payload JSON (keys sorted: fields -> {key, updated_at, value_json}, table)
+    let k_enc = std.json.encode(key)
+    let at_enc = std.json.encode(created_at)
+    let v_enc = std.json.encode(value_json)
+    let payload_json = "{\"fields\":{\"key\":${k_enc},\"updated_at\":${at_enc},\"value_json\":${v_enc}},\"table\":\"settings\"}"
+
+    // Canonical unsigned op entry JSON (keys sorted: entityId, hlc, kind, opId, payload, podId, prevHash, seq)
+    let ent_enc = std.json.encode(entity_id)
+    let hlc_enc = std.json.encode(hlc)
+    let op_enc = std.json.encode(op_id)
+    let pod_enc = std.json.encode(pod_id)
+    let prev_enc = std.json.encode(prev_hash)
+    let unsigned_json = "{\"entityId\":${ent_enc},\"hlc\":${hlc_enc},\"kind\":\"upsert\",\"opId\":${op_enc},\"payload\":${payload_json},\"podId\":${pod_enc},\"prevHash\":${prev_enc},\"seq\":${next_seq}}"
+
+    let hash_input = "${prev_hash}${unsigned_json}"
+    let digest = std.crypto.sha256(std.bytes.of_str(hash_input).view_of())
+    let hash_hex = std.enc.hex_str(digest)
+    // Exercise AWS-LC crypto service on startup/commit path so AWS-LC linkage is live
+    let _ = try crypto.Crypto.hmac_sha256(std.bytes.of_str(pod_id).view_of(), std.bytes.of_str(hash_hex).view_of())
+
+    let doc_json = "{\"updated_at\":${at_enc},\"value_json\":${v_enc}}"
+    let clocks_json = "{\"updated_at\":${hlc_enc},\"value_json\":${hlc_enc}}"
+
+    let rc = db.commit_setting_op(
+        pod_id, next_seq, hlc, op_id, entity_id, payload_json, prev_hash, hash_hex, created_at, key, value_json, doc_json, clocks_json
+    )
+    rc == 0i32
+}
+
+pub fn handle_unauth_health(db_path: str, started_ns: i64) -> str needs { helmd_sqlite.NativeDb, std.sys.Clock } {
+    let db_res = try helmd_sqlite.Db.open(db_path, true)
+    let pod_id: str = match db_res {
+        .Ok(db) => {
+            defer helmd_sqlite.Db.close(db)
+            read_pod_id(db)
+        },
+        .Err(_) => "pod_00000000000000000000000000",
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let elapsed_s: u64 = if now_ns > started_ns { ((now_ns - started_ns) / 1_000_000_000i64).to_u64() } else { 0u64 }
+    std.json.encode(helmd_protocol.HealthBase {
+        ok: true,
+        service: "helmd",
+        pod_id,
+        version: helmd_protocol.HELMD_VERSION,
+        core_version: helmd_protocol.HELM_CORE_VERSION,
+        protocol_version: helmd_protocol.PROTOCOL_VERSION,
+        uptime_sec: elapsed_s,
+    })
+}
+
+priv fn default_quiet_timezone() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TZ") is .Some(tz) {
+        let t = tz.trim()
+        if t.len() > 0u64 { return t.clone() }
+    }
+    "UTC"
+}
+
+pub fn handle_blood_rpc(
+    cfg: AuthConfig,
+    started_ns: i64,
+    allow_fault_inject: bool,
+    caller: CallerKind,
+    raw_body: str,
+) -> (u16, str) needs { helmd_sqlite.NativeDb, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let id: str = try {
+        std.json.Cursor.new(raw_body).field("id")?.as_str()?
+    } catch {
+        _ => ""
+    }
+    let method: str = try {
+        std.json.Cursor.new(raw_body).field("method")?.as_str()?
+    } catch {
+        _ => ""
+    }
+    if id.len() == 0u64 || method.len() == 0u64 {
+        return (400u16, helmd_protocol.rpc_error_json("", "bad_request", "invalid RPC envelope"))
+    }
+
+    // Deliberate trap test endpoint (only active when HELM_BLOOD_ALLOW_FAULT_INJECT=1)
+    if allow_fault_inject && method == "_test.trap" {
+        let v: Vec<u64> = [1u64]
+        let boom = v[99u64] // Guaranteed Blood runtime trap (bounds_check -> exit 101)
+        return (200u16, helmd_protocol.rpc_ok_raw(id, std.text.show(boom)))
+    }
+
+    // Scope check BEFORE params validation (matching TS handleRpc + RPC_METHOD_SCOPES exactly!)
+    if method == "runPlacement.set" {
+        if caller is .Phone {
+            return (200u16, helmd_protocol.rpc_error_json(id, "forbidden", "A paired phone cannot do this."))
+        }
+    }
+
+    // Extract params cursor check: params must be an object (or omitted/empty)
+    let params_is_obj: bool = try {
+        let c = std.json.Cursor.new(raw_body)
+        let pr = try c.field("params")
+        match pr {
+            .Ok(pc) => pc.kind()? is .Object,
+            .Err(_) => true,
+        }
+    } catch {
+        _ => false
+    }
+    if !params_is_obj {
+        return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "params must be an object"))
+    }
+
+    if method == "system.health" {
+        let db_res = try helmd_sqlite.Db.open(cfg.db_path, true)
+        let pod_id: str = match db_res {
+            .Ok(db) => {
+                defer helmd_sqlite.Db.close(db)
+                read_pod_id(db)
+            },
+            .Err(_) => "pod_00000000000000000000000000",
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let elapsed_s: u64 = if now_ns > started_ns { ((now_ns - started_ns) / 1_000_000_000i64).to_u64() } else { 0u64 }
+        let res = std.json.encode(helmd_protocol.SystemHealthResult {
+            ok: true,
+            pod_id,
+            version: helmd_protocol.HELM_CORE_VERSION,
+            protocol_version: helmd_protocol.PROTOCOL_VERSION,
+            uptime_sec: elapsed_s,
+        })
+        return (200u16, helmd_protocol.rpc_ok_raw(id, res))
+    }
+
+    if method == "quietTime.get" {
+        let def_qt = helmd_protocol.QuietTimeConfig { timezone: default_quiet_timezone() }
+        let db_res = try helmd_sqlite.Db.open(cfg.db_path, true)
+        let qtc = match db_res {
+            .Ok(db) => {
+                defer helmd_sqlite.Db.close(db)
+                if db.query_text("SELECT value_json FROM settings WHERE key = ?1", "quiet_time") is .Some(vj) {
+                    std.json.decode<helmd_protocol.QuietTimeConfig>(vj) ?? def_qt
+                } else {
+                    def_qt
+                }
+            },
+            .Err(_) => def_qt,
+        }
+        let res = std.json.encode(helmd_protocol.QuietTimeWrap { config: qtc })
+        return (200u16, helmd_protocol.rpc_ok_raw(id, res))
+    }
+
+    if method == "quietTime.set" {
+        let parsed_opt: Option<helmd_protocol.QuietTimeConfig> = try {
+            let c = std.json.Cursor.new(raw_body).field("params")?.field("config")?
+            let raw_bytes = c.raw()?
+            let raw_cfg = std.text.from_utf8_slice(raw_bytes) ?? ""
+            .Some(std.json.decode<helmd_protocol.QuietTimeConfig>(raw_cfg)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(qtc) = parsed_opt else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid quietTime config"))
+        }
+        if qtc.validate() is .Some(err) {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", err))
+        }
+        if !is_valid_iana_tz(qtc.timezone) {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "quiet time requires a valid timezone"))
+        }
+        let val_json = canonical_quiet_time_json(qtc)
+        let db_res = try helmd_sqlite.Db.open(cfg.db_path, false)
+        let saved_ok: bool = match db_res {
+            .Ok(db) => {
+                defer helmd_sqlite.Db.close(db)
+                commit_setting(db, "quiet_time", val_json)
+            },
+            .Err(_) => false,
+        }
+        if !saved_ok {
+            return (200u16, helmd_protocol.rpc_error_json(id, "internal", "failed to save quiet_time"))
+        }
+        let res = std.json.encode(helmd_protocol.QuietTimeWrap { config: qtc })
+        return (200u16, helmd_protocol.rpc_ok_raw(id, res))
+    }
+
+    if method == "runPlacement.get" {
+        let db_res = try helmd_sqlite.Db.open(cfg.db_path, true)
+        let rp = match db_res {
+            .Ok(db) => {
+                defer helmd_sqlite.Db.close(db)
+                if db.query_text("SELECT value_json FROM settings WHERE key = ?1", "run_placement") is .Some(vj) {
+                    std.json.decode<helmd_protocol.RunPlacement>(vj) ?? helmd_protocol.RunPlacement.default()
+                } else {
+                    helmd_protocol.RunPlacement.default()
+                }
+            },
+            .Err(_) => helmd_protocol.RunPlacement.default(),
+        }
+        let res = std.json.encode(helmd_protocol.RunPlacementWrap { placement: rp })
+        return (200u16, helmd_protocol.rpc_ok_raw(id, res))
+    }
+
+    if method == "runPlacement.set" {
+        let parsed_opt: Option<helmd_protocol.RunPlacement> = try {
+            let c = std.json.Cursor.new(raw_body).field("params")?.field("placement")?
+            let raw_bytes = c.raw()?
+            let raw_pl = std.text.from_utf8_slice(raw_bytes) ?? ""
+            .Some(std.json.decode<helmd_protocol.RunPlacement>(raw_pl)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(rp) = parsed_opt else {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid runPlacement"))
+        }
+        if rp.validate() is .Some(err) {
+            return (200u16, helmd_protocol.rpc_error_json(id, "bad_request", err))
+        }
+        let val_json = canonical_run_placement_json(rp)
+        let db_res = try helmd_sqlite.Db.open(cfg.db_path, false)
+        let saved_ok: bool = match db_res {
+            .Ok(db) => {
+                defer helmd_sqlite.Db.close(db)
+                commit_setting(db, "run_placement", val_json)
+            },
+            .Err(_) => false,
+        }
+        if !saved_ok {
+            return (200u16, helmd_protocol.rpc_error_json(id, "internal", "failed to save run_placement"))
+        }
+        let res = std.json.encode(helmd_protocol.RunPlacementWrap { placement: rp })
+        return (200u16, helmd_protocol.rpc_ok_raw(id, res))
+    }
+
+    (200u16, helmd_protocol.rpc_error_json(id, "not_found", "unknown blood rpc method"))
+}

@@ -1,0 +1,27 @@
+Package {
+    name: "helmd_blood"
+    entry: "helmd_blood.main"
+    deps: [
+        Dep { name: "helmd_sqlite", source: .Path { path: "../sqlite" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "helmd_protocol", source: .Path { path: "../protocol" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["hproxy_*"]
+        common: Link {
+            c_sources: ["proxy_shim.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            ld_flags: ["-pthread"]
+        }
+    }
+}

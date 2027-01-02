@@ -1,0 +1,100 @@
+namespace helmd_blood
+
+pub enum CallerKind {
+    Owner,
+    Computer,
+    Phone,
+}
+
+pub struct AuthConfig {
+    pub owner_token: str
+    pub mesh_token: str
+    pub data_dir: str
+    pub db_path: str
+    pub public_port: u16
+}
+
+priv fn safe_eq_str(a: str, b: str) -> bool {
+    if a.len() == 0u64 || b.len() == 0u64 { return false }
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+priv fn extract_bearer(auth_header: str) -> Option<str> {
+    let trimmed = auth_header.trim().clone()
+    if trimmed.len() <= 7u64 { return .None }
+    let prefix = std.text.ascii_lower_str(trimmed[0..7].clone())
+    if prefix != "bearer " { return .None }
+    let tok = trimmed[7..trimmed.len()].trim()
+    if tok.len() == 0u64 { .None } else { .Some(tok.clone()) }
+}
+
+priv fn is_own_host(host: str, port: u16) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    h == "127.0.0.1:${port}" || h == "localhost:${port}" || h == "helm.localhost:${port}" || h == "[::1]:${port}"
+}
+
+priv fn lookup_paired_device(cfg: AuthConfig, token: str) -> Option<CallerKind> needs { helmd_sqlite.NativeDb } {
+    if !token.starts_with("hp_") { return .None }
+    let digest = std.crypto.sha256(std.bytes.of_str(token).view_of())
+    let hash_hex = std.enc.hex_str(digest)
+    let pair_db_path = "${cfg.data_dir}/pairing.sqlite"
+    let .Ok(pdb) = try helmd_sqlite.Db.open(pair_db_path, true) else { return .None }
+    defer helmd_sqlite.Db.close(pdb)
+    let .Some(row) = pdb.lookup_device(hash_hex) else { return .None }
+    if row.revoked_at.len() > 0u64 { return .None }
+    // Also verify not revoked via replicated settings in helm.db
+    let hdb_res = try helmd_sqlite.Db.open(cfg.db_path, true)
+    if hdb_res is .Ok(hdb) {
+        defer helmd_sqlite.Db.close(hdb)
+        let rev_key = "mesh.revokedDevice.${row.id}"
+        if hdb.query_text("SELECT value_json FROM settings WHERE key = ?1", rev_key) is .Some(v) {
+            if v.trim() != "null" && v.len() > 0u64 {
+                return .None
+            }
+        }
+    }
+    if row.kind == "phone" {
+        .Some(.Phone)
+    } else if row.kind == "computer" {
+        .Some(.Computer)
+    } else {
+        .None
+    }
+}
+
+pub fn authenticate(cfg: AuthConfig, auth_header: Option<str>, host_header: Option<str>, origin_header: Option<str>, sec_fetch_site: Option<str>) -> Option<CallerKind> needs { helmd_sqlite.NativeDb } {
+    if auth_header is .Some(ah) {
+        if extract_bearer(ah) is .Some(tok) {
+            if safe_eq_str(tok, cfg.owner_token) { return .Some(.Owner) }
+            if cfg.mesh_token.len() > 0u64 && safe_eq_str(tok, cfg.mesh_token) { return .Some(.Computer) }
+            return lookup_paired_device(cfg, tok)
+        }
+        return .None
+    }
+    // Tokenless own-page loopback check (identical to TS authenticateOwnerInfo)
+    let .Some(host) = host_header else { return .None }
+    if !is_own_host(host, cfg.public_port) { return .None }
+    if origin_header is .Some(orig) {
+        let lo = std.text.ascii_lower_str(orig.trim())
+        let expected = "http://${std.text.ascii_lower_str(host.trim())}"
+        if lo == expected { return .Some(.Owner) } else { return .None }
+    }
+    if sec_fetch_site is .Some(sfs) {
+        if std.text.ascii_lower_str(sfs.trim()) == "same-origin" {
+            return .Some(.Owner)
+        }
+    }
+    .None
+}
+
+pub fn load_token_from_credentials(data_dir: str, field: str) -> str needs { std.sys.Fs } {
+    let path = "${data_dir}/credentials.json"
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return "" }
+    try {
+        let c = std.json.Cursor.new(raw)
+        c.field(field)?.as_str()?
+    } catch {
+        _ => ""
+    }
+}

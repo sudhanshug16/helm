@@ -1,0 +1,209 @@
+namespace helmd_blood
+
+extern service NativeProxy {
+    fn pick_free_port() -> u16 = "hproxy_pick_free_port"
+    fn run_supervisor(
+        bind_host: std.ffi.CStr,
+        public_port: u16,
+        upstream_port: u16,
+        worker_port: u16,
+        self_exe: std.ffi.CStr,
+        data_dir: std.ffi.CStr,
+        db_path: std.ffi.CStr,
+        allow_fault_inject: i32,
+    ) -> i32 = "hproxy_run_supervisor"
+}
+
+priv struct CliOpts {
+    worker_mode: bool = false
+    host: str = "127.0.0.1"
+    port: u16 = 0u16
+    public_port: u16 = 0u16
+    data_dir: str = ""
+    db_path: str = ""
+    upstream_cli: str = "packages/daemon/src/cli.ts"
+    bun_bin: str = "bun"
+}
+
+priv fn parse_args(args: Vec<str>) -> CliOpts {
+    let opts = CliOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--worker" {
+            opts.worker_mode = true
+        } else if a == "--host" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.host = args[i].clone()
+        } else if a == "--port" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--public-port" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.public_port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--data-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.data_dir = args[i].clone()
+        } else if a == "--db" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.db_path = args[i].clone()
+        } else if a == "--upstream-cli" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.upstream_cli = args[i].clone()
+        } else if a == "--bun" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.bun_bin = args[i].clone()
+        }
+        i += 1u64
+    }
+    if opts.public_port == 0u16 {
+        opts.public_port = opts.port
+    }
+    opts
+}
+
+priv fn json_resp(status: u16, move raw: str) -> http.Response {
+    http.Response.text(status, move raw).with_content_type("application/json")
+}
+
+priv layer WorkerExchange(cfg: AuthConfig, started_ns: i64, allow_fault_inject: bool): http.Exchange needs { helmd_sqlite.NativeDb, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/_worker_ping", 1u32)?
+        b.add(.Get, "/health", 2u32)?
+        b.add(.Get, "/api/health", 3u32)?
+        b.add(.Post, "/api/rpc", 4u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            return http.Outcome.Reply(http.Response.text(200u16, "ok"))
+        }
+        if meta.route_id == 2u32 || meta.route_id == 3u32 {
+            let json = handle_unauth_health(cfg.db_path, started_ns)
+            return http.Outcome.Reply(json_resp(200u16, move json))
+        }
+        if meta.route_id == 4u32 {
+            let auth_h = req.header("authorization")
+            let host_h = req.header("host")
+            let orig_h = req.header("origin")
+            let sfs_h = req.header("sec-fetch-site")
+            let caller_opt = authenticate(cfg, auth_h, host_h, orig_h, sfs_h)
+            let .Some(caller) = caller_opt else {
+                return http.Outcome.Reply(json_resp(401u16, r#"{"error":"unauthorized"}"#))
+            }
+            let _ = body
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let (status, resp_json) = handle_blood_rpc(cfg, started_ns, allow_fault_inject, caller, raw_body)
+            return http.Outcome.Reply(json_resp(status, move resp_json))
+        }
+        http.Outcome.Reply(http.Response.text(404u16, "not found"))
+    }
+}
+
+priv fn run_worker(opts: CliOpts) needs { std.sys.Host, helmd_sqlite.NativeDb, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict } {
+    let owner_tok = std.sys.Env.var("HELM_TOKEN") ?? load_token_from_credentials(opts.data_dir, "ownerToken")
+    let mesh_tok = std.sys.Env.var("HELM_MESH_TOKEN") ?? load_token_from_credentials(opts.data_dir, "meshToken")
+    let allow_fault = (std.sys.Env.var("HELM_BLOOD_ALLOW_FAULT_INJECT") ?? "") == "1"
+    let cfg = AuthConfig {
+        owner_token: owner_tok,
+        mesh_token: mesh_tok,
+        data_dir: opts.data_dir.clone(),
+        db_path: opts.db_path.clone(),
+        public_port: opts.public_port,
+    }
+    let started_ns = std.sys.Clock.wall().ns
+    let sigs = std.sys.Signals.open([.Int, .Term])?
+    defer sigs.close() ?? ()
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: opts.port })?
+    defer http.ServerHandle.release(move handle)
+    provide { WorkerExchange(cfg, started_ns, allow_fault), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        srv.run_on_signals(sigs)?
+    }
+}
+
+priv fn wait_upstream_health(port: u16) -> bool needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let url = "http://127.0.0.1:${port}/health"
+    for _i in 0u64..300u64 {
+        let ok: bool = provide { http.ClientFetch(fetch_cfg) } {
+            try {
+                let r = http.Client.execute(http.ClientRequest.get(url))?
+                r.status == 200u16
+            } catch {
+                _ => false
+            }
+        }
+        if ok { return true }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    false
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
+    let args = provide { std.sys.Host } { std.os.args() }
+    let opts = parse_args(args)
+    if opts.port == 0u16 || opts.data_dir.len() == 0u64 || opts.db_path.len() == 0u64 {
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("usage: helmd-blood --port <N> --host <H> --data-dir <DIR> --db <DB> [--bun <BIN>] [--upstream-cli <PATH>]")
+        }
+        return
+    }
+    if opts.worker_mode {
+        provide { std.sys.Host, helmd_sqlite.NativeDb, crypto.awslc.Sys, crypto.awslc.Live } {
+            run_worker(opts)?
+        }
+        return
+    }
+
+    provide { std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, NativeProxy } {
+        let upstream_port = NativeProxy.pick_free_port()
+        let worker_port = NativeProxy.pick_free_port()
+        if upstream_port == 0u16 || worker_port == 0u16 || upstream_port == 4242u16 || worker_port == 4242u16 {
+            std.sys.Stdio.eprintln("helmd-blood: failed to pick internal ports")
+            return
+        }
+
+        let bun_path = std.sys.Env.var("HELM_BLOOD_BUN") ?? opts.bun_bin
+        let cli_path = std.sys.Env.var("HELM_BLOOD_UPSTREAM_CLI") ?? opts.upstream_cli
+        let cmd = std.sys.command(bun_path)
+        std.sys.arg(mut cmd, cli_path)
+        std.sys.arg(mut cmd, "daemon")
+        std.sys.arg(mut cmd, "--port")
+        std.sys.arg(mut cmd, std.text.show(upstream_port))
+        std.sys.arg(mut cmd, "--host")
+        std.sys.arg(mut cmd, "127.0.0.1")
+        std.sys.arg(mut cmd, "--data-dir")
+        std.sys.arg(mut cmd, opts.data_dir)
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, opts.db_path)
+
+        let spawn_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let upstream_child = std.sys.spawn_io(cmd, spawn_opts)?
+        defer std.sys.IoChild.abort(move upstream_child)
+
+        if !wait_upstream_health(upstream_port) {
+            std.sys.Stdio.eprintln("helmd-blood: upstream TypeScript helmd failed to start on port ${upstream_port}")
+            return
+        }
+
+        let self_exe = std.sys.Process.self_path()?
+        let allow_fault: i32 = if (std.sys.Env.var("HELM_BLOOD_ALLOW_FAULT_INJECT") ?? "") == "1" { 1i32 } else { 0i32 }
+        let rc: i32 = provide { std.mem.Arena } {
+            let c_host = std.ffi.CStr.from_str(opts.host)?
+            let c_self = std.ffi.CStr.from_str(self_exe)?
+            let c_data = std.ffi.CStr.from_str(opts.data_dir)?
+            let c_db = std.ffi.CStr.from_str(opts.db_path)?
+            NativeProxy.run_supervisor(c_host, opts.port, upstream_port, worker_port, c_self, c_data, c_db, allow_fault)
+        }
+        if rc != 0i32 {
+            std.sys.Stdio.eprintln("helmd-blood: supervisor exited with code ${rc}")
+        }
+    }
+}
