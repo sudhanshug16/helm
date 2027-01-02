@@ -62,16 +62,35 @@ const PatchUserSchema = z.strictObject({
 });
 
 /** Every key is one device's, and says which. */
-const DeviceSchema = z.strictObject({ label: z.string().trim().min(1).max(80) });
-
-export const publicKey = (k: HubApiKey): HubDevice => ({
-  id: k.id,
-  label: k.label,
-  kind: k.kind,
-  prefix: k.prefix,
-  createdAt: k.createdAt,
-  lastUsedAt: k.lastUsedAt,
+const DeviceSchema = z.strictObject({
+  label: z.string().trim().min(1).max(80),
+  kind: z.enum(["phone", "computer"]).optional(),
+  clientId: z.string().trim().min(1).max(120).optional(),
 });
+
+const CurrentDevicePatchSchema = z.strictObject({
+  label: z.string().trim().min(1).max(80).optional(),
+  kind: z.enum(["phone", "computer"]).optional(),
+  clientId: z.string().trim().min(1).max(120).optional(),
+  auto: z.boolean().optional(),
+}).refine((v) => v.label !== undefined || v.kind !== undefined || v.clientId !== undefined, {
+  message: "provide at least one field to update",
+});
+
+export const publicKey = (k: HubApiKey, podId?: string | null): HubDevice => {
+  const effectiveDeviceKind = k.kind === "cloud" ? null : (k.deviceKind ?? (podId ? "computer" : null));
+  return {
+    id: k.id,
+    label: k.label,
+    kind: k.kind,
+    ...(effectiveDeviceKind !== null ? { deviceKind: effectiveDeviceKind } : { deviceKind: null }),
+    ...(podId ? { podId } : { podId: null }),
+    ...(k.clientId ? { clientId: k.clientId } : { clientId: null }),
+    prefix: k.prefix,
+    createdAt: k.createdAt,
+    lastUsedAt: k.lastUsedAt,
+  };
+};
 
 export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
@@ -141,7 +160,10 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     c.header("Cache-Control", "no-store");
     const mine = requireKeyId(c);
-    return c.json({ keys: ctx.store.activeKeys(user.id).map((k) => ({ ...publicKey(k), current: k.id === mine })) });
+    const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(user.id);
+    return c.json({
+      keys: ctx.store.activeKeys(user.id).map((k) => ({ ...publicKey(k, peerPods.get(k.id) ?? null), current: k.id === mine })),
+    });
   });
 
   /** A key for a tool or a device that can't open an invite link. */
@@ -150,10 +172,31 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     const body = await parseJsonBody(c, DeviceSchema);
     if (!body.ok) return body.response;
-    const { record, key } = issueApiKey(ctx.store, user.id, body.data.label);
+    const { record, key } = issueApiKey(ctx.store, user.id, body.data.label, "device", {
+      ...(body.data.kind ? { deviceKind: body.data.kind } : {}),
+      ...(body.data.clientId ? { clientId: body.data.clientId } : {}),
+    });
     ctx.auth.audit(c, "Made a key for a device", { user, detail: record.label });
     c.header("Cache-Control", "no-store");
     return c.json({ apiKey: { ...publicKey(record), key } }, 201);
+  });
+
+  /** Self-report device kind/name/clientId for the calling device's own key (e.g. a phone updating on start). */
+  app.patch("/api/me/keys/current", ctx.auth.requireAuth(), async (c) => {
+    const user = requireOwnDevice(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, CurrentDevicePatchSchema);
+    if (!body.ok) return body.response;
+    const keyId = requireKeyId(c);
+    const updated = ctx.store.updateApiKeyDeviceInfo(keyId, {
+      ...(body.data.label ? { label: body.data.label } : {}),
+      ...(body.data.kind ? { deviceKind: body.data.kind } : {}),
+      ...(body.data.clientId ? { clientId: body.data.clientId } : {}),
+      ...(body.data.auto !== undefined ? { auto: body.data.auto } : {}),
+    });
+    if (!updated) return c.json({ error: "key not found" }, 404);
+    const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(user.id);
+    return c.json({ key: { ...publicKey(updated, peerPods.get(updated.id) ?? null), current: true } });
   });
 
   app.patch("/api/me/keys/:keyId", ctx.auth.requireAuth(), async (c) => {
@@ -164,7 +207,8 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (existing.revokedAt !== null) return c.json({ error: "cannot rename a revoked key" }, 409);
     const body = await parseJsonBody(c, DeviceSchema);
     if (!body.ok) return body.response;
-    return c.json({ key: publicKey(ctx.store.updateApiKeyLabel(existing.id, body.data.label)!) });
+    const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(user.id);
+    return c.json({ key: publicKey(ctx.store.updateApiKeyLabel(existing.id, body.data.label)!, peerPods.get(existing.id) ?? null) });
   });
 
   app.delete("/api/me/keys/:keyId", ctx.auth.requireAuth(), (c) => {
@@ -259,12 +303,15 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.get("/api/admin/users", admin, (c) => {
     const since = monthStart();
     const keys = ctx.store.listKeys();
-    const users = ctx.store.listUsers().map((u) => ({
-      ...userView(u),
-      keys: keys.filter((k) => k.userId === u.id && k.revokedAt === null).map(publicKey),
-      invite: ctx.store.getInvite(u.id),
-      usage: ctx.store.usageTotals(since, u.id),
-    }));
+    const users = ctx.store.listUsers().map((u) => {
+      const peerPods = ctx.store.syncCloud.meshPeerPodsByKeyId(u.id);
+      return {
+        ...userView(u),
+        keys: keys.filter((k) => k.userId === u.id && k.revokedAt === null).map((k) => publicKey(k, peerPods.get(k.id) ?? null)),
+        invite: ctx.store.getInvite(u.id),
+        usage: ctx.store.usageTotals(since, u.id),
+      };
+    });
     return c.json({ users, since });
   });
 
