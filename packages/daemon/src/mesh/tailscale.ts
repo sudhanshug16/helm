@@ -33,22 +33,31 @@ export function pickTailscaleIpv4(interfaces: InterfaceMap): string | undefined 
   return (candidates.find((c) => TAILSCALE_IFACE.test(c.name)) ?? candidates[0])?.address;
 }
 
-/** First IPv4 printed by `tailscale ip -4`, or undefined when the CLI is absent / Tailscale is stopped. */
-export async function tailscaleCliIpv4(): Promise<string | undefined> {
-  const bin = Bun.which("tailscale");
-  if (!bin) return undefined;
+/** A test never reaches the Tailscale of the person at this computer: it names a program of its own or gets no answer. */
+const tailscaleProgram = () => (process.env.NODE_ENV === "test" ? undefined : (Bun.which("tailscale") ?? undefined));
+
+/**
+ * What the `tailscale` program prints, or undefined when it is absent, fails or takes too long. The only place that runs it.
+ *
+ * On macOS that program is the Tailscale app itself. Without `TAILSCALE_BE_CLI` it guesses from TERM and SHLVL whether
+ * somebody typed a command, and started by helmd it can open as the app, which may take the VPN down.
+ */
+export async function askTailscale(args: string[], timeoutMs: number, program = tailscaleProgram()): Promise<string | undefined> {
+  if (!program) return undefined;
   try {
-    const proc = Bun.spawn([bin, "ip", "-4"], { stdout: "pipe", stderr: "ignore" });
-    const timer = setTimeout(() => proc.kill(), 3000);
+    const proc = Bun.spawn([program, ...args], { stdout: "pipe", stderr: "ignore", env: { ...process.env, TAILSCALE_BE_CLI: "1" } });
+    const timer = setTimeout(() => proc.kill(), timeoutMs);
     const text = await new Response(proc.stdout as ReadableStream).text();
     clearTimeout(timer);
-    if ((await proc.exited) !== 0) return undefined;
-    return text
-      .split(/\s+/)
-      .find((l) => IPV4.test(l));
+    return (await proc.exited) === 0 ? text : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** First IPv4 printed by `tailscale ip -4`, or undefined when the CLI is absent / Tailscale is stopped. */
+export async function tailscaleCliIpv4(program?: string): Promise<string | undefined> {
+  return (await askTailscale(["ip", "-4"], 3000, program))?.split(/\s+/).find((l) => IPV4.test(l));
 }
 
 export interface DetectTailscaleOptions {
@@ -70,5 +79,5 @@ export async function detectTailscaleIpv4(opts: DetectTailscaleOptions = {}): Pr
     fromInterfaces = undefined;
   }
   if (fromInterfaces) return fromInterfaces;
-  return (opts.cli ?? tailscaleCliIpv4)();
+  return (opts.cli ?? (() => tailscaleCliIpv4()))();
 }

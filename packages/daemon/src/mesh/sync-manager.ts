@@ -17,6 +17,7 @@ import type { BrowserPeer, BrowserPeerDirectory } from "../browser/router";
 import type { SecretStore } from "../secrets";
 import { hmacSha256Hex, safeEqual } from "../util/crypto";
 import { decryptSecretsPayload, encryptSecretsPayload, MESH_SECRETS_PATH, MeshSecretsBody } from "./secrets-sync";
+import { askTailscale } from "./tailscale";
 import { errorMessage, type Logger } from "../util/log";
 
 export const SIGNATURE_HEADER = "x-helm-signature";
@@ -906,14 +907,9 @@ export class SyncManager implements BrowserPeerDirectory {
   /* ------------------------------ tailscale ------------------------------- */
 
   async discoverTailscale(): Promise<string[]> {
-    const bin = Bun.which("tailscale");
-    if (!bin) return [];
+    const text = await askTailscale(["status", "--json"], 5000);
+    if (!text) return [];
     try {
-      const proc = Bun.spawn([bin, "status", "--json"], { stdout: "pipe", stderr: "ignore" });
-      const timer = setTimeout(() => proc.kill(), 5000);
-      const text = await new Response(proc.stdout as ReadableStream).text();
-      clearTimeout(timer);
-      if ((await proc.exited) !== 0) return [];
       const status = JSON.parse(text) as {
         Self?: { TailscaleIPs?: string[] };
         Peer?: Record<string, { TailscaleIPs?: string[]; Online?: boolean; HostName?: string; Tags?: string[] }>;
