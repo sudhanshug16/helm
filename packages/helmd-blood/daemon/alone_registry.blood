@@ -72,10 +72,14 @@ pub fn rpc_reply_plain(r: (u16, str)) -> AloneRpcDispatch {
 // Shared Thread-Safe Writer Handle (`AloneWriter`)
 // ============================================================================
 
-/// Thread-safe shared handle to the sole SQLite RW owner (`AloneState`).
+priv const RO_DB_POOL_MAX: u64 = 8u64
+
+/// Thread-safe shared handle to the sole SQLite RW owner (`AloneState`) plus a
+/// bounded shared pool of `SQLITE_OPEN_READONLY` handles (`ro_pool`).
 /// Clone for background threads via `writer.share()`, and release with `AloneWriter.release(move w)`.
 pub linear struct AloneWriter {
     pub shared: std.sync.Shared<std.sync.Mutex<Option<AloneState>>>
+    pub ro_pool: std.sync.Shared<std.sync.Mutex<Vec<helmd_sqlite.Db>>>
     pub pod_id: str
     pub pod_name: str
     pub data_dir: str
@@ -89,8 +93,10 @@ pub fn AloneWriter.new(st: AloneState) -> AloneWriter {
     let data_dir = st.data_dir.clone()
     let db_path = st.cfg.db_path.clone()
     let public_port = st.cfg.public_port
+    let empty_pool: Vec<helmd_sqlite.Db> = []
     AloneWriter {
         shared: std.sync.Shared.new(std.sync.Mutex.new(Option.Some(st.clone()))),
+        ro_pool: std.sync.Shared.new_mutex(empty_pool),
         pod_id,
         pod_name,
         data_dir,
@@ -102,6 +108,7 @@ pub fn AloneWriter.new(st: AloneState) -> AloneWriter {
 pub fn AloneWriter.share(w: view AloneWriter) -> AloneWriter {
     AloneWriter {
         shared: std.sync.Shared.share(w.shared),
+        ro_pool: std.sync.Shared.share(w.ro_pool),
         pod_id: w.pod_id.clone(),
         pod_name: w.pod_name.clone(),
         data_dir: w.data_dir.clone(),
@@ -194,8 +201,43 @@ pub fn AloneWriter.exec_local_sql(
     ok
 }
 
-/// Open a dedicated `SQLITE_OPEN_READONLY` handle to `helm.db` (WAL allows full read concurrency
-/// with zero contention on the writer lock). Caller closes it with `helmd_sqlite.Db.close(db)`.
+/// Check out a pooled `SQLITE_OPEN_READONLY` handle to `helm.db` (WAL allows full read concurrency
+/// with zero writer-lock contention and bounded page-cache memory). Always return with `checkin_ro_db`.
+pub fn AloneWriter.checkout_ro_db(w: view AloneWriter) -> Result<helmd_sqlite.Db, str> needs { helmd_sqlite.Sqlite } {
+    let cached_opt: Option<helmd_sqlite.Db> = std.sync.Shared.with(w.ro_pool, |m| {
+        std.sync.Mutex.with(m) { mut pool =>
+            if pool.len() > 0u64 { try pool.pop() } else { .None }
+        }
+    })
+    if cached_opt is .Some(db) {
+        return .Ok(db)
+    }
+    match (try helmd_sqlite.Db.open(w.db_path.clone(), true)) {
+        .Ok(db) => {
+            // Cap SQLite page cache per pooled read handle to 512 KiB so 50 concurrent workers stay lean
+            let _ = db.exec("PRAGMA cache_size = -512;")
+            .Ok(db)
+        },
+        .Err(e) => .Err(e.message),
+    }
+}
+
+/// Return a `SQLITE_OPEN_READONLY` handle to the shared pool (closing extras above `RO_DB_POOL_MAX`).
+pub fn AloneWriter.checkin_ro_db(w: view AloneWriter, db: helmd_sqlite.Db) needs { helmd_sqlite.Sqlite } {
+    let kept = std.sync.Shared.with(w.ro_pool, |m| {
+        std.sync.Mutex.with(m) { mut pool =>
+            if pool.len() < RO_DB_POOL_MAX {
+                pool.push(helmd_sqlite.Db { raw: db.raw })
+                true
+            } else { false }
+        }
+    })
+    if !kept {
+        helmd_sqlite.Db.close(db)
+    }
+}
+
+/// Open a dedicated `SQLITE_OPEN_READONLY` handle to `helm.db` (legacy unpooled helper).
 pub fn AloneWriter.open_readonly_db(w: view AloneWriter) -> Result<helmd_sqlite.Db, str> needs { helmd_sqlite.Sqlite } {
     match (try helmd_sqlite.Db.open(w.db_path.clone(), true)) {
         .Ok(db) => .Ok(db),
@@ -205,13 +247,24 @@ pub fn AloneWriter.open_readonly_db(w: view AloneWriter) -> Result<helmd_sqlite.
 
 /// Release a shared clone of `AloneWriter` (for background threads on exit).
 pub fn AloneWriter.release(move w: AloneWriter) {
-    let AloneWriter { shared, pod_id: _, pod_name: _, data_dir: _, db_path: _, public_port: _ } = move w
+    let AloneWriter { shared, ro_pool, pod_id: _, pod_name: _, data_dir: _, db_path: _, public_port: _ } = move w
+    std.sync.Shared.release_mutex(move ro_pool)
     std.sync.Shared.release_mutex(move shared)
 }
 
-/// Final shutdown of the root `AloneWriter`: closes `pairing.sqlite` and `helm.db` cleanly.
+/// Final shutdown of the root `AloneWriter`: closes pooled read handles, `pairing.sqlite`, and `helm.db`.
 pub fn AloneWriter.shutdown(move w: AloneWriter) needs { helmd_sqlite.Sqlite } {
-    let AloneWriter { shared, pod_id: _, pod_name: _, data_dir: _, db_path: _, public_port: _ } = move w
+    let AloneWriter { shared, ro_pool, pod_id: _, pod_name: _, data_dir: _, db_path: _, public_port: _ } = move w
+    let drained: Vec<helmd_sqlite.Db> = std.sync.Shared.with(ro_pool, |m| {
+        std.sync.Mutex.with(m) { mut pool =>
+            let out = pool.clone()
+            pool = []
+            out
+        }
+    })
+    for i in 0u64..drained.len() {
+        helmd_sqlite.Db.close(drained[i])
+    }
     let final_opt = std.sync.Shared.with(shared, |m| {
         std.sync.Mutex.with(m) { mut slot => slot.take() }
     })
@@ -219,6 +272,7 @@ pub fn AloneWriter.shutdown(move w: AloneWriter) needs { helmd_sqlite.Sqlite } {
         helmd_sqlite.Db.close(final_st.pairing_db)
         final_st.eng.close()
     }
+    std.sync.Shared.release_mutex(move ro_pool)
     std.sync.Shared.release_mutex(move shared)
 }
 

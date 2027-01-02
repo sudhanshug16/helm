@@ -671,7 +671,8 @@ priv fn mux_handle_session_request(
     mut order: OrderTracker,
     msg_id: str,
     mut events: Vec<TurnEvent>,
-    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    live_run_id: str,
+    live_tx: Option<view std.sync.Sink<LiveStreamMsg>>,
 ) needs { std.sys.Fs, std.sys.Clock } {
     if method == "session/request_permission" {
         if cancelled {
@@ -699,7 +700,7 @@ priv fn mux_handle_session_request(
                     }
                     tool_map.insert(tcid.clone(), rec.clone())
                     let place = order.add_tool(tcid)
-                    emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                    emit_live_stream_ev(mut events, live_tx, live_run_id.clone(), .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
                 }
             }
         }
@@ -780,7 +781,8 @@ pub fn AcpMuxHandle.run_turn_live(
     prompt_text: str,
     cancel_flag_opt: Option<view std.sync.Shared<std.sync.Atomic<u64>>>,
     steer_after_first: Option<str>,
-    live_tx: Option<view std.sync.Sink<TurnEvent>>,
+    live_run_id: str,
+    live_tx: Option<view std.sync.Sink<LiveStreamMsg>>,
     steer_rx: Option<view std.sync.Receiver<str>>,
 ) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let msg_id = agents_new_id("msg")
@@ -860,7 +862,7 @@ pub fn AcpMuxHandle.run_turn_live(
                             if sent_steer && raw_text.len() > 0u64 {
                                 let cut_raw = helmd_oplog.bytes_to_str(raw_text)
                                 let (cut_txt, cut_ord) = order.finalize(cut_raw, [])
-                                emit_turn_ev(mut events, live_tx, .ReplyCut {
+                                emit_live_stream_ev(mut events, live_tx, live_run_id.clone(), .ReplyCut {
                                     message_id: msg_id.clone(),
                                     text: cut_txt,
                                     tool_calls: [],
@@ -928,7 +930,7 @@ pub fn AcpMuxHandle.run_turn_live(
                     let lb = std.bytes.of_str(line)
                     let lc = std.json.Cursor.new(lb.view_of())
                     let pc = match (try lc.opt_field("params")) { .Ok(.Some(v)) => v, _ => lc }
-                    mux_handle_session_request(h, id_raw, method, pc, cancelled, mut tool_map, mut tool_order, mut order, msg_id.clone(), mut events, live_tx)
+                    mux_handle_session_request(h, id_raw, method, pc, cancelled, mut tool_map, mut tool_order, mut order, msg_id.clone(), mut events, live_run_id.clone(), live_tx)
                 },
                 .Update(line) => {
                     let lb = std.bytes.of_str(line)
@@ -952,7 +954,7 @@ pub fn AcpMuxHandle.run_turn_live(
                             had_tool_since_text = false
                             let (off, pi) = order.add_text(out_d.clone())
                             raw_text.push_str(out_d.clone())
-                            emit_turn_ev(mut events, live_tx, .Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
+                            emit_live_stream_ev(mut events, live_tx, live_run_id.clone(), .Delta { message_id: msg_id.clone(), delta: out_d, offset: off, part_index: pi, arrived_ns: std.sys.Clock.now() })
                             if steer_pending.clone() is .Some(st_text) {
                                 steer_pending = .None
                                 let sp = "{\"sessionId\":${std.json.encode(session_id.clone())},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(st_text)}}]}"
@@ -968,9 +970,9 @@ pub fn AcpMuxHandle.run_turn_live(
                             }
                         }
                     } else if utype == "agent_thought_chunk" {
-                        emit_turn_ev(mut events, live_tx, .Summary("Thinking…"))
+                        emit_live_stream_ev(mut events, live_tx, live_run_id.clone(), .Summary("Thinking…"))
                     } else if utype == "plan" {
-                        emit_turn_ev(mut events, live_tx, .Summary("Plan updated"))
+                        emit_live_stream_ev(mut events, live_tx, live_run_id.clone(), .Summary("Plan updated"))
                     } else if utype == "usage_update" {
                         if (try u.opt_field("cost")) is .Ok(.Some(cc)) {
                             let cur_s = match (try cc.opt_str("currency")) { .Ok(.Some(v)) => std.text.ascii_lower_str(v), _ => "usd" }
@@ -1036,8 +1038,8 @@ pub fn AcpMuxHandle.run_turn_live(
                         }
                         tool_map.insert(tcid.clone(), rec.clone())
                         let place = order.add_tool(tcid)
-                        emit_turn_ev(mut events, live_tx, .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
-                        if utype == "tool_call" { emit_turn_ev(mut events, live_tx, .Summary(title)) }
+                        emit_live_stream_ev(mut events, live_tx, live_run_id.clone(), .ToolCall { message_id: msg_id.clone(), tool_call: rec, at: place.at, part_index: place.part_index })
+                        if utype == "tool_call" { emit_live_stream_ev(mut events, live_tx, live_run_id.clone(), .Summary(title)) }
                     }
                 },
             }

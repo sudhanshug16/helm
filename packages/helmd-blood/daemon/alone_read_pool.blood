@@ -47,8 +47,8 @@ pub fn alone_try_readonly_http(
 
     // Fast path 1: Public `/health` & `/api/health`
     if req.method() is .Get && (path == "/health" || path == "/api/health") {
-        let .Ok(ro_db) = writer.open_readonly_db() else { return .None }
-        defer helmd_sqlite.Db.close(ro_db)
+        let .Ok(ro_db) = writer.checkout_ro_db() else { return .None }
+        defer writer.checkin_ro_db(ro_db)
         let .Some((cfg, _)) = writer.peek_auth_and_db() else { return .None }
         if authenticate(cfg, ro_db, auth_h, host_h, orig_h, sfs_h) is .Some(c) {
             if c is .Owner {
@@ -91,8 +91,8 @@ pub fn alone_try_readonly_http(
         }
         if !is_pure_read_rpc_method(method.clone()) { return .None }
 
-        let .Ok(ro_db) = writer.open_readonly_db() else { return .None }
-        defer helmd_sqlite.Db.close(ro_db)
+        let .Ok(ro_db) = writer.checkout_ro_db() else { return .None }
+        defer writer.checkin_ro_db(ro_db)
         let .Some((cfg, _)) = writer.peek_auth_and_db() else { return .None }
         let .Some(caller) = authenticate(cfg, ro_db, auth_h.clone(), host_h, orig_h, sfs_h) else {
             return .Some(json_resp(401u16, r#"{"error":"unauthorized"}"#))
@@ -160,8 +160,8 @@ pub fn alone_try_readonly_http(
 
     // Fast path 3: Media GET reads (`/api/files/list`, `/api/files/content`, `/api/attachments/:id`, `/clips/:id/video|thumb`)
     if req.method() is .Get && (path == "/api/files/list" || path == "/api/files/content" || path.starts_with("/api/attachments/") || (path.starts_with("/clips/") && (path.ends_with("/video") || path.ends_with("/thumb")))) {
-        let .Ok(ro_db) = writer.open_readonly_db() else { return .None }
-        defer helmd_sqlite.Db.close(ro_db)
+        let .Ok(ro_db) = writer.checkout_ro_db() else { return .None }
+        defer writer.checkin_ro_db(ro_db)
         let .Some((cfg, _)) = writer.peek_auth_and_db() else { return .None }
         if path == "/api/files/list" {
             let .Some(_) = authenticate(cfg, ro_db, auth_h, host_h, orig_h, sfs_h) else {

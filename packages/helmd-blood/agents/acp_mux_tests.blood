@@ -59,7 +59,7 @@ test "acp_mux concurrent sessions share one subprocess without cross-talk" {
                 let MuxWorkerArgs { handle: mh, idx, cwd, res_tx } = move a
                 match mh.open_session(cwd, "", "", "thr-mux-${std.text.show(idx)}", 10_000u64) {
                     .Ok(sid) => {
-                        let out = mh.run_turn_live(sid.clone(), "hello from session-${std.text.show(idx)}", .None, .None, .None, .None)
+                        let out = mh.run_turn_live(sid.clone(), "hello from session-${std.text.show(idx)}", .None, .None, "", .None, .None)
                         let _ = res_tx.send((idx, out.ok && out.input_tokens == 10i64 && out.output_tokens == 5i64, sid, out.text))
                     },
                     .Err((e, _)) => {
@@ -150,7 +150,7 @@ test "acp_mux child crash flips is_alive false and unblocks cleanly" {
             std.sys.Clock.sleep(std.time.millis(10i64))
         }
         assert(!host.is_alive())
-        let out = host.handle.run_turn_live(sid, "after crash", .None, .None, .None, .None)
+        let out = host.handle.run_turn_live(sid, "after crash", .None, .None, "", .None, .None)
         assert(!out.ok)
         host.shutdown()
     }

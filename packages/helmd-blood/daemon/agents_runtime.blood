@@ -101,24 +101,8 @@ pub fn enqueue_agent_signal(
 // Shared Event Flusher Thread (50 ms delta batching + real-time `/ws` events)
 // ============================================================================
 
-priv struct LiveFlusherItem {
-    run_id: str
-    thread_id: str
-    role_id: str
-    role_name: str
-    pod_id: str
-    epoch: i64
-    ev: helmd_agents.TurnEvent
-}
-
-priv enum FlusherCmd {
-    Event(LiveFlusherItem),
-    FlushRun { run_id: str, seq: u64 },
-    Shutdown,
-}
-
 priv linear struct FlusherArgs {
-    rx: std.sync.Receiver<FlusherCmd>
+    rx: std.sync.Receiver<helmd_agents.LiveStreamMsg>
     writer: AloneWriter
     events: AloneEventPublisher
     flushed_ack: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>
@@ -127,6 +111,8 @@ priv linear struct FlusherArgs {
 
 priv struct RunFlusherMeta {
     thread_id: str
+    role_id: str
+    role_name: str
     pod_id: str
     epoch: i64
 }
@@ -268,7 +254,7 @@ priv fn flush_run_coalescer(
 }
 
 priv fn handle_flusher_cmd(
-    cmd: FlusherCmd,
+    cmd: helmd_agents.LiveStreamMsg,
     writer: view AloneWriter,
     events: view AloneEventPublisher,
     flushed_ack: view std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
@@ -288,6 +274,15 @@ priv fn handle_flusher_cmd(
             }
             return false
         },
+        .RegisterRun { run_id, thread_id, role_id, role_name, pod_id, epoch } => {
+            run_meta.insert(run_id.clone(), RunFlusherMeta {
+                thread_id: thread_id.clone(),
+                role_id: role_id.clone(),
+                role_name: role_name.clone(),
+                pod_id: pod_id.clone(),
+                epoch,
+            })
+        },
         .FlushRun { run_id, seq } => {
             flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, run_id.clone())
             let _ = coalescers.remove(run_id.clone())
@@ -304,67 +299,63 @@ priv fn handle_flusher_cmd(
                 std.sync.Mutex.with(m) { mut mp => mp.insert(run_id.clone(), seq) }
             })
         },
-        .Event(item) => {
-            run_meta.insert(item.run_id.clone(), RunFlusherMeta {
-                thread_id: item.thread_id.clone(),
-                pod_id: item.pod_id.clone(),
-                epoch: item.epoch,
-            })
-            match item.ev {
+        .Event { run_id, ev } => {
+            let rm = run_meta.lookup(run_id.clone()) ?? RunFlusherMeta { thread_id: "", role_id: "", role_name: "", pod_id: "", epoch: 1i64 }
+            match ev {
                 .Delta { message_id, delta, offset, part_index, arrived_ns } => {
-                    let c = coalescers.lookup(item.run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
+                    let c = coalescers.lookup(run_id.clone()) ?? helmd_agents.DeltaCoalescer.new(batch_ns)
                     if c.push(message_id, delta, offset, part_index, arrived_ns) is .Some(d) {
-                        publish_coalesced_delta(writer, events, mut live_states, item.thread_id.clone(), item.run_id.clone(), item.pod_id.clone(), item.epoch, d)
+                        publish_coalesced_delta(writer, events, mut live_states, rm.thread_id.clone(), run_id.clone(), rm.pod_id.clone(), rm.epoch, d)
                     }
-                    coalescers.insert(item.run_id.clone(), c)
+                    coalescers.insert(run_id.clone(), c)
                 },
                 .ToolCall { message_id, tool_call, at, part_index } => {
-                    flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, item.run_id.clone())
-                    let ev = std.bytes.Bytes.with_capacity(512u64)
-                    ev.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
-                    ev.push_str(std.json.encode(item.thread_id.clone()))
-                    ev.push_str(",\"runId\":")
-                    ev.push_str(std.json.encode(item.run_id.clone()))
-                    ev.push_str(",\"messageId\":")
-                    ev.push_str(std.json.encode(message_id.clone()))
-                    ev.push_str(",\"toolCall\":")
-                    ev.push_str(tool_call.to_json(true))
-                    ev.push_str(",\"at\":")
-                    ev.push_u64(at)
-                    ev.push_str(",\"partIndex\":")
-                    ev.push_u64(part_index)
-                    ev.push_byte(125u8)
-                    let _ = events.publish("threads", "message.tool_call", helmd_oplog.bytes_to_str(ev))
-                    continuity_append_live_tool(writer.data_dir.clone(), item.run_id.clone(), item.thread_id.clone(), item.pod_id.clone(), item.epoch, message_id, tool_call)
+                    flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, run_id.clone())
+                    let ev_b = std.bytes.Bytes.with_capacity(512u64)
+                    ev_b.push_str("{\"type\":\"message.tool_call\",\"threadId\":")
+                    ev_b.push_str(std.json.encode(rm.thread_id.clone()))
+                    ev_b.push_str(",\"runId\":")
+                    ev_b.push_str(std.json.encode(run_id.clone()))
+                    ev_b.push_str(",\"messageId\":")
+                    ev_b.push_str(std.json.encode(message_id.clone()))
+                    ev_b.push_str(",\"toolCall\":")
+                    ev_b.push_str(tool_call.to_json(true))
+                    ev_b.push_str(",\"at\":")
+                    ev_b.push_u64(at)
+                    ev_b.push_str(",\"partIndex\":")
+                    ev_b.push_u64(part_index)
+                    ev_b.push_byte(125u8)
+                    let _ = events.publish("threads", "message.tool_call", helmd_oplog.bytes_to_str(ev_b))
+                    continuity_append_live_tool(writer.data_dir.clone(), run_id.clone(), rm.thread_id.clone(), rm.pod_id.clone(), rm.epoch, message_id, tool_call)
                 },
                 .Summary(sum_raw) => {
                     let sum = helmd_agents.truncate_utf8(sum_raw, 280u64)
-                    let prev = last_summary_text.lookup(item.run_id.clone()) ?? ""
+                    let prev = last_summary_text.lookup(run_id.clone()) ?? ""
                     if sum.len() > 0u64 && sum != prev {
-                        last_summary_text.insert(item.run_id.clone(), sum.clone())
-                        let pf = "{\"status\":\"running\",\"pod_id\":${std.json.encode(item.pod_id.clone())},\"epoch\":${std.text.show(item.epoch)},\"summary\":${std.json.encode(sum)}}"
-                        if writer.commit("agent_runs", item.run_id.clone(), "patch", pf, false, .None, .None) is .Ok(_) {
-                            if writer.open_readonly_db() is .Ok(ro) {
-                                if format_full_run_row_by_id(ro, item.run_id.clone()) is .Some(rj) {
+                        last_summary_text.insert(run_id.clone(), sum.clone())
+                        let pf = "{\"status\":\"running\",\"pod_id\":${std.json.encode(rm.pod_id.clone())},\"epoch\":${std.text.show(rm.epoch)},\"summary\":${std.json.encode(sum)}}"
+                        if writer.commit("agent_runs", run_id.clone(), "patch", pf, false, .None, .None) is .Ok(_) {
+                            if writer.checkout_ro_db() is .Ok(ro) {
+                                if format_full_run_row_by_id(ro, run_id.clone()) is .Some(rj) {
                                     let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
                                 }
-                                helmd_sqlite.Db.close(ro)
+                                writer.checkin_ro_db(ro)
                             }
                         }
                     }
                 },
                 .ReplyCut { message_id, text, tool_calls, order_json } => {
-                    flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, item.run_id.clone())
+                    flush_run_coalescer(writer, mut coalescers, mut live_states, run_meta, events, run_id.clone())
                     let now = alone_now_iso()
                     let tc_json = helmd_agents.tool_calls_to_json(tool_calls)
                     let f = std.bytes.Bytes.with_capacity(text.len() + tc_json.len() + 256u64)
-                    f.push_str("{\"id\":${std.json.encode(message_id.clone())},\"thread_id\":${std.json.encode(item.thread_id.clone())},\"author_type\":\"agent\",\"author_id\":${std.json.encode(item.role_id.clone())},\"author_name\":${std.json.encode(item.role_name.clone())},\"content\":${std.json.encode(text.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":${std.json.encode(tc_json.clone())}")
+                    f.push_str("{\"id\":${std.json.encode(message_id.clone())},\"thread_id\":${std.json.encode(rm.thread_id.clone())},\"author_type\":\"agent\",\"author_id\":${std.json.encode(rm.role_id.clone())},\"author_name\":${std.json.encode(rm.role_name.clone())},\"content\":${std.json.encode(text.clone())},\"attachments_json\":\"[]\",\"tool_calls_json\":${std.json.encode(tc_json.clone())}")
                     if order_json.len() > 2u64 && order_json != "[]" {
                         f.push_str(",\"order_json\":${std.json.encode(order_json.clone())}")
                     }
-                    f.push_str(",\"run_id\":${std.json.encode(item.run_id.clone())},\"from_outside\":0,\"pod_id\":${std.json.encode(item.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}")
+                    f.push_str(",\"run_id\":${std.json.encode(run_id.clone())},\"from_outside\":0,\"pod_id\":${std.json.encode(rm.pod_id.clone())},\"created_at\":${std.json.encode(now.clone())}}")
                     if writer.commit("thread_messages", message_id.clone(), "upsert", helmd_oplog.bytes_to_str(f), false, .None, .None) is .Ok(_) {
-                        let mj = format_thread_msg_json(message_id, item.thread_id.clone(), "agent", item.role_id.clone(), item.role_name.clone(), text, "[]", tc_json, .Some(order_json.clone()), .Some(item.run_id.clone()), now, item.pod_id.clone())
+                        let mj = format_thread_msg_json(message_id, rm.thread_id.clone(), "agent", rm.role_id.clone(), rm.role_name.clone(), text, "[]", tc_json, .Some(order_json.clone()), .Some(run_id.clone()), now, rm.pod_id.clone())
                         let _ = events.publish("threads", "message.created", "{\"type\":\"message.created\",\"message\":${mj}}")
                     }
                 },
@@ -615,7 +606,7 @@ priv linear struct AgentRunWorkerArgs {
     mux_handle: Option<helmd_agents.AcpMuxHandle>
     writer: AloneWriter
     events: AloneEventPublisher
-    flusher_tx: std.sync.Sink<FlusherCmd>
+    flusher_tx: std.sync.Sink<helmd_agents.LiveStreamMsg>
     flushed_ack: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>
     done_tx: std.sync.Sink<(str, str)>
     cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>
@@ -624,29 +615,19 @@ priv linear struct AgentRunWorkerArgs {
 
 priv linear struct RelayArgs {
     rx: std.sync.Receiver<helmd_agents.TurnEvent>
-    flusher_tx: std.sync.Sink<FlusherCmd>
+    flusher_tx: std.sync.Sink<helmd_agents.LiveStreamMsg>
     run_id: str
-    thread_id: str
-    role_id: str
-    role_name: str
-    pod_id: str
-    epoch: i64
 }
 
 priv fn run_event_relay(move args: RelayArgs) -> u64 {
-    let RelayArgs { rx, flusher_tx, run_id, thread_id, role_id, role_name, pod_id, epoch } = move args
+    let RelayArgs { rx, flusher_tx, run_id } = move args
     while true {
         match (try rx.recv()) {
             .Ok(ev) => {
-                let _ = flusher_tx.send(FlusherCmd.Event(LiveFlusherItem {
+                let _ = flusher_tx.send(helmd_agents.LiveStreamMsg.Event {
                     run_id: run_id.clone(),
-                    thread_id: thread_id.clone(),
-                    role_id: role_id.clone(),
-                    role_name: role_name.clone(),
-                    pod_id: pod_id.clone(),
-                    epoch,
                     ev,
-                }))
+                })
             },
             .Err(_) => break,
         }
@@ -1161,7 +1142,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
     let go_on_note: Option<str> = .None
     let due_at_opt: Option<str> = .None
     let att_notes = ""
-    if writer.open_readonly_db() is .Ok(ro) {
+    if writer.checkout_ro_db() is .Ok(ro) {
         let run_created_at = ""
         if ro.query_rows_bin("SELECT due_at, created_at FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(run_id.clone())}]") is .Some(drb) {
             let drv = drb.view_of()
@@ -1180,7 +1161,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
             go_on_note = continuity_build_go_on_note(ro, pod_id.clone(), run_id.clone(), thread_id.clone(), epoch)
         }
         att_notes = collect_attachment_notes(ro, writer.data_dir.clone(), pod_id.clone(), proxy_port, thread_id.clone(), run_created_at)
-        helmd_sqlite.Db.close(ro)
+        writer.checkin_ro_db(ro)
     }
 
     if att_notes.len() > 0u64 {
@@ -1211,11 +1192,11 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         let now = alone_now_iso()
         let pf = "{\"status\":\"failed\",\"pod_id\":${std.json.encode(pod_id)},\"epoch\":${std.text.show(epoch)},\"finished_at\":${std.json.encode(now)},\"error\":\"run role no longer exists\"}"
         let _ = writer.commit("agent_runs", run_id.clone(), "patch", pf, false, .None, .None)
-        if writer.open_readonly_db() is .Ok(ro) {
+        if writer.checkout_ro_db() is .Ok(ro) {
             if format_full_run_row_by_id(ro, run_id.clone()) is .Some(rj) {
                 let _ = events.publish("runs", "run.finished", "{\"type\":\"run.finished\",\"run\":${rj}}")
             }
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
         let _ = done_tx.send((run_id, thread_id))
         std.sync.Receiver.release(move steer_rx)
@@ -1237,11 +1218,11 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         run_id: run_id.clone(), thread_id: thread_id.clone(), pod_id: pod_id.clone(),
         epoch, rev: 0i64, base: 0i64, after: 0i64, steps: [],
     })
-    if writer.open_readonly_db() is .Ok(ro) {
+    if writer.checkout_ro_db() is .Ok(ro) {
         if format_full_run_row_by_id(ro, run_id.clone()) is .Some(rj) {
             let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
         }
-        helmd_sqlite.Db.close(ro)
+        writer.checkin_ro_db(ro)
     }
 
     // 3. Parse role's `model_config_json` (with per-pod `podOverrides` support!)
@@ -1260,23 +1241,39 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         if provider != "acp" { provider = "acp" }
     }
 
-    // 4. Spawn per-run event relay into the shared Event Flusher so TurnEvents stream live
-    let ev_ch = std.sync.Channel.unbounded<helmd_agents.TurnEvent>()
-    let ev_tx = ev_ch.sink()
-    let ev_rx = std.sync.Channel.with_receiver(ev_ch) { r => r.share() }
-    let relay_args = RelayArgs {
-        rx: move ev_rx,
-        flusher_tx: std.sync.Sink.share(flusher_tx),
+    // 4. Register run metadata with Event Flusher; only spawn per-run relay thread when NOT using direct-push `AcpMuxHandle`!
+    let _ = flusher_tx.send(helmd_agents.LiveStreamMsg.RegisterRun {
         run_id: run_id.clone(),
         thread_id: thread_id.clone(),
         role_id: role.id.clone(),
         role_name: role.name.clone(),
         pod_id: pod_id.clone(),
         epoch,
-    }
-    let relay_thread = std.sys.Thread.spawn(move relay_args, std.sys.Thread.Options {}, |move a| {
-        run_event_relay(move a)
     })
+    let is_direct_mux = (provider == "acp") && (acp_preset != "claude-acp") && (acp_preset != "codex-acp") && (mux_handle is .Some(_))
+    let ev_ch = std.sync.Channel.unbounded<helmd_agents.TurnEvent>()
+    let ev_tx = ev_ch.sink()
+    let relay_thread_opt: Option<std.sys.Thread<u64>> = if !is_direct_mux {
+        let ev_rx = std.sync.Channel.with_receiver(ev_ch) { r => r.share() }
+        let relay_args = RelayArgs {
+            rx: move ev_rx,
+            flusher_tx: std.sync.Sink.share(flusher_tx),
+            run_id: run_id.clone(),
+        }
+        match std.sys.Thread.spawn(
+            move relay_args,
+            std.sys.Thread.Options { name: .Some("agent-relay"), stack_bytes: .Some(128u64 * 1024u64) },
+            |move a| { run_event_relay(move a) },
+        ) {
+            .Ok(rt) => .Some(move rt),
+            .Err(se) => {
+                let RelayArgs { rx: orx, flusher_tx: oft, .. } = move se.arg
+                std.sync.Receiver.release(move orx)
+                std.sync.Sink.release(move oft)
+                .None
+            },
+        }
+    } else { .None }
 
     // 5. Execute the chosen harness (reusing a warm session when `session_key` matches!)
     let session_key = "${pod_id}|${provider}|${acp_preset}|${acp_cmd}|${role.model_config_json}|${role.system_instructions}"
@@ -1422,7 +1419,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                     let (out_m, warm_m): (helmd_agents.TurnOutcome, Option<WarmSession>) = match sid_res {
                         .Ok(sid) => {
                             let ptxt = if is_reused { latest_prompt_text } else { full_prompt_text }
-                            let res = mh.run_turn_live(sid.clone(), ptxt, .Some(cancel_flag), .None, .Some(ev_tx), .Some(steer_rx))
+                            let res = mh.run_turn_live(sid.clone(), ptxt, .Some(cancel_flag), .None, run_id.clone(), .Some(flusher_tx), .Some(steer_rx))
                             if res.ok && res.stop_reason != "cancelled" && mh.is_alive() {
                                 (res, .Some(WarmSession { thread_id: thread_id.clone(), session_key: session_key.clone(), acp: .None, codex: .None, mux_session_id: .Some(sid) }))
                             } else {
@@ -1508,7 +1505,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         let hub_slug = env_lookup_entry(base_env, "HELM_HUB_PROVIDER_SLUG") ?? ""
         let ca_pem = env_lookup_entry(base_env, "HELM_TEST_CA_PEM") ?? ""
         let chat_msgs: Vec<helmd_agents.LlmChatMessage> = []
-        if writer.open_readonly_db() is .Ok(ro) {
+        if writer.checkout_ro_db() is .Ok(ro) {
             chat_msgs = load_llm_messages_from_db(ro, thread_id.clone())
             if hub_url.len() == 0u64 {
                 if setting_str_opt(ro, "hub.url") is .Some(u) { hub_url = u }
@@ -1519,7 +1516,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
             if hub_slug.len() == 0u64 {
                 if setting_str_opt(ro, "hub.providerSlug") is .Some(s) { hub_slug = s }
             }
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
 
         if eff_api_key.len() == 0u64 && hub_url.len() == 0u64 && base_url.len() == 0u64
@@ -1570,20 +1567,15 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         }
     }
 
-    // 6. Close relay channel and join relay thread, then flush coalesced deltas BEFORE posting final message
+    // 6. Close relay channel and join relay thread (if spawned), then flush coalesced deltas BEFORE posting final message
     ev_tx.close()
     std.sync.Sink.release(move ev_tx)
-    match move relay_thread {
-        .Ok(rt) => { let _ = std.sys.Thread.join(move rt) },
-        .Err(se) => {
-            let RelayArgs { rx: orx, flusher_tx: oft, .. } = move se.arg
-            std.sync.Receiver.release(move orx)
-            std.sync.Sink.release(move oft)
-        },
+    if move relay_thread_opt is .Some(rt) {
+        let _ = std.sys.Thread.join(move rt)
     }
     std.sync.Channel.release(move ev_ch)
     let flush_seq = epoch.to_u64() + 1u64
-    let _ = flusher_tx.send(FlusherCmd.FlushRun { run_id: run_id.clone(), seq: flush_seq })
+    let _ = flusher_tx.send(helmd_agents.LiveStreamMsg.FlushRun { run_id: run_id.clone(), seq: flush_seq })
     // Deterministically wait for flusher to emit all buffered deltas before committing `message.created`
     for _w in 0u64..2000u64 {
         let done_fl = std.sync.Shared.with(flushed_ack, |m| {
@@ -1598,11 +1590,11 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
     // 6b. Rule 2 continuity hold gate: while sleeping or held by Hub cut-off, wait before committing answer!
     while std.sync.Shared.with(cancel_flag, |a| a.load(.Acquire)) == 0u64 {
         let is_held = false
-        if writer.open_readonly_db() is .Ok(ro) {
+        if writer.checkout_ro_db() is .Ok(ro) {
             let aslp = (ro.get_local_meta("continuity.asleep") ?? "0") == "1"
             let hld = (ro.get_local_meta("continuity.held") ?? "0") == "1"
             if aslp || hld { is_held = true }
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
         if !is_held { break }
         std.sys.Clock.sleep(std.time.millis(40i64))
@@ -1615,7 +1607,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
     let same_holder = false
     let already_terminal = false
     let cancelled_locally = false
-    if writer.open_readonly_db() is .Ok(ro) {
+    if writer.checkout_ro_db() is .Ok(ro) {
         if ro.query_rows_bin("SELECT pod_id, epoch, status FROM agent_runs WHERE id = ? LIMIT 1", "[${std.json.encode(run_id.clone())}]") is .Some(rb) {
             let rv = rb.view_of()
             if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
@@ -1633,7 +1625,7 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
                 }
             }
         }
-        helmd_sqlite.Db.close(ro)
+        writer.checkin_ro_db(ro)
     }
 
     if same_holder && (!already_terminal || cancelled_locally) {
@@ -1641,11 +1633,11 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
     if outcome.input_tokens > 0i64 || outcome.output_tokens > 0i64 || outcome.cached_tokens > 0i64 || outcome.cost_usd > 0.0f64 {
         let tok_pf = "{\"pod_id\":${std.json.encode(pod_id.clone())},\"epoch\":${std.text.show(epoch)},\"input_tokens\":${std.text.show(outcome.input_tokens)},\"output_tokens\":${std.text.show(outcome.output_tokens)},\"cached_tokens\":${std.text.show(outcome.cached_tokens)},\"estimated_cost_usd\":${std.text.show(outcome.cost_usd)}}"
         let _ = writer.commit("agent_runs", run_id.clone(), "patch", tok_pf, false, .None, .None)
-        if writer.open_readonly_db() is .Ok(ro) {
+        if writer.checkout_ro_db() is .Ok(ro) {
             if format_full_run_row_by_id(ro, run_id.clone()) is .Some(rj) {
                 let _ = events.publish("runs", "run.updated", "{\"type\":\"run.updated\",\"run\":${rj}}")
             }
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
     }
 
@@ -1657,9 +1649,9 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         // Post one-time stand-in notice (`authorType: "system"`, `authorId: "helm-continuity"`) if this run is a stand-in
         let stand_in_note = match (try mcc.opt_str("standInNote")) { .Ok(.Some(v)) => v, _ => "" }
         if stand_in_note.len() == 0u64 {
-            if writer.open_readonly_db() is .Ok(ro) {
+            if writer.checkout_ro_db() is .Ok(ro) {
                 if ro.get_local_meta("standin_note:${run_id}") is .Some(n) { stand_in_note = n }
-                helmd_sqlite.Db.close(ro)
+                writer.checkin_ro_db(ro)
             }
         }
         if stand_in_note.len() > 0u64 {
@@ -1724,11 +1716,11 @@ priv fn execute_run_worker(move args: AgentRunWorkerArgs) -> Option<WarmSession>
         let _ = writer.commit("agent_runs", run_id.clone(), "patch", helmd_oplog.bytes_to_str(fin_pf), false, .None, .None)
         cp_drop_own(writer.data_dir.clone(), run_id.clone())
         continuity_record_ended_run(writer.data_dir.clone(), run_id.clone(), epoch, final_status.clone())
-        if writer.open_readonly_db() is .Ok(ro) {
+        if writer.checkout_ro_db() is .Ok(ro) {
             if format_full_run_row_by_id(ro, run_id.clone()) is .Some(rj) {
                 let _ = events.publish("runs", "run.finished", "{\"type\":\"run.finished\",\"run\":${rj}}")
             }
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
     } else {
         cp_drop_own(writer.data_dir.clone(), run_id.clone())
@@ -1786,7 +1778,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
     let pod_id = writer.pod_id.clone()
 
     // Start shared Event Flusher thread
-    let fl_ch = std.sync.Channel.unbounded<FlusherCmd>()
+    let fl_ch = std.sync.Channel.unbounded<helmd_agents.LiveStreamMsg>()
     let fl_tx = fl_ch.sink()
     let fl_rx = std.sync.Channel.with_receiver(fl_ch) { r => r.share() }
     let flushed_ack = std.sync.Shared.new_mutex(Map.new<str, u64>())
@@ -1797,9 +1789,11 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
         flushed_ack: std.sync.Shared.share(flushed_ack),
         batch_ns,
     }
-    let fl_thread = std.sys.Thread.spawn(move fl_args, std.sys.Thread.Options {}, |move a| {
-        run_live_flusher(move a)
-    })
+    let fl_thread = std.sys.Thread.spawn(
+        move fl_args,
+        std.sys.Thread.Options { name: .Some("agent-flusher"), stack_bytes: .Some(384u64 * 1024u64) },
+        |move a| { run_live_flusher(move a) },
+    )
 
     // Done-notification channel from worker threads
     let done_ch = std.sync.Channel.unbounded<(str, str)>()
@@ -1813,7 +1807,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
     let running = true
 
     // Reconcile any runs left in `running`/`waiting_input` from a previous crashed daemon
-    if writer.open_readonly_db() is .Ok(ro) {
+    if writer.checkout_ro_db() is .Ok(ro) {
         if ro.query_rows_bin(
             "SELECT id, epoch FROM agent_runs WHERE pod_id = ? AND status IN ('running','waiting_input')",
             "[${std.json.encode(pod_id.clone())}]",
@@ -1829,7 +1823,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                     pos = p2
                     stale.push((rid, ep))
                 }
-                helmd_sqlite.Db.close(ro)
+                writer.checkin_ro_db(ro)
                 let now = alone_now_iso()
                 for si in 0u64..stale.len() {
                     let (rid, ep) = stale[si].clone()
@@ -1841,10 +1835,10 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                     let _ = writer.commit("agent_runs", rid, "patch", pf, false, .None, .None)
                 }
             } else {
-                helmd_sqlite.Db.close(ro)
+                writer.checkin_ro_db(ro)
             }
         } else {
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
     }
 
@@ -1892,7 +1886,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
 
         // 2. Drain `local_agent_signals` (`cancel`, `steer`, `shutdown`)
         let sigs: Vec<(i64, str, str, str, str)> = []
-        if writer.open_readonly_db() is .Ok(ro) {
+        if writer.checkout_ro_db() is .Ok(ro) {
             if ro.query_rows_bin(
                 "SELECT id, kind, run_id, thread_id, payload_json FROM local_agent_signals WHERE id > ? ORDER BY id ASC LIMIT 100",
                 "[${std.text.show(last_sig_id)}]",
@@ -1912,7 +1906,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                     }
                 }
             }
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
         for si in 0u64..sigs.len() {
             let (sid, kind, rid, tid, pj) = sigs[si].clone()
@@ -1943,7 +1937,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
 
         // 3. Pick up queued runs for this pod whose thread is not currently busy (respecting hold gate & S14 ordering!)
         let queued: Vec<(str, str, str, i64)> = []
-        if writer.open_readonly_db() is .Ok(ro) {
+        if writer.checkout_ro_db() is .Ok(ro) {
             let asleep = (ro.get_local_meta("continuity.asleep") ?? "0") == "1"
             let held = (ro.get_local_meta("continuity.held") ?? "0") == "1"
             if !asleep && !held {
@@ -1976,7 +1970,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                 }
             }
             }
-            helmd_sqlite.Db.close(ro)
+            writer.checkin_ro_db(ro)
         }
 
         for qi in 0u64..queued.len() {
@@ -1995,10 +1989,10 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
             warm_pool = move rem_warm
 
             // Acquire or spawn a shared ACP mux process if this role uses generic ACP
-            let mux_handle: Option<helmd_agents.AcpMuxHandle> = match writer.open_readonly_db() {
+            let mux_handle: Option<helmd_agents.AcpMuxHandle> = match writer.checkout_ro_db() {
                 .Ok(ro) => {
                     let role_opt_c = load_role_from_db(ro, aid.clone())
-                    helmd_sqlite.Db.close(ro)
+                    writer.checkin_ro_db(ro)
                     match role_opt_c {
                         .Some(rl) => {
                             let mcb = std.bytes.of_str(rl.model_config_json)
@@ -2113,9 +2107,11 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
                 cancel_flag: move cf_w,
                 steer_rx: move st_rx,
             }
-            match std.sys.Thread.spawn(move wargs, std.sys.Thread.Options {}, |move a| {
-                execute_run_worker(move a)
-            }) {
+            match std.sys.Thread.spawn(
+                move wargs,
+                std.sys.Thread.Options { name: .Some("agent-worker"), stack_bytes: .Some(256u64 * 1024u64) },
+                |move a| { execute_run_worker(move a) },
+            ) {
                 .Ok(wt) => {
                     active.push(ActiveWorkerSlot {
                         run_id: rid,
@@ -2169,7 +2165,7 @@ priv fn run_agents_coordinator(move args: CoordinatorArgs) -> u64 needs { helmd_
         mh.shutdown()
     }
 
-    let _ = fl_tx.send(FlusherCmd.Shutdown)
+    let _ = fl_tx.send(helmd_agents.LiveStreamMsg.Shutdown)
     fl_tx.close()
     std.sync.Sink.release(move fl_tx)
     match move fl_thread {
@@ -2239,9 +2235,11 @@ pub fn start_agents_coordinator_service(
         proxy_port: bge.proxy_port,
         batch_ns: batch_ms * 1_000_000u64,
     }
-    match std.sys.Thread.spawn(move cargs, std.sys.Thread.Options {}, |move a| {
-        run_agents_coordinator(move a)
-    }) {
+    match std.sys.Thread.spawn(
+        move cargs,
+        std.sys.Thread.Options { name: .Some("agent-coord"), stack_bytes: .Some(512u64 * 1024u64) },
+        |move a| { run_agents_coordinator(move a) },
+    ) {
         .Ok(ct) => .Some(move ct),
         .Err(se) => {
             let CoordinatorArgs { writer: ow, events: oe, listener: ol, stop: os, .. } = move se.arg

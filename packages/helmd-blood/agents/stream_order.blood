@@ -605,6 +605,27 @@ pub struct TurnOutcome {
     pub events: Vec<TurnEvent>
 }
 
+/// Direct zero-relay message sent from run workers to the shared Event Flusher thread.
+pub enum LiveStreamMsg {
+    RegisterRun {
+        run_id: str
+        thread_id: str
+        role_id: str
+        role_name: str
+        pod_id: str
+        epoch: i64
+    },
+    Event {
+        run_id: str
+        ev: TurnEvent
+    },
+    FlushRun {
+        run_id: str
+        seq: u64
+    },
+    Shutdown,
+}
+
 pub fn emit_turn_ev(
     mut events: Vec<TurnEvent>,
     live_tx: Option<view std.sync.Sink<TurnEvent>>,
@@ -612,6 +633,18 @@ pub fn emit_turn_ev(
 ) {
     if live_tx is .Some(tx) {
         let _ = tx.send(ev.clone())
+    }
+    events.push(ev.clone())
+}
+
+pub fn emit_live_stream_ev(
+    mut events: Vec<TurnEvent>,
+    live_tx: Option<view std.sync.Sink<LiveStreamMsg>>,
+    run_id: str,
+    ev: TurnEvent,
+) {
+    if live_tx is .Some(tx) {
+        let _ = tx.send(LiveStreamMsg.Event { run_id: run_id.clone(), ev: ev.clone() })
     }
     events.push(ev.clone())
 }
