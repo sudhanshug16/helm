@@ -28,6 +28,7 @@ import {
 } from "../context";
 import { getCurrentSetupDoc } from "../setup-git";
 import { startCloudPod } from "../cloud-start";
+import { redactAccountDetailsForViewer } from "../providers/access";
 import { withoutContent } from "./telemetry";
 
 /** Accounts: users and their devices, invites, the audit log, the overview (admin) and `GET /api/me` (any user). */
@@ -150,12 +151,17 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       ...(company.configured ? { companyName: company.name } : {}),
       ...(company.icon ? { companyIcon: company.icon } : {}),
     });
-    return c.json({
-      ...identity,
-      appRole,
-      user: userView(user),
-      limits: budget,
-    });
+    return c.json(
+      redactAccountDetailsForViewer(
+        {
+          ...identity,
+          appRole,
+          user: userView(user),
+          limits: budget,
+        },
+        isAdmin(principal),
+      ),
+    );
   });
 
   // -- the caller's own devices and log --------------------------------------

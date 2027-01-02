@@ -200,6 +200,8 @@ export interface AntigravityQuotaOptions {
   accountTrack?: AntigravityAccountTrack;
   baseUrl?: string;
   now?: Date;
+  /** When true (background timer checks), stop after one failing 5xx request instead of falling back to a second call. */
+  singleRequest?: boolean;
 }
 
 function buildAntigravityApiHeaders(accessToken: string, accountTrack?: AntigravityAccountTrack, accept = "application/json"): Headers {
@@ -1144,6 +1146,7 @@ export async function fetchAntigravityUsageStats(
   }
 
   if (windows.length === 0) {
+    if (opts.singleRequest && firstError) throw firstError;
     const modelsReq = new Request(`${base}/v1internal:fetchAvailableModels`, {
       method: "POST",
       headers: buildAntigravityApiHeaders(accessToken, opts.accountTrack),

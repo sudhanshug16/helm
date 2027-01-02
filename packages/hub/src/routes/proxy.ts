@@ -3,7 +3,14 @@ import { Hono, type Context } from "hono";
 import { isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
-import { accountKindAllowed, budgetMessage } from "../providers/access";
+import {
+  accountKindAllowed,
+  briefVendorError,
+  budgetMessage,
+  buildVendorErrorResponse,
+  describeVendorError,
+  redactAccountDetailsForViewer,
+} from "../providers/access";
 import { askForUsage, assertMetered, dictationUse, notServed, type DictationVendor } from "../providers/paths";
 import { stripIncomingRequestHeaders } from "../providers/types";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
@@ -538,6 +545,29 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     outHeaders.set("x-helm-hub-provider", provider);
     outHeaders.set("x-helm-hub-upstream", telemetry.upstream);
     if (budgetCheck) setBudgetHeaders(outHeaders, budgetCheck.status);
+
+    // Never pass raw upstream vendor error bodies through to members (R11-F2).
+    if (upstream.status >= 400) {
+      const rawErr = await upstream.text().catch(() => "");
+      telemetry.ttftMs = Date.now() - telemetry.startedAt;
+      ctx.log(`direct proxy ${provider} returned HTTP ${upstream.status}: ${briefVendorError(rawErr)}`);
+      logUsage(user, kind, provider, acc, telemetry);
+      const retryHdr = upstream.headers.get("retry-after")?.trim();
+      const retrySec = retryHdr && /^\d+(?:\.\d+)?$/.test(retryHdr) ? Number(retryHdr) : undefined;
+      const vendorType =
+        provider === "anthropic" ? "claude" : provider === "gemini" ? "antigravity" : "openai_compatible";
+      const desc = describeVendorError(provider, upstream.status, rawErr);
+      return buildVendorErrorResponse({
+        providerType: vendorType,
+        status: desc.status,
+        kind: desc.kind,
+        message: desc.message,
+        retryAfterSec: retrySec,
+        shouldRetry: desc.shouldRetry,
+        headers: outHeaders,
+      });
+    }
+
     const contentType = upstream.headers.get("content-type") ?? "";
 
     if (contentType.includes("text/event-stream") && upstream.body) {
@@ -610,11 +640,12 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
 
   /** Usage report: the caller's own rows, or all users for admins (`?userId=` to filter). */
   app.get("/api/usage", ctx.auth.requireAuth(), (c) => {
+    const admin = isAdmin(c.get("principal"));
     const since = isoParam(c.req.query("since")) ?? monthStart();
     const { userId } = scopedUser(c);
     const rows = ctx.store.usageSummary(since, userId);
     const totals = ctx.store.usageTotals(since, userId);
-    return c.json({ since, rows, totals, ...quotaFor(c) });
+    return c.json(redactAccountDetailsForViewer({ since, rows, totals, ...quotaFor(c) }, admin));
   });
 
   /**
@@ -624,6 +655,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
    * userId (admins only), provider, model, kind, serviceTier ("unspecified" = unknown), upstream.
    */
   app.get("/api/usage/analytics", ctx.auth.requireAuth(), (c) => {
+    const admin = isAdmin(c.get("principal"));
     const f = parseFilter(c);
     if (Date.parse(f.since) > Date.parse(f.until)) return c.json({ error: "since must be before until" }, 400);
     const bucketParam = c.req.query("bucket");
@@ -633,15 +665,16 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
       tzOffsetMinutes: normalizeTzOffset(c.req.query("tz")),
       userScope: f.scope,
     });
-    return c.json({ ...analytics, ...quotaFor(c) });
+    return c.json(redactAccountDetailsForViewer({ ...analytics, ...quotaFor(c) }, admin));
   });
 
   /** Individual proxied requests, newest first. Same filters as analytics, plus limit (≤ 200) / offset. */
   app.get("/api/usage/logs", ctx.auth.requireAuth(), (c) => {
+    const admin = isAdmin(c.get("principal"));
     const f = parseFilter(c);
     const limit = Math.max(1, intParam(c.req.query("limit"), 50, 200));
     const offset = intParam(c.req.query("offset"), 0);
-    return c.json(usageLogs(ctx.store.raw, f, limit, offset));
+    return c.json(redactAccountDetailsForViewer(usageLogs(ctx.store.raw, f, limit, offset, { includeAccountId: admin }), admin));
   });
 
   return app;
