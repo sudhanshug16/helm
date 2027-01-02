@@ -1,5 +1,6 @@
 import { HelmError } from "@helm/core";
 import {
+  HUB_IMAGE_BLOB_PATH_RE,
   HubAppDetailWireSchema,
   HubAppIdSchema,
   HubAppPartRecallSchema,
@@ -7,6 +8,8 @@ import {
   HubAppReleaseWireSchema,
   HubApprovalItemSchema,
   HubAppsCatalogueWireSchema,
+  MAX_APPROVAL_IMAGE_BYTES,
+  detectSafeImageMime,
   looksTechnicalError,
   SetupItemKindSchema,
   sha256Hex,
@@ -558,13 +561,43 @@ export class HubAppsClient {
 
   /* ------------------------------ Approvals ------------------------------ */
 
+  private async hydrateAuthenticatedImage(src: string, signal?: AbortSignal): Promise<string | null> {
+    if (!HUB_IMAGE_BLOB_PATH_RE.test(src)) return src;
+    const conn = this.hub.getActiveConnection();
+    if (!conn) return null;
+    try {
+      const timeout = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
+      const reqSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const res = await this.fetchImpl(`${conn.url}${src}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${conn.apiKey}` },
+        signal: reqSignal,
+      });
+      if (!res.ok) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_APPROVAL_IMAGE_BYTES) return null;
+      const mime = detectSafeImageMime(bytes);
+      if (!mime) return null;
+      return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
+    } catch {
+      return null;
+    }
+  }
+
   async listApprovals(signal?: AbortSignal): Promise<HubApprovalItem[]> {
     const raw = await this.requestJson<{ items?: unknown }>("/api/approvals", { signal });
     const list = Array.isArray(raw.items) ? raw.items : [];
-    return list.flatMap((entry) => {
+    const parsedItems = list.flatMap((entry) => {
       const parsed = HubApprovalItemSchema.safeParse(entry);
       return parsed.success ? [parsed.data] : [];
     });
+    return Promise.all(
+      parsedItems.map(async (item) => {
+        if (!item.screenshots.some((s) => HUB_IMAGE_BLOB_PATH_RE.test(s))) return item;
+        const resolved = await Promise.all(item.screenshots.map((s) => this.hydrateAuthenticatedImage(s, signal)));
+        return { ...item, screenshots: resolved.filter((s): s is string => Boolean(s)) };
+      }),
+    );
   }
 
   async decideApproval(

@@ -147,7 +147,7 @@ describe("Hub migration v19 -> v20", () => {
     const store = new HubStore(dbPath);
     try {
       const version = (store.raw.query("PRAGMA user_version").get() as { user_version: number }).user_version;
-      expect(version).toBe(20);
+      expect(version).toBe(HUB_MIGRATIONS.at(-1)!.version);
       const fkErrors = store.raw.query("PRAGMA foreign_key_check").all();
       expect(fkErrors).toEqual([]);
 

@@ -1,18 +1,17 @@
 import { setupCommandsFromItems } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
-import { effectiveAppRole, isAdmin, isEditor, principalUser, type HubEnv } from "../auth";
+import { effectiveAppRole, isAdmin, principalUser, type HubEnv } from "../auth";
 import { extractRequestId, getCompanyProfile, gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import {
+  AppConflictError,
   AppForbiddenError,
   AppNotFoundError,
   AppValidationError,
   type SetupDiff,
-  SetupDocSchema,
   SetupItemSchema,
   SetupMergeConflictError,
   SetupRemovalConfirmError,
-  canonicalSetupDoc,
   diffSetupDocs,
   filterSetupForRole,
   filterSetupVisibleToEditor,
@@ -20,6 +19,7 @@ import {
   giveSetupItemLocked,
   isAccidentalBulkWipe,
   isAdminOnlySetupItem,
+  projectSetupHistoryForRole,
   releaseSetupLocked,
   rollbackSetupLocked,
   setupItemKey,
@@ -85,19 +85,14 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
   app.get("/api/setup", ctx.auth.requireAuth(), (c) => {
     const principal = c.get("principal");
     const role = effectiveAppRole(principal);
-    const latest = ctx.store.getLatestHubSetupReleaseMeta();
+    const proj = projectSetupHistoryForRole(ctx, role);
+    const latest = proj.latest;
     const etag = `"setup:${role}:r${latest?.number ?? 0}:${latest?.hash ?? "empty"}"`;
     c.header("ETag", etag);
     c.header("Cache-Control", "private, no-cache");
     if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
 
-    const { doc } = getCurrentSetupDoc(ctx);
-    const applicable = filterSetupForRole(doc, role);
-    const visibleDoc = isAdmin(principal)
-      ? doc
-      : isEditor(principal)
-        ? filterSetupVisibleToEditor(doc)
-        : { ...doc, items: applicable };
+    const applicable = filterSetupForRole(proj.currentDoc, role);
 
     const activeUsers = ctx.store.listUsers().filter((u) => !u.disabled);
     const byRole = { person: 0, editor: 0, admin: 0 };
@@ -119,31 +114,45 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       ...(company.configured ? { companyName: company.name } : {}),
       ...(company.icon ? { companyIcon: company.icon } : {}),
       items: applicable,
-      doc: visibleDoc,
+      doc: proj.currentDoc,
       peopleCounts: { everybody: activeUsers.length, byRole },
       gitUrl: gitSetupRepoUrl(ctx),
     });
   });
 
-  // -- list releases (metadata only) -----------------------------------------
+  // -- list releases (metadata only, projected strictly to asking role) ------
 
   app.get("/api/setup/releases", ctx.auth.requireAuth(), (c) => {
+    const principal = c.get("principal");
+    const role = effectiveAppRole(principal);
     const limit = Math.max(1, intParam(c.req.query("limit"), 50, 200));
     const offset = intParam(c.req.query("offset"), 0);
-    const latest = ctx.store.getLatestHubSetupReleaseMeta();
-    const etag = `"setup-rels:r${latest?.number ?? 0}:${latest?.hash ?? "empty"}:${limit}:${offset}"`;
+    const proj = projectSetupHistoryForRole(ctx, role);
+    const latest = proj.latest;
+    const etag = `"setup-rels:${role}:r${latest?.number ?? 0}:${latest?.hash ?? "empty"}:${limit}:${offset}"`;
     c.header("ETag", etag);
     c.header("Cache-Control", "private, no-cache");
     if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
 
-    const releases = ctx.store.listHubSetupReleases({ limit, offset }).map((r) => ({
-      ...r,
-      author: r.authorName,
-    }));
+    const releases = [...proj.releases]
+      .reverse()
+      .slice(offset, offset + limit)
+      .map((r) => ({
+        number: r.number,
+        commitSha: r.commitSha,
+        hash: r.hash,
+        words: r.words,
+        authorId: r.authorId,
+        authorName: r.authorName,
+        author: r.authorName,
+        itemCount: r.itemCount,
+        rolledBackFrom: r.rolledBackFrom,
+        at: r.at,
+      }));
     return c.json({ latestRelease: latest?.number ?? 0, releases });
   });
 
-  // -- download immutable setup release (ETag + 304 without touching JSON) ---
+  // -- download immutable setup release (projected strictly to asking role) --
 
   app.get("/api/setup/releases/:number", ctx.auth.requireAuth(), (c) => {
     const principal = c.get("principal");
@@ -151,44 +160,39 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     const num = Number.parseInt(c.req.param("number"), 10);
     if (!Number.isFinite(num) || num <= 0) return c.json({ error: "Setup release not found." }, 404);
 
-    const meta = ctx.store.getHubSetupReleaseMeta(num);
-    if (!meta) return c.json({ error: "Setup release not found." }, 404);
+    const proj = projectSetupHistoryForRole(ctx, role);
+    const entry = proj.byNumber.get(num);
+    if (!entry) return c.json({ error: "Setup release not found." }, 404);
 
-    const etag = `"setup-rel:${role}:r${meta.number}:${meta.hash}"`;
+    const etag = `"setup-rel:${role}:r${entry.number}:${entry.hash}"`;
     c.header("ETag", etag);
     c.header("Cache-Control", "private, max-age=31536000, immutable");
     if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
 
-    const full = ctx.store.getHubSetupReleaseWithDoc(num);
-    if (!full) return c.json({ error: "Setup release document not found." }, 404);
-    const doc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(full.setupJson)));
-    const applicable = filterSetupForRole(doc, role);
-    const visibleDoc = isAdmin(principal)
-      ? doc
-      : isEditor(principal)
-        ? filterSetupVisibleToEditor(doc)
-        : { ...doc, items: applicable };
+    const applicable = filterSetupForRole(entry.doc, role);
 
     return c.json({
-      release: full.number,
-      commit: full.commitSha,
-      hash: full.hash,
-      words: full.words,
-      authorId: full.authorId,
-      authorName: full.authorName,
-      itemCount: full.itemCount,
-      rolledBackFrom: full.rolledBackFrom,
-      at: full.at,
+      release: entry.number,
+      commit: entry.commitSha,
+      hash: entry.hash,
+      words: entry.words,
+      authorId: entry.authorId,
+      authorName: entry.authorName,
+      itemCount: entry.itemCount,
+      rolledBackFrom: entry.rolledBackFrom,
+      at: entry.at,
       role,
       items: applicable,
-      doc: visibleDoc,
+      doc: entry.doc,
     });
   });
 
   // -- candidate items to add to company setup (editor/admin, secrets stripped)
 
   app.get("/api/setup/candidates", ctx.auth.requireEditor({ changes: false }), (c) => {
-    const { doc: currentDoc } = getCurrentSetupDoc(ctx);
+    const principal = c.get("principal");
+    const { doc: rawDoc } = getCurrentSetupDoc(ctx);
+    const currentDoc = isAdmin(principal) ? rawDoc : filterSetupVisibleToEditor(rawDoc);
     const inSetup = new Set(currentDoc.items.map((i) => setupItemKey(i)));
     const candidates: {
       kind: string;
@@ -264,12 +268,12 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       const visible = adminCaller ? res.doc : filterSetupVisibleToEditor(res.doc);
       return c.json({
         ok: true,
-        release: res.release.number,
-        at: res.release.at,
-        commit: res.release.commitSha,
-        hash: res.release.hash,
-        words: res.release.words,
-        itemCount: visible.items.length,
+        release: res.visibleRelease.number,
+        at: res.visibleRelease.at,
+        commit: res.visibleRelease.commitSha,
+        hash: res.visibleRelease.hash,
+        words: res.visibleRelease.words,
+        itemCount: res.visibleRelease.itemCount,
         items: visible.items,
         diff: visibleDiffFor(adminCaller, res.diff),
         doc: visible,
@@ -298,6 +302,7 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       if (err instanceof SetupRemovalConfirmError) {
         return c.json({ error: err.message, requiresConfirmation: true, diff: visibleDiffFor(isAdmin(principal), err.diff) }, 409);
       }
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
       if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
       if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
       throw err;
@@ -385,11 +390,11 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       return c.json(
         {
           ok: true,
-          release: res.release.number,
-          commit: res.release.commitSha,
-          hash: res.release.hash,
-          words: res.release.words,
-          itemCount: visible.items.length,
+          release: res.visibleRelease.number,
+          commit: res.visibleRelease.commitSha,
+          hash: res.visibleRelease.hash,
+          words: res.visibleRelease.words,
+          itemCount: res.visibleRelease.itemCount,
           diff: visibleDiffFor(adminCaller, res.diff),
           doc: visible,
           ...(res.merged ? { merged: true, mergedFromRelease: res.mergedFromRelease } : {}),
@@ -419,6 +424,7 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       if (err instanceof SetupRemovalConfirmError) {
         return c.json({ error: err.message, requiresConfirmation: true, diff: visibleDiffFor(isAdmin(principal), err.diff) }, 409);
       }
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
       if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
       if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
       throw err;
@@ -459,16 +465,17 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       return c.json(
         {
           ok: true,
-          release: res.release.number,
-          commit: res.release.commitSha,
-          hash: res.release.hash,
-          words: res.release.words,
+          release: res.visibleRelease.number,
+          commit: res.visibleRelease.commitSha,
+          hash: res.visibleRelease.hash,
+          words: res.visibleRelease.words,
           item: res.item,
           strippedSecrets: res.strippedSecrets,
         },
         201,
       );
     } catch (err) {
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
       if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
       if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
       throw err;
@@ -501,18 +508,19 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       const visible = isAdmin(principal) ? res.doc : filterSetupVisibleToEditor(res.doc);
       return c.json({
         ok: true,
-        release: res.release.number,
+        release: res.visibleRelease.number,
         rolledBackTo: res.rolledBackTo,
-        at: res.release.at,
-        commit: res.release.commitSha,
-        hash: res.release.hash,
-        words: res.release.words,
-        itemCount: res.release.itemCount,
+        at: res.visibleRelease.at,
+        commit: res.visibleRelease.commitSha,
+        hash: res.visibleRelease.hash,
+        words: res.visibleRelease.words,
+        itemCount: res.visibleRelease.itemCount,
         items: visible.items,
         doc: visible,
       });
     } catch (err) {
       if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
       if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
       if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
       throw err;

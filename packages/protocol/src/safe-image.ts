@@ -4,7 +4,8 @@
  * Rules:
  * - Only PNG, JPEG, and WebP verified by their real magic bytes (never SVG, GIF, HTML, or text).
  * - Strict size limits (`MAX_APPROVAL_IMAGE_BYTES`, `MAX_COMPANY_ICON_BYTES`).
- * - Stored pictures are addressed ONLY through `/api/images/<64-hex-sha256>` (no other paths).
+ * - Stored private approval/app pictures are addressed through `/api/images/<64-hex-sha256>`.
+ * - The public company profile icon (shown on `/join`) has its own address `/api/public/company-icon/<64-hex-sha256>`.
  * - Pure TypeScript with zero `node:` imports so browsers, React Native, Daemon, and Hub share it.
  */
 
@@ -16,6 +17,9 @@ export const MAX_COMPANY_ICON_BYTES = 64 * 1024;
 export const HUB_IMAGE_BLOB_PATH_PREFIX = "/api/images/";
 export const HUB_IMAGE_BLOB_PATH_RE = /^\/api\/images\/[0-9a-f]{64}$/;
 
+export const HUB_COMPANY_ICON_PATH_PREFIX = "/api/public/company-icon/";
+export const HUB_COMPANY_ICON_PATH_RE = /^\/api\/public\/company-icon\/[0-9a-f]{64}$/;
+
 export function hubImageBlobPath(sha256: string): string {
   return `${HUB_IMAGE_BLOB_PATH_PREFIX}${sha256.toLowerCase()}`;
 }
@@ -24,6 +28,16 @@ export function extractHubImageHash(path: string): string | null {
   const s = path.trim();
   if (!HUB_IMAGE_BLOB_PATH_RE.test(s)) return null;
   return s.slice(HUB_IMAGE_BLOB_PATH_PREFIX.length);
+}
+
+export function hubCompanyIconPath(sha256: string): string {
+  return `${HUB_COMPANY_ICON_PATH_PREFIX}${sha256.toLowerCase()}`;
+}
+
+export function extractHubCompanyIconHash(path: string): string | null {
+  const s = path.trim();
+  if (!HUB_COMPANY_ICON_PATH_RE.test(s)) return null;
+  return s.slice(HUB_COMPANY_ICON_PATH_PREFIX.length);
 }
 
 /** Detect PNG, JPEG, or WebP strictly from real magic bytes. */
@@ -133,7 +147,8 @@ export function decodeSafeRasterImageDataUri(
 /**
  * One safe-image function for every page (Hub dashboard, join page, Desktop, Mobile).
  * Allows ONLY:
- * - The single content-addressed Hub image blob address `/api/images/<64-hex-sha256>`
+ * - Content-addressed Hub image blob addresses `/api/images/<64-hex-sha256>` (authenticated)
+ * - The public company icon address `/api/public/company-icon/<64-hex-sha256>`
  * - A validated PNG, JPEG, or WebP `data:image/...;base64,...` URI whose real bytes match
  *   and fit within `maxBytes`.
  *
@@ -146,7 +161,7 @@ export function safeImageSrc(
   if (typeof src !== "string") return "";
   const s = src.trim();
   if (!s) return "";
-  if (HUB_IMAGE_BLOB_PATH_RE.test(s)) {
+  if (HUB_IMAGE_BLOB_PATH_RE.test(s) || HUB_COMPANY_ICON_PATH_RE.test(s)) {
     const base = opts.baseUrl?.trim().replace(/\/+$/, "");
     return base ? `${base}${s}` : s;
   }

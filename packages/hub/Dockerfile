@@ -50,7 +50,8 @@ USER bun
 VOLUME ["/data"]
 EXPOSE 4343
 
+# Both 200 (healthy) and 503 (running with a startup notice that needs admin attention) mean the Hub process is alive and serving requests; do not restart or avoid it.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${HELM_HUB_PORT:-4343}/healthz" >/dev/null || exit 1
+  CMD code=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${HELM_HUB_PORT:-4343}/healthz") && { [ "$code" = "200" ] || [ "$code" = "503" ]; } || exit 1
 
 CMD ["bun", "packages/hub/dist/cli.js"]

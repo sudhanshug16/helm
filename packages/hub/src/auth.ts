@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { HubUserRole } from "@helm/protocol";
 import type { Context, MiddlewareHandler } from "hono";
@@ -52,11 +52,17 @@ export function issueApiKey(store: HubStore, userId: string, label: string, kind
   return { key, record: store.insertApiKey({ userId, label, kind, prefix: key.slice(0, KEY_DISPLAY_PREFIX_LEN), hash: sha256Hex(key) }) };
 }
 
-/** Write a secret file with mode 0600 (creating parent dirs). */
+/** Write a secret file atomically with mode 0600 (creating parent dirs). */
 export function writeSecretFile(path: string, value: string): void {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${value}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, `${value}\n`, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } finally {
+    if (existsSync(tmp)) rmSync(tmp, { force: true });
+  }
 }
 
 function readSecretFile(path: string): string | null {

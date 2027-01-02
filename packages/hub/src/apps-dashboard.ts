@@ -136,6 +136,7 @@ var HelmApps = (function () {
     var s = String(src || "").trim();
     if (!s) return "";
     if (/^\/api\/images\/[0-9a-f]{64}$/.test(s)) return s;
+    if (/^\/api\/public\/company-icon\/[0-9a-f]{64}$/.test(s)) return s;
     var m = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(s);
     if (!m) return "";
     var claimed = m[1].toLowerCase() === "jpg" ? "image/jpeg" : "image/" + m[1].toLowerCase();
@@ -178,6 +179,7 @@ var HelmApps = (function () {
 
   function renderApprovalCard(item, state, h) {
     var shots = (item.screenshots || []).map(safeImgSrc).filter(Boolean);
+    var shotData = state && state.shotData && typeof state.shotData === "object" ? state.shotData : null;
     var reads = Array.isArray(item.reads) ? item.reads : [];
     var writes = Array.isArray(item.writes) ? item.writes : [];
     var changes = Array.isArray(item.changes) ? item.changes : [];
@@ -186,8 +188,12 @@ var HelmApps = (function () {
 
     var shotsHtml = shots.length
       ? '<div class="ap-shots">' + shots.map(function (src, idx) {
+          var resolved = (shotData && /^\/api\/images\/[0-9a-f]{64}$/.test(src)) ? safeImgSrc(shotData[src] || "") : src;
+          var mediaHtml = resolved
+            ? '<img alt="Picture from the author ' + (idx + 1) + " of " + esc(item.name) + '" src="' + esc(resolved) + '">'
+            : '<div class="ap-shot-empty" style="border:0;border-radius:0">Loading picture\u2026</div>';
           return '<button type="button" class="ap-shot-btn" data-apps-act="zoom-shot" data-approval="' + esc(item.id) + '" data-shot-idx="' + idx + '">' +
-            '<img alt="Picture from the author ' + (idx + 1) + " of " + esc(item.name) + '" src="' + esc(src) + '">' +
+            mediaHtml +
             '<div class="ap-shot-cap"><strong>Picture from the author</strong>' + DOT + "sample data \u2014 click to enlarge</div></button>";
         }).join("") + "</div>"
       : '<div class="ap-shot-empty">No preview pictures attached with this submission.</div>';

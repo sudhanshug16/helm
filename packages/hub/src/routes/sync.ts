@@ -20,7 +20,7 @@ import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { requireKeyId, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
-import { receiveUpload, removeLeftoverUploads, withBlob } from "../blob-store";
+import { receiveUpload, withBlob } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
 /**
@@ -124,7 +124,6 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
   const maxFileBytes = ctx.maxSyncFileBytes ?? MAX_SYNC_FILE_BYTES;
   const { blobStore } = ctx;
   if (!ctx.activeTransfers) ctx.activeTransfers = new Map();
-  removeLeftoverUploads(ctx.dataDir);
 
   const cleanedAt = new Map<string, number>();
   /** Removes kept versions that are too old, and content nothing uses any more: after each change, and hourly for who only looks. */

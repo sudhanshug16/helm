@@ -75,6 +75,13 @@ const lines = [
     : "  admin key:   from HELM_HUB_ADMIN_KEY",
 ];
 process.stdout.write(`${lines.join("\n")}\n`);
+if (hub.ctx.startupIssues.length > 0) {
+  process.stderr.write(
+    `[helm-hub] WARNING: ${hub.ctx.startupIssues.length} startup check(s) failed (/healthz returns 503; other Hub features remain available):\n` +
+      hub.ctx.startupIssues.map((i) => `  - [${i.step}] ${i.summary} (${i.detail})`).join("\n") +
+      "\n",
+  );
+}
 
 const shutdown = async () => {
   await hub.close();

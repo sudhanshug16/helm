@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   MAX_APPROVAL_IMAGE_BYTES,
@@ -27,7 +27,7 @@ function blobPathFor(dataDir: string, sha256: string): string {
 
 /**
  * Validate `raw` as a real PNG/JPEG/WebP data URI within `maxBytes`, persist the
- * raw bytes by SHA-256 hash, and return its canonical `/api/images/<sha256>` path.
+ * raw bytes atomically by SHA-256 hash, and return its canonical `/api/images/<sha256>` path.
  * Returns `null` if `raw` is not a valid safe raster image (e.g. SVG, GIF, URL, or oversized).
  */
 export function storeSafeImageBlob(
@@ -39,9 +39,17 @@ export function storeSafeImageBlob(
   if (!decoded) return null;
   const hash = createHash("sha256").update(decoded.bytes).digest("hex");
   const dest = blobPathFor(ctx.dataDir, hash);
-  if (!existsSync(dest)) {
+  const existingValid = existsSync(dest) && readSafeImageBlob(ctx, hash) !== null;
+  if (!existingValid) {
     mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-    writeFileSync(dest, decoded.bytes, { mode: 0o600 });
+    const tmp = `${dest}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, decoded.bytes, { mode: 0o600 });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, dest);
+    } finally {
+      if (existsSync(tmp)) rmSync(tmp, { force: true });
+    }
   }
   return { hash, path: hubImageBlobPath(hash), mime: decoded.mime, sizeBytes: decoded.bytes.byteLength };
 }

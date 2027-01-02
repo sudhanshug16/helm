@@ -612,8 +612,8 @@ describe("Setup 3-way merge with hidden admin-only items, merged lock checks, an
     const oldAt = new Date(now - 31 * 24 * 3_600_000).toISOString();
     const recentAt = new Date(now - 5 * 24 * 3_600_000).toISOString();
 
-    hub.store.putIdempotencyRecord("app.share", "u1", "req_old", 201, '{"ok":true}', oldAt);
-    hub.store.putIdempotencyRecord("app.share", "u1", "req_recent", 201, '{"ok":true}', recentAt);
+    hub.store.putIdempotencyRecord("app.share", "u1", "req_old", 201, '{"ok":true}', "hash_old", oldAt);
+    hub.store.putIdempotencyRecord("app.share", "u1", "req_recent", 201, '{"ok":true}', "hash_recent", recentAt);
 
     const pruned = hub.store.pruneIdempotencyRecords(now);
     expect(pruned).toBe(1);

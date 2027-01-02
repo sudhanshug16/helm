@@ -297,7 +297,7 @@ const SCRIPT = `
   // Company setup tab state.
   var setup = { loading: false, error: "", offline: false, release: 0, at: null, author: null, words: "", saved: [], draft: [], peopleCounts: { everybody: 0, byRole: {} }, canEdit: false, canLock: false, releases: [], releasesLoading: false, candidates: [], candidatesLoading: false, candidatesError: "", pickerOpen: false, pickerTab: "mine", pickerSearch: "", pickerKind: "all", newItemKind: "site", reviewOpen: false, confirmRemovals: false, releaseWords: "", releaseError: "", releasing: false, previewOpen: false, previewRole: "person", search: "", groupFilter: "all", whoFilter: "all", editOpen: {}, expandedGroups: {}, rollbackConfirm: null, step2Visited: false, notice: "", loaded: false };
   // Company apps & approvals tab state.
-  var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
+  var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], shotData: {}, isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
   // People tab state (filter, offboarding panel, cached users/people/apps).
   var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], error: "", offline: false };
   var root = document.getElementById("app");
@@ -567,6 +567,7 @@ const SCRIPT = `
       var approvals = Array.isArray(o.pendingApprovals) ? o.pendingApprovals : [];
       var openIssues = Array.isArray(o.openIssueItems) ? o.openIssueItems : [];
       var notJoined = Array.isArray(o.peopleNotJoined) ? o.peopleNotJoined : [];
+      var startupIssues = Array.isArray(o.startupIssues) ? o.startupIssues : [];
       var step1Done = !!company.configured;
       var step2Done = !!setupInfo.hasCompanyTool;
       var step3Done = !!(setupInfo.release > 0 && setupInfo.itemCount > 0);
@@ -574,6 +575,19 @@ const SCRIPT = `
       var doneCount = (step1Done ? 1 : 0) + (step2Done ? 1 : 0) + (step3Done ? 1 : 0) + (step4Done ? 1 : 0);
       var allDone = doneCount === 4;
       var html = "";
+
+      if (startupIssues.length > 0) {
+        html += '<div class="card" style="margin-bottom:14px;border-color:rgba(255,138,138,0.55);background:var(--danger-soft)" role="alert">' +
+          '<div class="head"><span class="badge danger">Startup check needs attention</span><span class="spacer"></span><span class="muted" style="font-size:12px">Other Hub features are still running</span></div>' +
+          '<div class="body" style="display:grid;gap:8px">' +
+            startupIssues.map(function (it) {
+              return '<div><strong>' + esc(it.summary || "Startup check failed.") + '</strong>' +
+                (it.detail ? '<div class="mono muted" style="font-size:12px;margin-top:2px;overflow-wrap:anywhere">' + esc(it.detail) + "</div>" : "") +
+              "</div>";
+            }).join("") +
+            '<div class="dim" style="font-size:12.5px">Check the server log and restart the Hub once the underlying problem is fixed.</div>' +
+          "</div></div>";
+      }
 
       if (!allDone) {
         var nextStep = !step1Done ? 1 : !step2Done ? 2 : !step3Done ? 3 : 4;
@@ -672,7 +686,7 @@ const SCRIPT = `
           html += '<div style="margin-bottom:14px">' + companyProfileEditorHtml(company) + "</div>";
         }
 
-        var needsAnything = approvals.length > 0 || (o.openIssues || 0) > 0 || notJoined.length > 0;
+        var needsAnything = approvals.length > 0 || (o.openIssues || 0) > 0 || notJoined.length > 0 || startupIssues.length > 0;
         if (!needsAnything) {
           html += '<div class="card"><div class="body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
             '<span class="badge ok">All clear</span>' +
@@ -1489,6 +1503,33 @@ const SCRIPT = `
     }
   }
 
+  function hydrateApprovalShots(approvals) {
+    if (!state.key || typeof fetch !== "function" || typeof FileReader !== "function") return;
+    var keyAtStart = state.key;
+    (approvals || []).forEach(function (appr) {
+      (appr.screenshots || []).forEach(function (src) {
+        if (!/^\\/api\\/images\\/[0-9a-f]{64}$/.test(String(src || "")) || appsSt.shotData[src]) return;
+        appsSt.shotData[src] = "";
+        fetch(src, { headers: { Authorization: "Bearer " + keyAtStart } })
+          .then(function (r) { return r.ok ? r.blob() : null; })
+          .then(function (blob) {
+            if (!blob || state.key !== keyAtStart) return;
+            var reader = new FileReader();
+            reader.onload = function () {
+              if (state.key !== keyAtStart) return;
+              var safe = HelmApps.safeImgSrc(reader.result);
+              if (safe) {
+                appsSt.shotData[src] = safe;
+                paintApps();
+              }
+            };
+            reader.readAsDataURL(blob);
+          })
+          .catch(function () {});
+      });
+    });
+  }
+
   async function loadAppsData() {
     appsSt.loading = true;
     appsSt.error = "";
@@ -1506,6 +1547,7 @@ const SCRIPT = `
       var res = await Promise.all(reqs);
       appsSt.apps = res[0].items || [];
       appsSt.approvals = res[1].items || [];
+      hydrateApprovalShots(appsSt.approvals);
       if (res[2] && res[2].users) {
         appsSt.possibleOwners = res[2].users
           .filter(function (u) { return !u.disabled && (u.role === "admin" || u.role === "editor"); })
@@ -2317,7 +2359,9 @@ const SCRIPT = `
         var appr = appsSt.approvals.find(function (a) { return a.id === el.dataset.approval; });
         var idx = Number(el.dataset.shotIdx || 0);
         if (appr && appr.screenshots && appr.screenshots[idx]) {
-          appsSt.lightbox = { title: appr.name + " \u2014 Picture from the author (" + (idx + 1) + ")", src: HelmApps.safeImgSrc(appr.screenshots[idx]) };
+          var rawShot = appr.screenshots[idx];
+          var resolvedShot = (appsSt.shotData && appsSt.shotData[rawShot]) ? appsSt.shotData[rawShot] : rawShot;
+          appsSt.lightbox = { title: appr.name + " \u2014 Picture from the author (" + (idx + 1) + ")", src: HelmApps.safeImgSrc(resolvedShot) };
           paintApps();
         }
         return;
@@ -2500,7 +2544,7 @@ const SCRIPT = `
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         userNames = {};
         setup.saved = []; setup.draft = []; setup.releases = []; setup.candidates = []; setup.loaded = false; setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; setup.notice = "";
-        appsSt.apps = []; appsSt.approvals = []; appsSt.openDrawer = {}; appsSt.releasesByApp = {}; appsSt.decisionDraft = {}; appsSt.lightbox = null;
+        appsSt.apps = []; appsSt.approvals = []; appsSt.shotData = {}; appsSt.openDrawer = {}; appsSt.releasesByApp = {}; appsSt.decisionDraft = {}; appsSt.lightbox = null;
         peopleSt.users = []; peopleSt.people = []; peopleSt.apps = []; peopleSt.offboardOpen = {};
         return renderLogin();
       }

@@ -104,7 +104,7 @@ describe("starting on the database of an earlier Hub", () => {
     expect(store.raw.query("SELECT name FROM sqlite_master WHERE name LIKE 'hub_event_c%'").all()).toEqual([]);
   });
 
-  test("a v0.2.25 Hub database (version 17) runs migrations 18, 19, and 20 in order and keeps everything in it, carrying over old template and shared repo", async () => {
+  test("a v0.2.25 Hub database (version 17) runs migrations 18..21 in order and keeps everything in it, carrying over old template and shared repo", async () => {
     const dir = tempDir(), file = join(dir, "hub.db"), raw = new Database(file, { create: true }), at = "2026-12-20T09:00:00.000Z";
     raw.exec("PRAGMA foreign_keys = ON");
     for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 17)) raw.exec(m.sql);
@@ -158,13 +158,13 @@ describe("starting on the database of an earlier Hub", () => {
     cleanups.push(() => hub.close());
     const store = hub.store;
 
-    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: 20 });
+    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: HUB_MIGRATIONS.at(-1)!.version });
     expect(store.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(store.getUser("usr_1")).toMatchObject({ email: "a@b.test", name: "Alice" });
     expect(store.listWebhooks("usr_1").map((w) => w.id)).toEqual(["whk_1"]);
     expect(store.waitingEvents("usr_1", 10).events.map((e) => e.id)).toEqual(["evt_3"]);
     expect(store.recentEvents("usr_1", 10).map((e) => [e.id, e.doneAt])).toEqual([["evt_3", null], ["evt_2", at], ["evt_1", at]]);
-    // Migrations 18 (`hub_run_*`), 19 (`hub_event_c*` dropped), and 20 (`hub_apps`, `hub_setup_releases`, `hub_idempotency`) took effect cleanly.
+    // Migrations 18 (`hub_run_*`), 19 (`hub_event_c*` dropped), 20 (`hub_apps`, `hub_setup_releases`, `hub_idempotency`), and 21 (`hub_idempotency.request_hash`) took effect cleanly.
     const tables = (store.raw.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name);
     expect(tables).toContain("hub_run_pods");
     expect(tables).toContain("hub_runs");
@@ -173,6 +173,8 @@ describe("starting on the database of an earlier Hub", () => {
     expect(tables).toContain("hub_releases");
     expect(tables).toContain("hub_setup_releases");
     expect(tables).toContain("hub_idempotency");
+    const idemCols = (store.raw.query("PRAGMA table_info(hub_idempotency)").all() as { name: string }[]).map((c) => c.name);
+    expect(idemCols).toContain("request_hash");
     expect(tables).not.toContain("hub_event_claims");
     expect(tables).not.toContain("hub_event_cursors");
 
