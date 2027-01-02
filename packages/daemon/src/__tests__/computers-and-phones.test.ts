@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +15,7 @@ import {
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { issueApiKey } from "../../../hub/src/auth";
 import { REPLICATED_DEVICE_PREFIX } from "../mesh/pairing";
+import { storeOwnerToken } from "../config";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
@@ -41,6 +42,10 @@ async function startPod(name: string, opts: Parameters<typeof startDaemon>[0] = 
   });
   started.push(d);
   return d;
+}
+
+function rpcWithLiveOwner<T = any>(pod: TestDaemon, method: string, params: Record<string, unknown> = {}): Promise<T> {
+  return pod.rpc(method, params, { authorization: `Bearer ${pod.daemon.config.ownerToken}` }) as Promise<T>;
 }
 
 async function exchange(baseUrl: string, body: Record<string, unknown>) {
@@ -279,16 +284,16 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     expect(afterBack.find((d) => d.id === phoneB.deviceId)).toBeUndefined();
   });
 
-  test("old pairing with the full mesh key is detected and shown as legacyFullAccess", async () => {
-    const sharedMeshToken = "hmt_legacy_full_access_phone_token_1234567890";
-    const air = await startPod("MacBook Air", { config: { meshToken: sharedMeshToken } });
+  test("old pairing with the full owner key is detected and shown as legacyFullAccess", async () => {
+    const air = await startPod("MacBook Air");
+    const ownerToken = air.daemon.config.ownerToken;
 
-    // Simulate an old mobile app calling /api/rpc with `id: "mobile-..."` and the full mesh token.
+    // Simulate an old mobile app calling /api/rpc with `id: "mobile-..."` and the computer's main key (ownerToken).
     const rpcRes = await fetch(`${air.url}/api/rpc`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: `Bearer ${sharedMeshToken}`,
+        authorization: `Bearer ${ownerToken}`,
       },
       body: JSON.stringify({ id: "mobile-1735790000-1", method: "system.health", params: {} }),
     });
@@ -353,5 +358,313 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     expect(selfRename.body.ok).toBe(true);
     const listedAfter = DaemonSystemMethods["mesh.devices.list"].output.parse(await bobDaemon.rpc("mesh.devices.list")).devices;
     expect(listedAfter.find((d) => d.id === p1.deviceId)?.name).toBe("Bob OnePlus");
+  });
+
+  test("signing out an old full-access pairing rotates ownerToken, closes open old-phone /ws immediately, and keeps browser pages, code phones, mesh peers, Blood app, CLI, and running agent MCP sessions working", async () => {
+    const dataDir = tempDir("helm-legacy-signout-");
+    const pod = await startPod("MacBook Air", {
+      config: { dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: undefined, chromeToken: undefined },
+      pairingRateLimit: { baseDelayMs: 0, maxDelayMs: 0, maxFailuresPerIp: 20 },
+    });
+    const oldToken = pod.daemon.config.ownerToken;
+    const meshToken = pod.daemon.config.meshToken;
+    const chromeToken = pod.daemon.config.chromeToken;
+    const wsBase = pod.url.replace(/^http/, "ws");
+    const openWs = (url: string, opts?: ConstructorParameters<typeof WebSocket>[1]) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(url, opts);
+        const t = setTimeout(() => reject(new Error(`ws open timeout: ${url}`)), 4_000);
+        ws.onopen = () => { clearTimeout(t); resolve(ws); };
+        ws.onerror = () => { clearTimeout(t); reject(new Error(`ws open error: ${url}`)); };
+      });
+    const waitClose = (ws: WebSocket) =>
+      new Promise<{ code: number; reason: string }>((resolve, reject) => {
+        if (ws.readyState === WebSocket.CLOSED) return resolve({ code: 0, reason: "" });
+        const t = setTimeout(() => reject(new Error("ws close timeout")), 4_000);
+        ws.onclose = (ev) => { clearTimeout(t); resolve({ code: ev.code, reason: ev.reason }); };
+      });
+
+    // 1. Old phone connects over /ws with old ownerToken -> appears as legacyFullAccess row.
+    const oldPhoneWs = await openWs(
+      `${wsBase}/ws?token=${encodeURIComponent(oldToken)}&clientId=mob_legacy_1&clientKind=mobile&clientVersion=0.1.5&clientPlatform=android&clientHostname=Old%20Pixel`,
+    );
+    const oldPhoneClosed = waitClose(oldPhoneWs);
+
+    // 2. Code-paired phone connects over /ws with its own `hp_` token.
+    const ticket = await rpcWithLiveOwner(pod, "mesh.ticket.create", { kind: "phone" });
+    const codePhone = PairExchangeResult.parse(
+      (await exchange(pod.url, { ticket: parsePhonePairInput(ticket.code)!.ticket, deviceName: "New OnePlus", kind: "phone" })).json,
+    );
+    const codePhoneWs = await openWs(`${wsBase}/ws?token=${encodeURIComponent(codePhone.token)}`);
+
+    // 3. Another own computer connects over /ws with `meshToken`.
+    const peerWs = await openWs(`${wsBase}/ws?token=${encodeURIComponent(meshToken)}`);
+
+    // 4. Local browser page connects over tokenless own-page loopback /ws/events.
+    const pageWs = await openWs(`${wsBase}/ws/events`, { headers: { origin: pod.url } } as never);
+
+    // 5. Blood app connects over /ws/desktop with `hello { token: oldToken }`.
+    const desktopWs = await openWs(`${wsBase}/ws/desktop`);
+    const desktopReady = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("desktop ready timeout")), 4_000);
+      desktopWs.onmessage = (ev) => {
+        if (JSON.parse(String(ev.data)).type === "ready") { clearTimeout(t); resolve(); }
+      };
+    });
+    desktopWs.send(JSON.stringify({ type: "hello", token: oldToken, version: "0.2.27", platform: "darwin" }));
+    await desktopReady;
+    const desktopClosed = waitClose(desktopWs);
+
+    // 6. Running agent MCP session initializes on loopback with oldToken and gets `mcp-session-id`.
+    const mcpInit = await fetch(`${pod.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+    });
+    expect(mcpInit.status).toBe(200);
+    const mcpSessionId = mcpInit.headers.get("mcp-session-id")!;
+    expect(mcpSessionId).toBeTruthy();
+
+    // Confirm legacy phone is listed BEFORE sign-out.
+    const beforeDevices = DaemonSystemMethods["mesh.devices.list"].output.parse(await rpcWithLiveOwner(pod, "mesh.devices.list")).devices;
+    const legacy = beforeDevices.find((d) => d.legacyFullAccess);
+    expect(legacy).toBeDefined();
+    expect(legacy?.name).toBe("Old Pixel");
+
+    // Security: code-paired phone, agent (/mcp), and cross-origin page CANNOT sign out the old pairing!
+    const phoneAttempt = await pod.rpcRaw("mesh.devices.remove", { id: legacy!.id }, { authorization: `Bearer ${codePhone.token}` });
+    expect(phoneAttempt.body.ok).toBe(false);
+    expect(phoneAttempt.body.error?.code).toBe("forbidden");
+
+    const agentAttempt = await fetch(`${pod.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}`, "mcp-session-id": mcpSessionId },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "mesh.devices.remove", arguments: { id: legacy!.id } } }),
+    });
+    const agentAttemptJson = (await agentAttempt.json()) as { error?: { code?: number } };
+    expect(agentAttemptJson.error?.code).toBe(-32602);
+
+    const crossOriginAttempt = await fetch(`${pod.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.app.example" },
+      body: JSON.stringify({ id: "x1", method: "mesh.devices.remove", params: { id: legacy!.id } }),
+    });
+    expect(crossOriginAttempt.status).toBe(401);
+    expect(pod.daemon.config.ownerToken).toBe(oldToken);
+
+    // Owner (from this computer's own page) signs out the old pairing -> rotates ownerToken!
+    const signOutRes = await fetch(`${pod.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: pod.url },
+      body: JSON.stringify({ id: "own-1", method: "mesh.devices.remove", params: { id: legacy!.id } }),
+    });
+    expect(signOutRes.status).toBe(200);
+    const signOutBody = (await signOutRes.json()) as { ok: boolean; result?: { removed: boolean; devices: { id: string; legacyFullAccess?: boolean }[] } };
+    expect(signOutBody.ok).toBe(true);
+    expect(signOutBody.result?.removed).toBe(true);
+    // Old pairing row goes away immediately after rotation.
+    expect(signOutBody.result?.devices.find((d) => d.legacyFullAccess)).toBeUndefined();
+
+    // credentials.json on disk now has the new ownerToken, keeping chromeToken and meshToken intact.
+    const newToken = pod.daemon.config.ownerToken;
+    expect(newToken).not.toBe(oldToken);
+    const stored = JSON.parse(readFileSync(join(dataDir, "credentials.json"), "utf8")) as {
+      ownerToken: string; chromeToken: string; meshToken: string;
+    };
+    expect(stored.ownerToken).toBe(newToken);
+    expect(stored.chromeToken).toBe(chromeToken);
+    expect(stored.meshToken).toBe(meshToken);
+
+    // Old phone's open /ws closed immediately!
+    const closed = await oldPhoneClosed;
+    expect(closed.code).toBe(4001);
+
+    // Old token is rejected everywhere immediately (RPC, Android events, new /ws, new /mcp initialize).
+    const oldRpc = await fetch(`${pod.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}` },
+      body: JSON.stringify({ id: "old-1", method: "system.health", params: {} }),
+    });
+    expect(oldRpc.status).toBe(401);
+    const oldAndroid = await fetch(`${pod.url}/api/events/android/commands`, {
+      headers: { authorization: `Bearer ${oldToken}` },
+    });
+    expect(oldAndroid.status).toBe(401);
+    const oldFreshMcp = await fetch(`${pod.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "initialize", params: {} }),
+    });
+    expect(oldFreshMcp.status).toBe(401);
+
+    // Code-paired phone, other own computer (meshToken), and local browser page ALL stay open and working!
+    expect(codePhoneWs.readyState).toBe(WebSocket.OPEN);
+    expect(peerWs.readyState).toBe(WebSocket.OPEN);
+    expect(pageWs.readyState).toBe(WebSocket.OPEN);
+    const codePhoneRpc = await pod.rpcRaw("system.health", {}, { authorization: `Bearer ${codePhone.token}` });
+    expect(codePhoneRpc.status).toBe(200);
+    const peerRpc = await pod.rpcRaw("system.health", {}, { authorization: `Bearer ${meshToken}` });
+    expect(peerRpc.status).toBe(200);
+    const pageRpc = await fetch(`${pod.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: pod.url },
+      body: JSON.stringify({ id: "page-2", method: "system.health", params: {} }),
+    });
+    expect(pageRpc.status).toBe(200);
+
+    // Blood app's /ws/desktop closed with 4007 and immediately reconnects cleanly using the new token from credentials.json!
+    expect((await desktopClosed).code).toBe(4007);
+    const desktopWs2 = await openWs(`${wsBase}/ws/desktop`);
+    const desktopReady2 = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("desktop2 ready timeout")), 4_000);
+      desktopWs2.onmessage = (ev) => {
+        if (JSON.parse(String(ev.data)).type === "ready") { clearTimeout(t); resolve(); }
+      };
+    });
+    desktopWs2.send(JSON.stringify({ type: "hello", token: stored.ownerToken, version: "0.2.27", platform: "darwin" }));
+    await desktopReady2;
+
+    // CLI / new callers using stored.ownerToken work immediately.
+    const cliRpc = await pod.rpcRaw("system.health", {}, { authorization: `Bearer ${stored.ownerToken}` });
+    expect(cliRpc.status).toBe(200);
+
+    // Running agent's existing loopback MCP session keeps working across rotation without breaking the turn!
+    const mcpTools = await fetch(`${pod.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}`, "mcp-session-id": mcpSessionId },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    });
+    expect(mcpTools.status).toBe(200);
+    const mcpToolsJson = (await mcpTools.json()) as { result?: { tools?: unknown[] } };
+    expect(Array.isArray(mcpToolsJson.result?.tools)).toBe(true);
+
+    // And live `acp` options now expose the rotated ownerToken for future turns!
+    expect((pod.daemon.runtime.acp as unknown as { opts: { ownerToken: string } }).opts.ownerToken).toBe(newToken);
+
+    codePhoneWs.close();
+    peerWs.close();
+    pageWs.close();
+    desktopWs2.close();
+  });
+
+  test("remote sign-out of an old pairing: online computer rotates at once; offline computer stays pending until it syncs and rotates", async () => {
+    const dirA = tempDir("helm-leg-a-");
+    const dirB = tempDir("helm-leg-b-");
+    const air = await startPod("MacBook Air", { config: { dataDir: dirA, dbPath: join(dirA, "helm.db"), ownerToken: undefined } });
+    const studio = await startPod("Mac Studio", { config: { dataDir: dirB, dbPath: join(dirB, "helm.db"), ownerToken: undefined } });
+
+    const pairTicket = await rpcWithLiveOwner(air, "mesh.ticket.create", { kind: "computer" });
+    await rpcWithLiveOwner(studio, "mesh.add_peer", { pairCode: pairTicket.code });
+
+    // Record an old full-access phone on Studio (using Studio's ownerToken).
+    const studioOldToken = studio.daemon.config.ownerToken;
+    const oldWs = await new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(
+        `${studio.url.replace(/^http/, "ws")}/ws?token=${encodeURIComponent(studioOldToken)}&clientId=mob_s_old&clientKind=mobile&clientVersion=0.1.5&clientPlatform=android&clientHostname=Old%20Studio%20Phone`,
+      );
+      ws.onopen = () => resolve(ws);
+      ws.onerror = () => reject(new Error("ws failed"));
+    });
+    const oldWsClosed = new Promise<number>((resolve) => {
+      oldWs.onclose = (ev) => resolve(ev.code);
+    });
+
+    await rpcWithLiveOwner(studio, "mesh.sync");
+    await rpcWithLiveOwner(air, "mesh.sync");
+
+    const airBefore = DaemonSystemMethods["mesh.devices.list"].output.parse(await rpcWithLiveOwner(air, "mesh.devices.list")).devices;
+    const studioLegacy = airBefore.find((d) => d.legacyFullAccess && d.podId === studio.daemon.core.podId);
+    expect(studioLegacy).toBeDefined();
+
+    // Case 1: Online remote sign-out from Air -> Studio rotates its ownerToken immediately, drops oldWs, row vanishes on both!
+    const rmOnline = DaemonSystemMethods["mesh.devices.remove"].output.parse(await rpcWithLiveOwner(air, "mesh.devices.remove", { id: studioLegacy!.id }));
+    expect(rmOnline.pending).toBeUndefined();
+    expect(rmOnline.devices.find((d) => d.id === studioLegacy!.id)).toBeUndefined();
+    expect(studio.daemon.config.ownerToken).not.toBe(studioOldToken);
+    expect(await oldWsClosed).toBe(4001);
+    expect((await studio.rpcRaw("system.health", {}, { authorization: `Bearer ${studioOldToken}` })).status).toBe(401);
+
+    // Case 2: Offline remote sign-out from Air -> pending while Studio is down, then rotates automatically when Studio comes back & syncs!
+    const studioToken2 = studio.daemon.config.ownerToken;
+    const legacyCall2 = await fetch(`${studio.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${studioToken2}`, "x-helm-device-name": "Offline Old Phone" },
+      body: JSON.stringify({ id: "mobile-off-1", method: "system.health", params: {} }),
+    });
+    expect(legacyCall2.status).toBe(200);
+    await rpcWithLiveOwner(studio, "mesh.sync");
+    await rpcWithLiveOwner(air, "mesh.sync");
+
+    const studioLegacy2 = DaemonSystemMethods["mesh.devices.list"].output
+      .parse(await rpcWithLiveOwner(air, "mesh.devices.list"))
+      .devices.find((d) => d.legacyFullAccess && d.podId === studio.daemon.core.podId)!;
+    expect(studioLegacy2).toBeDefined();
+
+    // Take Studio offline.
+    await studio.stop();
+
+    const rmOffline = DaemonSystemMethods["mesh.devices.remove"].output.parse(await rpcWithLiveOwner(air, "mesh.devices.remove", { id: studioLegacy2.id }));
+    expect(rmOffline.pending).toBe(true);
+    expect(rmOffline.pendingPodId).toBe(studio.daemon.core.podId);
+    // Row stays visible with pendingRemoval while Studio's old key still works.
+    expect(rmOffline.devices.find((d) => d.id === studioLegacy2.id)?.pendingRemoval).toBe(true);
+
+    // Bring Studio back online on the same dataDir (starts with studioToken2 from credentials.json, then syncs with Air).
+    const studioBack = await startPod("Mac Studio", {
+      config: { dataDir: dirB, dbPath: join(dirB, "helm.db"), ownerToken: undefined, meshToken: undefined },
+    });
+    expect(studioBack.daemon.config.ownerToken).toBe(studioToken2);
+    await rpcWithLiveOwner(air, "mesh.sync");
+    await rpcWithLiveOwner(studioBack, "mesh.sync");
+    await rpcWithLiveOwner(air, "mesh.sync");
+
+    // Studio automatically rotated its ownerToken upon receiving the replicated revocation!
+    expect(studioBack.daemon.config.ownerToken).not.toBe(studioToken2);
+    expect((await studioBack.rpcRaw("system.health", {}, { authorization: `Bearer ${studioToken2}` })).status).toBe(401);
+    const airFinal = DaemonSystemMethods["mesh.devices.list"].output.parse(await rpcWithLiveOwner(air, "mesh.devices.list")).devices;
+    expect(airFinal.find((d) => d.id === studioLegacy2.id)).toBeUndefined();
+    const studioFinal = DaemonSystemMethods["mesh.devices.list"].output.parse(await rpcWithLiveOwner(studioBack, "mesh.devices.list")).devices;
+    expect(studioFinal.find((d) => d.id === studioLegacy2.id)).toBeUndefined();
+  });
+
+  test("crash safety: failed write keeps old key working; crash after writing new credentials.json recovers on restart with new key and clears stale old-pairing row", async () => {
+    const dir = tempDir("helm-crash-rot-");
+    const pod1 = await startPod("Crash Test Mac", { config: { dataDir: dir, dbPath: join(dir, "helm.db"), ownerToken: undefined } });
+    const oldToken = pod1.daemon.config.ownerToken;
+
+    // Record an old pairing while oldToken is active.
+    const r = await fetch(`${pod1.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${oldToken}`, "x-helm-device-name": "Old Crash Phone" },
+      body: JSON.stringify({ id: "mobile-crash-1", method: "system.health", params: {} }),
+    });
+    expect(r.status).toBe(200);
+    const legacy = DaemonSystemMethods["mesh.devices.list"].output.parse(await rpcWithLiveOwner(pod1, "mesh.devices.list")).devices.find((d) => d.legacyFullAccess)!;
+    expect(legacy).toBeDefined();
+
+    // Crash BEFORE rename: make dataDir read-only so writing credentials.json fails -> old key MUST still work!
+    chmodSync(dir, 0o500);
+    try {
+      const failed = await pod1.rpcRaw("mesh.devices.remove", { id: legacy.id }, { authorization: `Bearer ${oldToken}` });
+      expect(failed.body.ok).toBe(false);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(pod1.daemon.config.ownerToken).toBe(oldToken);
+    expect((await pod1.rpcRaw("system.health", {}, { authorization: `Bearer ${oldToken}` })).status).toBe(200);
+    expect(DaemonSystemMethods["mesh.devices.list"].output.parse(await rpcWithLiveOwner(pod1, "mesh.devices.list")).devices.find((d) => d.id === legacy.id)).toBeDefined();
+
+    // Crash AFTER writing new credentials.json and BEFORE pairing.sqlite revoked the row:
+    await pod1.stop();
+    const newToken = "new_crash_recovered_owner_token_1234567890";
+    storeOwnerToken(dir, newToken);
+
+    // Restart on the same dataDir -> new key works immediately, old key is rejected, and stale legacy row is auto-cleared!
+    const pod2 = await startPod("Crash Test Mac", { config: { dataDir: dir, dbPath: join(dir, "helm.db"), ownerToken: undefined } });
+    expect(pod2.daemon.config.ownerToken).toBe(newToken);
+    expect((await pod2.rpcRaw("system.health", {}, { authorization: `Bearer ${newToken}` })).status).toBe(200);
+    expect((await pod2.rpcRaw("system.health", {}, { authorization: `Bearer ${oldToken}` })).status).toBe(401);
+    const afterRestart = DaemonSystemMethods["mesh.devices.list"].output.parse(await rpcWithLiveOwner(pod2, "mesh.devices.list")).devices;
+    expect(afterRestart.find((d) => d.legacyFullAccess)).toBeUndefined();
   });
 });

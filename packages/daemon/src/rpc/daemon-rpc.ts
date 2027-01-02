@@ -176,10 +176,15 @@ export const DaemonMethods = {
   "mesh.ticket.cancel": system(DaemonSystemMethods["mesh.ticket.cancel"], (p, d) => d.cancelPairingTicket(p.ticketId)),
   "mesh.devices.list": system(DaemonSystemMethods["mesh.devices.list"], (_p, d) => ({ devices: d.listPairedDevices() })),
   "mesh.devices.remove": system(DaemonSystemMethods["mesh.devices.remove"], (p, d, ctx) => {
-    if (ctx.callerKind === "phone" && (!ctx.deviceId || p.id !== ctx.deviceId)) {
-      throw new HelmError("forbidden", "A phone can only remove itself.");
+    if (ctx.callerKind === "phone") {
+      if (d.pairingStore.getDeviceMeta(p.id).legacyFullAccess) {
+        throw new HelmError("forbidden", "Only a computer can sign out old pairings.");
+      }
+      if (!ctx.deviceId || p.id !== ctx.deviceId) {
+        throw new HelmError("forbidden", "A phone can only remove itself.");
+      }
     }
-    return d.removePairedDevice(p.id);
+    return d.removePairedDevice(p.id, ctx.requestController);
   }),
   "mesh.devices.rename": system(DaemonSystemMethods["mesh.devices.rename"], (p, d, ctx) => {
     if (ctx.callerKind === "phone") {

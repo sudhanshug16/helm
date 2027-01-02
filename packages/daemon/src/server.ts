@@ -91,12 +91,12 @@ import { registerCoreTools } from "./agents/tools";
 import { OldMemoryKeeper } from "./memory/old-memory";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
-import { authenticateMesh, authenticateOwnerInfo, isAllowedOrigin, isLoopbackAddress, isLoopbackHost, type CallerKind, type OwnerAuthResult } from "./auth";
+import { authenticateMesh, authenticateOwnerInfo, bearerOf, isAllowedOrigin, isLoopbackAddress, isLoopbackHost, type AuthSource, type CallerKind, type OwnerAuthResult } from "./auth";
 import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
-import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
+import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, storeOwnerToken, type DaemonConfig, type DaemonConfigInput } from "./config";
 import { ChatTitler } from "./agents/chat-titler";
 import { InternalEvents } from "./events/internal-events";
 import { GithubConnector } from "./events/connectors/github";
@@ -134,6 +134,7 @@ import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
 import { DEFAULT_MAX_BODY_BYTES, limitBody, readJson } from "./util/body-limit";
+import { randomToken, safeEqual } from "./util/crypto";
 import { compressReply } from "./util/compress-reply";
 import { lockDataFolder } from "./util/data-folder-lock";
 import { escapeHtml } from "./util/html";
@@ -229,7 +230,7 @@ export interface DaemonListener {
 
 type WsData =
   /** `local`: from this computer. */
-  | { kind: "events"; local: boolean; callerKind?: CallerKind; deviceId?: string; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
+  | { kind: "events"; local: boolean; callerKind?: CallerKind; authSource?: AuthSource; deviceId?: string; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "ardia" }
   /** Helm's former Chrome extension. */
   | { kind: "retired" }
@@ -329,6 +330,12 @@ export class HelmDaemon {
   readonly pairingRateLimiter: PairingRateLimiter;
   private readonly deviceSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
   private readonly deviceControllers = new Map<string, Set<AbortController>>();
+  /** Open `/ws` and `/ws/events` sockets authenticated with this computer's `ownerToken` (closed immediately on main-key rotation). */
+  private readonly ownerTokenSockets = new Set<ServerWebSocket<WsData>>();
+  /** Active HTTP requests authenticated with `ownerToken` (aborted immediately on main-key rotation, excluding the rotation request itself). */
+  private readonly ownerTokenControllers = new Set<AbortController>();
+  /** Retired `ownerToken`s accepted ONLY on loopback `/mcp` without `Origin` for already-running local agent turns/sessions. */
+  private readonly retiredAgentMcpTokens = new Set<string>();
   /** Every computer returned by Hub's `/api/mesh/announce` (including Hub-only cloud containers without `advertiseUrl`). */
   private readonly hubMeshPeers = new Map<string, HubMeshPeer>();
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
@@ -605,6 +612,7 @@ export class HelmDaemon {
       podId: this.core.podId,
       now: () => this.core.clock().getTime(),
       replicatedSettings: this.core.settings,
+      currentOwnerTokenHash: () => hashPairingKey(this.config.ownerToken),
     });
     this.pairingRateLimiter = new PairingRateLimiter({
       now: () => this.core.clock().getTime(),
@@ -681,8 +689,16 @@ export class HelmDaemon {
         if (key.startsWith(REPLICATED_REVOKED_PREFIX)) {
           const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
           if (revokedDeviceId) {
-            this.pairingStore.applyReplicatedRevocation(revokedDeviceId);
-            this.closeDeviceConnections(revokedDeviceId);
+            if (this.pairingStore.isLocalUnrevokedLegacyDevice(revokedDeviceId)) {
+              try {
+                this.rotateOwnerTokenForLegacySignOut();
+              } catch (e) {
+                this.logger.warn("failed to rotate main key for replicated old-pairing sign-out", { error: errorMessage(e) });
+              }
+            } else {
+              this.pairingStore.applyReplicatedRevocation(revokedDeviceId);
+              this.closeDeviceConnections(revokedDeviceId);
+            }
           }
         }
       }
@@ -940,13 +956,16 @@ export class HelmDaemon {
         for (const s of inventory) if (s.access !== "not_allowed" && s.auth !== "sign-in required" && !s.tools) this.mcpClients.warmTools(s.id);
         return inventory;
       },
-      acp: {
-        mcpUrl: () => `${this.url}/mcp`,
-        ownerToken: this.config.ownerToken,
-        clientVersion: HELMD_VERSION,
-        env,
-        access: this.harnessAccess,
-      },
+      acp: (() => {
+        const daemon = this;
+        return {
+          mcpUrl: () => `${daemon.url}/mcp`,
+          get ownerToken() { return daemon.config.ownerToken; },
+          clientVersion: HELMD_VERSION,
+          env,
+          access: daemon.harnessAccess,
+        };
+      })(),
     });
     const self = this;
     this.apps.sync.attach({
@@ -1041,6 +1060,13 @@ export class HelmDaemon {
     this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
     this.rpcHandlers = this.withChatTitles(createRpcHandlers(this.core));
     this.mcpServer = new McpServer(this.core, this.tools, (threadId) => this.runtime.acp?.toolContextFor(threadId));
+    if (this.pairingStore.hasPendingLegacyRotation()) {
+      try {
+        this.rotateOwnerTokenForLegacySignOut();
+      } catch (e) {
+        this.logger.warn("failed to complete pending main-key rotation on startup", { error: errorMessage(e) });
+      }
+    }
     this.app = this.buildApp();
   }
 
@@ -1517,40 +1543,113 @@ export class HelmDaemon {
     }
   }
 
-  /** Track an in-flight HTTP request belonging to a paired device so removing the device aborts it immediately. */
-  private trackDeviceSignal(deviceId: string | undefined, upstream?: AbortSignal): { signal: AbortSignal | undefined; release: () => void } {
-    if (!deviceId) return { signal: upstream, release: () => {} };
+  /** Track an in-flight HTTP request belonging to a paired device or owner-token caller so revocation/rotation aborts it immediately. */
+  private trackRequestSignal(
+    opts: { deviceId?: string; ownerToken?: boolean },
+    upstream?: AbortSignal,
+  ): { signal: AbortSignal | undefined; controller?: AbortController; release: () => void } {
+    if (!opts.deviceId && !opts.ownerToken) return { signal: upstream, release: () => {} };
     const ac = new AbortController();
     const onUpstream = () => ac.abort(upstream?.reason);
     if (upstream) {
       if (upstream.aborted) ac.abort(upstream.reason);
       else upstream.addEventListener("abort", onUpstream, { once: true });
     }
-    let set = this.deviceControllers.get(deviceId);
-    if (!set) {
-      set = new Set();
-      this.deviceControllers.set(deviceId, set);
+    if (opts.deviceId) {
+      let set = this.deviceControllers.get(opts.deviceId);
+      if (!set) {
+        set = new Set();
+        this.deviceControllers.set(opts.deviceId, set);
+      }
+      set.add(ac);
     }
-    set.add(ac);
+    if (opts.ownerToken) {
+      this.ownerTokenControllers.add(ac);
+    }
     return {
       signal: ac.signal,
+      controller: ac,
       release: () => {
         upstream?.removeEventListener("abort", onUpstream);
-        const cur = this.deviceControllers.get(deviceId);
-        cur?.delete(ac);
-        if (cur && cur.size === 0) this.deviceControllers.delete(deviceId);
+        if (opts.deviceId) {
+          const cur = this.deviceControllers.get(opts.deviceId);
+          cur?.delete(ac);
+          if (cur && cur.size === 0) this.deviceControllers.delete(opts.deviceId);
+        }
+        if (opts.ownerToken) {
+          this.ownerTokenControllers.delete(ac);
+        }
       },
     };
   }
 
-  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it (forwarding to the owning computer when remote). */
-  async removePairedDevice(id: string): Promise<{ ok: true; removed: boolean; pending?: boolean; pendingPodId?: PodId; devices: PairedDevice[] }> {
+  /**
+   * Rotate this computer's main key (`ownerToken`) so every phone paired the old way is signed out immediately.
+   *
+   * Ordering is crash-safe: `<dataDir>/credentials.json` is written atomically and flushed FIRST.
+   * - Crash before rename: old key remains intact on disk and keeps working on restart.
+   * - Crash after rename: new key is intact on disk, and on restart `PairingStore` sees the hash change
+   *   and clears every stale old-pairing row automatically.
+   * Never leaves the computer with no working key.
+   */
+  rotateOwnerTokenForLegacySignOut(excludeController?: AbortController): { rotated: true; revokedIds: string[] } {
+    const oldToken = this.config.ownerToken;
+    const newToken = randomToken();
+    storeOwnerToken(this.config.dataDir, newToken);
+
+    this.retiredAgentMcpTokens.add(oldToken);
+    this.config.ownerToken = newToken;
+    if (this.config.ownerTokenPinned) {
+      this.logger.warn("rotated main key (ownerToken), but HELM_TOKEN pins the old one at startup; update it to keep this after a restart");
+    }
+
+    // Cut off every open WebSocket and in-flight HTTP request authenticated with the old ownerToken.
+    for (const ws of [...this.ownerTokenSockets]) {
+      this.ownerTokenSockets.delete(ws);
+      try { ws.close(4001, "Main key rotated"); } catch { /* closing */ }
+    }
+    for (const ac of [...this.ownerTokenControllers]) {
+      if (ac === excludeController) continue;
+      this.ownerTokenControllers.delete(ac);
+      try { ac.abort(new Error("Main key rotated")); } catch { /* already aborted */ }
+    }
+    // Close `/ws/desktop` so the Blood app immediately reconnects with the new credentials.json token and updates helm.json.
+    this.appLink.disconnectForTokenRotation();
+    // Close any `/ws/chrome-ext` session authenticated with the old ownerToken (leaving `chromeToken` sessions untouched).
+    this.ardiaHub.disconnectByToken(oldToken);
+
+    const revokedIds = this.pairingStore.revokeAllLocalLegacyDevices();
+    if (this.hubSync.active) void this.hubSync.syncOps().catch(() => undefined);
+    this.logger.info("rotated main key to sign out old full-access pairings", { revokedCount: revokedIds.length });
+    return { rotated: true, revokedIds };
+  }
+
+  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it (rotating the main key for old full-access pairings, and forwarding to the owning computer when remote). */
+  async removePairedDevice(
+    id: string,
+    excludeController?: AbortController,
+  ): Promise<{ ok: true; removed: boolean; pending?: boolean; pendingPodId?: PodId; revokedIds?: string[]; devices: PairedDevice[] }> {
+    const meta = this.pairingStore.getDeviceMeta(id);
+    if (meta.found && meta.legacyFullAccess && meta.local) {
+      const { revokedIds } = this.rotateOwnerTokenForLegacySignOut(excludeController);
+      return {
+        ok: true as const,
+        removed: revokedIds.length > 0,
+        revokedIds,
+        devices: this.listPairedDevices(),
+      };
+    }
+
     const res = this.pairingStore.removeDevice(id);
     this.closeDeviceConnections(id);
     let pending = false;
     let pendingPodId: PodId | undefined;
+    let revokedIds: string[] | undefined;
 
     if (!res.local && res.podId && res.podId !== this.core.podId) {
+      if (res.legacyFullAccess) {
+        this.pairingStore.markRemoteLegacyPending(res.podId);
+      }
       const peerUrl =
         this.mesh.peerStates().find((p) => p.podId === res.podId)?.baseUrl ??
         this.core.listPods().pods.find((p) => p.id === res.podId)?.baseUrl ??
@@ -1569,9 +1668,13 @@ export class HelmDaemon {
             signal: AbortSignal.timeout(4_000),
           });
           if (remote.ok) {
-            const parsed = (await remote.json().catch(() => undefined)) as { ok?: boolean } | undefined;
+            const parsed = (await remote.json().catch(() => undefined)) as { ok?: boolean; result?: { revokedIds?: string[] } } | undefined;
             if (parsed?.ok) {
               this.pairingStore.ackRevocation(id, res.podId);
+              if (Array.isArray(parsed.result?.revokedIds)) {
+                revokedIds = parsed.result.revokedIds;
+                for (const rid of revokedIds) this.pairingStore.ackRevocation(rid, res.podId);
+              }
               confirmed = true;
             }
           }
@@ -1590,6 +1693,7 @@ export class HelmDaemon {
       ok: true as const,
       removed: res.removed,
       ...(pending ? { pending: true, pendingPodId } : {}),
+      ...(revokedIds ? { revokedIds } : {}),
       devices: this.listPairedDevices(),
     };
   }
@@ -2157,13 +2261,13 @@ export class HelmDaemon {
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
-      if (!auth.device && metadata.success && metadata.data.clientKind === "mobile") {
+      if (auth.authSource === "owner_token" && metadata.success && metadata.data.clientKind === "mobile") {
         this.pairingStore.recordLegacyFullAccessPhone({
           name: metadata.data.hostname,
           clientId: metadata.data.clientId,
         });
       }
-      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), callerKind: auth.callerKind, deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
+      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), callerKind: auth.callerKind, authSource: auth.authSource, deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -2252,6 +2356,9 @@ export class HelmDaemon {
       }
       set.add(ws);
     }
+    if (ws.data.kind === "events" && ws.data.authSource === "owner_token") {
+      this.ownerTokenSockets.add(ws);
+    }
     this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId, seq: this.hub.lastSeq });
   }
 
@@ -2338,6 +2445,9 @@ export class HelmDaemon {
         const set = this.deviceSockets.get(data.deviceId);
         set?.delete(ws);
         if (set && set.size === 0) this.deviceSockets.delete(data.deviceId);
+      }
+      if (data.authSource === "owner_token") {
+        this.ownerTokenSockets.delete(ws);
       }
       if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
     }
@@ -2824,13 +2934,16 @@ export class HelmDaemon {
       }
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
       const reqId = (body as { id?: unknown } | null)?.id;
-      if (!auth.device && typeof reqId === "string" && reqId.startsWith("mobile-") && c.req.header("authorization")) {
+      if (auth.authSource === "owner_token" && typeof reqId === "string" && reqId.startsWith("mobile-")) {
         this.pairingStore.recordLegacyFullAccessPhone({
           name: c.req.header("x-helm-device-name")?.trim() || undefined,
           clientId: clientId.success ? clientId.data : undefined,
         });
       }
-      const tracked = this.trackDeviceSignal(auth.device?.id, c.req.raw.signal);
+      const tracked = this.trackRequestSignal(
+        { deviceId: auth.device?.id, ownerToken: auth.authSource === "owner_token" },
+        c.req.raw.signal,
+      );
       let response;
       try {
         response = await handleRpc(this, body, {
@@ -2839,6 +2952,7 @@ export class HelmDaemon {
           actorName: "Owner",
           updateClientId: clientId.success ? clientId.data : undefined,
           signal: tracked.signal,
+          requestController: tracked.controller,
           local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
           callerKind: auth.callerKind,
           deviceId: auth.device?.id,
@@ -2873,9 +2987,33 @@ export class HelmDaemon {
 
     /* --------------------------------- MCP -------------------------------- */
     app.all("/mcp", async (c) => {
+      const loopback = isLoopbackAddress(c.env?.ip);
+      const bearer = bearerOf(c.req.raw);
       const gate = requireRoute(c, "ALL /mcp");
-      if (!gate.ok) return gate.res;
-      return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait);
+      if (gate.ok) {
+        return this.mcpServer.handle(
+          c.req.raw,
+          c.env?.allowSecretWait,
+          loopback && bearer ? { loopbackBearer: bearer } : {},
+        );
+      }
+      // Keep running local agent turns and already-open loopback MCP sessions alive across an owner-token rotation.
+      if (
+        gate.res.status === 401 &&
+        loopback &&
+        !c.req.header("origin") &&
+        bearer &&
+        [...this.retiredAgentMcpTokens].some((retired) => safeEqual(retired, bearer))
+      ) {
+        const threadId = c.req.header("x-helm-thread")?.trim();
+        const activeTurn = Boolean(threadId && this.runtime.acp?.toolContextFor(threadId)?.runId);
+        const sessionId = c.req.header("mcp-session-id")?.trim();
+        const activeSession = Boolean(sessionId && this.mcpServer.hasLoopbackSession(sessionId, bearer));
+        if (activeTurn || activeSession) {
+          return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait, { loopbackBearer: bearer });
+        }
+      }
+      return gate.res;
     });
 
     /* ------------------------------ Android ------------------------------- */
@@ -2883,7 +3021,7 @@ export class HelmDaemon {
       const gate = requireRoute(c, route, { requireBearer: true });
       if (!gate.ok) return { ok: false, res: gate.res };
       if ((c.req.header("x-helm-scope") ?? "owner") !== "owner") return { ok: false, res: unauthorized(c) };
-      if (!gate.auth.device) {
+      if (gate.auth.authSource === "owner_token") {
         this.pairingStore.recordLegacyFullAccessPhone({
           name: c.req.header("x-helm-device-name")?.trim() || undefined,
         });

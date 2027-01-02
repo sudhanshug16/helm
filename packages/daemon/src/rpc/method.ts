@@ -10,6 +10,8 @@ export type DaemonRpcContext = RpcContext & {
   local?: boolean;
   callerKind?: CallerKind;
   deviceId?: string;
+  /** In-flight AbortController for this HTTP request, so rotating the main key never aborts its own response. */
+  requestController?: AbortController;
 };
 
 export interface DaemonMethod<I extends z.ZodType = z.ZodType> {

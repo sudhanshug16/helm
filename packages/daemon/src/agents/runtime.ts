@@ -404,7 +404,22 @@ export class AgentRuntime {
       roleHere: (role: AgentRole) => AgentRole;
     },
   ) {
-    if (deps.acp) this.acp = new AcpRunner({ ...deps.acp, core: deps.core, hub: deps.hub, logger: deps.logger, resolveAttachment: deps.resolveAttachment, sameAgent: (runId) => this.sameAgent(runId) });
+    if (deps.acp) {
+      const acpOpts: AcpRunnerOptions = {
+        ...deps.acp,
+        core: deps.core,
+        hub: deps.hub,
+        logger: deps.logger,
+        resolveAttachment: deps.resolveAttachment,
+        sameAgent: (runId) => this.sameAgent(runId),
+      };
+      // Keep a live `ownerToken` getter (when provided) so rotating the main key flows to new turns without touching `acp/`.
+      const ownerDesc = Object.getOwnPropertyDescriptor(deps.acp, "ownerToken");
+      if (ownerDesc?.get) {
+        Object.defineProperty(acpOpts, "ownerToken", { enumerable: true, configurable: true, get: ownerDesc.get });
+      }
+      this.acp = new AcpRunner(acpOpts);
+    }
   }
 
   start(): void {
