@@ -1,0 +1,691 @@
+namespace helmd_blood
+
+priv const ALONE_WS_RING_CAP: u64 = 5_000u64
+priv const ALONE_WS_WAKE_TOKEN: u64 = 1u64
+priv const ALONE_WS_FIRST_TOKEN: u64 = 16u64
+
+pub struct EventRingEntry {
+    pub seq: i64
+    pub topic: str
+    pub event_type: str
+    pub wire_json: str
+}
+
+/// Encode an RFC 6455 unmasked server->client WebSocket frame (opcode 0x1 text, 0x8 close, 0x9 ping, 0xA pong).
+pub fn ws_encode_server_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let n = payload.len()
+    let hdr_len: u64 = if n < 126u64 { 2u64 } else if n <= 65535u64 { 4u64 } else { 10u64 }
+    let out = std.bytes.Bytes.with_capacity(hdr_len + n)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if n < 126u64 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_byte(((n >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(127u8)
+        out.push_byte(((n >> 56u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    out.push_bytes(payload)
+    out.view_of().to_vec()
+}
+
+pub fn ws_encode_text(text: str) -> Vec<u8> {
+    let bv = std.bytes.of_str(text)
+    ws_encode_server_frame(0x1u8, bv.view_of())
+}
+
+pub fn ws_encode_close(code: u16, reason: str) -> Vec<u8> {
+    let rb = std.bytes.of_str(reason)
+    let rv = rb.view_of()
+    let pay = std.bytes.Bytes.with_capacity(2u64 + rv.len())
+    pay.push_byte(((code >> 8u16) & 0xFFu16).to_u8())
+    pay.push_byte((code & 0xFFu16).to_u8())
+    pay.push_bytes(rv)
+    ws_encode_server_frame(0x8u8, pay.view_of())
+}
+
+priv struct DecodedWsFrame {
+    opcode: u8
+    payload: Vec<u8>
+    consumed: u64
+}
+
+/// Try to decode one RFC 6455 client->server frame from `buf[off..]`.
+priv fn ws_try_decode_frame(buf: [u8], off: u64) -> Option<DecodedWsFrame> {
+    let avail = if buf.len() > off { buf.len() - off } else { return .None }
+    if avail < 2u64 { return .None }
+    let b0 = buf[off]
+    let b1 = buf[off + 1u64]
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let pos = off + 2u64
+    let plen: u64 = if len7 < 126u64 {
+        len7
+    } else if len7 == 126u64 {
+        if avail < 4u64 { return .None }
+        let v = (buf[pos].to_u64() << 8u64) | buf[pos + 1u64].to_u64()
+        pos += 2u64
+        v
+    } else {
+        if avail < 10u64 { return .None }
+        let v: u64 = 0u64
+        for k in 0u64..8u64 {
+            v = (v << 8u64) | buf[pos + k].to_u64()
+        }
+        pos += 8u64
+        v
+    }
+    // Cap single incoming WS frame at 4 MiB
+    if plen > 4u64 * 1024u64 * 1024u64 { return .None }
+    let mask_len: u64 = if masked { 4u64 } else { 0u64 }
+    let total = (pos - off) + mask_len + plen
+    if avail < total { return .None }
+    let out = std.bytes.Bytes.with_capacity(plen)
+    if masked {
+        let m0 = buf[pos]
+        let m1 = buf[pos + 1u64]
+        let m2 = buf[pos + 2u64]
+        let m3 = buf[pos + 3u64]
+        let dpos = pos + 4u64
+        for i in 0u64..plen {
+            let mk = if (i & 3u64) == 0u64 { m0 } else if (i & 3u64) == 1u64 { m1 } else if (i & 3u64) == 2u64 { m2 } else { m3 }
+            out.push_byte(buf[dpos + i] ^ mk)
+        }
+    } else {
+        out.push_bytes(buf[pos..(pos + plen)])
+    }
+    .Some(DecodedWsFrame { opcode, payload: out.view_of().to_vec(), consumed: total })
+}
+
+priv fn topic_matches(topics: Vec<str>, topic: str, event_type: str) -> bool {
+    if topics.len() == 0u64 {
+        return event_type != "desktop.show_chat" && event_type != "desktop.show_page" && event_type != "desktop.show_tab"
+    }
+    for i in 0u64..topics.len() {
+        let t = topics[i].clone()
+        if t == topic || t == event_type || t == "*" { return true }
+    }
+    false
+}
+
+/// Thread-safe event ring + broadcast bus shared between HTTP handlers and the single `/ws` Poller thread.
+pub struct EventBusCore {
+    pub stream_id: str
+    pub pod_id: str
+    pub seq: i64
+    pub ring: Vec<EventRingEntry>
+}
+
+pub enum WsHubCmd {
+    AddClient {
+        raw_fd: i32
+        init_bytes: Vec<u8>
+        caller_kind: i32 // 0=owner, 1=computer, 2=phone
+        token: str
+        device_id: str
+    },
+    Broadcast {
+        topic: str
+        event_type: str
+        wire_json: str
+    },
+    DisconnectToken {
+        token: str
+        code: u16
+        reason: str
+    },
+    DisconnectDevice {
+        device_id: str
+        code: u16
+        reason: str
+    },
+}
+
+priv struct AloneWsClient {
+    token_id: u64
+    raw_fd: i32
+    caller_kind: i32
+    auth_token: str
+    device_id: str
+    subscribed: bool
+    topics: Vec<str>
+    rx_buf: Vec<u8>
+    tx_buf: Vec<u8>
+    tx_off: u64
+    closing: bool
+    dead: bool
+}
+
+priv fn alone_ws_queue_bytes(mut c: AloneWsClient, data: [u8]) {
+    if c.dead { return }
+    // Compact sent prefix if needed
+    if c.tx_off > 0u64 && c.tx_off >= c.tx_buf.len() {
+        c.tx_buf = []
+        c.tx_off = 0u64
+    }
+    if c.tx_buf.len() - c.tx_off + data.len() > 8u64 * 1024u64 * 1024u64 {
+        c.dead = true
+        return
+    }
+    for i in 0u64..data.len() {
+        c.tx_buf.push(data[i])
+    }
+}
+
+priv fn alone_ws_flush_tx(mut c: AloneWsClient) needs { std.sys.Net } {
+    while !c.dead && c.tx_off < c.tx_buf.len() {
+        let rem = c.tx_buf.len() - c.tx_off
+        let chunk = std.bytes.Bytes.with_capacity(if rem < 65536u64 { rem } else { 65536u64 })
+        let end = if c.tx_off + 65536u64 < c.tx_buf.len() { c.tx_off + 65536u64 } else { c.tx_buf.len() }
+        chunk.push_bytes(c.tx_buf.view_of()[c.tx_off..end])
+        let fd = std.os.from_raw(c.raw_fd)
+        let sres = try std.sys.Net.send_from(fd, chunk, 0u64)
+        let _ = std.os.into_raw(move fd)
+        match sres {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                c.tx_off += n
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    break
+                }
+                c.dead = true
+                break
+            },
+        }
+    }
+    if c.tx_off >= c.tx_buf.len() {
+        c.tx_buf = []
+        c.tx_off = 0u64
+        if c.closing { c.dead = true }
+    }
+}
+
+priv fn caller_kind_from_i32(k: i32) -> CallerKind {
+    if k == 0i32 { return .Owner }
+    if k == 1i32 { return .Computer }
+    .Phone
+}
+
+/// Send one loopback HTTP/1.1 `POST /api/rpc` to `127.0.0.1:<port>` over raw `std.sys.Net`
+/// (zero DNS, zero TLS, zero non-shareable layer capture!).
+priv fn ws_loopback_rpc_post(port: u16, token: str, body: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let .Ok(fd) = (try std.sys.Net.connect(addr, .None)) else {
+        return "{\"id\":\"\",\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"ws rpc loopback connect failed\"}}"
+    }
+    let bb = std.bytes.of_str(body)
+    let bv = bb.view_of()
+    let req = std.bytes.Bytes.with_capacity(bv.len() + 256u64)
+    req.push_str("POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:")
+    req.push_str(std.text.show(port))
+    req.push_str("\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    req.push_str(std.text.show(bv.len()))
+    if token.len() > 0u64 {
+        req.push_str("\r\nAuthorization: Bearer ")
+        req.push_str(token)
+    }
+    req.push_str("\r\n\r\n")
+    req.push_bytes(bv)
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return "{\"id\":\"\",\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"ws rpc send failed\"}}"
+    }
+    let resp = std.bytes.Bytes.with_capacity(4096u64)
+    while resp.len() < 4u64 * 1024u64 * 1024u64 {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        match (try std.sys.Net.recv_upto(fd, mut chunk, 4096u64)) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                resp.push_bytes(chunk.view_of())
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let rv = resp.view_of()
+    let n = rv.len()
+    // Find `\r\n\r\n` separating HTTP headers from JSON body
+    let body_start: u64 = n
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if rv[i] == 13u8 && rv[i + 1u64] == 10u8 && rv[i + 2u64] == 13u8 && rv[i + 3u64] == 10u8 {
+            body_start = i + 4u64
+            break
+        }
+        i += 1u64
+    }
+    if body_start < n {
+        if (try std.text.from_utf8_slice(rv[body_start..n])) is .Ok(s) {
+            return s
+        }
+    }
+    "{\"id\":\"\",\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"ws rpc empty response\"}}"
+}
+
+priv fn handle_ws_client_text(
+    mut c: AloneWsClient,
+    text_bytes: [u8],
+    bus: view std.sync.Shared<std.sync.Mutex<EventBusCore>>,
+    local_port: u16,
+) needs { std.sys.Clock, std.sys.Net } {
+    let cur = std.json.Cursor.new(text_bytes)
+    let kind = match (try cur.opt_str("kind")) {
+        .Ok(.Some(v)) => v,
+        _ => return,
+    }
+    if kind == "ping" {
+        let frame = ws_encode_text("{\"kind\":\"pong\"}")
+        alone_ws_queue_bytes(mut c, frame.view_of())
+        return
+    }
+    if kind == "subscribe" {
+        let topics: Vec<str> = []
+        if (try cur.opt_field("topics")) is .Ok(.Some(tc)) {
+            let tcur = tc
+            while true {
+                match (try tcur.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        if (try el.as_str()) is .Ok(ts) { topics.push(ts) }
+                    },
+                    _ => break,
+                }
+            }
+        }
+        let since_seq: Option<i64> = match (try cur.opt_i64("sinceSeq")) {
+            .Ok(v) => v,
+            _ => .None,
+        }
+        c.subscribed = true
+        c.topics = topics.clone()
+
+        let (cur_seq, replays) = std.sync.Shared.with(bus, |m| {
+            std.sync.Mutex.with(m) { bc =>
+                let out: Vec<str> = []
+                if since_seq is .Some(ss) {
+                    for i in 0u64..bc.ring.len() {
+                        let e = bc.ring[i].clone()
+                        if e.seq > ss && topic_matches(topics.clone(), e.topic, e.event_type) {
+                            out.push(e.wire_json)
+                        }
+                    }
+                }
+                (bc.seq, out)
+            }
+        })
+        let at_iso = alone_now_iso()
+        let live_json = "{\"kind\":\"event\",\"seq\":${std.text.show(cur_seq)},\"at\":${std.json.encode(at_iso)},\"event\":{\"type\":\"message.live\",\"messages\":[]}}"
+        let lf = ws_encode_text(live_json)
+        alone_ws_queue_bytes(mut c, lf.view_of())
+
+        for i in 0u64..replays.len() {
+            let rf = ws_encode_text(replays[i].clone())
+            alone_ws_queue_bytes(mut c, rf.view_of())
+        }
+        return
+    }
+    if kind == "rpc" {
+        let .Ok(.Some(req_c)) = (try cur.opt_field("request")) else { return }
+        let req_b = std.bytes.Bytes.with_capacity(256u64)
+        if !helmd_oplog.write_canonical_cursor(req_c, mut req_b) { return }
+        let req_str = helmd_oplog.bytes_to_str(req_b)
+        let resp_json = ws_loopback_rpc_post(local_port, c.auth_token.clone(), req_str)
+        let frame_json = "{\"kind\":\"rpc_result\",\"response\":${resp_json}}"
+        let rf = ws_encode_text(frame_json)
+        alone_ws_queue_bytes(mut c, rf.view_of())
+        return
+    }
+}
+
+priv fn alone_ws_interest(want_write: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.empty().with(.Readable)
+    if want_write { i = i.with(.Writable) }
+    i
+}
+
+linear struct AloneWsThreadArgs {
+    poller: std.sys.Poller
+    rx: std.sync.Receiver<WsHubCmd>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    bus: std.sync.Shared<std.sync.Mutex<EventBusCore>>
+    local_port: u16
+}
+
+priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let AloneWsThreadArgs { poller, rx, stop, bus, local_port } = move args
+    let clients: Vec<AloneWsClient> = []
+    let next_tok: u64 = ALONE_WS_FIRST_TOKEN
+    let events: Vec<std.sys.PollEvent> = []
+    let rx_scratch = std.bytes.Bytes.with_capacity(16384u64)
+
+    while std.sync.Shared.with(stop, |a| a.load(.Acquire)) == 0u64 {
+        // 1. Drain commands from channel
+        while true {
+            match rx.try_recv() {
+                .Ok(cmd) => match cmd {
+                    .AddClient { raw_fd, init_bytes, caller_kind, token, device_id } => {
+                        let tok_id = next_tok
+                        next_tok += 1u64
+                        let (pod_id, stream_id, seq) = std.sync.Shared.with(bus, |m| {
+                            std.sync.Mutex.with(m) { bc => (bc.pod_id.clone(), bc.stream_id.clone(), bc.seq) }
+                        })
+                        let cli = AloneWsClient {
+                            token_id: tok_id,
+                            raw_fd,
+                            caller_kind,
+                            auth_token: token,
+                            device_id,
+                            subscribed: false,
+                            topics: [],
+                            rx_buf: init_bytes,
+                            tx_buf: [],
+                            tx_off: 0u64,
+                            closing: false,
+                            dead: false,
+                        }
+                        let hello_json = "{\"kind\":\"hello\",\"protocolVersion\":1,\"serverVersion\":\"0.1.0\",\"podId\":${std.json.encode(pod_id)},\"streamId\":${std.json.encode(stream_id)},\"seq\":${std.text.show(seq)}}"
+                        let hf = ws_encode_text(hello_json)
+                        alone_ws_queue_bytes(mut cli, hf.view_of())
+                        alone_ws_flush_tx(mut cli)
+                        let reg = try std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: tok_id }, alone_ws_interest(cli.tx_off < cli.tx_buf.len()))
+                        if reg is .Ok(_) && !cli.dead {
+                            clients.push(cli)
+                        } else {
+                            let fd2 = std.os.from_raw(raw_fd)
+                            std.sys.Net.close_quiet(move fd2)
+                        }
+                    },
+                    .Broadcast { topic, event_type, wire_json } => {
+                        let wf = ws_encode_text(wire_json)
+                        let wv = wf.view_of()
+                        for i in 0u64..clients.len() {
+                            if !clients[i].dead && clients[i].subscribed && topic_matches(clients[i].topics.clone(), topic.clone(), event_type.clone()) {
+                                alone_ws_queue_bytes(mut clients[i], wv)
+                                alone_ws_flush_tx(mut clients[i])
+                                if !clients[i].dead && clients[i].tx_off < clients[i].tx_buf.len() {
+                                    let _ = try std.sys.Poll.modify(mut poller, clients[i].raw_fd, std.sys.Token { raw: clients[i].token_id }, alone_ws_interest(true))
+                                }
+                            }
+                        }
+                    },
+                    .DisconnectToken { token, code, reason } => {
+                        let cf = ws_encode_close(code, reason)
+                        for i in 0u64..clients.len() {
+                            if !clients[i].dead && clients[i].auth_token == token {
+                                alone_ws_queue_bytes(mut clients[i], cf.view_of())
+                                clients[i].closing = true
+                                alone_ws_flush_tx(mut clients[i])
+                            }
+                        }
+                    },
+                    .DisconnectDevice { device_id, code, reason } => {
+                        let cf = ws_encode_close(code, reason)
+                        for i in 0u64..clients.len() {
+                            if !clients[i].dead && clients[i].device_id == device_id {
+                                alone_ws_queue_bytes(mut clients[i], cf.view_of())
+                                clients[i].closing = true
+                                alone_ws_flush_tx(mut clients[i])
+                            }
+                        }
+                    },
+                },
+                .Err(_) => break,
+            }
+        }
+
+        // 2. Poll up to 100 ms
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))
+
+        for ei in 0u64..events.len() {
+            let ev = events[ei]
+            if ev.token.raw == ALONE_WS_WAKE_TOKEN { continue }
+            let idx_opt: Option<u64> = .None
+            for ci in 0u64..clients.len() {
+                if clients[ci].token_id == ev.token.raw {
+                    idx_opt = .Some(ci)
+                    break
+                }
+            }
+            let .Some(ci) = idx_opt else { continue }
+            if ev.error || ev.hangup {
+                clients[ci].dead = true
+                continue
+            }
+            if ev.writable && !clients[ci].dead {
+                alone_ws_flush_tx(mut clients[ci])
+            }
+            if ev.readable && !clients[ci].dead {
+                while !clients[ci].dead {
+                    rx_scratch.clear()
+                    let fd = std.os.from_raw(clients[ci].raw_fd)
+                    let rres = try std.sys.Net.recv_upto(fd, mut rx_scratch, 16384u64)
+                    let _ = std.os.into_raw(move fd)
+                    match rres {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                clients[ci].dead = true
+                                break
+                            }
+                            let sv = rx_scratch.view_of()
+                            for k in 0u64..n { clients[ci].rx_buf.push(sv[k]) }
+                        },
+                        .Err(e) => {
+                            if e.kind is .WouldBlock {
+                                break
+                            }
+                            clients[ci].dead = true
+                            break
+                        },
+                    }
+                }
+                // Decode complete WS frames from rx_buf
+                let off: u64 = 0u64
+                while !clients[ci].dead {
+                    let .Some(fr) = ws_try_decode_frame(clients[ci].rx_buf.view_of(), off) else { break }
+                    off += fr.consumed
+                    if fr.opcode == 0x8u8 {
+                        let cf = ws_encode_close(1000u16, "")
+                        alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+                        clients[ci].closing = true
+                        alone_ws_flush_tx(mut clients[ci])
+                        clients[ci].dead = true
+                    } else if fr.opcode == 0x9u8 {
+                        let pf = ws_encode_server_frame(0xAu8, fr.payload.view_of())
+                        alone_ws_queue_bytes(mut clients[ci], pf.view_of())
+                        alone_ws_flush_tx(mut clients[ci])
+                    } else if fr.opcode == 0x1u8 {
+                        handle_ws_client_text(mut clients[ci], fr.payload.view_of(), bus, local_port)
+                        alone_ws_flush_tx(mut clients[ci])
+                    }
+                }
+                if off > 0u64 {
+                    let rem: Vec<u8> = []
+                    for k in off..clients[ci].rx_buf.len() { rem.push(clients[ci].rx_buf[k]) }
+                    clients[ci].rx_buf = rem
+                }
+            }
+            if !clients[ci].dead {
+                let _ = try std.sys.Poll.modify(mut poller, clients[ci].raw_fd, std.sys.Token { raw: clients[ci].token_id }, alone_ws_interest(clients[ci].tx_off < clients[ci].tx_buf.len()))
+            }
+        }
+
+        // 3. Reap dead clients
+        let alive: Vec<AloneWsClient> = []
+        for ci in 0u64..clients.len() {
+            let c = clients[ci].clone()
+            if c.dead {
+                let _ = try std.sys.Poll.deregister(mut poller, c.raw_fd)
+                let fd = std.os.from_raw(c.raw_fd)
+                std.sys.Net.close_quiet(move fd)
+            } else {
+                alive.push(c)
+            }
+        }
+        clients = alive
+    }
+
+    // Cleanup on shutdown
+    for ci in 0u64..clients.len() {
+        let _ = try std.sys.Poll.deregister(mut poller, clients[ci].raw_fd)
+        let fd = std.os.from_raw(clients[ci].raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sync.Receiver.release(move rx)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move bus)
+    0u64
+}
+
+pub linear struct AloneWsHub {
+    pub ch: std.sync.Channel<WsHubCmd>
+    pub tx: std.sync.Sink<WsHubCmd>
+    pub waker: std.sys.Waker
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    pub bus: std.sync.Shared<std.sync.Mutex<EventBusCore>>
+    pub thread: std.sys.Thread<u64>
+}
+
+pub fn AloneWsHub.start(
+    pod_id: str,
+    stream_id: str,
+    local_port: u16,
+) -> Option<AloneWsHub> needs { std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let .Ok(poller) = (try std.sys.Poll.open()) else {
+        return .None
+    }
+    let .Ok(waker) = (try poller.waker(std.sys.Token { raw: ALONE_WS_WAKE_TOKEN })) else {
+        let _ = try std.sys.Poll.close(mut poller)
+        return .None
+    }
+    let ch = std.sync.Channel.unbounded<WsHubCmd>()
+    let tx = ch.sink()
+    let rx = std.sync.Channel.with_receiver(ch) { r => r.share() }
+    let stop = std.sync.Shared.new_atomic(0u64)
+    let stop_t = std.sync.Shared.share(stop)
+    let bus = std.sync.Shared.new(std.sync.Mutex.new(EventBusCore {
+        stream_id: stream_id.clone(),
+        pod_id: pod_id.clone(),
+        seq: 0i64,
+        ring: [],
+    }))
+    let bus_t = std.sync.Shared.share(bus)
+    let args = AloneWsThreadArgs {
+        poller: move poller,
+        rx: move rx,
+        stop: move stop_t,
+        bus: move bus_t,
+        local_port,
+    }
+    let sres = std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, |move a| {
+        run_alone_ws_loop(move a)
+    })
+    match move sres {
+        .Ok(thread) => .Some(AloneWsHub {
+            ch: move ch,
+            tx: move tx,
+            waker: move waker,
+            stop: move stop,
+            bus: move bus,
+            thread: move thread,
+        }),
+        .Err(se) => {
+            let AloneWsThreadArgs { poller: op, rx: orx, stop: ost, bus: ob, local_port: _ } = move se.arg
+            let _ = try std.sys.Poll.close(mut op)
+            std.sync.Receiver.release(move orx)
+            std.sync.Shared.release_atomic(move ost)
+            std.sync.Shared.release_mutex(move ob)
+            std.sync.Shared.release_mutex(move bus)
+            std.sync.Shared.release_atomic(move stop)
+            std.sys.Waker.release(move waker)
+            std.sync.Sink.release(move tx)
+            std.sync.Channel.release(move ch)
+            .None
+        },
+    }
+}
+
+pub fn AloneWsHub.publish(hub: view AloneWsHub, topic: str, event_type: str, event_json: str) -> i64 needs { std.sys.Clock } {
+    let at_iso = alone_now_iso()
+    let (seq, wire_json) = std.sync.Shared.with(hub.bus, |m| {
+        std.sync.Mutex.with(m) { mut bc =>
+            bc.seq += 1i64
+            let s = bc.seq
+            let wj = "{\"kind\":\"event\",\"seq\":${std.text.show(s)},\"at\":${std.json.encode(at_iso)},\"event\":${event_json}}"
+            let is_ephemeral = event_type == "message.delta" || event_type == "message.tool_call" || event_type == "heartbeat"
+            if !is_ephemeral {
+                bc.ring.push(EventRingEntry {
+                    seq: s,
+                    topic: topic.clone(),
+                    event_type: event_type.clone(),
+                    wire_json: wj.clone(),
+                })
+                if bc.ring.len() > ALONE_WS_RING_CAP {
+                    let drop = bc.ring.len() - ALONE_WS_RING_CAP
+                    let trimmed: Vec<EventRingEntry> = []
+                    for i in drop..bc.ring.len() { trimmed.push(bc.ring[i].clone()) }
+                    bc.ring = trimmed
+                }
+            }
+            (s, wj)
+        }
+    })
+    let ok = hub.tx.send(WsHubCmd.Broadcast { topic: topic.clone(), event_type: event_type.clone(), wire_json }) is .Ok(_)
+    if ok { hub.waker.wake() }
+    seq
+}
+
+pub fn AloneWsHub.last_seq(hub: view AloneWsHub) -> i64 {
+    std.sync.Shared.with(hub.bus, |m| {
+        std.sync.Mutex.with(m) { bc => bc.seq }
+    })
+}
+
+pub fn AloneWsHub.add_client(hub: view AloneWsHub, raw_fd: i32, init_bytes: Vec<u8>, caller_kind: i32, token: str, device_id: str) -> bool {
+    let ok = hub.tx.send(WsHubCmd.AddClient {
+        raw_fd,
+        init_bytes: init_bytes.clone(),
+        caller_kind,
+        token: token.clone(),
+        device_id: device_id.clone(),
+    }) is .Ok(_)
+    if ok { hub.waker.wake() }
+    ok
+}
+
+pub fn AloneWsHub.disconnect_token(hub: view AloneWsHub, token: str, code: u16, reason: str) {
+    if hub.tx.send(WsHubCmd.DisconnectToken { token: token.clone(), code, reason: reason.clone() }) is .Ok(_) {
+        hub.waker.wake()
+    }
+}
+
+pub fn AloneWsHub.disconnect_device(hub: view AloneWsHub, device_id: str, code: u16, reason: str) {
+    if hub.tx.send(WsHubCmd.DisconnectDevice { device_id: device_id.clone(), code, reason: reason.clone() }) is .Ok(_) {
+        hub.waker.wake()
+    }
+}
+
+pub fn AloneWsHub.shutdown(move hub: AloneWsHub) {
+    let AloneWsHub { ch, tx, waker, stop, bus, thread } = move hub
+    std.sync.Shared.with(stop, |a| a.store(1u64, .Release))
+    tx.close()
+    waker.wake()
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move bus)
+    std.sync.Shared.release_atomic(move stop)
+    std.sys.Waker.release(move waker)
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move ch)
+}
