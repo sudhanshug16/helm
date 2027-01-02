@@ -1,0 +1,542 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { HelmCore } from "@helm/core";
+import {
+  ACP_DEFAULT_MODEL,
+  newId,
+  NOBODY,
+  runWaitingForComputer,
+  type AgentRole,
+  type AgentRun,
+  type ModelConfig,
+  type PodId,
+} from "@helm/protocol";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHubServer } from "../../../hub/src/server";
+import type { Harness } from "../acp/access";
+import {
+  allowsStandIn,
+  Computers,
+  standInConfig,
+  standInOrder,
+  standInRunModel,
+} from "../continuity/computers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { installFakeCli, makeMember } from "./hub-helper";
+
+type Tool = "agy" | "claude" | "codex" | "gemini" | "opencode";
+type Login = "ok" | "expired" | "none";
+
+const ALL_TOOLS: readonly Tool[] = ["agy", "claude", "codex", "gemini", "opencode"];
+const FAST = { beatMs: 120, idleBeatMs: 200, silentMs: 1_500, gapMs: 10_000 };
+
+const cleanups: (() => Promise<unknown> | unknown)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()?.();
+  cleanupDirs();
+});
+
+function setLogin(home: string, tool: Tool, state: Login): void {
+  writeFileSync(join(home, `${tool}-login`), state);
+  if (tool === "gemini" && state !== "none") {
+    mkdirSync(join(home, ".gemini"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "oauth_creds.json"), "{}");
+  }
+  if (tool === "opencode" && state !== "none") {
+    const dir = join(home, ".local", "share", "opencode");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api", key: "test" } }));
+  }
+}
+
+interface PodSpec {
+  name: string;
+  logins?: Partial<Record<Tool, Login>>;
+  installed?: readonly Tool[];
+  alwaysOn?: boolean;
+  env?: Record<string, string>;
+}
+
+interface BootedPod {
+  t: TestDaemon;
+  podId: PodId;
+  name: string;
+  home: string;
+  logFile: string;
+  stop: () => Promise<void>;
+}
+
+async function createCluster(workPrefix: string) {
+  const work = mkdtempSync(join(tmpdir(), workPrefix));
+  cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+  const hub = createHubServer({ dataDir: join(work, "hub"), env: { HELM_RUN_TIMING: JSON.stringify(FAST) }, log: () => {} });
+  hub.listen(0);
+  cleanups.push(() => hub.close());
+  const key = await makeMember(hub, { email: "owner@example.com", name: "Owner" });
+
+  const boot = async (spec: PodSpec): Promise<BootedPod> => {
+    const dir = join(work, spec.name);
+    const bin = join(dir, "bin");
+    const home = join(dir, "home");
+    const dataDir = join(dir, "data");
+    const logFile = join(dir, "cli.log");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    for (const tool of spec.installed ?? ALL_TOOLS) installFakeCli(bin, tool);
+    for (const [tool, state] of Object.entries(spec.logins ?? {})) setLogin(home, tool as Tool, state as Login);
+    const t = await startDaemon({
+      config: { podName: spec.name, dataDir, dbPath: join(dataDir, "helm.db") },
+      env: {
+        PATH: bin,
+        HOME: home,
+        HUB_KEY: key,
+        FAKE_CLI_LOG: logFile,
+        ...(spec.alwaysOn && { HELM_CLOUD_POD: "1" }),
+        ...(spec.env ?? {}),
+      },
+      probeHarnesses: true,
+      runTiming: FAST,
+    });
+    let stopped = false;
+    const stop = async () => {
+      if (stopped) return;
+      stopped = true;
+      await t.stop();
+    };
+    cleanups.push(stop);
+    const cfg = await t.rpc("hub.configure", {
+      config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true, syncData: true, cloudFolderEnabled: false },
+    });
+    expect(cfg.connected).toBe(true);
+    return { t, podId: t.daemon.core.podId, name: spec.name, home, logFile, stop };
+  };
+
+  return { work, hub, boot };
+}
+
+function setRoleModel(t: TestDaemon, modelConfig: ModelConfig): void {
+  const helm = t.daemon.core.getRole(t.daemon.core.getDefaultRoleId()!)!;
+  t.daemon.core.upsertRole({ id: helm.id, role: { ...helm, modelConfig } });
+}
+
+const runOn = (t: TestDaemon, runId: string): AgentRun | undefined => t.daemon.core.runs.get(runId);
+
+const repliesOf = (t: TestDaemon, threadId: string, runId: string): string[] =>
+  t.daemon.core.threads.transcript(threadId).filter((m) => m.runId === runId && m.authorType === "agent").map((m) => m.content);
+
+const continuityNotes = (t: TestDaemon, threadId: string): string[] =>
+  t.daemon.core.threads.transcript(threadId)
+    .filter((m) => m.authorType === "system" && m.authorId === "helm-continuity")
+    .map((m) => m.content);
+
+const cliTurns = (logFile: string): { cli: string; what: string; stdin?: string; args?: string[] }[] =>
+  existsSync(logFile)
+    ? readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.what === "turn")
+    : [];
+
+async function waitHarnessesSynced(observer: BootedPod, expected: [BootedPod, readonly Harness[]][]): Promise<void> {
+  await until(() =>
+    expected.every(([pod, harnesses]) => {
+      const online = pod.podId === observer.podId || observer.t.daemon.continuity.online().includes(pod.podId);
+      const record = observer.t.daemon.core.settings.get<{ harnesses: string[] } | null>(`run_pod.${pod.podId}`, null);
+      return online && record !== null && harnesses.every((h) => record.harnesses.includes(h));
+    }),
+  12_000);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pure stand-in selection rules                                              */
+/* -------------------------------------------------------------------------- */
+
+describe("stand-in selection rules", () => {
+  test("standInOrder puts same model family first, then claude-acp, codex-acp, opencode, other ACP, then api:*", () => {
+    const agy: ModelConfig = { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" };
+    expect(standInOrder(agy)).toEqual([
+      "gemini-acp",
+      "api:gemini",
+      "claude-acp",
+      "codex-acp",
+      "opencode",
+      "api:anthropic",
+      "api:openai",
+      "api:openrouter",
+    ]);
+
+    const geminiCli: ModelConfig = { provider: "acp", model: "gemini-4-neon", acpPreset: "gemini-acp" };
+    expect(standInOrder(geminiCli).slice(0, 5)).toEqual([
+      "antigravity-acp",
+      "api:gemini",
+      "claude-acp",
+      "codex-acp",
+      "opencode",
+    ]);
+
+    const claude: ModelConfig = { provider: "acp", model: "default", acpPreset: "claude-acp" };
+    expect(standInOrder(claude).slice(0, 5)).toEqual([
+      "api:anthropic",
+      "codex-acp",
+      "opencode",
+      "gemini-acp",
+      "antigravity-acp",
+    ]);
+
+    const custom: ModelConfig = { provider: "acp", model: "default", acpPreset: "custom", acpCommand: "/opt/bin/my-agent" };
+    expect(allowsStandIn(custom)).toBe(false);
+    expect(standInOrder(custom)).toEqual([]);
+  });
+
+  test("standInConfig keeps the same model name within the same family when available, else uses that harness's default", () => {
+    const agy: ModelConfig = { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp", effort: "high" };
+    // Same family (gemini-acp) with model in catalog -> keeps gemini-4-neon
+    const gemSame = standInConfig(agy, "gemini-acp");
+    expect(gemSame).toMatchObject({ provider: "acp", acpPreset: "gemini-acp", model: "gemini-4-neon", effort: "high" });
+    expect(standInRunModel(gemSame)).toBe("gemini-acp:gemini-4-neon");
+
+    // Same family (gemini-acp) when cached probe reports the harness does NOT have gemini-4-neon -> falls back to default
+    const gemDefault = standInConfig(agy, "gemini-acp", () => ["gemini-3-flash"]);
+    expect(gemDefault).toMatchObject({ provider: "acp", acpPreset: "gemini-acp", model: ACP_DEFAULT_MODEL });
+    expect(standInRunModel(gemDefault)).toBe("gemini-acp");
+
+    // Same family (api:gemini) -> keeps gemini-4-neon
+    const apiGem = standInConfig(agy, "api:gemini");
+    expect(apiGem).toMatchObject({ provider: "gemini", model: "gemini-4-neon", effort: "high" });
+    expect(standInRunModel(apiGem)).toBe("gemini:gemini-4-neon");
+
+    // Different family (codex-acp) -> never passes gemini-4-neon, uses default
+    const codex = standInConfig(agy, "codex-acp");
+    expect(codex).toMatchObject({ provider: "acp", acpPreset: "codex-acp", model: ACP_DEFAULT_MODEL });
+    expect(standInRunModel(codex)).toBe("codex-acp");
+
+    // Different family (api:anthropic) -> uses Anthropic's flagship default
+    const anthropic = standInConfig(agy, "api:anthropic");
+    expect(anthropic.provider).toBe("anthropic");
+    expect(anthropic.model).not.toBe("gemini-4-neon");
+    expect(standInRunModel(anthropic)).toBe(`anthropic:${anthropic.model}`);
+  });
+
+  test("Computers.bestCandidates prefers exact harness over stand-in and respects folder + off list", () => {
+    const core = new HelmCore({ path: ":memory:", seedDefaults: true });
+    cleanups.push(() => core.close());
+    const selfId = core.podId;
+    const remoteA = newId("pod") as PodId;
+    const remoteB = newId("pod") as PodId;
+    core.settings.set(`run_pod.${remoteA}`, { harnesses: ["claude-acp", "codex-acp"], folders: [], alwaysOn: true });
+    core.settings.set(`run_pod.${remoteB}`, { harnesses: ["claude-acp", "gemini-acp"], folders: [] });
+
+    const computers = new Computers({
+      core,
+      canRun: () => false,
+      cloudFolder: () => undefined,
+      alwaysOn: false,
+    });
+    const role: AgentRole = {
+      ...core.getRole(core.getDefaultRoleId()!)!,
+      modelConfig: { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" },
+    };
+
+    // remoteB has gemini-acp (same family, tier 1), remoteA has claude-acp (tier 3)
+    expect(computers.bestCandidates([selfId, remoteA, remoteB], role)).toEqual({ tier: 1, podIds: [remoteB] });
+    // Put remoteB on off list -> remoteA wins at tier 3
+    core.setRunPlacement({ order: ["here"], off: [remoteB] });
+    expect(computers.bestCandidates([selfId, remoteA, remoteB], role)).toEqual({ tier: 3, podIds: [remoteA] });
+    // Role with a folder remoteA lacks -> no stand-in
+    const folderRole: AgentRole = { ...role, modelConfig: { ...role.modelConfig, acpCwd: "/only/on/laptop" } };
+    expect(computers.bestCandidates([selfId, remoteA, remoteB], folderRole)).toBeUndefined();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Multi-computer end-to-end tests                                            */
+/* -------------------------------------------------------------------------- */
+
+describe("any online computer with a signed-in AI answers", () => {
+  test("phone connected to always-on container while laptop with Antigravity is asleep: stand-in answers at once, notes once per stretch, and preserves conversation", async () => {
+    const { boot } = await createCluster("helm-standin-owner-");
+    const laptop = await boot({ name: "laptop", logins: { agy: "ok" } });
+    const workMac = await boot({ name: "work-mac", logins: { claude: "ok", codex: "ok", gemini: "ok" } });
+    const cloud = await boot({ name: "cloud-box", logins: { claude: "ok", codex: "ok" }, alwaysOn: true });
+
+    setRoleModel(laptop.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
+    await waitHarnessesSynced(cloud, [
+      [laptop, ["antigravity-acp"]],
+      [workMac, ["claude-acp", "codex-acp", "gemini-acp"]],
+      [cloud, ["claude-acp", "codex-acp"]],
+    ]);
+    await until(() => cloud.t.daemon.core.getRole(cloud.t.daemon.core.getDefaultRoleId()!)?.modelConfig.acpPreset === "antigravity-acp", 8_000);
+
+    const created = await cloud.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Phone chat" });
+    const threadId = created.thread.id;
+
+    // Close the laptop lid (stop laptop so it leaves the Hub).
+    await laptop.stop();
+    await until(() => !cloud.t.daemon.continuity.online().includes(laptop.podId), 8_000);
+
+    // 1. Phone sends a message through cloud-box: work-mac has Gemini CLI (same model family), so it answers within seconds!
+    const t1 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "First question from phone", from: "phone" });
+    await until(() => runOn(cloud.t, t1.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, t1.runId)).toMatchObject({ podId: workMac.podId, status: "completed", model: "gemini-acp:gemini-4-neon" });
+    expect(repliesOf(cloud.t, threadId, t1.runId)).toEqual(["gemini with its own login"]);
+    // Role itself was never modified!
+    expect(cloud.t.daemon.core.getRole(cloud.t.daemon.core.getDefaultRoleId()!)?.modelConfig).toMatchObject({
+      provider: "acp",
+      acpPreset: "antigravity-acp",
+      model: "gemini-4-neon",
+    });
+    // Exactly one short plain note in the chat.
+    expect(continuityNotes(cloud.t, threadId)).toEqual([
+      "Answered by Gemini CLI on work-mac: no computer that is on has Antigravity.",
+    ]);
+
+    // 2. Second message in the same stretch: work-mac answers again, NO second note!
+    const t2 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "Follow-up from phone", from: "phone" });
+    await until(() => runOn(cloud.t, t2.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, t2.runId)).toMatchObject({ podId: workMac.podId, status: "completed", model: "gemini-acp:gemini-4-neon" });
+    expect(continuityNotes(cloud.t, threadId)).toHaveLength(1);
+
+    // 3. work-mac also goes offline -> ONLY always-on cloud-box (Claude Code + Codex) is online!
+    await workMac.stop();
+    await until(() => !cloud.t.daemon.continuity.online().includes(workMac.podId), 8_000);
+
+    const t3 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "Third message for cloud", from: "phone" });
+    await until(() => runOn(cloud.t, t3.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, t3.runId)).toMatchObject({ podId: cloud.podId, status: "completed", model: "claude-acp" });
+    expect(repliesOf(cloud.t, threadId, t3.runId)).toEqual(["claude with its own login"]);
+    // Cloud-box's Claude Code got the conversation so far and started a fresh session (never resumed another harness's id).
+    const cloudClaudeTurns = cliTurns(cloud.logFile).filter((entry) => entry.cli === "claude");
+    expect(cloudClaudeTurns).toHaveLength(1);
+    expect(cloudClaudeTurns[0]!.stdin).toContain("First question from phone");
+    expect(cloudClaudeTurns[0]!.stdin).toContain("Follow-up from phone");
+    expect(cloudClaudeTurns[0]!.stdin).toContain("Third message for cloud");
+    expect(cloudClaudeTurns[0]!.args).not.toContain("--resume");
+    // New stand-in computer/harness -> posts its note once.
+    expect(continuityNotes(cloud.t, threadId)).toEqual([
+      "Answered by Gemini CLI on work-mac: no computer that is on has Antigravity.",
+      "Answered by Claude Code on cloud-box: no computer that is on has Antigravity.",
+    ]);
+
+    // 4. Fourth message on cloud-box -> still same stretch, no repeat note!
+    const t4 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "Fourth message", from: "phone" });
+    await until(() => runOn(cloud.t, t4.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, t4.runId)).toMatchObject({ podId: cloud.podId, status: "completed", model: "claude-acp" });
+    expect(continuityNotes(cloud.t, threadId)).toHaveLength(2);
+  }, 45_000);
+
+  test("when laptop with exact harness is awake it answers with no note, and returns to laptop after a stand-in stretch", async () => {
+    const { boot } = await createCluster("helm-standin-back-");
+    const cloud = await boot({ name: "cloud-box", logins: { codex: "ok" }, alwaysOn: true });
+    let laptop = await boot({ name: "laptop", logins: { agy: "ok" } });
+
+    setRoleModel(laptop.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
+    await waitHarnessesSynced(cloud, [
+      [laptop, ["antigravity-acp"]],
+      [cloud, ["codex-acp"]],
+    ]);
+    await until(() => cloud.t.daemon.core.getRole(cloud.t.daemon.core.getDefaultRoleId()!)?.modelConfig.acpPreset === "antigravity-acp", 8_000);
+
+    const created = await cloud.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Round trip" });
+    const threadId = created.thread.id;
+
+    // 1. Laptop awake -> laptop answers directly with Antigravity, NO stand-in note.
+    const r1 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "Remember keyword cedar", from: "phone" });
+    await until(() => runOn(cloud.t, r1.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, r1.runId)).toMatchObject({ podId: laptop.podId, status: "completed", model: "gemini-4-neon" });
+    expect(repliesOf(cloud.t, threadId, r1.runId)).toEqual(["agy with its own login"]);
+    expect(continuityNotes(cloud.t, threadId)).toEqual([]);
+
+    // 2. Laptop goes offline -> cloud-box stands in with Codex and receives the transcript so far.
+    await laptop.stop();
+    await until(() => !cloud.t.daemon.continuity.online().includes(laptop.podId), 8_000);
+    const r2 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "What was the keyword?", from: "phone" });
+    await until(() => runOn(cloud.t, r2.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, r2.runId)).toMatchObject({ podId: cloud.podId, status: "completed", model: "codex-acp" });
+    expect(repliesOf(cloud.t, threadId, r2.runId)).toEqual(["codex with its own login"]);
+    expect(cliTurns(cloud.logFile).at(-1)?.stdin).toContain("Remember keyword cedar");
+    expect(continuityNotes(cloud.t, threadId)).toEqual([
+      "Answered by Codex on cloud-box: no computer that is on has Antigravity.",
+    ]);
+
+    // 3. Laptop comes back online -> next turn returns to laptop with Antigravity, no new note, and sees turn 2!
+    laptop = await boot({ name: "laptop", logins: { agy: "ok" } });
+    await waitHarnessesSynced(cloud, [[laptop, ["antigravity-acp"]]]);
+    const r3 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "Back on laptop now", from: "phone" });
+    await until(() => runOn(cloud.t, r3.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, r3.runId)).toMatchObject({ podId: laptop.podId, status: "completed", model: "gemini-4-neon" });
+    expect(repliesOf(cloud.t, threadId, r3.runId)).toEqual(["agy with its own login"]);
+    expect(cliTurns(laptop.logFile).at(-1)?.stdin).toContain("What was the keyword?");
+    expect(continuityNotes(cloud.t, threadId)).toHaveLength(1);
+
+    // 4. Laptop sleeps again -> a NEW stretch of stand-in turns posts the note once again.
+    await laptop.stop();
+    await until(() => !cloud.t.daemon.continuity.online().includes(laptop.podId), 8_000);
+    const r4 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId, content: "Laptop slept again", from: "phone" });
+    await until(() => runOn(cloud.t, r4.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, r4.runId)).toMatchObject({ podId: cloud.podId, status: "completed", model: "codex-acp" });
+    expect(continuityNotes(cloud.t, threadId)).toEqual([
+      "Answered by Codex on cloud-box: no computer that is on has Antigravity.",
+      "Answered by Codex on cloud-box: no computer that is on has Antigravity.",
+    ]);
+  }, 45_000);
+
+  test("pinned chat stays on its computer and uses a local stand-in there when that computer lacks the harness", async () => {
+    const { boot } = await createCluster("helm-standin-pinned-");
+    const laptop = await boot({ name: "laptop", logins: { agy: "ok" } });
+    const cloud = await boot({ name: "cloud-box", logins: { codex: "ok" }, alwaysOn: true });
+
+    setRoleModel(laptop.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
+    await waitHarnessesSynced(cloud, [
+      [laptop, ["antigravity-acp"]],
+      [cloud, ["codex-acp"]],
+    ]);
+    await until(() => cloud.t.daemon.core.getRole(cloud.t.daemon.core.getDefaultRoleId()!)?.modelConfig.acpPreset === "antigravity-acp", 8_000);
+
+    // Pinned to cloud-box even though laptop (with Antigravity) is online!
+    const created = await cloud.t.rpc<{ thread: { id: string } }>("threads.create", {
+      kind: "side_chat",
+      title: "Pinned cloud",
+      pinnedPodId: cloud.podId,
+    });
+    const sent = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId: created.thread.id, content: "Run on cloud" });
+    await until(() => runOn(cloud.t, sent.runId)?.status === "completed", 12_000);
+
+    expect(runOn(cloud.t, sent.runId)).toMatchObject({ podId: cloud.podId, status: "completed", model: "codex-acp" });
+    expect(repliesOf(cloud.t, created.thread.id, sent.runId)).toEqual(["codex with its own login"]);
+    expect(continuityNotes(cloud.t, created.thread.id)).toEqual([
+      "Answered by Codex on cloud-box: cloud-box does not have Antigravity.",
+    ]);
+  }, 30_000);
+
+  test("owner's off list always holds: an off computer never stands in", async () => {
+    const { boot } = await createCluster("helm-standin-off-");
+    const cloud = await boot({ name: "cloud-box", logins: { codex: "ok" }, alwaysOn: true });
+    const laptop = await boot({ name: "laptop", logins: { agy: "ok" } });
+
+    setRoleModel(laptop.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
+    await waitHarnessesSynced(cloud, [
+      [laptop, ["antigravity-acp"]],
+      [cloud, ["codex-acp"]],
+    ]);
+    await until(() => cloud.t.daemon.core.getRole(cloud.t.daemon.core.getDefaultRoleId()!)?.modelConfig.acpPreset === "antigravity-acp", 8_000);
+
+    cloud.t.daemon.core.setRunPlacement({ order: ["here"], off: [cloud.podId] });
+    await laptop.stop();
+    await until(() => !cloud.t.daemon.continuity.online().includes(laptop.podId), 8_000);
+
+    const created = await cloud.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Off test" });
+    const sent = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId: created.thread.id, content: "Hello", from: "phone" });
+    expect(runOn(cloud.t, sent.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    await Bun.sleep(600);
+    // Still waiting — cloud-box is off so it never claimed it.
+    expect(runOn(cloud.t, sent.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    expect(cliTurns(cloud.logFile)).toHaveLength(0);
+
+    // Another computer that is NOT off comes online -> takes and answers it.
+    const workMac = await boot({ name: "work-mac", logins: { codex: "ok" } });
+    await until(() => runOn(cloud.t, sent.runId)?.status === "completed", 12_000);
+    expect(runOn(cloud.t, sent.runId)).toMatchObject({ podId: workMac.podId, status: "completed", model: "codex-acp" });
+  }, 30_000);
+
+  test("custom acpCommand and missing acpCwd get no stand-in and wait with specific wording", async () => {
+    const { boot, work } = await createCluster("helm-standin-custom-");
+    const cloud = await boot({ name: "cloud-box", logins: { claude: "ok", codex: "ok" }, alwaysOn: true });
+    const laptop = await boot({ name: "laptop", logins: { agy: "ok" } });
+    await waitHarnessesSynced(cloud, [
+      [laptop, ["antigravity-acp"]],
+      [cloud, ["claude-acp", "codex-acp"]],
+    ]);
+
+    // 1. Custom acpCommand
+    const customCmd: ModelConfig = { provider: "acp", model: "default", acpPreset: "custom", acpCommand: "/opt/bin/custom-agent" };
+    setRoleModel(cloud.t, customCmd);
+    await laptop.stop();
+    await until(() => !cloud.t.daemon.continuity.online().includes(laptop.podId), 8_000);
+
+    const chat1 = await cloud.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Custom cmd" });
+    const r1 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId: chat1.thread.id, content: "Hi", from: "phone" });
+    await Bun.sleep(600);
+    expect(runOn(cloud.t, r1.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    expect(runWaitingForComputer(customCmd).text).toBe("Waits for a computer with custom-agent");
+
+    // 2. Role with acpCwd that cloud-box lacks
+    const missingDir = join(work, "only-on-laptop");
+    const folderConfig: ModelConfig = { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp", acpCwd: missingDir };
+    setRoleModel(cloud.t, folderConfig);
+    const chat2 = await cloud.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Folder chat" });
+    const r2 = await cloud.t.rpc<{ runId: string }>("threads.send", { threadId: chat2.thread.id, content: "Hi", from: "phone" });
+    await Bun.sleep(600);
+    expect(runOn(cloud.t, r2.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    expect(runWaitingForComputer(folderConfig).text).toBe("Waits for a computer with Antigravity and its folder");
+  }, 30_000);
+
+  test("when all signed-in computers are asleep, the turn waits as NOBODY with the right words", async () => {
+    const { boot } = await createCluster("helm-standin-asleep-");
+    const box = await boot({ name: "relay-box", logins: {}, alwaysOn: true });
+    const laptop = await boot({ name: "laptop", logins: { agy: "ok" } });
+
+    const roleConfig: ModelConfig = { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" };
+    setRoleModel(laptop.t, roleConfig);
+    await waitHarnessesSynced(box, [
+      [laptop, ["antigravity-acp"]],
+      [box, []],
+    ]);
+    await until(() => box.t.daemon.core.getRole(box.t.daemon.core.getDefaultRoleId()!)?.modelConfig.acpPreset === "antigravity-acp", 8_000);
+
+    await laptop.stop();
+    await until(() => !box.t.daemon.continuity.online().includes(laptop.podId), 8_000);
+
+    const chat = await box.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "All asleep" });
+    const sent = await box.t.rpc<{ runId: string }>("threads.send", { threadId: chat.thread.id, content: "Anyone awake?", from: "phone" });
+    await Bun.sleep(600);
+    expect(runOn(box.t, sent.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    expect(runWaitingForComputer(roleConfig)).toEqual({
+      text: "Waits for a computer with Antigravity",
+      why: "No online computer has Antigravity or another signed-in AI ready to run.",
+    });
+  }, 30_000);
+
+  test("missing login at start (HarnessLoginError) falls back to a stand-in instead of failing", async () => {
+    const { boot } = await createCluster("helm-standin-login-err-");
+    // laptop appears signed in to agy at startup (`expired`) and ALSO has codex signed in; no other computer has agy.
+    const laptop = await boot({ name: "laptop", logins: { agy: "expired", codex: "ok" } });
+    setRoleModel(laptop.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
+    await waitHarnessesSynced(laptop, [[laptop, ["antigravity-acp", "codex-acp"]]]);
+
+    const chat = await laptop.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Expired agy" });
+    const sent = await laptop.t.rpc<{ runId: string }>("threads.send", { threadId: chat.thread.id, content: "Please answer" });
+    await until(() => runOn(laptop.t, sent.runId)?.status === "completed", 12_000);
+
+    expect(runOn(laptop.t, sent.runId)).toMatchObject({ podId: laptop.podId, status: "completed", model: "codex-acp" });
+    expect(repliesOf(laptop.t, chat.thread.id, sent.runId)).toEqual(["codex with its own login"]);
+    expect(continuityNotes(laptop.t, chat.thread.id)).toEqual([
+      "Answered by Codex on laptop: no computer that is on has Antigravity.",
+    ]);
+  }, 30_000);
+
+  test("two online stand-in computers never both start the same waiting turn", async () => {
+    const { boot } = await createCluster("helm-standin-race-");
+    const box = await boot({ name: "relay-box", logins: {}, alwaysOn: true });
+    setRoleModel(box.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
+    await waitHarnessesSynced(box, [[box, []]]);
+
+    // Queue a NOBODY turn (like a phone message or schedule while nobody was signed in).
+    const chat = await box.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Race" });
+    const sent = await box.t.rpc<{ runId: string }>("threads.send", { threadId: chat.thread.id, content: "Only run once", from: "phone" });
+    expect(runOn(box.t, sent.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+
+    // Two equal-tier stand-in computers come online together.
+    const [a, b] = await Promise.all([
+      boot({ name: "worker-a", logins: { codex: "ok" } }),
+      boot({ name: "worker-b", logins: { codex: "ok" } }),
+    ]);
+    await until(() => runOn(box.t, sent.runId)?.status === "completed", 15_000);
+    await Bun.sleep(600);
+
+    const totalStarts = cliTurns(a.logFile).length + cliTurns(b.logFile).length;
+    expect(totalStarts).toBe(1);
+    const finished = runOn(box.t, sent.runId)!;
+    expect([a.podId, b.podId]).toContain(finished.podId);
+    expect(finished.model).toBe("codex-acp");
+    expect(continuityNotes(box.t, chat.thread.id)).toHaveLength(1);
+  }, 35_000);
+});
