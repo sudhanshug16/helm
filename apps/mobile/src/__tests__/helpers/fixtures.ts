@@ -83,7 +83,13 @@ export class FakeSocket {
   onmessage?: (message: { data: string }) => void;
   onerror?: () => void;
   onclose?: () => void;
-  constructor(public url: string) { FakeSocket.instances.push(this); }
+  constructor(
+    public url: string,
+    public protocols?: string | string[],
+    public options?: { headers?: Record<string, string> },
+  ) {
+    FakeSocket.instances.push(this);
+  }
   send(data: string) { this.sent.push(data); }
   close() { this.onclose?.(); }
 }

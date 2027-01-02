@@ -32,3 +32,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## react-native-enriched-markdown (MIT License)
+
+Native Markdown rendering in `src/components/chat/NativeMarkdownText.native.tsx` uses
+`react-native-enriched-markdown` by Software Mansion (MIT License).

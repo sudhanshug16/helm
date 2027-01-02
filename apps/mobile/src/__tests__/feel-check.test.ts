@@ -2,6 +2,7 @@ import { tmpdir } from "node:os";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkOpenedAtEnd,
@@ -225,6 +226,17 @@ describe("feel-check real-phone (agent-device) parsers and evaluators", () => {
     expect(smoothCheck.ok).toBe(true);
     expect(smoothCheck.hasJumpLatest).toBe(false);
     expect(smoothCheck.newestVisible).toBe(true);
+
+    // Long multi-paragraph reply: open-at-end checks the END of the newest message (not its off-screen top).
+    const longReply = [
+      "Opening top paragraph that scrolls above the viewport on a 1,800-char reply.",
+      "",
+      "Middle code block and table content.",
+      "",
+      "Warehouse still was parcel order every was checked.",
+    ].join("\n");
+    expect(extractVisibleSnippet(longReply)).toBe("Warehouse still was parcel order every was checked.");
+    expect(checkOpenedAtEnd(smoothNodes, { newestSnippet: extractVisibleSnippet(longReply) }).ok).toBe(true);
   });
 
   test("findSendButtonRef matches old 'Send message' as well as new 'Send' and 'Send now'", () => {

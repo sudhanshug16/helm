@@ -217,11 +217,13 @@ export const ToolGroup = memo(function ToolGroup({
   onLoadDetails,
   anchorKey,
   onBeforeToggle,
+  onExpandedChange,
 }: {
   group: ToolGroupData;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   anchorKey?: string;
   onBeforeToggle?: (anchorKey: string, pauseLiveFollow?: boolean) => void;
+  onExpandedChange?: (anchorKey: string, expanded: boolean) => void;
 }) {
   const c = useThemeColors();
   const [expanded, setExpanded] = useState(group.live);
@@ -282,14 +284,19 @@ export const ToolGroup = memo(function ToolGroup({
         accessibilityState={{ expanded }}
         accessibilityLabel={`${group.summary}${group.verbSummary ? `, ${group.verbSummary}` : ""}`}
         onPress={() => {
-          if (anchorKey) onBeforeToggle?.(anchorKey, true);
-          setExpanded((value) => !value);
+          const next = !expanded;
+          if (anchorKey) {
+            onExpandedChange?.(anchorKey, next);
+            onBeforeToggle?.(anchorKey, true);
+          }
+          setExpanded(next);
         }}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          minHeight: 28,
+          height: expanded ? undefined : 30,
+          minHeight: 30,
           paddingVertical: 3,
           paddingHorizontal: 4,
           marginHorizontal: -4,

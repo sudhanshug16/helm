@@ -1,18 +1,18 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
-  ActivityIndicator, AppState, Platform, Pressable, StyleSheet, TextInput, View,
+  ActivityIndicator, AppState, InteractionManager, Keyboard, PixelRatio, Platform, Pressable, StyleSheet, TextInput, View,
   type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { KeyboardAwareLegendList, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
 import type { LegendListRef } from "@legendapp/list/react-native";
-import { KeyboardController, KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
-import Animated, { useSharedValue } from "react-native-reanimated";
+import { KeyboardController, KeyboardStickyView } from "react-native-keyboard-controller";
+import Animated, { measure, runOnUI, useAnimatedRef, useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import {
   callsInTheWay, NOBODY, runningCommands, timeline, toolCallName, whoWaits,
-  type AgentRun, type LiveMessage, type MessageDelivery, type MessageId, type RunOn, type ThreadId,
+  type AgentRun, type ChatUi, type LiveMessage, type MessageDelivery, type MessageId, type RunOn, type ThreadId,
 } from "@helm/protocol";
 import { RunOnSheet } from "../ComposerSheets";
 import { EmptyState, ErrorLine, Icon, Text } from "../kit";
@@ -33,15 +33,26 @@ import { ActiveRunBar } from "./ActiveRunBar";
 import { BackgroundWork } from "./BackgroundWork";
 import { VoiceComposer } from "./Composer";
 import {
+  computeLiveCommittedLayout,
+  expandTranscriptRows,
+  feedRowMatchesMessageId,
+  type AssistantMessageMeta,
+  type FeedRow,
+  type LiveCommittedLayout,
+} from "./feed-blocks";
+import {
   CHAT_MAINTAIN_SCROLL_AT_END,
   CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD,
   getThreadScrollPosition,
   INITIAL_HISTORY_AUTO_LOAD_STATE,
   resolveAnchoredEndSpace,
+  resolveChatFixedItemSize,
   resolveChatReflowAnchor,
+  resolveClampedEndOffset,
   resolveSubmissionAnchor,
   resolveThreadInitialScroll,
   saveThreadScrollPosition,
+  sliceInitialFeedRows,
   transitionHistoryAutoLoad,
   type ChatReflowAnchor,
   type HistoryAutoLoadState,
@@ -49,7 +60,7 @@ import {
 import { useLiveToolCalls } from "./live-selectors";
 import { appendDraftFromView } from "./sandbox-gate";
 import { PendingSecretJumpBar } from "./SecretRequestCard";
-import { TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
+import { AssistantMessageMenu, FeedRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
 
 function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
   if (entry.state === "failed") return "Retry";
@@ -57,9 +68,53 @@ function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
   return outbox.mayBeElsewhere(entry) ? "Send anyway" : "Send now";
 }
 
-function getTranscriptItemType(item: TranscriptItem): string {
-  if (item.kind === "message") return `message:${item.message.authorType}`;
-  return item.kind;
+function getFeedItemType(row: FeedRow): string {
+  switch (row.kind) {
+    case "assistant_block":
+      return `assistant_block:${row.blockKind}`;
+    case "live_tail":
+      // Share the exact same container type as the settled block that replaces it on the same key.
+      return row.blockKind === "typing" ? "live_tail:typing" : `assistant_block:${row.blockKind}`;
+    case "assistant_part":
+      return `assistant_part:${row.block.kind}`;
+    case "assistant_footer":
+      return "assistant_footer";
+    case "timeline":
+      if (row.item.kind === "message") return `message:${row.item.message.authorType}`;
+      return row.item.kind;
+  }
+}
+
+/**
+ * Subscribes to the active stream's committed block prefix only: returns the exact same
+ * object reference while tokens stream inside the current tail block so `ChatConversation`,
+ * `LegendList`, and all finished block rows do 0 re-renders per token.
+ */
+function useStreamingCommittedLayout(
+  threadId: ThreadId,
+  uis?: readonly ChatUi[],
+): LiveCommittedLayout | undefined {
+  const prevRef = useRef<LiveCommittedLayout | undefined>(undefined);
+  const uisRef = useRef(uis);
+  uisRef.current = uis;
+  const subscribe = useCallback(
+    (listener: () => void) => streamStore.subscribeThreadStream(threadId, listener),
+    [threadId],
+  );
+  const read = useCallback(() => {
+    const live = streamStore.getStreamingMessage(threadId);
+    if (!live) {
+      prevRef.current = undefined;
+      return undefined;
+    }
+    const next = computeLiveCommittedLayout(live, uisRef.current);
+    if (prevRef.current && prevRef.current.signature === next.signature) {
+      return prevRef.current;
+    }
+    prevRef.current = next;
+    return next;
+  }, [threadId]);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 const REFLOW_ANCHOR_TTL_MS = 400;
@@ -72,6 +127,7 @@ const JUMP_LATEST_DISTANCE_PX = 48;
 
 const feedStyles = StyleSheet.create({
   rowGap: { paddingBottom: 14 },
+  blockGap: { paddingBottom: 2 },
 });
 
 /**
@@ -100,12 +156,9 @@ export function ThreadConversation({
   const c = useThemeColors();
   const reducedMotion = useReducedMotion();
   const insets = useSafeAreaInsets();
-  const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
-  // Freeze bottom inset while keyboard is transitioning/visible so the composer never bounces on close.
-  const frozenBottomInsetRef = useRef(insets.bottom);
-  if (!isKeyboardVisible) frozenBottomInsetRef.current = insets.bottom;
-  const bottomInset = isKeyboardVisible ? frozenBottomInsetRef.current : insets.bottom;
+  const bottomInset = insets.bottom;
   // Android background IME-hide bug guard (T3 Code): avoid stale keyboardHeight trapping the composer on resume.
+  // Never subscribes to useKeyboardState so keyboard open/close triggers ZERO React re-renders.
   const composerFocusedRef = useRef(false);
   const [keyboardStateSuspect, setKeyboardStateSuspect] = useState(false);
   useEffect(() => {
@@ -120,8 +173,14 @@ export function ThreadConversation({
     return () => sub.remove();
   }, []);
   useEffect(() => {
-    if (keyboardStateSuspect && !isKeyboardVisible) setKeyboardStateSuspect(false);
-  }, [isKeyboardVisible, keyboardStateSuspect]);
+    if (!keyboardStateSuspect || !Keyboard?.addListener) return;
+    if (!KeyboardController.isVisible()) {
+      setKeyboardStateSuspect(false);
+      return;
+    }
+    const sub = Keyboard.addListener("keyboardDidHide", () => setKeyboardStateSuspect(false));
+    return () => sub.remove();
+  }, [keyboardStateSuspect]);
   const keyboardStickyEnabled = Platform.OS !== "android" || !keyboardStateSuspect;
 
   const online = useOnline();
@@ -153,8 +212,15 @@ export function ThreadConversation({
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [choice, setChoice] = useState<RunOn | null>();
   const [runOnSheetOpen, setRunOnSheetOpen] = useState(false);
-  const [composerOverlayHeight, setComposerOverlayHeight] = useState(ESTIMATED_COMPOSER_HEIGHT);
-  const contentInsetEndAdjustment = useSharedValue(ESTIMATED_COMPOSER_HEIGHT + FEED_END_GAP);
+  const [composerOverlayHeight, setComposerOverlayHeight] = useState(ESTIMATED_COMPOSER_HEIGHT + bottomInset);
+  const contentInsetEndAdjustment = useSharedValue(ESTIMATED_COMPOSER_HEIGHT + bottomInset + FEED_END_GAP);
+  const composerOverlayRef = useAnimatedRef<Animated.View>();
+  const measureComposerOverlay = () => {
+    "worklet";
+    const overlay = measure(composerOverlayRef);
+    if (overlay === null || overlay.height <= 0) return;
+    contentInsetEndAdjustment.set(overlay.height + FEED_END_GAP);
+  };
   const pendingEntry = threadOutboxAll.findLast(
     (entry) => entry.state !== "failed" && (entry.runOn !== undefined || entry.pinnedPodId !== undefined),
   );
@@ -174,12 +240,12 @@ export function ThreadConversation({
   const [viewportHeight, setViewportHeight] = useState(0);
   const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
   const [landedListKey, setLandedListKey] = useState<string | null>(null);
+  const [fullHistoryReadyKey, setFullHistoryReadyKey] = useState<string | null>(null);
   const [anchorMessageId, setAnchorMessageId] = useState<string | null>(null);
   const [sendingWithKeyboard, setSendingWithKeyboard] = useState(false);
+  const [activeAssistantMenu, setActiveAssistantMenu] = useState<AssistantMessageMeta | null>(null);
   const composerFadeId = `composer-fade-${useId().replaceAll(":", "")}`;
-  if (sendingWithKeyboard && !isKeyboardVisible) {
-    setSendingWithKeyboard(false);
-  }
+  const expandedToolKeysRef = useRef<Set<string>>(new Set());
 
   const listRef = useRef<LegendListRef | null>(null);
   const { freeze, scrollMessageToEnd } = useKeyboardScrollToEnd({ listRef });
@@ -200,7 +266,7 @@ export function ThreadConversation({
   const reflowScrollPendingRef = useRef(false);
   const reflowSettleFrameRef = useRef<number | null>(null);
   const previousViewportWidthRef = useRef(0);
-  const rowsRef = useRef<TranscriptItem[]>([]);
+  const rowsRef = useRef<FeedRow[]>([]);
 
   // Capture saved scroll position once per threadId for initial mount/switch restoration.
   const [savedScrollForThread, setSavedScrollForThread] = useState(() => ({
@@ -240,6 +306,8 @@ export function ThreadConversation({
     setDismissedRunId(undefined);
     setAnchorMessageId(null);
     setSendingWithKeyboard(false);
+    setActiveAssistantMenu(null);
+    expandedToolKeysRef.current = new Set();
     if (landingFallbackRef.current !== null) {
       clearTimeout(landingFallbackRef.current);
       landingFallbackRef.current = null;
@@ -352,17 +420,27 @@ export function ThreadConversation({
           if (threadIdRef.current !== targetThreadId) return;
           void KeyboardController.dismiss()
             .then(() => {
+              if (useIosKeyboardHandshake) setSendingWithKeyboard(false);
               if (threadIdRef.current !== targetThreadId) return;
-              return scrollMessageToEnd({ animated: !reducedMotion, closeKeyboard: false });
+              // On Android, animated scrollToEnd triggers PlatformAdjustBreaksScroll in LegendList
+              // which stalls live streaming growth adjustments if tokens arrive during the animation.
+              return scrollMessageToEnd({
+                animated: Platform.OS === "ios" && !reducedMotion,
+                closeKeyboard: false,
+              });
             })
             .catch(() => {
+              if (useIosKeyboardHandshake) setSendingWithKeyboard(false);
               freeze.set(false);
             });
         });
       } else {
         requestAnimationFrame(() => {
           if (threadIdRef.current !== targetThreadId) return;
-          void scrollMessageToEnd({ animated: !reducedMotion, closeKeyboard: false }).catch(() => {
+          void scrollMessageToEnd({
+            animated: Platform.OS === "ios" && !reducedMotion,
+            closeKeyboard: false,
+          }).catch(() => {
             freeze.set(false);
           });
         });
@@ -472,12 +550,14 @@ export function ThreadConversation({
     [allPendingSecrets, allRunsForHandoffs, childHandoffs, cursor, liveList, moved, messages, storedUis, threadId],
   );
 
+  const liveCommittedLayout = useStreamingCommittedLayout(threadId, storedUis);
+
   const threadOutbox = useMemo(
     () => threadOutboxAll.filter((entry) => !messages.some((message) => message.id === entry.id)),
     [messages, threadOutboxAll],
   );
 
-  const rows = useMemo<TranscriptItem[]>(() => {
+  const transcriptItems = useMemo<TranscriptItem[]>(() => {
     const pendingSecretRows: TranscriptItem[] = pendingSecrets.map((request) => ({
       kind: "secret",
       key: `secret:${request.id}`,
@@ -490,6 +570,25 @@ export function ThreadConversation({
       ...pendingSecretRows,
     ];
   }, [pendingSecrets, threadOutbox, timelineRows]);
+
+  const lastAssistantMessageId = useMemo<MessageId | undefined>(() => {
+    if (activeRun) return undefined;
+    for (let i = transcriptItems.length - 1; i >= 0; i--) {
+      const row = transcriptItems[i]!;
+      if (row.kind === "message" && row.message.authorType === "agent") return row.message.id;
+    }
+    return undefined;
+  }, [activeRun, transcriptItems]);
+
+  const rows = useMemo<FeedRow[]>(
+    () =>
+      expandTranscriptRows(transcriptItems, {
+        lastAssistantMessageId,
+        liveLayout: liveCommittedLayout,
+        uis: storedUis,
+      }),
+    [lastAssistantMessageId, liveCommittedLayout, storedUis, transcriptItems],
+  );
   rowsRef.current = rows;
 
   // Distinguish empty vs populated dataset so opening an uncached chat still triggers initialScrollAtEnd
@@ -502,6 +601,33 @@ export function ThreadConversation({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [feedDataKey, savedScrollForThread],
   );
+
+  // On native route transitions opening at the end, mount only the newest first-screen window on frame 1
+  // so the slide transition stays smooth; prepend remaining cached rows right after the transition settles.
+  const canStageHistory = Platform.OS !== "web" && typeof InteractionManager?.runAfterInteractions === "function";
+  const fullHistoryReady = !canStageHistory || fullHistoryReadyKey === threadId || !initialScroll.initialScrollAtEnd;
+  const visibleRows = useMemo(
+    () => sliceInitialFeedRows(rows, fullHistoryReady, initialScroll.initialScrollAtEnd),
+    [fullHistoryReady, initialScroll.initialScrollAtEnd, rows],
+  );
+  rowsRef.current = visibleRows as FeedRow[];
+
+  useEffect(() => {
+    if (fullHistoryReady || rows.length === 0) return;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      setFullHistoryReadyKey(threadId);
+    };
+    const handle = InteractionManager.runAfterInteractions(finish);
+    const timer = setTimeout(finish, 360);
+    return () => {
+      done = true;
+      handle.cancel();
+      clearTimeout(timer);
+    };
+  }, [fullHistoryReady, rows.length, threadId]);
 
   const reportMetrics = useCallback((ready: boolean) => {
     const state = listRef.current?.getState();
@@ -536,9 +662,7 @@ export function ThreadConversation({
 
   const anchoredEndSpace = useMemo(
     () =>
-      resolveAnchoredEndSpace(rows, anchorMessageId, (row) =>
-        row.kind === "message" ? row.message.id : row.kind === "unsent" ? row.entry.id : null,
-      ),
+      resolveAnchoredEndSpace(rows, anchorMessageId, (row) => row.messageId ?? null),
     [anchorMessageId, rows],
   );
 
@@ -549,6 +673,7 @@ export function ThreadConversation({
   const historyLeadingItemId = rows[0]?.key ?? null;
   const historyAutoLoadSuppressed =
     settling ||
+    !fullHistoryReady ||
     loadedListKey !== feedDataKey ||
     anchoredEndSpace !== undefined ||
     reflowAnchorRef.current !== null ||
@@ -618,12 +743,57 @@ export function ThreadConversation({
     });
   }, [dispatchHistoryAutoLoad]);
 
+  const clampAndroidEndOvershoot = useCallback(() => {
+    if (Platform.OS !== "android" || isDraggingRef.current || settlingRef.current) return;
+    const list = listRef.current;
+    const state = list?.getState();
+    if (!list || !state) return;
+    const clamped = resolveClampedEndOffset({
+      scroll: state.scroll,
+      contentLength: state.contentLength,
+      scrollLength: state.scrollLength,
+    });
+    if (clamped === null) return;
+    // Never call scrollToOffset while following end (it disarms isFollowingEnd); use scrollToEnd instead.
+    if (state.isFollowingEnd || state.isAtEnd) {
+      void list.scrollToEnd({ animated: false });
+    } else {
+      void list.scrollToOffset({ offset: clamped, animated: false });
+    }
+  }, []);
+
+  // Re-clamp on foreground resume and keyboard hide on Android so ScrollView/LegendList never drift past real end.
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const onForeground = AppState?.addEventListener?.("change", (next) => {
+      if (next === "active") {
+        requestAnimationFrame(() => {
+          const list = listRef.current;
+          const state = list?.getState();
+          if (list && state && (state.isFollowingEnd || state.isAtEnd)) {
+            void list.scrollToEnd({ animated: false });
+          } else {
+            clampAndroidEndOvershoot();
+          }
+        });
+      }
+    });
+    const onKeyboardHide = Keyboard?.addListener?.("keyboardDidHide", () => {
+      requestAnimationFrame(clampAndroidEndOvershoot);
+    });
+    return () => {
+      onForeground?.remove();
+      onKeyboardHide?.remove();
+    };
+  }, [clampAndroidEndOvershoot]);
+
   // Subscribe to LegendList's end state and size updates to report metrics and settle history loads.
   useLayoutEffect(() => {
     const state = listRef.current?.getState();
     if (!state) return;
     const onMetric = () => reportMetricsRef.current(loadedListKeyRef.current === feedDataKeyRef.current);
     const onTotalSize = () => {
+      clampAndroidEndOvershoot();
       onMetric();
       scheduleHistorySettle();
     };
@@ -638,7 +808,7 @@ export function ThreadConversation({
     return () => {
       for (const stop of stops) stop();
     };
-  }, [feedDataKey, scheduleHistorySettle]);
+  }, [clampAndroidEndOvershoot, feedDataKey, scheduleHistorySettle]);
 
   // Sync history auto-loader with thread switches, cursor changes, load completion, and layout settle.
   useEffect(() => {
@@ -782,10 +952,7 @@ export function ThreadConversation({
   }, [router]);
 
   const jumpToMessage = useCallback((messageId: string) => {
-    const index = rowsRef.current.findIndex(
-      (row) => (row.kind === "message" && row.message.id === messageId)
-        || (row.kind === "tools" && row.group.anchorIds.includes(messageId as MessageId)),
-    );
+    const index = rowsRef.current.findIndex((row) => feedRowMatchesMessageId(row, messageId));
     if (index < 0) return;
     void listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.3 }).catch(() => undefined);
   }, []);
@@ -804,32 +971,41 @@ export function ThreadConversation({
     requestAnimationFrame(() => composerInputRef.current?.focus());
   }, [readOnly, setDraft]);
 
-  const lastAssistantKey = useMemo(() => {
-    if (activeRun) return undefined;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i]!;
-      if (row.kind === "message" && row.message.authorType === "agent") return row.key;
-    }
-    return undefined;
-  }, [activeRun, rows]);
-
   const submitSecret = useCallback(
     (id: string, values: Record<string, string>) => streamStore.submitSecret(id, values),
     [],
   );
   const cancelSecret = useCallback((id: string) => streamStore.cancelSecret(id), []);
 
+  const handleToolExpandedChange = useCallback((key: string, expanded: boolean) => {
+    if (expanded) expandedToolKeysRef.current.add(key);
+    else expandedToolKeysRef.current.delete(key);
+  }, []);
+
+  const openAssistantMenu = useCallback(
+    (meta: AssistantMessageMeta, anchorKey: string) => {
+      preserveDisclosurePosition(anchorKey, true);
+      setActiveAssistantMenu(meta);
+    },
+    [preserveDisclosurePosition],
+  );
+
+  const getFixedItemSize = useCallback((item: FeedRow) => {
+    return resolveChatFixedItemSize(item, expandedToolKeysRef.current, PixelRatio.getFontScale());
+  }, []);
+
   const callbacks = useMemo<TranscriptRowCallbacks>(() => ({
     roleName,
     commandsRunning,
     retrying,
     dismissedRunId,
-    lastAssistantKey,
+    lastAssistantKey: lastAssistantMessageId,
     uis: storedUis,
     machineLabelFor,
     retryLabelFor,
     onLoadDetails: loadDetails,
     onPreservePosition: preserveDisclosurePosition,
+    onToolExpandedChange: handleToolExpandedChange,
     onRetryRun: () => void retry(),
     onRunMissed: (run) => void runMissed(run),
     onDismissRun: setDismissedRunId,
@@ -838,23 +1014,29 @@ export function ThreadConversation({
     onSubmitSecret: submitSecret,
     onCancelSecret: cancelSecret,
     onOpenThread: openThread,
+    onOpenAssistantMenu: openAssistantMenu,
     onJumpToMessage: jumpToMessage,
     onDraftMessage: draftFromView,
   }), [
-    cancelSecret, commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, lastAssistantKey, loadDetails,
-    machineLabelFor, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, storedUis, submitSecret,
+    cancelSecret, commandsRunning, discardOutbox, dismissedRunId, draftFromView, handleToolExpandedChange, jumpToMessage, lastAssistantMessageId, loadDetails,
+    machineLabelFor, openAssistantMenu, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, storedUis, submitSecret,
   ]);
 
   const renderItem = useCallback(
-    ({ item }: { item: TranscriptItem }) => (
-      <View style={feedStyles.rowGap}>
-        <TranscriptRowView item={item} callbacks={callbacks} />
-      </View>
-    ),
+    ({ item }: { item: FeedRow }) => {
+      const tight =
+        (item.kind === "assistant_block" || item.kind === "assistant_part" || item.kind === "live_tail") &&
+        item.sameMessageBelow;
+      return (
+        <View style={tight ? feedStyles.blockGap : feedStyles.rowGap}>
+          <FeedRowView row={item} callbacks={callbacks} />
+        </View>
+      );
+    },
     [callbacks],
   );
 
-  const keyExtractor = useCallback((row: TranscriptItem) => row.key, []);
+  const keyExtractor = useCallback((row: FeedRow) => row.key, []);
 
   // Fixed-height history header so toggling the loading indicator never shifts content below.
   const topOfHistory = (
@@ -905,9 +1087,15 @@ export function ThreadConversation({
   const handleComposerOverlayLayout = useCallback((event: LayoutChangeEvent) => {
     const height = Math.round(event.nativeEvent.layout.height);
     if (height <= 0) return;
-    // The overlay container already includes `paddingBottom: bottomInset`, so `height` is the full bottom inset.
-    contentInsetEndAdjustment.set(height + FEED_END_GAP);
-    setComposerOverlayHeight((current) => (Math.abs(current - height) > 1 ? height : current));
+    if (Platform.OS !== "web") {
+      // Measure on the UI thread via Reanimated so composer growth/keyboard transitions never re-render this screen.
+      runOnUI(measureComposerOverlay)();
+    } else {
+      contentInsetEndAdjustment.set(height + FEED_END_GAP);
+    }
+    if (Platform.OS === "web" || rowsRef.current.length === 0) {
+      setComposerOverlayHeight((current) => (Math.abs(current - height) > 1 ? height : current));
+    }
   }, [contentInsetEndAdjustment]);
 
   const attachList = useCallback((list: LegendListRef | null) => {
@@ -937,11 +1125,12 @@ export function ThreadConversation({
           ref={attachList}
           dataKey={feedDataKey}
           style={settling ? { flex: 1, opacity: 0 } : { flex: 1 }}
-          data={rows}
+          data={visibleRows as FeedRow[]}
           extraData={callbacks}
           keyExtractor={keyExtractor}
           renderItem={renderItem}
-          getItemType={getTranscriptItemType}
+          getItemType={getFeedItemType}
+          getFixedItemSize={getFixedItemSize}
           applyWorkaroundForContentInsetHitTestBug
           contentInsetAdjustmentBehavior="never"
           contentInsetEndAdjustment={contentInsetEndAdjustment}
@@ -957,7 +1146,7 @@ export function ThreadConversation({
           maintainScrollAtEndThreshold={CHAT_MAINTAIN_SCROLL_AT_END_THRESHOLD}
           maintainVisibleContentPosition
           drawDistance={500}
-          estimatedItemSize={200}
+          estimatedItemSize={120}
           {...(viewportHeight > 0 && viewportWidth > 0
             ? { estimatedListSize: { height: viewportHeight, width: viewportWidth } }
             : {})}
@@ -1097,7 +1286,8 @@ export function ThreadConversation({
             </Svg>
           </View>
 
-          <View
+          <Animated.View
+            ref={composerOverlayRef}
             onLayout={handleComposerOverlayLayout}
             style={{ backgroundColor: c.canvas, paddingBottom: bottomInset }}
           >
@@ -1171,11 +1361,20 @@ export function ThreadConversation({
               runOn={runOn ? `${machineLabelFor(runOn.podId) ?? runOn.podId}${runOn.only ? "" : " (first)"}` : "Auto"}
               onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setRunOnSheetOpen(true) : undefined}
             />
-          </View>
+          </Animated.View>
         </Animated.View>
       </KeyboardStickyView>
 
       <RunOnSheet visible={runOnSheetOpen} value={runOn} onPick={setChoice} onClose={() => setRunOnSheetOpen(false)} />
+      {activeAssistantMenu ? (
+        <AssistantMessageMenu
+          meta={activeAssistantMenu}
+          machineLabel={machineLabelFor(activeAssistantMenu.message?.podId)}
+          retrying={retrying}
+          onRetryRun={() => void retry()}
+          onClose={() => setActiveAssistantMenu(null)}
+        />
+      ) : null}
     </View>
   );
 }

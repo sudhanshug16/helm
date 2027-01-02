@@ -10,5 +10,26 @@ export {
 } from "./MarkdownText";
 export { PinnedSecretsDock, SecretRequestCard, secretDeliveryCaption } from "./SecretRequestCard";
 export { ToolGroup } from "./ToolGroup";
-export { MessageNote, TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
+export {
+  assistantBlockKey,
+  assistantFooterKey,
+  assistantPartKey,
+  clearFeedBlockCache,
+  computeLiveCommittedLayout,
+  expandTranscriptRows,
+  extractLiveTailChunk,
+  feedRowMatchesMessageId,
+  MAX_CODE_CHUNK_LINES,
+  MAX_LIST_CHUNK_ITEMS,
+  MAX_PARAGRAPH_CHARS,
+  MAX_QUOTE_CHUNK_LINES,
+  MAX_TABLE_CHUNK_ROWS,
+  splitMarkdownIntoFeedBlocks,
+  type AssistantMessageMeta,
+  type FeedMarkdownChunk,
+  type FeedRow,
+  type LiveCommittedLayout,
+  type MarkdownBlockKind,
+} from "./feed-blocks";
+export { AssistantMessageMenu, FeedRowView, MessageNote, TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
 export { NativeBlocksView, UiPart, type UiPartProps } from "./UiPart";

@@ -26,7 +26,15 @@ export default function ThreadScreen() {
   useEffect(() => {
     if (!live || !threadId) return;
     let active = true;
-    void pod.rpc("agents.list", {}).then((result) => { if (active) setRoles(result.roles); }).catch(() => undefined);
+    void pod.rpc("agents.list", {}).then((result) => {
+      if (!active) return;
+      setRoles((prev) =>
+        prev.length === result.roles.length
+          && prev.every((r, i) => r.id === result.roles[i]?.id && r.name === result.roles[i]?.name)
+          ? prev
+          : result.roles,
+      );
+    }).catch(() => undefined);
     return () => { active = false; };
   }, [live, threadId]);
 
@@ -122,7 +130,9 @@ export default function ThreadScreen() {
           <EmptyState title="Chat not found" />
         )}
       </View>
-      <Menu open={menuOpen} onClose={() => setMenuOpen(false)} title="Chat actions" items={menuItems} />
+      {menuOpen ? (
+        <Menu open={menuOpen} onClose={() => setMenuOpen(false)} title="Chat actions" items={menuItems} />
+      ) : null}
     </SafeAreaView>
   );
 }

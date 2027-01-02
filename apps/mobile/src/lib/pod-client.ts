@@ -744,7 +744,14 @@ export class PodClient {
     try {
       socket = Platform.OS === "web"
         ? new WebSocket(url)
-        : new (WebSocket as unknown as NativeSocket)(url, undefined, { headers: { Authorization: `Bearer ${settings.token}` } });
+        : new (WebSocket as unknown as NativeSocket)(url, undefined, {
+            headers: {
+              Authorization: `Bearer ${settings.token}`,
+              // Android's RN WebSocketModule otherwise injects `Origin: http://<tailscale-ip>:<port>`,
+              // which helmd rejects as a non-loopback browser origin (403 Forbidden origin).
+              Origin: "",
+            },
+          });
     } catch {
       this.socketRetry = setTimeout(() => this.connectStream(), 15_000);
       return;

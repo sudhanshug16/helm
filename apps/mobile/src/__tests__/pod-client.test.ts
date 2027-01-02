@@ -578,3 +578,34 @@ test("a health check replaces the snapshot only when something in it changed, in
   expect(await replaced()).toBe(true);
   expect(pod.getSnapshot()).toMatchObject({ state: "online", error: undefined });
 });
+
+test("native WebSocket sends empty Origin alongside Authorization across Tailscale IP, MagicDNS, Hub, and loopback", async () => {
+  const { isAllowedOrigin } = await import("../../../../packages/daemon/src/auth");
+  const cases = [
+    { origin: "http://100.64.0.10:5259", ws: "ws://100.64.0.10:5259/ws", injectedOrigin: "http://100.64.0.10:5259", injectedAllowed: false },
+    { origin: "https://mac.tailnet.ts.net", ws: "wss://mac.tailnet.ts.net/ws", injectedOrigin: "https://mac.tailnet.ts.net", injectedAllowed: false },
+    { origin: "https://hub.helm.example/pods/me", ws: "wss://hub.helm.example/pods/me/ws", injectedOrigin: "https://hub.helm.example", injectedAllowed: false },
+    { origin: "http://127.0.0.1:4242", ws: "ws://127.0.0.1:4242/ws", injectedOrigin: "http://127.0.0.1:4242", injectedAllowed: true },
+  ];
+
+  for (const tc of cases) {
+    FakeSocket.instances = [];
+    restoreFetch?.();
+    const rpc = installRpc({ "system.health": () => healthFixture() });
+    restoreFetch = rpc.restore;
+    const pod = client();
+    await pod.addPod(tc.origin, "tok-ws");
+    pod.start();
+    await waitFor(() => FakeSocket.instances.length > 0);
+    const socket = FakeSocket.instances[0]!;
+    expect(socket.url).toBe(tc.ws);
+    expect(socket.options?.headers).toEqual({
+      Authorization: "Bearer tok-ws",
+      Origin: "",
+    });
+    // Verify against helmd's real isAllowedOrigin rule (without loosening it):
+    expect(isAllowedOrigin(socket.options!.headers!.Origin!, { allowedOrigins: [] }, [4242])).toBe(true);
+    expect(isAllowedOrigin(tc.injectedOrigin, { allowedOrigins: [] }, [4242])).toBe(tc.injectedAllowed);
+    pod.stop();
+  }
+});
