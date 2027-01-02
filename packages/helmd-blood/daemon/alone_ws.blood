@@ -118,12 +118,36 @@ priv fn topic_matches(topics: Vec<str>, topic: str, event_type: str) -> bool {
     false
 }
 
-/// Thread-safe event ring + broadcast bus shared between HTTP handlers and the single `/ws` Poller thread.
+/// Pending desktop relay call (`POST /api/desktop/call` -> `WS /ws/desktop` -> `result` frame).
+pub struct DesktopCallWaiter {
+    pub done: bool
+    pub ok: bool
+    pub status: u16
+    pub result_json: str
+    pub error: str
+    pub client_token_id: u64
+}
+
+/// Pending `show_chat` / `show_tab` / `show_page` waiting for browser plugin `POST /api/desktop/shown`.
+pub struct DesktopShowWaiter {
+    pub frame_id: str
+    pub client_token_id: u64
+    pub expires_ns: i64
+}
+
+/// Thread-safe event ring + broadcast bus + Desktop AppLink state shared between HTTP handlers and the single `/ws` Poller thread.
 pub struct EventBusCore {
     pub stream_id: str
     pub pod_id: str
     pub seq: i64
     pub ring: Vec<EventRingEntry>
+    pub owner_token: str
+    pub desktop_connected: bool
+    pub desktop_version: str
+    pub desktop_platform: str
+    pub desktop_client_token: u64
+    pub desktop_calls: Map<str, DesktopCallWaiter>
+    pub desktop_showing: Map<str, DesktopShowWaiter>
 }
 
 pub enum WsHubCmd {
@@ -133,6 +157,7 @@ pub enum WsHubCmd {
         caller_kind: i32 // 0=owner, 1=computer, 2=phone
         token: str
         device_id: str
+        is_desktop: bool
     },
     Broadcast {
         topic: str
@@ -149,6 +174,13 @@ pub enum WsHubCmd {
         code: u16
         reason: str
     },
+    SetOwnerToken {
+        token: str
+    },
+    DesktopSendFrame {
+        client_token_id: u64
+        wire_json: str
+    },
 }
 
 priv struct AloneWsClient {
@@ -157,6 +189,9 @@ priv struct AloneWsClient {
     caller_kind: i32
     auth_token: str
     device_id: str
+    is_desktop: bool
+    desktop_authed: bool
+    connected_ns: i64
     subscribed: bool
     topics: Vec<str>
     rx_buf: Vec<u8>
@@ -363,6 +398,273 @@ linear struct AloneWsThreadArgs {
     local_port: u16
 }
 
+priv fn count_desktop_plugins(clients: view Vec<AloneWsClient>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..clients.len() {
+        if !clients[i].dead && !clients[i].is_desktop && clients[i].subscribed {
+            for j in 0u64..clients[i].topics.len() {
+                if clients[i].topics[j] == "desktop" {
+                    n += 1u64
+                    break
+                }
+            }
+        }
+    }
+    n
+}
+
+priv fn notify_desktop_browser_state(mut clients: Vec<AloneWsClient>, connected: bool) needs { std.sys.Net } {
+    let frame = ws_encode_text("{\"type\":\"browser\",\"connected\":${if connected { "true" } else { "false" }}}")
+    for i in 0u64..clients.len() {
+        if !clients[i].dead && clients[i].is_desktop && clients[i].desktop_authed {
+            alone_ws_queue_bytes(mut clients[i], frame.view_of())
+            alone_ws_flush_tx(mut clients[i])
+        }
+    }
+}
+
+priv fn desktop_fail_calls_for_client(bus: view std.sync.Shared<std.sync.Mutex<EventBusCore>>, client_tok: u64, msg: str) {
+    std.sync.Shared.with(bus, |m| {
+        std.sync.Mutex.with(m) { mut bc =>
+            if bc.desktop_client_token == client_tok {
+                bc.desktop_connected = false
+                bc.desktop_version = ""
+                bc.desktop_platform = ""
+                bc.desktop_client_token = 0u64
+            }
+            let ks = bc.desktop_calls.keys()
+            for i in 0u64..ks.len() {
+                let k = ks[i].clone()
+                if (try bc.desktop_calls.get(k.clone())) is .Ok(w) {
+                    if !w.done && w.client_token_id == client_tok {
+                        bc.desktop_calls.insert(k, DesktopCallWaiter {
+                            done: true,
+                            ok: false,
+                            status: 503u16,
+                            result_json: "null",
+                            error: msg.clone(),
+                            client_token_id: client_tok,
+                        })
+                    }
+                }
+            }
+        }
+    })
+}
+
+priv fn is_valid_desktop_show_page_path(p: str) -> bool {
+    if p.len() == 0u64 || p.len() > 500u64 { return false }
+    if !p.starts_with("/app/?popout=section:") { return false }
+    let pb = std.bytes.of_str(p)
+    let pv = pb.view_of()
+    let i: u64 = 21u64
+    let sec_start = i
+    while i < pv.len() && pv[i] >= 97u8 && pv[i] <= 122u8 { i += 1u64 }
+    if i == sec_start { return false }
+    let rest = std.text.from_utf8_slice(pv[i..pv.len()]) ?? ""
+    if rest == "&bare=1" { return true }
+    if rest.starts_with("&bare=1#") {
+        let rb = std.bytes.of_str(rest)
+        let rv = rb.view_of()
+        for k in 8u64..rv.len() {
+            let b = rv[k]
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Handle one JSON text frame from a `/ws/desktop` client (`DesktopLinkUp`).
+/// Returns optional `(topic, event_type, event_json)` to broadcast to `/ws` plugin clients.
+priv fn handle_desktop_ws_text(
+    mut clients: Vec<AloneWsClient>,
+    ci: u64,
+    text_bytes: [u8],
+    bus: view std.sync.Shared<std.sync.Mutex<EventBusCore>>,
+) -> Option<(str, str, str)> needs { std.sys.Clock, std.sys.Net } {
+    let cur = std.json.Cursor.new(text_bytes)
+    let ftype = match (try cur.opt_str("type")) {
+        .Ok(.Some(v)) => v,
+        _ => {
+            let cf = ws_encode_close(4003u16, "protocol")
+            alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+            clients[ci].closing = true
+            alone_ws_flush_tx(mut clients[ci])
+            return .None
+        },
+    }
+
+    if ftype == "hello" {
+        if clients[ci].desktop_authed { return .None }
+        let tok = match (try cur.opt_str("token")) { .Ok(.Some(v)) => v, _ => "" }
+        let ver = match (try cur.opt_str("version")) { .Ok(.Some(v)) => v, _ => "" }
+        let plat = match (try cur.opt_str("platform")) { .Ok(.Some(v)) => v, _ => "" }
+        if tok.len() == 0u64 || ver.len() > 64u64 || plat.len() > 32u64 {
+            let cf = ws_encode_close(4003u16, "protocol")
+            alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+            clients[ci].closing = true
+            alone_ws_flush_tx(mut clients[ci])
+            return .None
+        }
+        let expected = std.sync.Shared.with(bus, |m| {
+            std.sync.Mutex.with(m) { bc => bc.owner_token.clone() }
+        })
+        if expected.len() == 0u64 || !std.crypto.ct_eq(std.bytes.of_str(tok.clone()).view_of(), std.bytes.of_str(expected).view_of()) {
+            let cf = ws_encode_close(4004u16, "auth")
+            alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+            clients[ci].closing = true
+            alone_ws_flush_tx(mut clients[ci])
+            return .None
+        }
+        // Replace any previously connected desktop socket (code 4006 "replaced")
+        let my_tok_id = clients[ci].token_id
+        for j in 0u64..clients.len() {
+            if j != ci && !clients[j].dead && clients[j].is_desktop && clients[j].desktop_authed {
+                let prev_id = clients[j].token_id
+                desktop_fail_calls_for_client(bus, prev_id, "The Helm app stopped.")
+                let cf = ws_encode_close(4006u16, "replaced")
+                alone_ws_queue_bytes(mut clients[j], cf.view_of())
+                clients[j].closing = true
+                clients[j].desktop_authed = false
+                alone_ws_flush_tx(mut clients[j])
+            }
+        }
+        clients[ci].desktop_authed = true
+        clients[ci].auth_token = tok
+        std.sync.Shared.with(bus, |m| {
+            std.sync.Mutex.with(m) { mut bc =>
+                bc.desktop_connected = true
+                bc.desktop_version = ver.clone()
+                bc.desktop_platform = plat.clone()
+                bc.desktop_client_token = my_tok_id
+            }
+        })
+        let rdy = ws_encode_text("{\"type\":\"ready\"}")
+        alone_ws_queue_bytes(mut clients[ci], rdy.view_of())
+        let has_browser = count_desktop_plugins(clients) > 0u64
+        let br = ws_encode_text("{\"type\":\"browser\",\"connected\":${if has_browser { "true" } else { "false" }}}")
+        alone_ws_queue_bytes(mut clients[ci], br.view_of())
+        alone_ws_flush_tx(mut clients[ci])
+        return .None
+    }
+
+    if !clients[ci].desktop_authed {
+        let cf = ws_encode_close(4002u16, "hello required")
+        alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+        clients[ci].closing = true
+        alone_ws_flush_tx(mut clients[ci])
+        return .None
+    }
+
+    if ftype == "result" {
+        let cid = match (try cur.opt_str("id")) { .Ok(.Some(v)) => v, _ => return .None }
+        let ok = match (try cur.opt_bool("ok")) { .Ok(.Some(v)) => v, _ => false }
+        let err_s = match (try cur.opt_str("error")) { .Ok(.Some(v)) => v, _ => "" }
+        let res_j = match (try cur.opt_field("result")) {
+            .Ok(.Some(rc)) => {
+                let rb = std.bytes.Bytes.with_capacity(256u64)
+                if helmd_oplog.write_canonical_cursor(rc, mut rb) { helmd_oplog.bytes_to_str(rb) } else { "null" }
+            },
+            _ => "null",
+        }
+        let my_tok_id = clients[ci].token_id
+        std.sync.Shared.with(bus, |m| {
+            std.sync.Mutex.with(m) { mut bc =>
+                if (try bc.desktop_calls.get(cid.clone())) is .Ok(_) {
+                    bc.desktop_calls.insert(cid.clone(), DesktopCallWaiter {
+                        done: true,
+                        ok,
+                        status: if ok { 200u16 } else { 502u16 },
+                        result_json: res_j.clone(),
+                        error: if err_s.len() > 0u64 { err_s.clone() } else { "The Helm app could not do that." },
+                        client_token_id: my_tok_id,
+                    })
+                }
+            }
+        })
+        return .None
+    }
+
+    if ftype == "show_chat" || ftype == "show_tab" || ftype == "show_page" {
+        let fid = match (try cur.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
+        if fid.len() == 0u64 || fid.len() > 64u64 {
+            let cf = ws_encode_close(4003u16, "protocol")
+            alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+            clients[ci].closing = true
+            alone_ws_flush_tx(mut clients[ci])
+            return .None
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let req_id = "dshow_${std.text.show(now_ns)}_${fid.clone()}"
+        let my_tok_id = clients[ci].token_id
+        if ftype == "show_chat" {
+            let tid = match (try cur.opt_str("threadId")) { .Ok(.Some(v)) => v, _ => "" }
+            if tid.len() == 0u64 {
+                let cf = ws_encode_close(4003u16, "protocol")
+                alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+                clients[ci].closing = true
+                alone_ws_flush_tx(mut clients[ci])
+                return .None
+            }
+            std.sync.Shared.with(bus, |m| {
+                std.sync.Mutex.with(m) { mut bc =>
+                    bc.desktop_showing.insert(req_id.clone(), DesktopShowWaiter {
+                        frame_id: fid.clone(),
+                        client_token_id: my_tok_id,
+                        expires_ns: now_ns + 10_000_000_000i64,
+                    })
+                }
+            })
+            return .Some(("desktop", "desktop.show_chat", "{\"type\":\"desktop.show_chat\",\"requestId\":${std.json.encode(req_id)},\"threadId\":${std.json.encode(tid)}}"))
+        } else if ftype == "show_tab" {
+            let tab = match (try cur.opt_str("tab")) { .Ok(.Some(v)) => v, _ => "" }
+            if tab.len() == 0u64 || tab.len() > 100u64 {
+                let cf = ws_encode_close(4003u16, "protocol")
+                alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+                clients[ci].closing = true
+                alone_ws_flush_tx(mut clients[ci])
+                return .None
+            }
+            std.sync.Shared.with(bus, |m| {
+                std.sync.Mutex.with(m) { mut bc =>
+                    bc.desktop_showing.insert(req_id.clone(), DesktopShowWaiter {
+                        frame_id: fid.clone(),
+                        client_token_id: my_tok_id,
+                        expires_ns: now_ns + 10_000_000_000i64,
+                    })
+                }
+            })
+            return .Some(("desktop", "desktop.show_tab", "{\"type\":\"desktop.show_tab\",\"requestId\":${std.json.encode(req_id)},\"tab\":${std.json.encode(tab)}}"))
+        } else {
+            let p = match (try cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
+            if !is_valid_desktop_show_page_path(p.clone()) {
+                let cf = ws_encode_close(4003u16, "protocol")
+                alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+                clients[ci].closing = true
+                alone_ws_flush_tx(mut clients[ci])
+                return .None
+            }
+            std.sync.Shared.with(bus, |m| {
+                std.sync.Mutex.with(m) { mut bc =>
+                    bc.desktop_showing.insert(req_id.clone(), DesktopShowWaiter {
+                        frame_id: fid.clone(),
+                        client_token_id: my_tok_id,
+                        expires_ns: now_ns + 10_000_000_000i64,
+                    })
+                }
+            })
+            return .Some(("desktop", "desktop.show_page", "{\"type\":\"desktop.show_page\",\"requestId\":${std.json.encode(req_id)},\"path\":${std.json.encode(p)}}"))
+        }
+    }
+
+    let cf = ws_encode_close(4003u16, "protocol")
+    alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+    clients[ci].closing = true
+    alone_ws_flush_tx(mut clients[ci])
+    .None
+}
+
 priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let AloneWsThreadArgs { poller, rx, stop, bus, local_port } = move args
     let clients: Vec<AloneWsClient> = []
@@ -375,18 +677,19 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
         while true {
             match rx.try_recv() {
                 .Ok(cmd) => match cmd {
-                    .AddClient { raw_fd, init_bytes, caller_kind, token, device_id } => {
+                    .AddClient { raw_fd, init_bytes, caller_kind, token, device_id, is_desktop } => {
                         let tok_id = next_tok
                         next_tok += 1u64
-                        let (pod_id, stream_id, seq) = std.sync.Shared.with(bus, |m| {
-                            std.sync.Mutex.with(m) { bc => (bc.pod_id.clone(), bc.stream_id.clone(), bc.seq) }
-                        })
+                        let now_ns = std.sys.Clock.wall().ns
                         let cli = AloneWsClient {
                             token_id: tok_id,
                             raw_fd,
                             caller_kind,
                             auth_token: token,
                             device_id,
+                            is_desktop,
+                            desktop_authed: false,
+                            connected_ns: now_ns,
                             subscribed: false,
                             topics: [],
                             rx_buf: init_bytes,
@@ -395,13 +698,38 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
                             closing: false,
                             dead: false,
                         }
-                        let hello_json = "{\"kind\":\"hello\",\"protocolVersion\":1,\"serverVersion\":\"0.1.0\",\"podId\":${std.json.encode(pod_id)},\"streamId\":${std.json.encode(stream_id)},\"seq\":${std.text.show(seq)}}"
-                        let hf = ws_encode_text(hello_json)
-                        alone_ws_queue_bytes(mut cli, hf.view_of())
-                        alone_ws_flush_tx(mut cli)
+                        if !is_desktop {
+                            let (pod_id, stream_id, seq) = std.sync.Shared.with(bus, |m| {
+                                std.sync.Mutex.with(m) { bc => (bc.pod_id.clone(), bc.stream_id.clone(), bc.seq) }
+                            })
+                            let hello_json = "{\"kind\":\"hello\",\"protocolVersion\":1,\"serverVersion\":\"0.1.0\",\"podId\":${std.json.encode(pod_id)},\"streamId\":${std.json.encode(stream_id)},\"seq\":${std.text.show(seq)}}"
+                            let hf = ws_encode_text(hello_json)
+                            alone_ws_queue_bytes(mut cli, hf.view_of())
+                            alone_ws_flush_tx(mut cli)
+                        }
                         let reg = try std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: tok_id }, alone_ws_interest(cli.tx_off < cli.tx_buf.len()))
                         if reg is .Ok(_) && !cli.dead {
                             clients.push(cli)
+                            // Process any already-buffered initial frame (e.g. desktop hello pipelined with upgrade!)
+                            let ci = clients.len() - 1u64
+                            if clients[ci].rx_buf.len() > 0u64 {
+                                let off0: u64 = 0u64
+                                while !clients[ci].dead {
+                                    let .Some(fr) = ws_try_decode_frame(clients[ci].rx_buf.view_of(), off0) else { break }
+                                    off0 += fr.consumed
+                                    if fr.opcode == 0x1u8 && clients[ci].is_desktop {
+                                        let _ = handle_desktop_ws_text(mut clients, ci, fr.payload.view_of(), bus)
+                                    } else if fr.opcode == 0x1u8 {
+                                        handle_ws_client_text(mut clients[ci], fr.payload.view_of(), bus, local_port)
+                                        alone_ws_flush_tx(mut clients[ci])
+                                    }
+                                }
+                                if off0 > 0u64 {
+                                    let rem0: Vec<u8> = []
+                                    for k in off0..clients[ci].rx_buf.len() { rem0.push(clients[ci].rx_buf[k]) }
+                                    clients[ci].rx_buf = rem0
+                                }
+                            }
                         } else {
                             let fd2 = std.os.from_raw(raw_fd)
                             std.sys.Net.close_quiet(move fd2)
@@ -411,7 +739,7 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
                         let wf = ws_encode_text(wire_json)
                         let wv = wf.view_of()
                         for i in 0u64..clients.len() {
-                            if !clients[i].dead && clients[i].subscribed && topic_matches(clients[i].topics.clone(), topic.clone(), event_type.clone()) {
+                            if !clients[i].dead && !clients[i].is_desktop && clients[i].subscribed && topic_matches(clients[i].topics.clone(), topic.clone(), event_type.clone()) {
                                 alone_ws_queue_bytes(mut clients[i], wv)
                                 alone_ws_flush_tx(mut clients[i])
                                 if !clients[i].dead && clients[i].tx_off < clients[i].tx_buf.len() {
@@ -421,10 +749,17 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
                         }
                     },
                     .DisconnectToken { token, code, reason } => {
-                        let cf = ws_encode_close(code, reason)
+                        let cf = ws_encode_close(code, reason.clone())
+                        let cf_desk = ws_encode_close(4007u16, reason)
                         for i in 0u64..clients.len() {
                             if !clients[i].dead && clients[i].auth_token == token {
-                                alone_ws_queue_bytes(mut clients[i], cf.view_of())
+                                if clients[i].is_desktop {
+                                    desktop_fail_calls_for_client(bus, clients[i].token_id, "The Helm app stopped.")
+                                    clients[i].desktop_authed = false
+                                    alone_ws_queue_bytes(mut clients[i], cf_desk.view_of())
+                                } else {
+                                    alone_ws_queue_bytes(mut clients[i], cf.view_of())
+                                }
                                 clients[i].closing = true
                                 alone_ws_flush_tx(mut clients[i])
                             }
@@ -433,15 +768,47 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
                     .DisconnectDevice { device_id, code, reason } => {
                         let cf = ws_encode_close(code, reason)
                         for i in 0u64..clients.len() {
-                            if !clients[i].dead && clients[i].device_id == device_id {
+                            if !clients[i].dead && !clients[i].is_desktop && clients[i].device_id == device_id {
                                 alone_ws_queue_bytes(mut clients[i], cf.view_of())
                                 clients[i].closing = true
                                 alone_ws_flush_tx(mut clients[i])
                             }
                         }
                     },
+                    .SetOwnerToken { token } => {
+                        std.sync.Shared.with(bus, |m| {
+                            std.sync.Mutex.with(m) { mut bc => bc.owner_token = token.clone() }
+                        })
+                    },
+                    .DesktopSendFrame { client_token_id, wire_json } => {
+                        let wf = ws_encode_text(wire_json)
+                        let wv = wf.view_of()
+                        for i in 0u64..clients.len() {
+                            if !clients[i].dead && clients[i].is_desktop && clients[i].token_id == client_token_id {
+                                alone_ws_queue_bytes(mut clients[i], wv)
+                                alone_ws_flush_tx(mut clients[i])
+                                if !clients[i].dead && clients[i].tx_off < clients[i].tx_buf.len() {
+                                    let _ = try std.sys.Poll.modify(mut poller, clients[i].raw_fd, std.sys.Token { raw: clients[i].token_id }, alone_ws_interest(true))
+                                }
+                                break
+                            }
+                        }
+                    },
                 },
                 .Err(_) => break,
+            }
+        }
+
+        // Enforce 5s hello timeout for unauthenticated `/ws/desktop` sockets
+        let now_chk = std.sys.Clock.wall().ns
+        for ci in 0u64..clients.len() {
+            if !clients[ci].dead && !clients[ci].closing && clients[ci].is_desktop && !clients[ci].desktop_authed {
+                if (now_chk - clients[ci].connected_ns) >= 5_000_000_000i64 {
+                    let cf = ws_encode_close(4001u16, "hello timeout")
+                    alone_ws_queue_bytes(mut clients[ci], cf.view_of())
+                    clients[ci].closing = true
+                    alone_ws_flush_tx(mut clients[ci])
+                }
             }
         }
 
@@ -507,8 +874,36 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
                         alone_ws_queue_bytes(mut clients[ci], pf.view_of())
                         alone_ws_flush_tx(mut clients[ci])
                     } else if fr.opcode == 0x1u8 {
-                        handle_ws_client_text(mut clients[ci], fr.payload.view_of(), bus, local_port)
-                        alone_ws_flush_tx(mut clients[ci])
+                        if clients[ci].is_desktop {
+                            if handle_desktop_ws_text(mut clients, ci, fr.payload.view_of(), bus) is .Some((dt, de, dj)) {
+                                let at_iso = alone_now_iso()
+                                let wire_ev = std.sync.Shared.with(bus, |m| {
+                                    std.sync.Mutex.with(m) { mut bc =>
+                                        bc.seq += 1i64
+                                        let s = bc.seq
+                                        let wj = "{\"kind\":\"event\",\"seq\":${std.text.show(s)},\"at\":${std.json.encode(at_iso)},\"event\":${dj}}"
+                                        bc.ring.push(EventRingEntry { seq: s, topic: dt.clone(), event_type: de.clone(), wire_json: wj.clone() })
+                                        wj
+                                    }
+                                })
+                                let wf = ws_encode_text(wire_ev)
+                                let wv = wf.view_of()
+                                for j in 0u64..clients.len() {
+                                    if !clients[j].dead && !clients[j].is_desktop && clients[j].subscribed && topic_matches(clients[j].topics.clone(), dt.clone(), de.clone()) {
+                                        alone_ws_queue_bytes(mut clients[j], wv)
+                                        alone_ws_flush_tx(mut clients[j])
+                                    }
+                                }
+                            }
+                        } else {
+                            let had_plug = count_desktop_plugins(clients) > 0u64
+                            handle_ws_client_text(mut clients[ci], fr.payload.view_of(), bus, local_port)
+                            alone_ws_flush_tx(mut clients[ci])
+                            let now_plug = count_desktop_plugins(clients) > 0u64
+                            if now_plug != had_plug {
+                                notify_desktop_browser_state(mut clients, now_plug)
+                            }
+                        }
                     }
                 }
                 if off > 0u64 {
@@ -523,10 +918,14 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
         }
 
         // 3. Reap dead clients
+        let had_plug_before = count_desktop_plugins(clients) > 0u64
         let alive: Vec<AloneWsClient> = []
         for ci in 0u64..clients.len() {
             let c = clients[ci].clone()
             if c.dead {
+                if c.is_desktop {
+                    desktop_fail_calls_for_client(bus, c.token_id, "The Helm app stopped.")
+                }
                 let _ = try std.sys.Poll.deregister(mut poller, c.raw_fd)
                 let fd = std.os.from_raw(c.raw_fd)
                 std.sys.Net.close_quiet(move fd)
@@ -535,6 +934,10 @@ priv fn run_alone_ws_loop(move args: AloneWsThreadArgs) -> u64 needs { std.sys.P
             }
         }
         clients = alive
+        let has_plug_after = count_desktop_plugins(clients) > 0u64
+        if has_plug_after != had_plug_before {
+            notify_desktop_browser_state(mut clients, has_plug_after)
+        }
     }
 
     // Cleanup on shutdown
@@ -563,6 +966,7 @@ pub fn AloneWsHub.start(
     pod_id: str,
     stream_id: str,
     local_port: u16,
+    owner_token: str,
 ) -> Option<AloneWsHub> needs { std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let .Ok(poller) = (try std.sys.Poll.open()) else {
         return .None
@@ -582,6 +986,13 @@ pub fn AloneWsHub.start(
         pod_id: pod_id.clone(),
         seq: 0i64,
         ring: [],
+        owner_token: owner_token.clone(),
+        desktop_connected: false,
+        desktop_version: "",
+        desktop_platform: "",
+        desktop_client_token: 0u64,
+        desktop_calls: Map.new(),
+        desktop_showing: Map.new(),
     }))
     let bus_t = std.sync.Shared.share(bus)
     let args = AloneWsThreadArgs {
@@ -655,16 +1066,117 @@ pub fn AloneWsHub.last_seq(hub: view AloneWsHub) -> i64 {
     })
 }
 
-pub fn AloneWsHub.add_client(hub: view AloneWsHub, raw_fd: i32, init_bytes: Vec<u8>, caller_kind: i32, token: str, device_id: str) -> bool {
+pub fn AloneWsHub.add_client(hub: view AloneWsHub, raw_fd: i32, init_bytes: Vec<u8>, caller_kind: i32, token: str, device_id: str, is_desktop: bool) -> bool {
     let ok = hub.tx.send(WsHubCmd.AddClient {
         raw_fd,
         init_bytes: init_bytes.clone(),
         caller_kind,
         token: token.clone(),
         device_id: device_id.clone(),
+        is_desktop,
     }) is .Ok(_)
     if ok { wake_shared_waker(hub.waker) }
     ok
+}
+
+pub fn AloneWsHub.set_owner_token(hub: view AloneWsHub, token: str) {
+    if hub.tx.send(WsHubCmd.SetOwnerToken { token: token.clone() }) is .Ok(_) {
+        wake_shared_waker(hub.waker)
+    }
+}
+
+pub fn AloneWsHub.desktop_status_json(hub: view AloneWsHub) -> str {
+    std.sync.Shared.with(hub.bus, |m| {
+        std.sync.Mutex.with(m) { bc =>
+            if bc.desktop_connected {
+                "{\"connected\":true,\"version\":${std.json.encode(bc.desktop_version.clone())},\"platform\":${std.json.encode(bc.desktop_platform.clone())}}"
+            } else {
+                "{\"connected\":false}"
+            }
+        }
+    })
+}
+
+pub fn AloneWsHub.desktop_call(
+    hub: view AloneWsHub,
+    call_id: str,
+    method: str,
+    params_json: str,
+    app_key: str,
+    timeout_ms: i64,
+) -> (u16, str) needs { std.sys.Clock } {
+    let (pre_err, target_tok): (Option<(u16, str)>, u64) = std.sync.Shared.with(hub.bus, |m| {
+        std.sync.Mutex.with(m) { mut bc =>
+            if !bc.desktop_connected || bc.desktop_client_token == 0u64 {
+                (.Some((503u16, r#"{"error":"The Helm app is not running."}"#)), 0u64)
+            } else if bc.desktop_calls.len() >= 32u64 {
+                (.Some((503u16, r#"{"error":"The Helm app is busy."}"#)), 0u64)
+            } else {
+                let tok = bc.desktop_client_token
+                bc.desktop_calls.insert(call_id.clone(), DesktopCallWaiter {
+                    done: false,
+                    ok: false,
+                    status: 504u16,
+                    result_json: "null",
+                    error: "",
+                    client_token_id: tok,
+                })
+                (.None, tok)
+            }
+        }
+    })
+    if pre_err is .Some(e) { return e }
+
+    let frame_json = "{\"type\":\"call\",\"id\":${std.json.encode(call_id.clone())},\"method\":${std.json.encode(method)},\"params\":${params_json},\"key\":${std.json.encode(app_key)}}"
+    if hub.tx.send(WsHubCmd.DesktopSendFrame { client_token_id: target_tok, wire_json: frame_json }) is .Ok(_) {
+        wake_shared_waker(hub.waker)
+    }
+
+    let deadline_ns = std.sys.Clock.wall().ns + (timeout_ms * 1_000_000i64)
+    while std.sys.Clock.wall().ns < deadline_ns {
+        let done_opt: Option<(u16, str)> = std.sync.Shared.with(hub.bus, |m| {
+            std.sync.Mutex.with(m) { mut bc =>
+                match (try bc.desktop_calls.get(call_id.clone())) {
+                    .Ok(w) => if w.done {
+                        let _ = bc.desktop_calls.remove(call_id.clone())
+                        if w.ok {
+                            .Some((200u16, "{\"result\":${w.result_json}}"))
+                        } else {
+                            .Some((w.status, "{\"error\":${std.json.encode(w.error)}}"))
+                        }
+                    } else { .None },
+                    .Err(_) => .Some((503u16, r#"{"error":"The Helm app stopped."}"#)),
+                }
+            }
+        })
+        if done_opt is .Some(res) { return res }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+
+    std.sync.Shared.with(hub.bus, |m| {
+        std.sync.Mutex.with(m) { mut bc =>
+            let _ = bc.desktop_calls.remove(call_id.clone())
+        }
+    })
+    (504u16, r#"{"error":"The Helm app did not answer."}"#)
+}
+
+pub fn AloneWsHub.desktop_shown(hub: view AloneWsHub, request_id: str) -> bool needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let hit_opt: Option<(u64, str)> = std.sync.Shared.with(hub.bus, |m| {
+        std.sync.Mutex.with(m) { mut bc =>
+            match bc.desktop_showing.remove(request_id.clone()) {
+                .Some(w) => if w.expires_ns >= now_ns { .Some((w.client_token_id, w.frame_id)) } else { .None },
+                .None => .None,
+            }
+        }
+    })
+    let .Some((tok_id, fid)) = hit_opt else { return false }
+    let wire = "{\"type\":\"shown\",\"id\":${std.json.encode(fid)}}"
+    if hub.tx.send(WsHubCmd.DesktopSendFrame { client_token_id: tok_id, wire_json: wire }) is .Ok(_) {
+        wake_shared_waker(hub.waker)
+    }
+    true
 }
 
 pub fn AloneWsHub.disconnect_token(hub: view AloneWsHub, token: str, code: u16, reason: str) {

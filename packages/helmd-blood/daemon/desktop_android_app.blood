@@ -80,6 +80,39 @@ priv fn serve_app_static_http(data_dir: str, path: str) -> http.Response needs {
         .with_header("x-content-type-options", "nosniff")
 }
 
+priv fn is_allowed_desktop_call(method: str) -> bool {
+    method == "app.status"
+        || method == "permissions.get"
+        || method == "permissions.request"
+        || method == "permissions.openSettings"
+        || method == "dictation.sync"
+        || method == "dictation.hotkey"
+        || method == "hotkeys.pause"
+        || method == "recordings.list"
+        || method == "recordings.retry"
+        || method == "recordings.delete"
+        || method == "microphone.get"
+        || method == "microphone.set"
+        || method == "microphone.name"
+        || method == "microphone.forget"
+        || method == "pointAsk.get"
+        || method == "pointAsk.set"
+        || method == "pointAsk.start"
+        || method == "recorder.open"
+        || method == "clips.export"
+        || method == "cli.status"
+        || method == "cli.install"
+        || method == "logs.open"
+        || method == "telemetry.get"
+        || method == "telemetry.set"
+        || method == "diagnostics.get"
+        || method == "cloudFolder.open"
+        || method == "browserSettings.open"
+        || method == "chat.onScreen"
+        || method == "search.open"
+        || method == "search.more"
+}
+
 /// Handle `/app`, `/app/*`, `/api/desktop/*`, and `/api/events/android*`.
 pub fn alone_desktop_android_app_http(
     mut st: AloneState,
@@ -107,7 +140,7 @@ pub fn alone_desktop_android_app_http(
             return .Reply(json_resp(403u16, r#"{"error":"forbidden"}"#))
         }
         if req.method() is .Get && path == "/api/desktop/status" {
-            return .Reply(json_resp(200u16, r#"{"connected":false,"capabilities":[],"appVersion":null}"#))
+            return .Reply(json_resp(200u16, ws_hub.desktop_status_json()))
         }
         if req.method() is .Post && path == "/api/desktop/call" {
             let ok_orig = match (orig_h, host_h) {
@@ -117,16 +150,31 @@ pub fn alone_desktop_android_app_http(
             if !ok_orig {
                 return .Reply(json_resp(403u16, r#"{"error":"Only a Helm page can do this."}"#))
             }
-            // No desktop WS session attached yet -> 503 (matches `AppLinkError(503)` when disconnected)
-            return .Reply(json_resp(503u16, r#"{"error":"Desktop app is not connected."}"#))
+            let c = std.json.Cursor.new(req.body_bytes())
+            let method = match (try c.opt_str("method")) { .Ok(.Some(v)) => v, _ => "" }
+            if !is_allowed_desktop_call(method.clone()) {
+                return .Reply(json_resp(400u16, r#"{"error":"Unknown call."}"#))
+            }
+            let app_key = match req.header("x-helm-app-key") { .Some(k) => k.trim().clone(), .None => "" }
+            if app_key.len() == 0u64 {
+                return .Reply(json_resp(403u16, r#"{"error":"This page is not connected to the Helm app."}"#))
+            }
+            let params_j = match (try c.opt_field("params")) {
+                .Ok(.Some(pc)) => {
+                    let pb = std.bytes.Bytes.with_capacity(256u64)
+                    if helmd_oplog.write_canonical_cursor(pc, mut pb) { helmd_oplog.bytes_to_str(pb) } else { "{}" }
+                },
+                _ => "{}",
+            }
+            let call_id = alone_new_id("dcall")
+            let (sc, body) = ws_hub.desktop_call(call_id, method, params_j, app_key, 60_000i64)
+            return .Reply(json_resp(sc, body))
         }
         if req.method() is .Post && path == "/api/desktop/shown" {
             let c = std.json.Cursor.new(req.body_bytes())
             let rid = match (try c.opt_str("requestId")) { .Ok(.Some(v)) => v, _ => "" }
-            if rid.len() > 0u64 {
-                let _ = ws_hub.publish("desktop", "desktop.shown", "{\"type\":\"desktop.shown\",\"requestId\":${std.json.encode(rid)}}")
-            }
-            return .Reply(json_resp(200u16, r#"{"ok":true}"#))
+            let ok = if rid.len() > 0u64 { ws_hub.desktop_shown(rid) } else { false }
+            return .Reply(json_resp(200u16, if ok { r#"{"ok":true}"# } else { r#"{"ok":false}"# }))
         }
     }
 
