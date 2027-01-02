@@ -105,10 +105,11 @@ test("only allows safe web, mailto, tel, slack:// and validated helm:// links", 
   expect(parseInline("[x](javascript:alert(1))")[0]).toMatchObject({ type: "link", url: null });
 });
 
-test("safeImageUrl permits data:image/*, pod attachment paths and http(s) URLs only", () => {
+test("safeImageUrl permits bounded data:image/* and own pod attachments only (never arbitrary remote URLs)", () => {
   expect(safeImageUrl("data:image/png;base64,iVBORw0=")).toBe("data:image/png;base64,iVBORw0=");
   expect(safeImageUrl("/api/attachments/att_123")).toBe("/api/attachments/att_123");
-  expect(safeImageUrl("https://example.com/a.png")).toBe("https://example.com/a.png");
+  expect(safeImageUrl("https://example.com/a.png")).toBeNull();
+  expect(safeImageUrl("http://192.168.1.1/admin.png")).toBeNull();
   expect(safeImageUrl("/api/attachments/../secret")).toBeNull();
   expect(safeImageUrl("data:text/html;base64,PHNjcmlwdD4=")).toBeNull();
   expect(safeImageUrl("javascript:alert(1)")).toBeNull();
