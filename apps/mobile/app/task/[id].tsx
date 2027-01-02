@@ -433,8 +433,7 @@ export default function TaskDetail() {
                 icon="chats"
                 title="No task chat yet"
                 body="Start a chat to talk with the agent about this task, or dispatch it above."
-                actionLabel="Start task chat"
-                onAction={() => void startThread()}
+                action={<Button label="Start task chat" tone="secondary" loading={busy === "thread"} disabled={!live || Boolean(busy)} onPress={() => void startThread()} />}
               />
             </ScrollView>
           ) : (
