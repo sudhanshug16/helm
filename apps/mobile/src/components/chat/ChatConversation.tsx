@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ActivityIndicator, AppState, Platform, Pressable, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, AppState, Platform, Pressable, StyleSheet, TextInput, View,
   type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
 import { KeyboardAwareLegendList, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
@@ -14,18 +14,17 @@ import {
   type AgentRun, type ChatUi, type LiveMessage, type MessageDelivery, type MessageId, type RunOn, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
 import { RunOnSheet } from "../ComposerSheets";
-import { Icon } from "../kit";
-import { Banner, Button, EmptyState, useUi } from "../ui";
+import { EmptyState, ErrorLine, Icon, Text } from "../kit";
 import { canUseFiles, MAX_ATTACHMENT_BYTES, pickFiles } from "../../lib/device-files";
 import { useDraft } from "../../lib/drafts";
-import { hapticSelection } from "../../lib/haptics";
+import { hapticSelection, hapticSuccess, hapticWarning } from "../../lib/haptics";
 import {
-  chats, chatSync, errorText, outbox, streamStore,
+  chats, chatSync, outbox, streamStore,
   useActiveRuns, useHelm, useOutbox, usePendingSecrets, usePodNames, useRunPause, useThreadList, useThreadRunOn,
 } from "../../lib/helm";
 import type { LocalFile, OutboxEntry } from "../../lib/outbox";
 import { resolveMobilePodLabel } from "../../lib/stream-store";
-import { useReducedMotion, useThemeColors } from "../../lib/theme";
+import { space, useReducedMotion, useThemeColors } from "../../lib/theme";
 import { mergeMessages, mergeRuns, messageDetails, messagePage, runPage } from "../../lib/tool-preview";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { BackgroundWork } from "./BackgroundWork";
@@ -48,7 +47,7 @@ import {
 } from "./feed-scroll";
 import { useThreadMetaLive } from "./live-selectors";
 import { appendDraftFromView } from "./sandbox-gate";
-import { PinnedSecretsDock } from "./SecretRequestCard";
+import { PendingSecretJumpBar } from "./SecretRequestCard";
 import { TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
 
 function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
@@ -99,7 +98,6 @@ export function ThreadConversation({
   const router = useRouter();
   const c = useThemeColors();
   const reducedMotion = useReducedMotion();
-  const s = useUi();
   const insets = useSafeAreaInsets();
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
   // Freeze bottom inset while keyboard is transitioning/visible so the composer never bounces on close.
@@ -143,8 +141,8 @@ export function ThreadConversation({
   const [loaded, setLoaded] = useState(false);
   const [showSpinner, setShowSpinner] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [olderError, setOlderError] = useState<string>();
-  const [error, setError] = useState<string>();
+  const [olderError, setOlderError] = useState<unknown>();
+  const [error, setError] = useState<unknown>();
   const [draft, setDraft, clearComposerDraft] = useDraft(`composer:thread:${threadId}`, "");
   const [draftNote, setDraftNote] = useState<string>();
   const [files, setFiles] = useState<LocalFile[]>([]);
@@ -287,7 +285,7 @@ export function ThreadConversation({
       });
       if (!pagedOlder.current) setCursor(page.nextCursor);
       setLoaded(true);
-    }).catch((failure) => { if (active) setError(errorText(failure)); });
+    }).catch((failure) => { if (active) setError(failure); });
     void pod.rpc("runs.list", runPage(threadId)).then((page) => {
       chats.saveRuns(page.items);
       if (!active) return;
@@ -340,6 +338,21 @@ export function ThreadConversation({
   const { liveMeta, activeRun, queuedRuns, lastRun } = threadLive;
   activeRunRef.current = activeRun;
 
+  // Haptics on run done / failed while this chat is open (never on initial mount or thread switch).
+  const observedRunRef = useRef<{ threadId: string; activeRunId?: string }>({ threadId });
+  useEffect(() => {
+    const prev = observedRunRef.current;
+    if (prev.threadId !== threadId) {
+      observedRunRef.current = { threadId, activeRunId: activeRun?.id };
+      return;
+    }
+    if (prev.activeRunId && !activeRun && lastRun?.id === prev.activeRunId) {
+      if (lastRun.status === "completed") hapticSuccess();
+      else if (lastRun.status === "failed") hapticWarning();
+    }
+    observedRunRef.current = { threadId, activeRunId: activeRun?.id };
+  }, [activeRun, lastRun, threadId]);
+
   const loadOlder = useCallback(async () => {
     if (!cursor || loadingOlder || !online) return;
     setLoadingOlder(true);
@@ -365,7 +378,7 @@ export function ThreadConversation({
         setRunsCursor(olderRuns.nextCursor);
       }
     } catch (failure) {
-      setOlderError(errorText(failure));
+      setOlderError(failure);
     } finally {
       setLoadingOlder(false);
     }
@@ -438,7 +451,7 @@ export function ThreadConversation({
         });
       }
     } catch (failure) {
-      setError(errorText(failure));
+      setError(failure);
     }
   }
 
@@ -452,7 +465,7 @@ export function ThreadConversation({
       const valid = picked.filter((file) => !large.includes(file));
       if (valid.length) setFiles((current) => [...current, ...valid]);
     } catch (failure) {
-      setError(errorText(failure));
+      setError(failure);
     }
   }, []);
 
@@ -460,21 +473,21 @@ export function ThreadConversation({
     const run = threadLive.activeRun;
     if (!run || cancelling) return;
     setCancelling(true);
-    try { await streamStore.cancelRun(run.id); } catch (failure) { setError(errorText(failure)); } finally { setCancelling(false); }
+    try { await streamStore.cancelRun(run.id); } catch (failure) { setError(failure); } finally { setCancelling(false); }
   }
 
   async function continueRun() {
     const run = threadLive.activeRun;
     if (!run || continuing) return;
     setContinuing(true);
-    try { await streamStore.continueRunHere(run.id); } catch (failure) { setError(errorText(failure)); } finally { setContinuing(false); }
+    try { await streamStore.continueRunHere(run.id); } catch (failure) { setError(failure); } finally { setContinuing(false); }
   }
 
   const retry = useCallback(async () => {
     if (retrying) return;
     setRetrying(true);
     setError(undefined);
-    try { await streamStore.retryThread(threadId); } catch (failure) { setError(errorText(failure)); } finally { setRetrying(false); }
+    try { await streamStore.retryThread(threadId); } catch (failure) { setError(failure); } finally { setRetrying(false); }
   }, [retrying, threadId]);
 
   const runMissed = useCallback(async (run: AgentRun) => {
@@ -488,7 +501,7 @@ export function ThreadConversation({
         await streamStore.retryThread(threadId);
       }
     } catch (failure) {
-      setError(errorText(failure));
+      setError(failure);
     } finally {
       setRetrying(false);
     }
@@ -555,12 +568,18 @@ export function ThreadConversation({
   );
 
   const rows = useMemo<TranscriptItem[]>(() => {
-    if (!threadOutbox.length) return timelineRows;
+    const pendingSecretRows: TranscriptItem[] = threadLive.pendingSecrets.map((request) => ({
+      kind: "secret",
+      key: `secret:${request.id}`,
+      request,
+    }));
+    if (!threadOutbox.length && !pendingSecretRows.length) return timelineRows;
     return [
       ...timelineRows,
       ...threadOutbox.map((entry): TranscriptItem => ({ kind: "unsent", key: `unsent:${entry.id}`, entry })),
+      ...pendingSecretRows,
     ];
-  }, [threadOutbox, timelineRows]);
+  }, [threadLive.pendingSecrets, threadOutbox, timelineRows]);
   rowsRef.current = rows;
 
   // Distinguish empty vs populated dataset so opening an uncached chat still triggers initialScrollAtEnd
@@ -619,7 +638,7 @@ export function ThreadConversation({
   const historySnapshotRef = useRef({
     hasMore: historyHasMore,
     loading: loadingOlder,
-    error: olderError ?? null,
+    error: olderError ? String(olderError) : null,
     cursor: cursor ?? null,
     leadingItemId: historyLeadingItemId,
     suppressed: historyAutoLoadSuppressed,
@@ -628,7 +647,7 @@ export function ThreadConversation({
   historySnapshotRef.current = {
     hasMore: historyHasMore,
     loading: loadingOlder,
-    error: olderError ?? null,
+    error: olderError ? String(olderError) : null,
     cursor: cursor ?? null,
     leadingItemId: historyLeadingItemId,
     suppressed: historyAutoLoadSuppressed,
@@ -866,6 +885,12 @@ export function ThreadConversation({
     return undefined;
   }, [activeRun, rows]);
 
+  const submitSecret = useCallback(
+    (id: string, values: Record<string, string>) => streamStore.submitSecret(id, values),
+    [],
+  );
+  const cancelSecret = useCallback((id: string) => streamStore.cancelSecret(id), []);
+
   const callbacks = useMemo<TranscriptRowCallbacks>(() => ({
     roleName,
     commandsRunning,
@@ -882,12 +907,14 @@ export function ThreadConversation({
     onDismissRun: setDismissedRunId,
     onRetryOutbox: retryOutbox,
     onDiscardOutbox: discardOutbox,
+    onSubmitSecret: submitSecret,
+    onCancelSecret: cancelSecret,
     onOpenThread: openThread,
     onJumpToMessage: jumpToMessage,
     onDraftMessage: draftFromView,
   }), [
-    commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, lastAssistantKey, loadDetails,
-    machineLabelFor, mergedUis, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
+    cancelSecret, commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, lastAssistantKey, loadDetails,
+    machineLabelFor, mergedUis, openThread, preserveDisclosurePosition, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, submitSecret,
   ]);
 
   const renderItem = useCallback(
@@ -908,19 +935,44 @@ export function ThreadConversation({
       {cursor || (loaded && messages.length > 0) ? (
         <View style={{ minHeight: HISTORY_HEADER_HEIGHT, alignItems: "center", justifyContent: "center" }}>
           {olderError ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Text style={[s.muted, { fontSize: 12 }]}>Could not load older messages</Text>
-              <Button label="Try again" size="sm" onPress={() => void loadOlder()} />
-            </View>
+            <ErrorLine error={olderError} onRetry={() => void loadOlder()} retrying={loadingOlder} />
           ) : loadingOlder ? (
             <ActivityIndicator size="small" color={c.muted} />
           ) : !cursor && loaded && messages.length > 0 ? (
-            <Text style={[s.muted, { textAlign: "center", fontSize: 12 }]}>Beginning of conversation</Text>
+            <Text variant="caption" tone="subtle" align="center">Beginning of conversation</Text>
           ) : null}
         </View>
       ) : null}
     </View>
   );
+
+  // Quiet running state & active background work live at the end of the feed (never as cards above the composer).
+  const feedFooter = activeRun || childHandoffs.length > 0 ? (
+    <View style={{ gap: 8, paddingBottom: 6 }}>
+      {activeRun ? (
+        <ActiveRunBar
+          run={activeRun}
+          doing={threadLive.doing}
+          pause={pauseFor(activeRun)}
+          waits={waits}
+          machineLabel={machineLabelFor(activeRun.podId)}
+          cancelling={cancelling}
+          onCancel={() => void cancelRun()}
+          continuing={continuing}
+          onContinue={activeRun.podId !== NOBODY ? () => void continueRun() : undefined}
+        />
+      ) : null}
+      {childHandoffs.length > 0 ? (
+        <BackgroundWork
+          parentThreadId={threadId}
+          threads={allActiveThreads}
+          runs={allRunsForHandoffs}
+          pendingSecrets={allPendingSecrets}
+          onOpenThread={openThread}
+        />
+      ) : null}
+    </View>
+  ) : null;
 
   const handleComposerOverlayLayout = useCallback((event: LayoutChangeEvent) => {
     const height = Math.round(event.nativeEvent.layout.height);
@@ -946,16 +998,8 @@ export function ThreadConversation({
         ? "This chat is archived"
         : "Message Helm…";
 
-  const hasDockContent = Boolean(
-    childHandoffs.length > 0
-    || threadLive.pendingSecrets.length > 0
-    || activeRun
-    || error
-    || !online
-    || readOnly,
-  );
-
   const showJumpLatest = !isAtEnd && !settling && rows.length > 0;
+  const showSecretJumpBar = !isAtEnd && !settling && threadLive.pendingSecrets.length > 0;
 
   return (
     <View style={{ flex: 1 }}>
@@ -999,6 +1043,7 @@ export function ThreadConversation({
             paddingBottom: Platform.OS === "web" ? composerOverlayHeight + bottomInset + FEED_END_GAP : 6,
           }}
           ListHeaderComponent={topOfHistory}
+          ListFooterComponent={feedFooter}
           onReady={() => {
             setLoadedListKey(feedDataKey);
             reportMetricsRef.current(true);
@@ -1064,7 +1109,15 @@ export function ThreadConversation({
           pointerEvents="box-none"
           style={{ position: "absolute", left: 0, right: 0, bottom: bottomInset }}
         >
-          {showJumpLatest ? (
+          {showSecretJumpBar ? (
+            <PendingSecretJumpBar
+              requests={threadLive.pendingSecrets}
+              onJump={() => {
+                hapticSelection();
+                scrollToBottom(true);
+              }}
+            />
+          ) : showJumpLatest ? (
             <View pointerEvents="box-none" style={{ alignItems: "center", paddingBottom: 8 }}>
               <Pressable
                 accessibilityRole="button"
@@ -1090,45 +1143,43 @@ export function ThreadConversation({
           ) : null}
 
           <View onLayout={handleComposerOverlayLayout} style={{ backgroundColor: c.canvas }}>
-            {hasDockContent ? (
-              <View style={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 2, gap: 8 }}>
-                <BackgroundWork
-                  parentThreadId={threadId}
-                  threads={allActiveThreads}
-                  runs={allRunsForHandoffs}
-                  pendingSecrets={allPendingSecrets}
-                  onOpenThread={openThread}
-                />
-                <PinnedSecretsDock
-                  requests={threadLive.pendingSecrets}
-                  roleName={roleName}
-                  onSubmit={(id, values) => streamStore.submitSecret(id, values)}
-                  onCancel={(id) => streamStore.cancelSecret(id)}
-                />
-                {activeRun ? (
-                  <ActiveRunBar
-                    run={activeRun}
-                    doing={threadLive.doing}
-                    pause={pauseFor(activeRun)}
-                    waits={waits}
-                    machineLabel={machineLabelFor(activeRun.podId)}
-                    cancelling={cancelling}
-                    onCancel={() => void cancelRun()}
-                    continuing={continuing}
-                    onContinue={activeRun.podId !== NOBODY ? () => void continueRun() : undefined}
-                  />
-                ) : null}
-                {error ? <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} /> : null}
-                {!online ? (
-                  <Banner
-                    tone="gold"
-                    title="Offline"
-                    body={connection.state === "unpaired" ? "Connect a computer to chat." : "Messages wait on this phone and are sent when Helm reconnects."}
-                  />
-                ) : null}
-                {online && readOnly ? (
-                  <Banner tone="neutral" title="This chat is archived" body="Unarchive it to keep talking." />
-                ) : null}
+            {error ? (
+              <View style={{ paddingHorizontal: space.md, paddingTop: 4 }}>
+                <ErrorLine error={error} onDismiss={() => setError(undefined)} />
+              </View>
+            ) : null}
+            {!online ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: space.gutter,
+                  paddingTop: 6,
+                }}
+              >
+                <Icon name="wifi-off" size={13} color={c.warn} />
+                <Text variant="caption" tone="muted" numberOfLines={2} style={{ flex: 1 }}>
+                  {connection.state === "unpaired"
+                    ? "Connect a computer to chat."
+                    : "Messages wait on this phone and are sent when Helm reconnects."}
+                </Text>
+              </View>
+            ) : null}
+            {online && readOnly ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: space.gutter,
+                  paddingTop: 6,
+                }}
+              >
+                <Icon name="archive" size={13} color={c.muted} />
+                <Text variant="caption" tone="muted">
+                  This chat is archived. Unarchive it to keep talking.
+                </Text>
               </View>
             ) : null}
 

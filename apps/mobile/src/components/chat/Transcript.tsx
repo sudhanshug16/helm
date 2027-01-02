@@ -3,7 +3,7 @@ import { Animated, Linking, Pressable, StyleSheet, View, type LayoutChangeEvent 
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import {
   groupMessageParts, isTerminalRunStatus, liveParts, plainText, runningCommands, runMovedText,
-  type AgentRun, type ChatUi, type MessageBlock, type MessageId, type MessagePart, type ThreadId, type TimelineRow,
+  type AgentRun, type ChatUi, type MessageBlock, type MessageId, type MessagePart, type SecretRequest, type ThreadId, type TimelineRow,
 } from "@helm/protocol";
 import { copyText } from "../../lib/clipboard";
 import { hapticSelection } from "../../lib/haptics";
@@ -15,10 +15,14 @@ import { AttachmentList, CitationCard, ContextChips } from "./ContextParts";
 import { formatTime, formatTokenCount, runTokenUsage } from "./format";
 import { useThrottledLiveStream } from "./live-selectors";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
+import { SecretRequestCard } from "./SecretRequestCard";
 import { ToolGroup } from "./ToolGroup";
 import { UiPart } from "./UiPart";
 
-export type TranscriptItem = TimelineRow | { kind: "unsent"; key: string; entry: OutboxEntry };
+export type TranscriptItem =
+  | TimelineRow
+  | { kind: "unsent"; key: string; entry: OutboxEntry }
+  | { kind: "secret"; key: string; request: SecretRequest };
 
 /* ------------------------------------------------------------------------ */
 /* Native-driver typing dots (zero setInterval)                             */
@@ -810,6 +814,8 @@ export interface TranscriptRowCallbacks {
   onDismissRun: (runId: string) => void;
   onRetryOutbox: (id: MessageId) => void;
   onDiscardOutbox: (id: MessageId) => void;
+  onSubmitSecret?: (id: SecretRequest["id"], values: Record<string, string>) => Promise<unknown>;
+  onCancelSecret?: (id: SecretRequest["id"]) => Promise<unknown>;
   onOpenThread: (threadId: ThreadId) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage: (messageId: string) => void;
@@ -833,6 +839,15 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           onRetry={() => callbacks.onRetryOutbox(item.entry.id)}
           onDiscard={() => callbacks.onDiscardOutbox(item.entry.id)}
           onOpenLink={callbacks.onOpenLink}
+        />
+      );
+    case "secret":
+      return (
+        <SecretRequestCard
+          request={item.request}
+          roleName={callbacks.roleName}
+          onSubmit={(values) => callbacks.onSubmitSecret ? callbacks.onSubmitSecret(item.request.id, values) : Promise.resolve()}
+          onCancel={callbacks.onCancelSecret ? () => callbacks.onCancelSecret!(item.request.id) : undefined}
         />
       );
     case "live":
