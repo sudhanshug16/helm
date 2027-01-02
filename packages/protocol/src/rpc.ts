@@ -1141,12 +1141,12 @@ export const DaemonSystemMethods = {
     "Sync and merge the latest company setup release from Helm Hub.",
   ),
   "company.setup.goBack": method(
-    z.object({ kind: SetupItemKindSchema, itemId: z.string().min(1), release: z.number().int().nonnegative().optional() }),
+    z.object({ kind: SetupItemKindSchema, itemId: z.string().min(1), release: z.number().int().nonnegative().optional(), agreed: z.array(z.string()).default([]).optional() }),
     z.object({ ok: z.literal(true), status: CompanySetupStatusSchema }),
     "Restore a company setup item to an earlier release or local state.",
   ),
   "company.setup.resolveConflict": method(
-    z.object({ kind: SetupItemKindSchema, itemId: z.string().min(1), answers: z.array(ConflictResolutionAnswerSchema).min(1) }),
+    z.object({ kind: SetupItemKindSchema, itemId: z.string().min(1), answers: z.array(ConflictResolutionAnswerSchema).min(1), agreed: z.array(z.string()).default([]).optional() }),
     z.object({ ok: z.literal(true), remainingConflicts: z.array(ConflictSchema), status: CompanySetupStatusSchema }),
     "Resolve a conflict on a non-app company setup item and remember the answer.",
   ),

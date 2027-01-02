@@ -205,6 +205,8 @@ export const ThreadMessage = z.object({
   order: MessageOrder.optional(),
   /** Run that produced this message, for agent-authored messages. */
   runId: RunId.optional(),
+  /** True when this message carries work started by an outside event. */
+  fromOutside: z.boolean().optional(),
   /** Pod on which this message originated (owner send or agent reply). */
   podId: PodId.optional(),
   /** When the owner last edited this message (keeps `previousVersions` readable). */

@@ -115,7 +115,7 @@ import {
   type SyncTuning,
 } from "./mesh/sync-manager";
 import { detectTailscaleIpv4 } from "./mesh/tailscale";
-import { isCallerAllowedForRoute, type DeclaredRouteKey } from "./rpc/access";
+import { checkCallerRouteAccess, type DeclaredRouteKey } from "./rpc/access";
 import { handleRpc } from "./rpc/daemon-rpc";
 import { Triggers, type Desk } from "./triggers";
 import { TriggerEvents } from "./triggers/events";
@@ -2004,7 +2004,9 @@ export class HelmDaemon {
         ownPorts,
         verifyDeviceToken: (token) => this.pairingStore.verifyDeviceToken(token),
       });
-      if (!auth.ok) return new Response("Unauthorized", { status: 401 });
+      const routeKey: DeclaredRouteKey = url.pathname === "/ws" ? "WS /ws" : "WS /ws/events";
+      const gate = checkCallerRouteAccess(routeKey, auth);
+      if (!gate.ok) return new Response(gate.status === 401 ? "Unauthorized" : gate.error, { status: gate.status });
       const q = url.searchParams;
       const metadata = ClientUpdateRegistration.safeParse({
         clientId: q.get("clientId"), clientKind: q.get("clientKind"), version: q.get("clientVersion"),
@@ -2234,24 +2236,15 @@ export class HelmDaemon {
     const verifyDeviceToken = (token: string) => this.pairingStore.verifyDeviceToken(token);
     const ownerInfo = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}): OwnerAuthResult =>
       authenticateOwnerInfo(c.req.raw, c.env?.ip, cfg, { ...opts, ownPorts: this.ownPorts(), verifyDeviceToken });
-    const owner = (c: Context<Env>, opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {}) =>
-      ownerInfo(c, opts).ok;
     const unauthorized = (c: Context<Env>) => c.json({ error: "unauthorized" }, 401);
-    const forbidden = (c: Context<Env>, msg = "A paired phone cannot do this.") => c.json({ error: msg }, 403);
     const requireRoute = (
       c: Context<Env>,
       route: DeclaredRouteKey,
       opts: { requireBearer?: boolean; allowQueryToken?: boolean } = {},
     ): { ok: true; auth: OwnerAuthResult } | { ok: false; res: Response } => {
-      const auth = ownerInfo(c, opts);
-      if (!auth.ok || !auth.callerKind) return { ok: false, res: unauthorized(c) };
-      if (!isCallerAllowedForRoute(route, auth.callerKind)) {
-        return {
-          ok: false,
-          res: forbidden(c, auth.callerKind === "phone" ? "A paired phone cannot do this." : "Only from this computer."),
-        };
-      }
-      return { ok: true, auth };
+      const check = checkCallerRouteAccess(route, ownerInfo(c, opts));
+      if (!check.ok) return { ok: false, res: c.json({ error: check.error }, check.status) };
+      return { ok: true, auth: check.auth };
     };
 
     /* ---------------------- One-time pairing exchange --------------------- */
@@ -2332,7 +2325,7 @@ export class HelmDaemon {
         protocolVersion: PROTOCOL_VERSION,
         uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
       };
-      if (!owner(c)) return c.json(base);
+      if (!ownerInfo(c).ok) return c.json(base);
       // Its own: runs are synced, and what other computers work on says nothing about this one.
       const active = this.core.listActiveRuns().filter((run) => run.podId === this.core.podId);
       return c.json({
@@ -2379,7 +2372,8 @@ export class HelmDaemon {
 
     /* ------------------------------ Attachments ----------------------------- */
     app.post("/api/attachments/upload", async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "POST /api/attachments/upload");
+      if (!gate.ok) return gate.res;
       // Refuse an oversized body before buffering it (the multipart framing adds a little to the file).
       if (Number(c.req.header("content-length") ?? 0) > MAX_ATTACHMENT_BYTES + 64 * 1024) return c.json({ error: new AttachmentTooLargeError().message }, 413);
       c.env?.allowSecretWait?.();
@@ -2406,7 +2400,8 @@ export class HelmDaemon {
 
     // `<img>` tags cannot send headers, so remote pods accept `?token=` here.
     app.get("/api/attachments/:id", async (c) => {
-      if (!owner(c, { allowQueryToken: true })) return unauthorized(c);
+      const gate = requireRoute(c, "GET /api/attachments/:id", { allowQueryToken: true });
+      if (!gate.ok) return gate.res;
       const id = c.req.param("id");
       let file = this.attachments.get(id);
       if (!file) {
@@ -2420,7 +2415,8 @@ export class HelmDaemon {
     /* --------------------------- Workspace Files ---------------------------- */
     // Used by Helm Mobile & agents to browse, upload, and download synced Cloud folder files.
     app.get("/api/files/list", (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "GET /api/files/list");
+      if (!gate.ok) return gate.res;
       const dir = c.req.query("path") ?? "";
       const root = this.hubSync.getCloudFolderPath();
       try {
@@ -2433,7 +2429,8 @@ export class HelmDaemon {
     });
 
     app.get("/api/files/content", async (c) => {
-      if (!owner(c, { allowQueryToken: true })) return unauthorized(c);
+      const gate = requireRoute(c, "GET /api/files/content", { allowQueryToken: true });
+      if (!gate.ok) return gate.res;
       const rawPath = c.req.query("path");
       const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
       if (!clean) return c.json({ error: "invalid file path" }, 400);
@@ -2466,7 +2463,8 @@ export class HelmDaemon {
 
     // Only for new files: a phone's list of the folder can be old, and what it replaced would be gone on every machine.
     app.put("/api/files/content", async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "PUT /api/files/content");
+      if (!gate.ok) return gate.res;
       const rawPath = c.req.query("path");
       const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
       if (!clean) return c.json({ error: "invalid file path" }, 400);
@@ -2502,7 +2500,8 @@ export class HelmDaemon {
     });
 
     app.post("/api/files/mkdir", async (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "POST /api/files/mkdir");
+      if (!gate.ok) return gate.res;
       let body: { path?: unknown };
       try {
         body = (await readJson(c.req.raw, c.env?.bodyArriving)) as { path?: unknown };
@@ -2524,7 +2523,8 @@ export class HelmDaemon {
     });
 
     app.delete("/api/files/entry", (c) => {
-      if (!owner(c)) return unauthorized(c);
+      const gate = requireRoute(c, "DELETE /api/files/entry");
+      if (!gate.ok) return gate.res;
       const rawPath = c.req.query("path");
       const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
       if (!clean) return c.json({ error: "invalid path" }, 400);
@@ -2540,22 +2540,22 @@ export class HelmDaemon {
     const clipAuth = (
       c: Context<Env>,
       id: string,
-    ): { ok: true; authQuery?: { param: "share" | "token"; value: string } } | { ok: false } => {
+      route: DeclaredRouteKey,
+    ): { ok: true; authQuery?: { param: "share" | "token"; value: string } } | { ok: false; res: Response } => {
       const share = c.req.query("share");
       if (share && this.clips.verifyShareSecret(id, share)) {
         return { ok: true, authQuery: { param: "share", value: share } };
       }
-      if (owner(c, { allowQueryToken: true })) {
-        const qToken = c.req.query("token");
-        return { ok: true, ...(qToken ? { authQuery: { param: "token", value: qToken } } : {}) };
-      }
-      return { ok: false };
+      const gate = requireRoute(c, route, { allowQueryToken: true });
+      if (!gate.ok) return { ok: false, res: gate.res };
+      const qToken = c.req.query("token");
+      return { ok: true, ...(qToken ? { authQuery: { param: "token", value: qToken } } : {}) };
     };
 
     app.get("/clips/:id", (c) => {
       const id = c.req.param("id");
-      const auth = clipAuth(c, id);
-      if (!auth.ok) return unauthorized(c);
+      const auth = clipAuth(c, id, "GET /clips/:id");
+      if (!auth.ok) return auth.res;
       try {
         return this.clips.renderWatchPage(id, auth.authQuery);
       } catch {
@@ -2565,7 +2565,8 @@ export class HelmDaemon {
 
     app.get("/clips/:id/video", (c) => {
       const id = c.req.param("id");
-      if (!clipAuth(c, id).ok) return unauthorized(c);
+      const auth = clipAuth(c, id, "GET /clips/:id/video");
+      if (!auth.ok) return auth.res;
       try {
         return this.clips.serveVideo(id, c.req.header("range") ?? null);
       } catch {
@@ -2575,7 +2576,8 @@ export class HelmDaemon {
 
     app.get("/clips/:id/thumb", (c) => {
       const id = c.req.param("id");
-      if (!clipAuth(c, id).ok) return unauthorized(c);
+      const auth = clipAuth(c, id, "GET /clips/:id/thumb");
+      if (!auth.ok) return auth.res;
       try {
         const p = this.clips.thumbFilePath(id);
         if (!p) return c.text("Thumbnail not found", 404);
@@ -2714,9 +2716,15 @@ export class HelmDaemon {
     });
 
     /* ------------------------------ Android ------------------------------- */
-    const deviceAuth = (c: Context<Env>) => owner(c, { requireBearer: true }) && (c.req.header("x-helm-scope") ?? "owner") === "owner";
+    const deviceAuth = (c: Context<Env>, route: DeclaredRouteKey): { ok: true } | { ok: false; res: Response } => {
+      const gate = requireRoute(c, route, { requireBearer: true });
+      if (!gate.ok) return { ok: false, res: gate.res };
+      if ((c.req.header("x-helm-scope") ?? "owner") !== "owner") return { ok: false, res: unauthorized(c) };
+      return { ok: true };
+    };
     app.post("/api/events/android", async (c) => {
-      if (!deviceAuth(c)) return unauthorized(c);
+      const gate = deviceAuth(c, "POST /api/events/android");
+      if (!gate.ok) return gate.res;
       let event: AndroidControlEvent;
       try {
         event = AndroidControlEvent.parse(await c.req.json());
@@ -2743,7 +2751,8 @@ export class HelmDaemon {
       return c.json({ ok: true, runIds }, 202);
     });
     app.get("/api/events/android/commands", (c) => {
-      if (!deviceAuth(c)) return unauthorized(c);
+      const gate = deviceAuth(c, "GET /api/events/android/commands");
+      if (!gate.ok) return gate.res;
       const command = this.android.pickup();
       if (!command) return c.body(null, 204);
       return c.json(command);

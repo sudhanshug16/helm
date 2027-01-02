@@ -585,7 +585,12 @@ export class ClipsService {
     const videoUrl = `/clips/${encodeURIComponent(clip.id)}/video${suffix}`;
     const thumbUrl = clip.hasThumbnail ? `/clips/${encodeURIComponent(clip.id)}/thumb${suffix}` : "";
     const shareHref = clip.sharePath ?? "";
-    const copyLinkExpr = shareHref ? `location.origin + ${JSON.stringify(shareHref)}` : "location.href";
+    const copyLinkExpr = authQuery?.param === "share"
+      ? "location.href"
+      : shareHref
+        ? `location.origin + ${JSON.stringify(shareHref)}`
+        : "location.href";
+    const nonce = randomBytes(16).toString("base64");
     const summaryHtml = clip.summary
       ? `<section class="card"><h2>Summary</h2><p class="body">${escapeHtml(clip.summary)}</p>${
           clip.actionItems.length
@@ -679,7 +684,7 @@ ${thumbUrl ? `<meta property="og:image" content="${thumbUrl}" />` : ""}
     </div>
     <div class="grid">${summaryHtml}${transcriptHtml}</div>
   </div>
-  <script>
+  <script nonce="${nonce}">
     const vid = document.getElementById("vid");
     const trimStartSec = ${Math.max(0, (clip.trimStartMs ?? 0) / 1000)};
     const trimEndSec = ${clip.trimEndMs !== undefined ? Math.max(0, clip.trimEndMs / 1000) : "null"};
@@ -715,6 +720,7 @@ ${thumbUrl ? `<meta property="og:image" content="${thumbUrl}" />` : ""}
         "cache-control": "private, no-store",
         "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff",
+        "content-security-policy": `default-src 'none'; media-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; connect-src 'self'`,
       },
     });
   }

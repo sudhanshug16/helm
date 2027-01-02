@@ -17,6 +17,8 @@ export const Trigger = z.object({
   homePodId: PodId,
   /** Nothing before it counts. Set when it is made, switched on, or `when` changes. */
   since: Timestamp,
+  /** True when created by an outside-event turn, until confirmed or edited by the owner. */
+  fromOutside: z.boolean().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
   deletedAt: Timestamp.optional(),

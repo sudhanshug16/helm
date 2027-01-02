@@ -74,6 +74,7 @@ interface ThreadMessageRow {
   tool_calls_json: string;
   order_json?: string | null;
   run_id: string | null;
+  from_outside?: number;
   pod_id?: string | null;
   edited_at?: string | null;
   previous_versions_json?: string | null;
@@ -94,6 +95,7 @@ export interface TaskMessageRow {
   tool_calls_json: string;
   order_json?: string | null;
   run_id: string | null;
+  from_outside?: number;
   pod_id?: string | null;
   edited_at?: string | null;
   previous_versions_json?: string | null;
@@ -134,6 +136,7 @@ const messageFromRow = (r: Omit<ThreadMessageRow, "copied_from_message_id">): Th
     toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
     order: r.order_json ? parseJson<MessageOrder | undefined>(r.order_json, undefined) : undefined,
     runId: opt(r.run_id) as RunId | undefined,
+    ...(r.from_outside === 1 ? { fromOutside: true } : {}),
     podId: opt(r.pod_id ?? null) as PodId | undefined,
     editedAt: opt(r.edited_at ?? null),
     previousVersions: r.previous_versions_json ? parseJson<MessageVersion[] | undefined>(r.previous_versions_json, undefined) : undefined,
@@ -162,7 +165,7 @@ export type TranscriptText = Pick<ThreadMessage, "id" | "authorType" | "authorId
 /** A message as the agent prompt reads it. Tool calls are not loaded: read `transcript()` or `listMessages()` for those. */
 export type PromptMessage = Omit<ThreadMessage, "toolCalls">;
 
-const PROMPT_COLUMNS = "id, thread_id, author_type, author_id, author_name, content, attachments_json, run_id, pod_id, created_at";
+const PROMPT_COLUMNS = "id, thread_id, author_type, author_id, author_name, content, attachments_json, run_id, from_outside, pod_id, created_at";
 
 const promptMessageFromRow = (r: Omit<ThreadMessageRow, "tool_calls_json" | "copied_from_message_id">): PromptMessage =>
   compact({
@@ -174,6 +177,7 @@ const promptMessageFromRow = (r: Omit<ThreadMessageRow, "tool_calls_json" | "cop
     content: r.content,
     attachments: parseJson<Attachment[]>(r.attachments_json, []),
     runId: opt(r.run_id) as RunId | undefined,
+    ...(r.from_outside === 1 ? { fromOutside: true } : {}),
     podId: opt(r.pod_id ?? null) as PodId | undefined,
     editedAt: opt(r.edited_at ?? null),
     previousVersions: r.previous_versions_json ? parseJson<MessageVersion[] | undefined>(r.previous_versions_json, undefined) : undefined,
@@ -210,6 +214,8 @@ export interface PostMessageInput {
   /** Interleaved order of `content` slices and `toolCalls` ids. Omit when absent. */
   order?: MessageOrder;
   runId?: string;
+  /** True when this message carries work started by an outside event. */
+  fromOutside?: boolean;
   createdAt?: string;
   /** The pod whose work this is, when another one writes it down: the pod that went on with a run stores what the first one did. */
   podId?: PodId;
@@ -894,6 +900,7 @@ export class ThreadRepository {
         tool_calls_json: toJson(m.toolCalls),
         ...(m.order?.length ? { order_json: toJson(m.order) } : {}),
         run_id: m.runId ?? null,
+        ...(m.fromOutside ? { from_outside: 1 } : {}),
         copied_from_message_id: m.id,
         created_at: m.createdAt,
       });
@@ -1015,6 +1022,7 @@ export class ThreadRepository {
         tool_calls_json: toJson(input.toolCalls ?? []),
         ...(input.order?.length ? { order_json: toJson(input.order) } : {}),
         run_id: input.runId ?? null,
+        ...(input.fromOutside ? { from_outside: 1 } : {}),
         pod_id: input.podId,
         copied_from_message_id: null,
         created_at: createdAt,
@@ -1048,6 +1056,7 @@ export class ThreadRepository {
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         ...(input.order?.length ? { order_json: toJson(input.order) } : {}),
         run_id: input.runId ?? null,
+        ...(input.fromOutside ? { from_outside: 1 } : {}),
         pod_id: input.podId,
         created_at: createdAt,
       });

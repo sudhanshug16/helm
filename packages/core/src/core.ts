@@ -558,7 +558,8 @@ export class HelmCore {
   createTask(input: TaskCreateInput, opts: CreateTaskOptions = {}): Task {
     const created = opts.id && this.tasks.get(opts.id);
     if (created) return created;
-    const task = this.tasks.create(input, opts);
+    const fromOutside = Boolean(opts.fromOutside || (opts.byRunId && this.startedByOutsideEvent(opts.byRunId)));
+    const task = this.tasks.create(input, { ...opts, ...(fromOutside ? { fromOutside: true } : {}) });
     this.emit({ type: "task.created", task });
     return task;
   }
@@ -580,7 +581,11 @@ export class HelmCore {
   /** `byRunId`: the turn that does it, for triggers that wait for such a change. */
   updateTask(idOrKey: string, patch: TaskUpdateInput, actor = "owner", byRunId?: RunId): Task {
     const before = this.tasks.require(idOrKey);
-    const task = this.tasks.update(before.id, patch, actor);
+    let task = this.tasks.update(before.id, patch, actor);
+    if (byRunId && this.startedByOutsideEvent(byRunId) && !task.fromOutside) {
+      this.tasks.setFromOutside(task.id, true);
+      task = this.tasks.require(task.id);
+    }
     this.emit({ type: "task.updated", task, changed: Object.keys(patch).filter((key) => key !== "status" || before.status !== task.status), ...(byRunId && { byRunId }) });
     if (task.title !== before.title) {
       const nextTitle = `${task.key}: ${task.title}`;
@@ -633,7 +638,9 @@ export class HelmCore {
   }
 
   postTaskResult(idOrKey: string, input: Omit<PostTaskMessageInput, "kind">): TaskThreadMessage {
-    const m = this.tasks.postResult(idOrKey, input);
+    const fromOutside = Boolean(input.fromOutside || (input.runId && this.startedByOutsideEvent(input.runId)));
+    const m = this.tasks.postResult(idOrKey, fromOutside ? { ...input, fromOutside: true } : input);
+    if (fromOutside) this.tasks.setFromOutside(m.taskId, true);
     this.afterTaskMessage(m);
     return m;
   }
@@ -721,7 +728,8 @@ export class HelmCore {
   }
 
   replyToThread(threadId: string, input: PostMessageInput): ThreadMessage {
-    const message = this.threads.reply(threadId, input);
+    const fromOutside = Boolean(input.fromOutside || (input.runId && this.startedByOutsideEvent(input.runId)));
+    const message = this.threads.reply(threadId, fromOutside ? { ...input, fromOutside: true } : input);
     this.emit({ type: "message.created", message });
     this.emit({ type: "thread.updated", thread: this.threads.require(threadId) });
     return message;
@@ -1189,7 +1197,7 @@ export class HelmCore {
    * Writes the fields that are named and differ. An `id` that is not there yet makes a new one. When `when` changes or it
    * is switched off, the turns it started that no computer has yet are called off.
    */
-  saveTrigger(input: Omit<TriggerInput, "runOn"> & { homePodId?: PodId }): Trigger {
+  saveTrigger(input: Omit<TriggerInput, "runOn"> & { homePodId?: PodId; fromOutside?: boolean }): Trigger {
     return this.atomically(() => {
       const id = input.id ?? newId("trigger");
       const before = this.triggers.get(id);
@@ -1207,6 +1215,7 @@ export class HelmCore {
         name: input.name ?? before?.name ?? nameFor(say, when), enabled, when, say, threadId,
         homePodId: input.homePodId ?? this.podForThread(threadId, true),
         since: otherwise || (enabled && !before.enabled) ? this.clock().toISOString() : before.since,
+        ...(input.fromOutside ? { fromOutside: true } : { fromOutside: false }),
       });
       if (before && (otherwise || !enabled)) this.callOff(id);
       if (written) this.emit({ type: "trigger.updated", triggerId: id });
@@ -1390,11 +1399,11 @@ export class HelmCore {
       if (!run || seen.has(run.id)) continue;
       seen.add(run.id);
       const messages = (run.waiting ?? []).flatMap((id) => this.threads.getMessage(id) ?? []);
-      // A message the owner wrote begins something new, even when it arrived through a Slack trigger.
-      if (messages.some((m) => !m.runId && m.authorType === "owner")) continue;
+      // A message the owner wrote themselves (not carrying outside taint) begins something new, even through Slack.
+      if (messages.some((m) => !m.runId && !m.fromOutside && m.authorType === "owner")) continue;
       if (match(run)) return true;
       // A person in this chat (not an automated event trigger) begins something new too.
-      if (!run.triggerId && messages.some((m) => !m.runId && m.authorType === "team_member")) continue;
+      if (!run.triggerId && messages.some((m) => !m.runId && !m.fromOutside && m.authorType === "team_member")) continue;
       look.push(this.threads.get(run.threadId)?.handoff?.originRunId);
       // A trigger or inbound event starts on its own, not as a follow-up to an earlier turn in that chat.
       if (run.triggerId || run.topic) continue;
@@ -1421,19 +1430,21 @@ export class HelmCore {
 
   /**
    * Text from outside Helm can steer this turn: a trigger of kind `"event"` (Slack, GitHub,
-   * webhook, mail, etc. — not `helm.*`), a linked-chat inbound outside event (`run.topic`),
+   * webhook, mail, etc. — not `helm.*`), a trigger created by an outside turn (`fromOutside`),
+   * a linked-chat inbound outside event (`run.topic`), a tainted message/task dispatch (`fromOutside`),
    * a `team_member` message, or a follow-up/handoff/watcher turn continuing one of those.
-   * Time schedules (`once` / `repeat`) and direct owner chats return `false`.
+   * Time schedules (`once` / `repeat`) created by the owner and direct owner chats return `false`.
    */
   startedByOutsideEvent(runId: string): boolean {
     return this.causedByRun(runId, (run) => {
       if (run.topic && !run.topic.startsWith("helm.")) return true;
       if (run.triggerId) {
         const trigger = this.triggers.get(run.triggerId);
+        if (trigger?.fromOutside) return true;
         if (trigger?.when.kind === "event" && !trigger.when.topic.startsWith("helm.")) return true;
       }
       const messages = (run.waiting ?? []).flatMap((id) => this.threads.getMessage(id) ?? []);
-      if (messages.some((m) => !m.runId && m.authorType === "team_member")) return true;
+      if (messages.some((m) => m.fromOutside || (!m.runId && m.authorType === "team_member"))) return true;
       return false;
     });
   }

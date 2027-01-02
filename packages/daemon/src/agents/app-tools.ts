@@ -38,7 +38,7 @@ import {
 import { z } from "zod";
 import type { AttachmentStore } from "../attachments/store";
 import type { AppsService } from "../apps/index";
-import { isOutsideEventTurn, runOrProposeLastingChange } from "./external-event-guard";
+import { hashCardContent, isOutsideEventTurn, runOrProposeLastingChange } from "./external-event-guard";
 import {
   AppLookService,
   discoverConnectionMetadata,
@@ -1538,13 +1538,23 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       }
       return { ok: true, data: { ...base.data, ops: opsParsed.data } };
     },
-    run: async (i, ctx) =>
-      runOrProposeLastingChange(
+    run: async (i, ctx) => {
+      const describeAppChange = () => {
+        const latest = deps.core.apps.getDoc(i.appId);
+        if (!latest) return null;
+        return {
+          contentHash: hashCardContent({ doc: canonicalAppDoc(latest), ops: i.ops, words: i.words ?? "" }),
+          title: `Change app "${latest.name}"?`,
+          summary: `Would modify saved app "${latest.name}" (${i.ops.length} change${i.ops.length === 1 ? "" : "s"}).`,
+        };
+      };
+      return runOrProposeLastingChange(
         { core: deps.core, secretRequests: deps.secretRequests },
         ctx,
         {
           title: `Change app "${i.appId}"?`,
           summary: `Would modify saved app "${i.appId}" (${i.ops.length} change${i.ops.length === 1 ? "" : "s"}).`,
+          describeCurrent: describeAppChange,
         },
         async () => {
           markBuildTurn(ctx);
@@ -1770,7 +1780,8 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         nextStep: "Run `helm_app_check` and `helm_app_look` to verify before replying.",
       };
         },
-      ),
+      );
+    },
   });
 
   // 6. helm_app_check
@@ -1965,20 +1976,44 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       }
 
       // Guard 3: The model can NEVER self-attest user agreement.
+      // Bind every share confirmation card to a content hash of the exact app document shown.
+      const audienceWords = i.audience === "everybody"
+        ? "everybody in your company"
+        : "whoever wants it in your company";
+      const describeAppShare = () => {
+        const latest = deps.core.apps.getDoc(i.appId);
+        if (!latest) return null;
+        const latestName = (i.name?.trim() || latest.name).trim();
+        const latestCaps = summarizeAppCapabilities(latest);
+        const latestReads = latestCaps.reads.length > 0 ? latestCaps.reads.join(", ") : "no external data";
+        const latestWrites = latestCaps.writes.length > 0 ? latestCaps.writes.join(", ") : "nothing (read-only)";
+        return {
+          contentHash: hashCardContent({
+            doc: canonicalAppDoc(latest),
+            audience: i.audience,
+            name: latestName,
+            about: i.about ?? "",
+            words: i.words ?? "",
+          }),
+          title: `Share "${latestName}" with ${audienceWords}?`,
+          summary: `Who gets it: ${audienceWords}. Reads: ${latestReads}. Changes: ${latestWrites}.`,
+        };
+      };
+      const shareSnapshot = describeAppShare();
+      if (!shareSnapshot) {
+        return { ok: false, reason: "not_found", error: `App ${i.appId} was not found.` };
+      }
+
       // On an outside-event turn, propose a non-blocking deferred confirmation card so the turn never hangs.
       if (isOutsideEventTurn(deps.core, ctx)) {
-        const audienceWords = i.audience === "everybody"
-          ? "everybody in your company"
-          : "whoever wants it in your company";
-        const readsWords = reads.length > 0 ? reads.join(", ") : "no external data";
-        const writesWords = writes.length > 0 ? writes.join(", ") : "nothing (read-only)";
         return runOrProposeLastingChange(
           { core: deps.core, secretRequests: deps.secretRequests },
           ctx,
           {
-            title: `Share "${targetName}" with ${audienceWords}?`,
-            summary: `Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}.`,
+            title: shareSnapshot.title,
+            summary: shareSnapshot.summary,
             confirmWord: "share",
+            describeCurrent: describeAppShare,
           },
           async () => {
             const res = await deps.apps.sync.share({
@@ -2010,9 +2045,6 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         };
       }
 
-      const audienceWords = i.audience === "everybody"
-        ? "everybody in your company"
-        : "whoever wants it in your company";
       const readsWords = reads.length > 0 ? reads.join(", ") : "no external data";
       const writesWords = writes.length > 0 ? writes.join(", ") : "nothing (read-only)";
       const answer = await deps.secretRequests.createAndWait(
@@ -2021,6 +2053,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           threadId: ctx.threadId,
           taskId: ctx.taskId,
           runId: ctx.runId,
+          contentHash: shareSnapshot.contentHash,
           title: `Share "${targetName}" with ${audienceWords}?`,
           reason: frozenWarning
             ? `${frozenWarning.sentence} Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Choose "Leave them out", "Make them live first", or "Share them as they are", or cancel to keep it private.`
@@ -2085,6 +2118,17 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           cancelled: true,
           preview,
           message: 'Sharing was not confirmed (expected "share").',
+        };
+      }
+
+      const afterConfirm = describeAppShare();
+      if (!afterConfirm || afterConfirm.contentHash !== shareSnapshot.contentHash) {
+        return {
+          ok: false,
+          cancelled: true,
+          changedSinceCard: true,
+          preview,
+          message: "The app changed after the confirmation card was shown. Nothing was shared; ask again to confirm the updated app.",
         };
       }
 

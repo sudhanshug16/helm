@@ -1307,6 +1307,16 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE task_messages ADD COLUMN previous_versions_json TEXT;
     `,
   },
+  {
+    version: 26,
+    name: "outside-event origin tracking on tasks, messages, and triggers",
+    sql: /* sql */ `
+      ALTER TABLE tasks ADD COLUMN from_outside INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE thread_messages ADD COLUMN from_outside INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_messages ADD COLUMN from_outside INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE triggers ADD COLUMN from_outside INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

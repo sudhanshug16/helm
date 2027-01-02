@@ -746,6 +746,101 @@ export type SetupExecutionSpec =
       connections: string[];
     };
 
+/** Plain-English warning appended when a setup command can change what it runs without another prompt. */
+export const MUTABLE_SETUP_COMMAND_WARNING = "This program can change without you being asked again.";
+
+const MUTABLE_ENV_KEYS = new Set([
+  "PATH",
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "RUBYOPT",
+  "PERL5OPT",
+  "BASH_ENV",
+  "ENV",
+  "IFS",
+  "GIT_SSH_COMMAND",
+]);
+
+const isAbsoluteSetupPath = (p: string): boolean => p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p);
+
+const isExactJsPackagePin = (spec: string): boolean =>
+  /^(@[^/\s]+\/[^@\s]+|[^@\s]+)@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(spec);
+
+const isExactPyPackagePin = (spec: string): boolean =>
+  /^[A-Za-z0-9._-]+(?:\[[^\]]+\])?==\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*)?$/.test(spec);
+
+/**
+ * True when a local setup command can change what code executes later without another setup update:
+ * - unpinned package runners (`npx`, `bunx`, `pnpx`, `uvx`, `pipx`, `dlx`, `npm exec`, `pnpm dlx`, `yarn dlx`, `bun x`)
+ * - relative command path or relative working directory (`cwd`)
+ * - loader or path-hijacking environment variables (`PATH`, `NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_*`, `PYTHONPATH`, etc.)
+ */
+export function isMutableSetupCommand(
+  command: string,
+  args: readonly unknown[] = [],
+  opts: { cwd?: unknown; env?: unknown } = {},
+): boolean {
+  const cmd = command.trim();
+  const strArgs = args.map((a) => String(a));
+  const cwd = typeof opts.cwd === "string" ? opts.cwd.trim() : "";
+  const env = normalizeSetupEnv(opts.env);
+
+  for (const key of Object.keys(env)) {
+    if (MUTABLE_ENV_KEYS.has(key.toUpperCase())) return true;
+  }
+  if ((cmd.includes("/") || cmd.includes("\\")) && !isAbsoluteSetupPath(cmd)) return true;
+  if (cwd && !isAbsoluteSetupPath(cwd)) return true;
+
+  const base = cmd.split(/[\\/]/).pop()?.toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "") ?? "";
+  let runnerKind: "js" | "py" | null = null;
+  let scanFrom = 0;
+  if (base === "npx" || base === "bunx" || base === "pnpx" || base === "dlx") {
+    runnerKind = "js";
+  } else if (base === "uvx" || base === "pipx") {
+    runnerKind = "py";
+  } else if ((base === "npm" && strArgs[0] === "exec") || ((base === "pnpm" || base === "yarn") && strArgs[0] === "dlx") || (base === "bun" && (strArgs[0] === "x" || strArgs[0] === "dlx"))) {
+    runnerKind = "js";
+    scanFrom = 1;
+  } else if (base === "uv" && strArgs[0] === "tool" && strArgs[1] === "run") {
+    runnerKind = "py";
+    scanFrom = 2;
+  }
+
+  if (runnerKind) {
+    let pkgSpec: string | undefined;
+    for (let i = scanFrom; i < strArgs.length; i++) {
+      const a = strArgs[i]!;
+      if (a === "--") break;
+      if (a === "-p" || a === "--package" || a === "--from") {
+        pkgSpec = strArgs[i + 1];
+        break;
+      }
+      if (a.startsWith("--package=")) {
+        pkgSpec = a.slice("--package=".length);
+        break;
+      }
+      if (a.startsWith("--from=")) {
+        pkgSpec = a.slice("--from=".length);
+        break;
+      }
+      if (a.startsWith("-")) continue;
+      pkgSpec = a;
+      break;
+    }
+    if (!pkgSpec) return true;
+    if (runnerKind === "js" && !isExactJsPackagePin(pkgSpec)) return true;
+    if (runnerKind === "py" && !isExactPyPackagePin(pkgSpec)) return true;
+  }
+
+  return false;
+}
+
 /** Format one local stdio command (command, args, working folder, and env sources) for consent prompts & matching. */
 export function formatSetupCommand(
   name: string,
@@ -764,6 +859,9 @@ export function formatSetupCommand(
   if (envKeys.length > 0) {
     const envDesc = envKeys.map((k) => `${k}=${formatSetupEnvSource(env[k])}`).join(", ");
     formatted += ` [env: ${envDesc}]`;
+  }
+  if (isMutableSetupCommand(command, args, opts)) {
+    formatted += ` — ${MUTABLE_SETUP_COMMAND_WARNING}`;
   }
   return {
     name: formatVisibleCommandText(name),
