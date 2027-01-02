@@ -572,12 +572,30 @@ pub fn apps_company_sync_rpc_dispatch(
         return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
     }
 
-    // 3. `apps.resolveConflict`
+    // 3. `apps.resolveConflict` (exact TS schema: `{ appId, answers: [{ conflictId, choice, customValue? }] }`)
     if m == "apps.resolveConflict" {
         let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))) }
-        let conflict_id = match (try pc.opt_str("conflictId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "conflictId is required"))) }
-        let choice = match (try pc.opt_str("choice")) { .Ok(.Some(v)) => v, _ => "mine" }
-        let custom_val: Option<str> = match (try pc.opt_field("value")) { .Ok(.Some(vc)) => .Some(json_cursor_to_canonical(vc)), _ => .None }
+        let ans_map: Map<str, (str, Option<str>)> = Map.new()
+        if (try pc.opt_field("answers")) is .Ok(.Some(ac)) {
+            let it = ac
+            while true {
+                match (try it.next_elem()) {
+                    .Ok(.Some(el)) => {
+                        let cid = match (try el.opt_str("conflictId")) { .Ok(.Some(v)) => v, _ => continue }
+                        let ch = match (try el.opt_str("choice")) { .Ok(.Some(v)) => v, _ => "mine" }
+                        let cv: Option<str> = match (try el.opt_field("customValue")) {
+                            .Ok(.Some(vc)) => .Some(json_cursor_to_canonical(vc)),
+                            _ => match (try el.opt_field("value")) { .Ok(.Some(vc)) => .Some(json_cursor_to_canonical(vc)), _ => .None },
+                        }
+                        ans_map.insert(cid, (ch, cv))
+                    },
+                    _ => break,
+                }
+            }
+        }
+        if ans_map.len() == 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "answers must contain at least one conflict resolution")))
+        }
         let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
             return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
         }
@@ -588,19 +606,19 @@ pub fn apps_company_sync_rpc_dispatch(
         let rem_b = std.bytes.Bytes.with_capacity(256u64)
         rem_b.push_byte(91u8)
         let rf = true
-        let found = false
+        let resolved_cnt: u64 = 0u64
         let cc = std.json.Cursor.new(std.bytes.of_str(app.conflicts_json.clone()).view_of())
         while true {
             match (try cc.next_elem()) {
                 .Ok(.Some(el)) => {
                     let cid = match (try el.opt_str("id")) { .Ok(.Some(v)) => v, _ => "" }
-                    if cid == conflict_id {
-                        found = true
+                    if (try ans_map.get(cid.clone())) is .Ok((choice, custom_val)) {
+                        resolved_cnt += 1u64
                         let fld = match (try el.opt_str("field")) { .Ok(.Some(v)) => v, _ => "" }
                         let kind = match (try el.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "" }
                         let tid = match (try el.opt_str("targetId")) { .Ok(.Some(v)) => v, _ => "" }
                         let theirs_j = match (try el.opt_field("theirs")) { .Ok(.Some(tc)) => json_cursor_to_canonical(tc), _ => "null" }
-                        let chosen_j: Option<str> = if choice == "theirs" { .Some(theirs_j.clone()) } else if choice == "custom" { custom_val.clone() } else { .None }
+                        let chosen_j: Option<str> = if choice == "theirs" { .Some(theirs_j.clone()) } else if choice == "custom" { custom_val } else { .None }
                         if chosen_j is .Some(val_j) {
                             if kind == "component" {
                                 if val_j == "null" { let _ = next_doc.components.remove(tid) } else { next_doc.components.insert(tid, val_j) }
@@ -620,7 +638,7 @@ pub fn apps_company_sync_rpc_dispatch(
                         let ab = std.bytes.of_str(ans_id_h.clone())
                         let ans_id = "ans_${std.text.from_utf8_slice(ab.view_of()[0u64..24u64]) ?? ans_id_h}"
                         let now = alone_now_iso()
-                        let af = "{\"id\":${std.json.encode(ans_id.clone())},\"item_kind\":\"app\",\"item_id\":${std.json.encode(app_id.clone())},\"field\":${std.json.encode(fld)},\"theirs_hash\":${std.json.encode(th_hash)},\"answer_json\":${std.json.encode("{\"choice\":${std.json.encode(choice.clone())}}")},\"at\":${std.json.encode(now)}}"
+                        let af = "{\"id\":${std.json.encode(ans_id.clone())},\"item_kind\":\"app\",\"item_id\":${std.json.encode(app_id.clone())},\"field\":${std.json.encode(fld)},\"theirs_hash\":${std.json.encode(th_hash)},\"answer_json\":${std.json.encode("{\"choice\":${std.json.encode(choice)}}")},\"at\":${std.json.encode(now)}}"
                         let _ = st.eng.commit("conflict_answers", ans_id, "upsert", af, false, .None, .None)
                         continue
                     }
@@ -632,13 +650,14 @@ pub fn apps_company_sync_rpc_dispatch(
             }
         }
         rem_b.push_byte(93u8)
-        if !found {
-            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Conflict ${conflict_id} not found.")))
+        let rem_j = helmd_oplog.bytes_to_str(rem_b)
+        if resolved_cnt == 0u64 {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "No matching conflicts found.")))
         }
         next_doc.revision = cur_doc.revision + 1i64
-        match app_store_commit_next(mut st, app, next_doc, "me", "Resolved update conflict (${choice})", .None, .Some(helmd_oplog.bytes_to_str(rem_b)), .None) {
+        match app_store_commit_next(mut st, app, next_doc, "me", "Resolved update conflict", .None, .Some(rem_j.clone()), .None) {
             .Ok((uapp, uver, udoc)) => {
-                let res = "{\"summary\":${encode_app_summary_json(uapp, udoc.pages.len())},\"doc\":${encode_canonical_app_doc(udoc)},\"version\":${encode_version_summary_json(uver)}}"
+                let res = "{\"summary\":${encode_app_summary_json(uapp, udoc.pages.len())},\"doc\":${encode_canonical_app_doc(udoc)},\"version\":${encode_version_summary_json(uver)},\"remainingConflicts\":${rem_j}}"
                 return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
             },
             .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
@@ -802,9 +821,9 @@ pub fn apps_company_sync_rpc_dispatch(
                     let dhash = hash_app_doc(doc)
                     let origin_j = "{\"baseHash\":${std.json.encode(dhash)},\"hubAppId\":${std.json.encode(hid.clone())},\"release\":${std.text.show(rel)}}"
                     let now = alone_now_iso()
-                    let _ = st.eng.commit("apps", app_id.clone(), "patch", "{\"origin_json\":${std.json.encode(origin_j.clone())},\"updated_at\":${std.json.encode(now.clone())}}", false, .None, .None)
-                    let bvid = app_base_version_id(app_id, hid, rel)
-                    let _ = app_commit_version_row(mut st, bvid, app.id, .None, .None, now, "company", "Company release ${std.text.show(rel)}", .Some(origin_j), doc, true)
+                    let bvid = app_base_version_id(app_id.clone(), hid, rel)
+                    let _ = app_commit_version_row(mut st, bvid, app.id.clone(), .None, .None, now, "company", "Company release ${std.text.show(rel)}", .Some(origin_j.clone()), doc, true)
+                    let _ = app_store_commit_next(mut st, app, doc, "me", "Shared with company (release ${std.text.show(rel)})", .Some(origin_j), .None, .None)
                 }
                 return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, resp)))
             },

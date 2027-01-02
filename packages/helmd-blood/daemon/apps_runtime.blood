@@ -622,7 +622,7 @@ priv fn execute_apps_page(
                         if (try qp.opt_i64("page")) is .Ok(.Some(pn)) { if pn > 0i64 { page_num = pn } }
                     }
                     let ab = std.bytes.Bytes.with_capacity(256u64)
-                    ab.push_str("{\"resource\":${std.json.encode(res)},\"page\":${std.text.show(page_num)},\"pageSize\":${std.text.show(psize)}")
+                    ab.push_str("{\"resource\":${std.json.encode(res)},\"page\":${std.text.show(page_num)},\"page_size\":${std.text.show(psize)}")
                     // Resolve active filters
                     if (try qc.opt_field("filters")) is .Ok(.Some(flc)) {
                         let fb = std.bytes.Bytes.with_capacity(128u64)
@@ -649,7 +649,7 @@ priv fn execute_apps_page(
                         if !ff { ab.push_str(",\"filters\":${helmd_oplog.bytes_to_str(fb)}") }
                     }
                     ab.push_byte(125u8)
-                    ("records_list", helmd_oplog.bytes_to_str(ab))
+                    ("records_query", helmd_oplog.bytes_to_str(ab))
                 } else if qkind == "get" {
                     let res = match (try qc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => "" }
                     let id_v = match (try qc.opt_field("id")) {
@@ -941,7 +941,7 @@ pub fn apps_runtime_rpc_dispatch(
             if (try ac.opt_field("confirm")) is .Ok(.Some(cfc)) {
                 let cf_j = json_cursor_to_canonical(cfc)
                 if cf_j != "null" && cf_j != "false" {
-                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":false,\"status\":\"needs_confirm\",\"requestId\":${std.json.encode(req_id)},\"confirm\":${cf_j}}")))
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"ok\":true,\"status\":\"needs_confirm\",\"requestId\":${std.json.encode(req_id)},\"confirm\":${cf_j}}")))
                 }
             }
         }
@@ -1034,17 +1034,20 @@ pub fn apps_runtime_rpc_dispatch(
         let conn = match (try pc.opt_str("connection")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "connection is required"))) }
         let resource = match (try pc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "resource is required"))) }
         let kind = match (try pc.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "list" }
-        let rec_id: Option<str> = match (try pc.opt_str("id")) { .Ok(v) => v, _ => .None }
+        let rec_id_raw: Option<str> = match (try pc.opt_field("id")) {
+            .Ok(.Some(rc)) => { let j = json_cursor_to_canonical(rc); if j != "null" { .Some(j) } else { .None } },
+            _ => .None,
+        }
         let .Some(srv) = mcp_server_find(st.data_dir.clone(), conn.clone()) else {
             return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "Connection \"${conn}\" was not found.")))
         }
         let .Some(url) = srv.url else {
             return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "Connection \"${conn}\" has no HTTP URL.")))
         }
-        let (tname, targs) = if kind == "detail" && (rec_id.clone() is .Some(rid)) {
-            ("records_get", "{\"resource\":${std.json.encode(resource.clone())},\"id\":${std.json.encode(rid)}}")
+        let (tname, targs) = if kind == "detail" && (rec_id_raw.clone() is .Some(rid_j)) {
+            ("records_get", "{\"resource\":${std.json.encode(resource.clone())},\"id\":${rid_j}}")
         } else {
-            ("records_list", "{\"resource\":${std.json.encode(resource.clone())},\"page\":1,\"pageSize\":25}")
+            ("records_query", "{\"resource\":${std.json.encode(resource.clone())},\"page\":1,\"page_size\":25}")
         }
         let data_j = match mcp_http_call_tool(url, tname, targs) {
             .Ok((_, v)) => v,
@@ -1087,7 +1090,13 @@ pub fn apps_runtime_rpc_dispatch(
         let app_id = match (try pc.opt_str("appId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "appId is required"))) }
         let conn = match (try pc.opt_str("connection")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "connection is required"))) }
         let resource = match (try pc.opt_str("resource")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "resource is required"))) }
-        let record_id = match (try pc.opt_str("recordId")) { .Ok(.Some(v)) => v, _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "recordId is required"))) }
+        let rec_id_j = match (try pc.opt_field("recordId")) {
+            .Ok(.Some(rc)) => {
+                let j = json_cursor_to_canonical(rc)
+                if j != "null" { j } else { return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "recordId is required"))) }
+            },
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "recordId is required"))),
+        }
         let .Some(app) = app_load_row(st.eng.db, app_id.clone(), false) else {
             return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "App ${app_id} was not found.")))
         }
@@ -1098,8 +1107,8 @@ pub fn apps_runtime_rpc_dispatch(
         let .Ok(url) = resolve_slot_server_url(st.data_dir.clone(), matches, conn) else {
             return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Connection is not available.")))
         }
-        let tool = if m == "apps.recordHistory" { "records_history" } else { "records_comments" }
-        match mcp_http_call_tool(url, tool, "{\"resource\":${std.json.encode(resource)},\"id\":${std.json.encode(record_id)}}") {
+        let tool = if m == "apps.recordHistory" { "record_versions" } else { "record_comments" }
+        match mcp_http_call_tool(url, tool, "{\"resource\":${std.json.encode(resource)},\"id\":${rec_id_j}}") {
             .Ok((false, val_j)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, val_j))),
             .Ok((true, err_j)) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", err_j))),
             .Err(em) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", em))),
