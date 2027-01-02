@@ -397,6 +397,7 @@ export class PodClient {
   /** Clears in-memory RPC responses cached by this client. */
   clearResponseCache() {
     this.cache.clear();
+    this.lastMeshSyncAt.clear();
   }
 
   private async triggerCompanyPurge(reason: MobileCompanyPurgeReason, podUrl?: string) {

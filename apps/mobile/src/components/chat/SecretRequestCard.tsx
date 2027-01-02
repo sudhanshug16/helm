@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Linking, Pressable, ScrollView, StyleSheet, TextInput, View, useWindowDimensions } from "react-native";
 import type { SecretRequest, SecretRequestField } from "@helm/protocol";
+import { usePreventScreenCapture } from "../../lib/screen-security";
 import { monoFont, radius, space, useThemeColors } from "../../lib/theme";
 import { Button, ErrorLine, Icon, Text } from "../kit";
 import { formatTime } from "./format";
@@ -107,6 +108,7 @@ export function SecretRequestCard({
   onSubmit: (values: Record<string, string>) => Promise<unknown>;
   onCancel?: () => Promise<unknown>;
 }) {
+  usePreventScreenCapture(true);
   const c = useThemeColors();
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<"submit" | "cancel">();

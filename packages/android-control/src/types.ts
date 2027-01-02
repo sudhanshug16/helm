@@ -153,7 +153,9 @@ export interface AndroidControl {
   cancelNativeRecording(): Promise<NativeResult>;
   /** Consumes any pending launch reason set by the Quick Settings tile ("voiceOverlay") or IME ("voiceSetup"). */
   consumeOpenReason(): Promise<string | null>;
-  /** Copies plain text directly to Android's system clipboard. */
-  copyToClipboard(text: string): Promise<NativeResult>;
+  /** Copies plain text directly to Android's system clipboard; marks it sensitive when `sensitive` is true. */
+  copyToClipboard(text: string, sensitive?: boolean): Promise<NativeResult>;
+  /** Sets or clears `WindowManager.LayoutParams.FLAG_SECURE` on the active Android Activity window. */
+  setScreenSecure(secure: boolean): Promise<NativeResult>;
   addListener<K extends keyof EventMap>(name: K, callback: (event: EventMap[K]) => void): Subscription;
 }

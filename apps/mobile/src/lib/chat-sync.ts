@@ -83,8 +83,11 @@ export class ChatSync implements StreamPod {
     let { url } = this.pod.getSnapshot();
     const offPod = this.pod.subscribe(() => {
       const next = this.pod.getSnapshot().url;
-      // The owner removed the last pod: its chats leave the phone too.
-      if (url && !next) this.store.clear();
+      // The owner removed the last pod: its chats and unsent messages leave the phone too.
+      if (url && !next) {
+        this.store.clear();
+        this.store.clearOutbox();
+      }
       url = next;
     });
     const offEvents = this.pod.onEvent((event) => this.record(event));

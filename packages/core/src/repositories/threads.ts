@@ -1,5 +1,6 @@
 import {
   Attachment,
+  cleanName,
   DEFAULT_MAIN_AGENT_ID,
   isCanonicalProjectThread,
   messageParts,
@@ -105,9 +106,9 @@ export interface TaskMessageRow {
 }
 
 const LAST_MESSAGE_SUBQUERY = `, CASE WHEN kind = 'task_thread'
-  THEN (SELECT json_object('content', substr(content, 1, 600), 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
+  THEN (SELECT json_object('content', content, 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
         FROM task_messages WHERE thread_id = threads.id ORDER BY created_at DESC, id DESC LIMIT 1)
-  ELSE (SELECT json_object('content', substr(content, 1, 600), 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
+  ELSE (SELECT json_object('content', content, 'authorType', author_type, 'authorName', author_name, 'hasAtt', CASE WHEN attachments_json != '[]' THEN 1 ELSE 0 END)
         FROM thread_messages WHERE thread_id = threads.id ORDER BY created_at DESC, id DESC LIMIT 1)
 END AS last_msg`;
 
@@ -882,9 +883,12 @@ export class ThreadRepository {
         )
         : undefined;
       const becomesPrimary = Boolean(targetTask && !targetTask.thread_id);
-      const initialTitle = becomesPrimary && targetTask && !input.title?.trim()
-        ? `T-${targetTask.key_num}: ${targetTask.title}`
-        : (input.title ?? "");
+      const initialTitle = cleanName(
+        becomesPrimary && targetTask && !input.title?.trim()
+          ? `T-${targetTask.key_num}: ${targetTask.title}`
+          : (input.title ?? ""),
+        200,
+      );
       this.ctx.oplog.commit("threads", id, "upsert", {
         id,
         role_id: role?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
@@ -1253,11 +1257,12 @@ export class ThreadRepository {
    * `updated_at` is kept so a rename doesn't pose as new activity.
    */
   setTitle(threadId: string, title: string, opts: { ifTitle?: string } = {}): Thread | undefined {
+    const clean = cleanName(title, 200);
     return this.ctx.db.tx(() => {
       const t = this.require(threadId);
       if (opts.ifTitle !== undefined && t.title !== opts.ifTitle) return undefined;
-      if (t.title === title) return t;
-      this.ctx.oplog.commit("threads", threadId, "patch", { title });
+      if (t.title === clean) return t;
+      this.ctx.oplog.commit("threads", threadId, "patch", { title: clean });
       return this.require(threadId);
     });
   }
@@ -1278,7 +1283,7 @@ export class ThreadRepository {
     if (stale.length === 0) return 0;
     this.ctx.db.tx(() => {
       for (const row of stale) {
-        this.ctx.oplog.commit("threads", row.id, "patch", { title: row.expected });
+        this.ctx.oplog.commit("threads", row.id, "patch", { title: cleanName(row.expected, 200) });
       }
     });
     return stale.length;

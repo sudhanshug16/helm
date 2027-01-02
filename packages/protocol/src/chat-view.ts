@@ -23,6 +23,7 @@ import {
 } from "./agents";
 import type { ChatUi } from "./chat-ui";
 import type { Attachment, ToolCall } from "./common";
+import { cleanName } from "./device-name";
 import { redactChatDebugText } from "./redact";
 import { isIdOf, type ChatUiId, type MessageId, type PodId, type ProjectId, type ThreadId } from "./ids";
 import type { SecretRequest } from "./secret-requests";
@@ -2361,7 +2362,7 @@ const TITLE_END_PUNCT = new Set([".", "。", "!", "！", " ", "\t", "\r", "\n"])
 
 /** Normalize a model-generated chat title; `undefined` when empty or junk. Strictly O(N). */
 export function cleanChatTitle(raw: string, maxChars = 72): string | undefined {
-  let s = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+  let s = cleanName(raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "", maxChars * 4);
   // Strip leading Markdown list / heading / blockquote prefixes in one linear pass.
   let pos = 0;
   while (pos < s.length) {

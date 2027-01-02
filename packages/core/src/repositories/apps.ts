@@ -8,6 +8,7 @@ import {
   type AppVersionId,
   canonicalAppDoc,
   canonicalAppJson,
+  cleanName,
   componentDirectChildren,
   type ComponentId,
   type Conflict,
@@ -35,7 +36,7 @@ import {
 } from "@helm/protocol";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { nowOf, type CoreContext } from "./context";
-import { HelmError, notFound } from "../util/errors";
+import { badRequest, HelmError, notFound } from "../util/errors";
 import { compact, opt } from "../util/rows";
 
 /** Above this size (16 KB), `app_versions.doc_json` is stored gzipped + base64-encoded inline so the full doc always travels in its synced row. */
@@ -385,7 +386,10 @@ export class AppsRepository {
     versionId?: AppVersionId;
     at?: string;
   }): { app: AppRecord; version: AppVersionRecord; doc: AppDoc } {
-    const doc = canonicalAppDoc(AppDocSchema.parse(input.doc));
+    const parsedDoc = AppDocSchema.parse(input.doc);
+    const cleanedName = cleanName(parsedDoc.name, 120);
+    if (!cleanedName) throw badRequest("App name cannot be empty");
+    const doc = canonicalAppDoc({ ...parsedDoc, name: cleanedName });
     const at = input.at ?? nowOf(this.ctx);
     const by = input.by ?? "me";
     const words = input.words ?? `Created "${doc.name}"`;
@@ -441,7 +445,10 @@ export class AppsRepository {
     skipPrune?: boolean;
   }): { app: AppRecord; version: AppVersionRecord; doc: AppDoc } {
     const current = this.require(input.appId);
-    const doc = canonicalAppDoc(AppDocSchema.parse(input.doc));
+    const parsedDoc = AppDocSchema.parse(input.doc);
+    const cleanedName = cleanName(parsedDoc.name, 120);
+    if (!cleanedName) throw badRequest("App name cannot be empty");
+    const doc = canonicalAppDoc({ ...parsedDoc, name: cleanedName });
     if (doc.id !== input.appId) throw new Error(`Document id ${doc.id} does not match app ${input.appId}.`);
     const at = input.at ?? nowOf(this.ctx);
     const versionId = input.versionId ?? (`ver_${ulid(Date.parse(at) || Date.now())}` as AppVersionId);

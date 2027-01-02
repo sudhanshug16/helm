@@ -549,6 +549,31 @@ export class HelmStreamStore {
     this.set({ ...this.snapshot, uisByThread: EMPTY_RECORD });
   }
 
+  /** Drops every cached chat list, stream, run, secret, and computer name from memory (sign-out / disconnect). */
+  clearAll() {
+    this.clearTimers();
+    this.clearDeltaBuffer();
+    this.dirty = false;
+    this.loads = {};
+    this.syncPhases.clear();
+    const { revision } = this.pod.getSnapshot();
+    this.set({
+      revision,
+      streamingByThread: EMPTY_RECORD,
+      activeRunsByThread: EMPTY_RECORD,
+      queuedRunsByThread: EMPTY_RECORD,
+      lastRunByThread: EMPTY_RECORD,
+      pendingSecrets: EMPTY_SECRETS,
+      threads: {},
+      badges: emptyBadges,
+      podNamesById: EMPTY_RECORD,
+      awayPods: EMPTY_STRINGS,
+      checkingRunIds: EMPTY_STRINGS,
+      uisByThread: EMPTY_RECORD,
+      movedByThread: EMPTY_RECORD,
+    });
+  }
+
   /** Clears all live state (pod switch or disconnect). Only a pod switch drops the chat lists and machine names. */
   reset() {
     this.clearTimers();

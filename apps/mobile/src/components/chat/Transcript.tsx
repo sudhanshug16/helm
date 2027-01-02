@@ -73,6 +73,11 @@ const FOLDED_OWNER_HEIGHT = typeScale.row.lineHeight * 8; // 8 lines @ 23px = 18
 const MAX_FOLD_CACHE = 500;
 const ownerFoldCache = new Map<string, boolean>();
 
+/** Clears the in-memory message-fold measurement cache (sign-out / disconnect). */
+export function clearTranscriptCache(): void {
+  ownerFoldCache.clear();
+}
+
 function CollapsibleOwnerBody({
   foldKey,
   expanded,

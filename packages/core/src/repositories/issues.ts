@@ -1,4 +1,5 @@
 import {
+  cleanName,
   IssueReportInputSchema,
   ulid,
   type IssueAttachment,
@@ -87,7 +88,7 @@ export class IssueReportsRepository {
       id,
       issue.kind,
       issue.severity,
-      issue.title,
+      cleanName(issue.title, 200),
       issue.description,
       issue.automationId ?? null,
       issue.runId ?? null,

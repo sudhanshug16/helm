@@ -293,6 +293,25 @@ export class DictationController {
     this.offPods = undefined;
   }
 
+  /** Discards any in-memory recording and clears cached transcripts, history, and pod config (sign-out / disconnect). */
+  async clearSessionData() {
+    await this.discard().catch(() => undefined);
+    this.update({
+      phase: "idle",
+      level: 0,
+      durationMs: 0,
+      lastText: undefined,
+      lastProvider: undefined,
+      lastLatencyMs: undefined,
+      lastThreadId: undefined,
+      lastError: undefined,
+      retryable: false,
+      config: undefined,
+      status: undefined,
+      history: [],
+    });
+  }
+
   private podName(url: string) {
     return this.pod.getPods().find((pod) => pod.url === url)?.name || url.replace(/^https?:\/\//, "");
   }

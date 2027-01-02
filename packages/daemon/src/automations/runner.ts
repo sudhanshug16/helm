@@ -3,6 +3,7 @@ import {
   emptyAutomationRunTelemetry,
   HELM_MCP_META_KEY,
   AutomationUiSpecSchema,
+  redactText,
   ulid,
   type HubAutomationRunReport,
   type HubNPlusOneWarning,
@@ -183,7 +184,7 @@ function jsonSafe(value: unknown): unknown {
   try {
     const json = JSON.stringify(value);
     if (json === undefined) return undefined;
-    if (json.length > MAX_RESULT_BYTES) return { truncated: true, preview: json.slice(0, 2_000) };
+    if (json.length > MAX_RESULT_BYTES) return { truncated: true, preview: redactText(json).slice(0, 2_000) };
     return JSON.parse(json);
   } catch {
     return { unserializable: String(value) };
@@ -321,7 +322,7 @@ export class AutomationRunner {
 
     const log = (level: AutomationLogLevel, ...args: unknown[]) => {
       if (logs.length >= MAX_LOGS) return;
-      logs.push({ ts: this.deps.core.clock().toISOString(), level, message: args.map(stringify).join(" ").slice(0, MAX_LOG_CHARS) });
+      logs.push({ ts: this.deps.core.clock().toISOString(), level, message: redactText(args.map(stringify).join(" ")).slice(0, MAX_LOG_CHARS) });
     };
     const logFn = Object.assign((...args: unknown[]) => log("info", ...args), {
       debug: (...a: unknown[]) => log("debug", ...a),

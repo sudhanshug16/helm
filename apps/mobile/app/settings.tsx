@@ -20,8 +20,10 @@ import {
   type StatusTone,
 } from "../src/components/kit";
 import type { BridgePreferences } from "../src/lib/android-bridge";
-import { useHelm } from "../src/lib/helm";
+import { unsentDeleteWarning } from "../src/lib/company-data";
+import { outbox, useHelm } from "../src/lib/helm";
 import { podSettings } from "../src/lib/pod-address";
+import { usePreventScreenCapture } from "../src/lib/screen-security";
 import { space, useTheme, useThemeColors, type ThemeMode } from "../src/lib/theme";
 
 type ToggleKey = keyof Pick<BridgePreferences, "notifications" | "sms" | "accessibility">;
@@ -41,7 +43,9 @@ export default function SettingsScreen() {
 
   const [lookMenuOpen, setLookMenuOpen] = useState(false);
   const [connectSheetOpen, setConnectSheetOpen] = useState(false);
+  const [disconnectWarningCount, setDisconnectWarningCount] = useState<number>();
   const [allowlistSheetOpen, setAllowlistSheetOpen] = useState(false);
+  usePreventScreenCapture(connectSheetOpen);
   const [address, setAddress] = useState(connection.url);
   const [token, setToken] = useState("");
   const [pairLink, setPairLink] = useState("");
@@ -110,7 +114,17 @@ export default function SettingsScreen() {
     await bridge.pauseForwarding();
     await pod.forget();
     setToken("");
+    setDisconnectWarningCount(undefined);
     setConnectSheetOpen(false);
+  }
+
+  function requestDisconnect() {
+    const unsent = outbox.getEntries().length;
+    if (unsent > 0) {
+      setDisconnectWarningCount(unsent);
+      return;
+    }
+    void run(forgetConnection, "Disconnected");
   }
 
   const statusText = connected
@@ -433,7 +447,7 @@ export default function SettingsScreen() {
                 label="Disconnect"
                 tone="danger"
                 disabled={busy}
-                onPress={() => void run(forgetConnection, "Disconnected")}
+                onPress={requestDisconnect}
               />
             ) : null}
             <Button
@@ -480,6 +494,27 @@ export default function SettingsScreen() {
           autoCapitalize="none"
           autoCorrect={false}
         />
+      </Sheet>
+
+      <Sheet
+        open={Boolean(disconnectWarningCount)}
+        onClose={() => setDisconnectWarningCount(undefined)}
+        title="Disconnect?"
+        footer={
+          <View style={styles.sheetActions}>
+            <Button label="Cancel" tone="ghost" disabled={busy} onPress={() => setDisconnectWarningCount(undefined)} />
+            <Button
+              label="Disconnect"
+              tone="danger"
+              loading={busy}
+              onPress={() => void run(forgetConnection, "Disconnected")}
+            />
+          </View>
+        }
+      >
+        <Text variant="body" tone="muted">
+          {disconnectWarningCount ? unsentDeleteWarning(disconnectWarningCount) : ""}
+        </Text>
       </Sheet>
 
       <Sheet

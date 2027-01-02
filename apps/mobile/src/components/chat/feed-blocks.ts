@@ -478,7 +478,7 @@ export function splitMarkdownIntoFeedBlocks(
     ...(chunk.continuedBelow ? { continuedBelow: true } : {}),
   }));
 
-  if (!streaming) {
+  if (!streaming && source.length <= 24_000) {
     if (settledSplitCache.size >= SETTLED_SPLIT_CACHE_MAX) {
       const oldest = settledSplitCache.keys().next().value;
       if (oldest !== undefined) settledSplitCache.delete(oldest);

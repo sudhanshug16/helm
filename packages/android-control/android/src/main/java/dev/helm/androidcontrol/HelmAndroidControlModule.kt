@@ -2,14 +2,19 @@ package dev.helm.androidcontrol
 
 import android.Manifest
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.provider.Settings
 import android.util.Base64
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
@@ -135,9 +140,29 @@ class HelmAndroidControlModule : Module() {
       reason
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("copyToClipboard") { text: String ->
-      val cm = context.getSystemService(android.content.ClipboardManager::class.java)
-      cm.setPrimaryClip(android.content.ClipData.newPlainText("Helm", text))
+    AsyncFunction("copyToClipboard") { text: String, sensitive: Boolean? ->
+      val cm = context.getSystemService(ClipboardManager::class.java)
+      val clip = ClipData.newPlainText("Helm", text)
+      if (sensitive == true) {
+        val extras = PersistableBundle().apply {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+          } else {
+            putBoolean("android.content.extra.IS_SENSITIVE", true)
+          }
+        }
+        clip.description.extras = extras
+      }
+      cm.setPrimaryClip(clip)
+      DeviceEvents.ok()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("setScreenSecure") { secure: Boolean ->
+      val window = appContext.currentActivity?.window
+      if (window != null) {
+        if (secure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+      }
       DeviceEvents.ok()
     }.runOnQueue(Queues.MAIN)
 

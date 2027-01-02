@@ -250,6 +250,22 @@ export class AndroidBridge {
     this.accessibilityCommand = undefined;
   }
 
+  /** Clears notification/SMS previews, voice events, and (on full sign-out/disconnect) native forwarding & voice cache. */
+  async clearSessionData(opts: { full?: boolean } = {}) {
+    this.accessibilityCommand = undefined;
+    if (this.snapshot.preview.length || this.snapshot.voiceEvents.length || this.snapshot.error) {
+      this.update({ preview: [], voiceEvents: [], error: undefined });
+    }
+    if (!opts.full) return;
+    this.voiceOptions = {};
+    this.voiceOrigin = undefined;
+    await this.pauseForwarding().catch(() => undefined);
+    if (androidControl.isSupported) {
+      await androidControl.stopVoiceOverlay().catch(() => undefined);
+      await androidControl.configureVoice(null).catch(() => undefined);
+    }
+  }
+
   setForeground(active: boolean) {
     if (!active || !androidControl.isSupported) {
       this.commands?.abort();

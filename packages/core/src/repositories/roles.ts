@@ -1,5 +1,6 @@
 import {
   AgentRoleTemplate,
+  cleanName,
   decodeHlc,
   DEFAULT_MAIN_AGENT_ID,
   HELM_AGENT_NAME,
@@ -81,7 +82,7 @@ const POLICY_PROFILE_JSON = toJson({
 
 const roleFields = (role: AgentRoleTemplate) => ({
   slug: role.slug,
-  name: role.name,
+  name: cleanName(role.name, 120),
   description: role.description,
   kind: role.kind,
   default_domain: role.defaultDomain,
