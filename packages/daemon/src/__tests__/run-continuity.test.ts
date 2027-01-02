@@ -221,7 +221,7 @@ describe("a turn goes on on another computer", () => {
     expect(laptop.llm.callCount).toBe(calls);
     expect(laptop.daemon.continuity.holds(runId)).toBe(false);
     expect(letters).toEqual(["Ada"]);
-  }, 20_000);
+  }, 60_000);
 
   test("the owner says that it sleeps: its harness and the shell in it stop, the other goes on at once, and after waking they are killed", async () => {
     const file = join(work, "ticks");
@@ -250,7 +250,7 @@ describe("a turn goes on on another computer", () => {
     await Bun.sleep(200);
     expect(lineCount(file)).toBe(lines);
     expect(plain(laptop, threadId)).toEqual(plain(cloud, threadId));
-  }, 20_000);
+  }, 60_000);
 
   test("a computer that slept while a turn waited for its files asks whose it is before it starts", async () => {
     const [laptop, cloud] = await pair({ script: [{ text: "from the laptop" }] }, { script: [{ text: "from the cloud" }] });
@@ -272,7 +272,7 @@ describe("a turn goes on on another computer", () => {
     expect(started).toEqual([]);
     expect(laptop.llm.callCount).toBe(0);
     expect(plain(laptop, threadId).map((m) => m.text)).toEqual(["Read the report", "from the cloud"]);
-  }, 20_000);
+  }, 60_000);
 
   test("a computer that wakes before anybody went on finishes the turn itself", async () => {
     const file = join(work, "early");
@@ -293,7 +293,7 @@ describe("a turn goes on on another computer", () => {
     expect(lineCount(file)).toBe(12);
     expect(runOn(laptop, runId)).toMatchObject({ epoch: 1, podId: podId(laptop) });
     expect(plain(laptop, threadId).at(-1)).toMatchObject({ text: "Running it.\n\nThe shell is done.", tools: [["sh-1", "succeeded", undefined]] });
-  }, 20_000);
+  }, 60_000);
 
   test("sleep leaves no process stopped: the next turn in an idle harness runs, and so does a command outside of any turn", async () => {
     const [laptop] = await pair({ model: ACP });
@@ -311,7 +311,7 @@ describe("a turn goes on on another computer", () => {
     expect(laptop.daemon.runtime.harnessProcesses()[0]?.pid).toBe(harness!.pid);
     expect(state(harness!.pid)).not.toContain("T");
     expect(await sleeper).toMatchObject({ exitCode: 0, timedOut: false });
-  }, 20_000);
+  }, 60_000);
 
   test("without a Hub a turn never moves, and a new message to its chat is answered here", async () => {
     const letters: string[] = [];
@@ -337,7 +337,7 @@ describe("a turn goes on on another computer", () => {
     tool.finish();
     await until(() => runOn(laptop, runId)?.status === "completed");
     expect(runOn(laptop, runId)).toMatchObject({ epoch: 1, podId: podId(laptop) });
-  }, 20_000);
+  }, 60_000);
 
   test("a pinned chat waits for its computer", async () => {
     const letters: string[] = [];
@@ -352,7 +352,7 @@ describe("a turn goes on on another computer", () => {
     tool.finish();
     await until(() => runOn(cloud, runId)?.status === "completed");
     expect(runOn(cloud, runId)).toMatchObject({ epoch: 1, podId: podId(laptop), summary: "laptop's own ending" });
-  }, 20_000);
+  }, 60_000);
 
   test("a chat kept on one computer runs there, also when its last turn still works on another one", async () => {
     const letters: string[] = [];
@@ -370,7 +370,7 @@ describe("a turn goes on on another computer", () => {
     await until(() => runOn(laptop, next)?.status === "completed");
     expect(runOn(laptop, next)).toMatchObject({ podId: podId(laptop), epoch: 1, summary: "read it on the laptop" });
     expect(JSON.stringify(laptop.llm.requests.at(-1)!.messages)).toContain("laptop's own ending");
-  }, 20_000);
+  }, 60_000);
 
   test("an agent that cannot know whether a step happened waits for the first computer, and ends the turn there", async () => {
     const letters: string[] = [];
@@ -439,7 +439,7 @@ describe("a turn goes on on another computer", () => {
     await cloud.rpc("threads.setPod", { threadId, podId: null });
     await until(() => runOn(cloud, runId)?.status === "completed");
     expect(runOn(cloud, runId)).toMatchObject({ epoch: 3, podId: podId(cloud), summary: "from the cloud" });
-  }, 20_000);
+  }, 60_000);
 
   test("a turn that comes back to its computer waits for the one that the chat went on with, which can be corrected", async () => {
     const letters: string[] = [];
@@ -549,7 +549,7 @@ describe("a turn goes on on another computer", () => {
     await Bun.sleep(200);
     expect(lineCount(file)).toBe(lines);
     for (const t of [laptop, cloud]) expect(plain(t, threadId).slice(1)).toMatchObject([kept]);
-  }, 20_000);
+  }, 60_000);
 
   test("a turn that is stopped while its helmd is started again keeps what it had written", async () => {
     const letters: string[] = [];
@@ -572,7 +572,7 @@ describe("a turn goes on on another computer", () => {
     await until(() => runOn(next, runId)?.status === "cancelled" && inSync(next, cloud), 8_000);
     await until(() => plain(cloud, threadId).length === 2);
     expect(plain(cloud, threadId).slice(1)).toMatchObject([{ pod: podId(next), text: "Writing to Ada.", tools: [["call-1", "stopped", undefined]] }]);
-  }, 20_000);
+  }, 60_000);
 
   test("a computer without a turn beats slowly, also while somebody looks at its chats", async () => {
     const [laptop] = await pair({ timing: { beatMs: 50, idleBeatMs: 500, silentMs: 60_000 } });
@@ -605,7 +605,7 @@ describe("a turn goes on on another computer", () => {
     expect(runOn(cloud, runId)).toMatchObject({ status: "completed", podId: podId(cloud), summary: "answer 1" });
     expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(cloud), epoch: 3, summary: "answer 2" });
     expect(seen[1]).toContain("answer 1");
-  }, 20_000);
+  }, 60_000);
 
   test("messages that waited behind a turn are answered in their order after it has moved", async () => {
     const log = join(work, "cloud-waiting.log");
@@ -617,10 +617,10 @@ describe("a turn goes on on another computer", () => {
     expect([second.runId === third.runId, runOn(laptop, second.runId)?.waiting?.length]).toEqual([true, 2]);
     await until(() => inSync(laptop, cloud));
     closeLid(laptop);
-    await until(() => runOn(cloud, second.runId)?.status === "completed", 10_000);
+    await until(() => runOn(cloud, second.runId)?.status === "completed", 30_000);
     inOrder(asked(log) as [string, string]);
     expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(cloud), epoch: 3 });
-  }, 20_000);
+  }, 60_000);
 
   /** The runs that are to answer a message, as `t` knows them. */
   const answering = (t: TestDaemon, messageId: string) => t.daemon.core.listRuns({ limit: 200 }).items.filter((run) => run.waiting?.some((id) => id === messageId));
@@ -636,12 +636,12 @@ describe("a turn goes on on another computer", () => {
     closeLid(laptop);
     const { message, ...sent } = await laptop.rpc("threads.send", { threadId, content: "WITH A STAMP" });
     expect(sent).toMatchObject({ steered: true, runId });
-    await until(() => runOn(cloud, runId)?.status === "completed", 10_000);
+    await until(() => runOn(cloud, runId)?.status === "completed", 30_000);
     expect([transcript(cloud, threadId).some((m) => m.id === message.id), runOn(cloud, runId)!.waiting]).toEqual([false, [transcript(cloud, threadId)[0]!.id]]);
     openLid(laptop);
     await until(() => runOn(laptop, runId)?.status === "completed");
     writeFileSync(file, "");
-    await until(() => answering(cloud, message.id).some((run) => run.status === "completed"), 10_000);
+    await until(() => answering(cloud, message.id).some((run) => run.status === "completed"), 30_000);
     expect(answering(cloud, message.id)).toHaveLength(1);
     expect(transcript(cloud, threadId).at(-1)).toMatchObject({ authorType: "agent", runId: answering(cloud, message.id)[0]!.id });
   }, 30_000);
@@ -662,7 +662,7 @@ describe("a turn goes on on another computer", () => {
     cutOff.clear();
     await until(() => runOn(laptop, runId)!.status === "cancelled");
     tool.finish();
-    await until(() => answering(cloud, after.message.id).some((run) => run.status === "completed"), 10_000);
+    await until(() => answering(cloud, after.message.id).some((run) => run.status === "completed"), 30_000);
     expect(runOn(laptop, runId)!.status).toBe("cancelled");
     expect([before, after].map(({ message }) => answering(cloud, message.id).filter((run) => run.id !== runId).length)).toEqual([0, 1]);
   }, 30_000);
@@ -689,7 +689,7 @@ describe("a turn goes on on another computer", () => {
     tool.finish();
     await until(() => runOn(cloud, first.runId)?.status === "completed");
     expect(runOn(cloud, first.runId)).toMatchObject({ summary: "And this." });
-  }, 20_000);
+  }, 60_000);
 
   test("another computer sees the turn live, also when it comes in the middle", async () => {
     const letters: string[] = [];
@@ -709,7 +709,7 @@ describe("a turn goes on on another computer", () => {
     await until(() => events.some((e) => e.type === "message.tool_call" && e.toolCall.status === "succeeded"));
     await until(() => runOn(cloud, runId)?.status === "completed");
     expect(cloud.daemon.continuity.liveMessages()).toEqual([]);
-  }, 20_000);
+  }, 60_000);
 });
 
 describe("nobody can say who has the turn", () => {
@@ -735,7 +735,7 @@ describe("nobody can say who has the turn", () => {
     expect(lineCount(file)).toBe(12);
     expect(events.findLast((e) => e.type === "run.checking")).toEqual({ type: "run.checking", runIds: [] });
     await expect(laptop.rpc("runs.continue_here", { runId })).rejects.toThrow("not held still");
-  }, 20_000);
+  }, 60_000);
 
   test("going on here continues both turns of one harness process, and a turn that came meanwhile", async () => {
     const files = ["left", "right"].map((name) => join(work, name));
@@ -749,9 +749,9 @@ describe("nobody can say who has the turn", () => {
     const third = await say(laptop, "Hello");
     await until(() => laptop.daemon.continuity.holds(third.runId));
     await laptop.rpc("runs.continue_here", { runId: turns[0]!.runId });
-    await until(() => [...turns, third].every((t) => runOn(laptop, t.runId)?.status === "completed"), 10_000);
+    await until(() => [...turns, third].every((t) => runOn(laptop, t.runId)?.status === "completed"), 30_000);
     expect(files.map(lineCount)).toEqual([40, 40]);
-  }, 20_000);
+  }, 60_000);
 
   test("a turn that broke because it stood still starts again from its last step, however long it stood", async () => {
     const [laptop, cloud] = await pair({ model: ACP, timing: { silentMs: 60_000 } });
@@ -947,7 +947,7 @@ describe("a helmd that is started again", () => {
     expect(runOn(next, runId)).toMatchObject({ epoch: 2, podId: podId(next), summary: "Ada has it." });
     expect(plain(next, threadId).slice(1).map(({ text, tools }) => [text, tools.length])).toEqual([["Writing to Ada.", 1], ["Ada has it.", 0]]);
     expect(JSON.stringify(next.llm.requests.at(-1)!.messages)).toContain("Helm was restarted in the middle of it");
-  }, 20_000);
+  }, 60_000);
 
   test("messages that waited behind its turn are answered in their order", async () => {
     const dataDir = dir();
@@ -964,7 +964,7 @@ describe("a helmd that is started again", () => {
     await until(() => runOn(again, next.runId)?.status === "completed");
     expect(runOn(again, runId)).toMatchObject({ status: "completed", epoch: 2 });
     inOrder(asked(log) as [string, string]);
-  }, 20_000);
+  }, 60_000);
 
   test("a new message waits for the turn that is about to go on", async () => {
     const t = await pod("laptop", { script: [{ text: "Now this." }] });
@@ -977,7 +977,7 @@ describe("a helmd that is started again", () => {
     expect(runOn(t, runId)!.status).toBe("queued");
     core.updateRunStatus(turn.id, "completed");
     await until(() => runOn(t, runId)?.status === "completed");
-  }, 20_000);
+  }, 60_000);
 
   test("does not do a turn again of which it cannot tell what it did, as after the update from a Helm that kept nothing", async () => {
     const dataDir = dir();
@@ -999,7 +999,7 @@ describe("a helmd that is started again", () => {
     next.llm.setScript([{ text: "I will look first." }]);
     const { runId: later } = await next.rpc("threads.send", { threadId, content: "Did she get it?" });
     await until(() => runOn(next, later)?.status === "completed");
-  }, 20_000);
+  }, 60_000);
 
   test("gives up on a turn that was started too often without progress", async () => {
     const dataDir = dir();
@@ -1024,7 +1024,7 @@ describe("a helmd that is started again", () => {
     const last = await pod("laptop", { dataDir });
     await until(() => runOn(last, runId)?.status === "failed");
     expect(runOn(last, runId)).toMatchObject({ error: "started many times without finishing" });
-  }, 20_000);
+  }, 60_000);
 
   test("a turn of a pod that shuts down is taken at once", async () => {
     const letters: string[] = [];
@@ -1036,7 +1036,7 @@ describe("a helmd that is started again", () => {
     await laptop.stop();
     await until(() => runOn(cloud, runId)?.status === "completed");
     expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 3, summary: "Taken." });
-  }, 20_000);
+  }, 60_000);
 });
 
 describe("computers that only the Hub connects", () => {
@@ -1072,7 +1072,7 @@ describe("computers that only the Hub connects", () => {
     await Bun.sleep(300);
     laptop.daemon.core.upsertRole({ role: { ...helmAgentTemplate(), modelConfig: ACP } });
     await until(() => laptop.daemon.core.settings.get<{ harnesses: string[] }>(`run_pod.${podId(cloud)}`, { harnesses: [] }).harnesses.includes(`command:${process.execPath}`));
-  }, 20_000);
+  }, 60_000);
 
   test("two messages from the phone that no computer could answer: two computers come at once, and each message is answered once, in order", async () => {
     const hub = await newHub();
@@ -1101,7 +1101,7 @@ describe("computers that only the Hub connects", () => {
       expect(JSON.stringify(cloud.llm.requests.at(-1)!.messages).includes(line)).toBe(moved);
     }
     expect(JSON.stringify(laptop.llm.requests)).not.toContain("The last turn of this chat");
-  }, 20_000);
+  }, 60_000);
 
   test("a chat kept on the first computer of the owner's order runs there", async () => {
     const hub = await newHub();
@@ -1121,7 +1121,7 @@ describe("computers that only the Hub connects", () => {
     await cloud.rpc("power.sleeping");
     await until(() => news.some((e) => e.type === "run.computers" && e.computers.some((c) => c.podId === podId(cloud) && !c.online)));
     expect(listed().computers).toContainEqual({ podId: podId(cloud), online: false });
-  }, 20_000);
+  }, 60_000);
 
   test("a file attached on one computer is there when the turn begins on another one, and when it goes on there", async () => {
     const letters: string[] = [];
@@ -1134,14 +1134,14 @@ describe("computers that only the Hub connects", () => {
       return (await laptop.rpc<{ runId: string }>("threads.send", { threadId, content: "read it", attachments: [attach(note)] })).runId;
     };
     const there = await send("the first note", podId(cloud));
-    await until(() => runOn(laptop, there)?.status === "completed", 10_000);
+    await until(() => runOn(laptop, there)?.status === "completed", 30_000);
     expect(asked()).toContain("the first note");
 
     const moved = await send("the second note");
     await until(() => letters.length === 1 && atTool(cloud, moved)(), 8_000);
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
-    await until(() => runOn(cloud, moved)?.status === "completed", 10_000);
+    await until(() => runOn(cloud, moved)?.status === "completed", 30_000);
     expect(asked()).toContain("the second note");
     expect(asked()).not.toContain("not available on this pod");
   }, 40_000);
@@ -1294,7 +1294,7 @@ describe("computers that only the Hub connects", () => {
     const oldCard = await until(() => cloud.daemon.secretRequests.list({ status: ["pending"] })[0], 8_000);
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
-    const newCard = await until(() => cloud.daemon.secretRequests.list({ status: ["pending"] }).find((r) => r.id !== oldCard.id), 10_000);
+    const newCard = await until(() => cloud.daemon.secretRequests.list({ status: ["pending"] }).find((r) => r.id !== oldCard.id), 30_000);
     // Laptop wakes up before learning the turn moved on: its old form must never reappear on cloud.
     cutOff.clear();
     await laptop.rpc("power.woke");

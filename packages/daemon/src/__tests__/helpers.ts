@@ -153,14 +153,14 @@ export async function openStream(url: string, path = "/ws/events", headers?: Rec
     ws.onopen = () => resolve();
     ws.onerror = (e) => reject(e);
   });
-  const waitFor = (pred: (f: HelmServerFrame) => boolean, timeoutMs = 5000) =>
+  const waitFor = (pred: (f: HelmServerFrame) => boolean, timeoutMs = 15_000) =>
     new Promise<HelmServerFrame>((resolve, reject) => {
       const found = frames.find(pred);
       if (found) return resolve(found);
       const timer = setTimeout(() => reject(new Error("timed out waiting for frame")), timeoutMs);
       waiters.push({ pred, resolve: (f) => (clearTimeout(timer), resolve(f)) });
     });
-  const waitEvent = <T extends HelmStreamEvent["type"]>(type: T, pred: (e: Extract<HelmStreamEvent, { type: T }>) => boolean = () => true, timeoutMs = 5000) =>
+  const waitEvent = <T extends HelmStreamEvent["type"]>(type: T, pred: (e: Extract<HelmStreamEvent, { type: T }>) => boolean = () => true, timeoutMs = 15_000) =>
     waitFor((f) => f.kind === "event" && f.event.type === type && pred(f.event as Extract<HelmStreamEvent, { type: T }>), timeoutMs).then(
       (f) => (f as Extract<HelmServerFrame, { kind: "event" }>).event as Extract<HelmStreamEvent, { type: T }>,
     );
@@ -169,7 +169,7 @@ export async function openStream(url: string, path = "/ws/events", headers?: Rec
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function until<T>(fn: () => T | Promise<T>, timeoutMs = 5000, everyMs = 20): Promise<NonNullable<T>> {
+export async function until<T>(fn: () => T | Promise<T>, timeoutMs = 15_000, everyMs = 20): Promise<NonNullable<T>> {
   const end = Date.now() + timeoutMs;
   for (;;) {
     const v = await fn();

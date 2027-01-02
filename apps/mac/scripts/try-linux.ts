@@ -449,7 +449,8 @@ async function runSuite() {
       );
       await uExitP;
       appProc = undefined;
-      if (relaunched !== "9.9.9 APPIMAGE= APPDIR= ARGS=--helm-quiet") {
+      // Nothing is set up in this trial home, so the setup window was open, and comes back.
+      if (relaunched !== "9.9.9 APPIMAGE= APPDIR= ARGS=--helm-quiet --helm-setup") {
         throw new Error(`Unexpected relaunch output: ${relaunched}`);
       }
       const verMarker = readFileSync(join(uHome, ".helm/desktop-version"), "utf8").trim();
