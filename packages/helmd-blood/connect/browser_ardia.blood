@@ -1,0 +1,1062 @@
+namespace helmd_connect
+
+// ============================================================================
+// Ardia Bridge (`/ws/chrome-ext`) — Exact wire parity with `packages/daemon/src/browser/ardia-hub.ts`
+//   - Origin gate (blocks hostile web pages 403; lets retired `chrome-extension://` connect
+//     just long enough to receive `auth_failed` + close 4004 so Chrome stops retrying)
+//   - `hello` handshake (10s timeout -> 4001; protocolVersion==1 -> 4003;
+//     browser=="helm-ardia" -> 4004 RETIRED_EXTENSION; constant-time token check -> 4004)
+//   - 20s ping/pong keepalive (4005 on missed pong)
+//   - `delegate_tab`, `revoke_tab`, `action`/`action_result`, `open_tab`/`open_tab_result`,
+//     `close_tab`/`close_tab_result`, `human_takeover`, `stop_all`, `error`, `disconnect_by_token`
+// ============================================================================
+
+pub const ARDIA_PROTOCOL_VERSION: i64 = 1i64
+pub const HELM_ARDIA_BROWSER: str = "helm-ardia"
+pub const ARDIA_KEEPALIVE_MS: i64 = 20_000i64
+pub const ARDIA_HELLO_TIMEOUT_MS: i64 = 10_000i64
+pub const ARDIA_TAB_OP_TIMEOUT_MS: i64 = 15_000i64
+pub const ARDIA_MAX_FRAME_BYTES: u64 = 8_000_000u64
+
+@derive(std.Eq)
+pub enum ArdiaOriginCheck {
+    Allowed,
+    RetiredExtension,
+    Forbidden,
+}
+
+/// Check HTTP `Origin` header on `/ws/chrome-ext` upgrade (matches `server.ts:2464-2473`).
+pub fn ardia_check_origin(origin_opt: Option<str>) -> ArdiaOriginCheck {
+    let .Some(orig) = origin_opt else { return .Allowed }
+    let lo = std.text.ascii_lower_str(orig.trim().clone())
+    if lo.len() == 0u64 { return .Allowed }
+    if lo.starts_with("chrome-extension://") {
+        return .RetiredExtension
+    }
+    if lo.starts_with("http://127.0.0.1:")
+        || lo.starts_with("http://localhost:")
+        || lo == "http://127.0.0.1"
+        || lo == "http://localhost"
+        || lo == "tauri://localhost"
+        || lo == "http://tauri.localhost"
+        || lo == "https://tauri.localhost" {
+        return .Allowed
+    }
+    .Forbidden
+}
+
+/// Constant-time string equality (prevents timing oracle on tokens).
+pub fn safe_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let av = ab.view_of()
+    let bv = bb.view_of()
+    if av.len() != bv.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..av.len() {
+        diff = diff | (av[i] ^ bv[i])
+    }
+    diff == 0u8
+}
+
+pub struct DelegatedTab {
+    pub tab_id: i64
+    pub url: str
+    pub title: str
+    pub active: bool = false
+    pub fav_icon_url: str = ""
+    pub delegated: bool = true
+    pub session_id: str = ""
+    pub paused: bool = false
+}
+
+pub fn delegated_tab_to_json(t: DelegatedTab, compact: bool) -> str {
+    let url = if compact { browser_clip_url(t.url.clone(), BROWSER_COMPACT_URL_CHARS) } else { t.url.clone() }
+    let title = if compact { browser_clip_text(t.title.clone(), BROWSER_COMPACT_TEXT_CHARS) } else { t.title.clone() }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"tabId\":${std.json.encode(t.tab_id)},\"url\":${std.json.encode(url)}")
+    if !compact || title.len() > 0u64 {
+        out.push_str(",\"title\":${std.json.encode(title)}")
+    }
+    if !compact && t.fav_icon_url.len() > 0u64 {
+        out.push_str(",\"favIconUrl\":${std.json.encode(t.fav_icon_url)}")
+    }
+    if !compact || t.active {
+        out.push_str(",\"active\":${if t.active { "true" } else { "false" }}")
+    }
+    out.push_str(",\"delegated\":true")
+    if t.session_id.len() > 0u64 {
+        out.push_str(",\"sessionId\":${std.json.encode(t.session_id)}")
+    }
+    if !compact || t.paused {
+        out.push_str(",\"paused\":${if t.paused { "true" } else { "false" }}")
+    }
+    out.push_str("}")
+    std.text.from_utf8_slice(out.view_of()) ?? "{}"
+}
+
+pub struct ArdiaSessionStatus {
+    pub id: str
+    pub tabs: u64
+}
+
+pub struct ArdiaStatus {
+    pub connected: bool
+    pub delegated_tabs: u64
+    pub sessions: Vec<ArdiaSessionStatus>
+}
+
+pub fn ardia_status_to_json(s: ArdiaStatus) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"connected\":${if s.connected { "true" } else { "false" }},\"delegatedTabs\":${std.json.encode(s.delegated_tabs)},\"sessions\":[")
+    for i in 0u64..s.sessions.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"id\":${std.json.encode(s.sessions[i].id.clone())},\"tabs\":${std.json.encode(s.sessions[i].tabs)}}")
+    }
+    out.push_str("]}")
+    std.text.from_utf8_slice(out.view_of()) ?? "{}"
+}
+
+pub struct ArdiaActionOutcome {
+    pub ok: bool
+    pub request_id: str
+    pub result_json: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub error: str = ""
+    pub error_code: str = ""
+}
+
+pub struct ArdiaTabOpOutcome {
+    pub ok: bool
+    pub tab: Option<DelegatedTab> = .None
+    pub error: str = ""
+    pub error_code: str = ""
+}
+
+priv struct ArdiaPendingAction {
+    request_id: str
+    session_id: str
+    tab_id: i64
+    done: bool
+    outcome: ArdiaActionOutcome
+}
+
+priv struct ArdiaPendingTabOp {
+    request_id: str
+    session_id: str
+    expected_type: str // "open_tab_result" | "close_tab_result"
+    done: bool
+    outcome: ArdiaTabOpOutcome
+}
+
+priv struct ArdiaConn {
+    session_id: str
+    raw_fd: i32
+    retired: bool
+    authed: bool
+    auth_token: str
+    opened_ms: i64
+    last_ping_sent_ms: i64
+    pending_ping: str
+    tabs: Vec<DelegatedTab>
+    rx_buf: Vec<u8>
+    tx_buf: Vec<u8>
+    tx_off: u64
+    closing: bool
+    dead: bool
+}
+
+priv struct ArdiaHubState {
+    pod_id: str
+    tokens: Vec<str>
+    keepalive_ms: i64
+    next_seq: u64
+    conns: Vec<ArdiaConn>
+    pending_actions: Vec<ArdiaPendingAction>
+    pending_tab_ops: Vec<ArdiaPendingTabOp>
+}
+
+priv fn ardia_queue_bytes(mut c: ArdiaConn, data: [u8]) {
+    if c.dead { return }
+    if c.tx_off > 0u64 && c.tx_off >= c.tx_buf.len() {
+        c.tx_buf = []
+        c.tx_off = 0u64
+    }
+    for i in 0u64..data.len() { c.tx_buf.push(data[i]) }
+}
+
+priv fn ardia_send_json(mut c: ArdiaConn, json_str: str) {
+    let f = ws_encode_server_text(json_str)
+    ardia_queue_bytes(mut c, f)
+}
+
+priv fn ardia_close_with(mut c: ArdiaConn, code: u16, reason: str) {
+    let cf = ws_encode_server_close(code, reason)
+    ardia_queue_bytes(mut c, cf)
+    c.closing = true
+}
+
+priv fn ardia_flush_tx(mut c: ArdiaConn) needs { std.sys.Net } {
+    if c.raw_fd < 0i32 { return }
+    while !c.dead && c.tx_off < c.tx_buf.len() {
+        let rem = c.tx_buf.len() - c.tx_off
+        let take = if rem < 65536u64 { rem } else { 65536u64 }
+        let chunk = std.bytes.Bytes.with_capacity(take)
+        chunk.push_bytes(c.tx_buf.view_of()[c.tx_off..(c.tx_off + take)])
+        let fd = std.os.from_raw(c.raw_fd)
+        let sres = try std.sys.Net.send_from(fd, chunk, 0u64)
+        let _ = std.os.into_raw(move fd)
+        match sres {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                c.tx_off += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                c.dead = true
+                break
+            }
+        }
+    }
+    if c.tx_off >= c.tx_buf.len() {
+        c.tx_buf = []
+        c.tx_off = 0u64
+        if c.closing { c.dead = true }
+    }
+}
+
+priv fn ardia_reject_actions(mut st: ArdiaHubState, session_id: str, tab_filter: Option<i64>, code: str, msg: str) {
+    for i in 0u64..st.pending_actions.len() {
+        if st.pending_actions[i].done { continue }
+        if st.pending_actions[i].session_id != session_id { continue }
+        if tab_filter is .Some(tid) {
+            if st.pending_actions[i].tab_id != tid { continue }
+        }
+        st.pending_actions[i].done = true
+        st.pending_actions[i].outcome = ArdiaActionOutcome {
+            ok: false,
+            request_id: st.pending_actions[i].request_id.clone(),
+            error: msg.clone(),
+            error_code: code.clone(),
+        }
+    }
+}
+
+priv fn ardia_reject_tab_ops(mut st: ArdiaHubState, session_id: str, code: str, msg: str) {
+    for i in 0u64..st.pending_tab_ops.len() {
+        if st.pending_tab_ops[i].done { continue }
+        if st.pending_tab_ops[i].session_id != session_id { continue }
+        st.pending_tab_ops[i].done = true
+        st.pending_tab_ops[i].outcome = ArdiaTabOpOutcome {
+            ok: false,
+            tab: .None,
+            error: msg.clone(),
+            error_code: code.clone(),
+        }
+    }
+}
+
+priv fn parse_delegated_tab_cursor(tc: std.json.Cursor, session_id: str, existing_paused: bool) -> DelegatedTab {
+    DelegatedTab {
+        tab_id: tc.i64_or("tabId", 0i64) ?? 0i64,
+        url: tc.str_or("url", "") ?? "",
+        title: tc.str_or("title", "") ?? "",
+        active: tc.bool_or("active", false) ?? false,
+        fav_icon_url: tc.str_or("favIconUrl", "") ?? "",
+        delegated: true,
+        session_id: session_id.clone(),
+        paused: existing_paused,
+    }
+}
+
+priv fn ardia_token_valid(tokens: [str], candidate: str) -> bool {
+    if candidate.len() == 0u64 { return false }
+    for t in tokens {
+        if t.len() > 0u64 && safe_eq_str(t.clone(), candidate.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ardia_handle_text_frame(mut st: ArdiaHubState, ci: u64, text: str, now_ms: i64) {
+    if text.len() > ARDIA_MAX_FRAME_BYTES { return }
+    let tb = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(tb.view_of())
+    let mtype = cur.str_or("type", "") ?? ""
+    if mtype.len() == 0u64 {
+        if st.conns[ci].authed {
+            ardia_send_json(mut st.conns[ci], "{\"type\":\"error\",\"message\":\"invalid frame\"}")
+        }
+        return
+    }
+
+    let sid = st.conns[ci].session_id.clone()
+    if !st.conns[ci].authed {
+        if mtype != "hello" {
+            ardia_close_with(mut st.conns[ci], 4002u16, "hello required")
+            return
+        }
+        let pver = cur.i64_or("protocolVersion", 0i64) ?? 0i64
+        if pver != ARDIA_PROTOCOL_VERSION {
+            ardia_send_json(mut st.conns[ci], "{\"type\":\"auth_failed\",\"reason\":\"unsupported protocol ${std.json.encode(pver)}\"}")
+            ardia_close_with(mut st.conns[ci], 4003u16, "protocol")
+            return
+        }
+        let browser_name = cur.str_or("browser", "") ?? ""
+        if browser_name != HELM_ARDIA_BROWSER {
+            ardia_send_json(mut st.conns[ci], "{\"type\":\"auth_failed\",\"reason\":${std.json.encode(BROWSER_RETIRED_EXTENSION)}}")
+            ardia_close_with(mut st.conns[ci], 4004u16, "auth")
+            return
+        }
+        let tok = cur.str_or("token", "") ?? ""
+        if !ardia_token_valid(st.tokens, tok.clone()) {
+            ardia_send_json(mut st.conns[ci], "{\"type\":\"auth_failed\",\"reason\":\"invalid token\"}")
+            ardia_close_with(mut st.conns[ci], 4004u16, "auth")
+            return
+        }
+        st.conns[ci].authed = true
+        st.conns[ci].auth_token = tok
+        st.conns[ci].last_ping_sent_ms = now_ms
+        ardia_send_json(mut st.conns[ci], "{\"type\":\"auth_ok\",\"podId\":${std.json.encode(st.pod_id.clone())},\"sessionId\":${std.json.encode(sid)}}")
+        return
+    }
+
+    if mtype == "ping" {
+        let nonce = cur.str_or("nonce", "") ?? ""
+        ardia_send_json(mut st.conns[ci], "{\"type\":\"pong\",\"nonce\":${std.json.encode(nonce)}}")
+        return
+    }
+    if mtype == "pong" {
+        let nonce = cur.str_or("nonce", "") ?? ""
+        if nonce == st.conns[ci].pending_ping {
+            st.conns[ci].pending_ping = ""
+        }
+        return
+    }
+    if mtype == "delegate_tab" {
+        if (try cur.field("tab")) is .Ok(tc) {
+            let tid = tc.i64_or("tabId", 0i64) ?? 0i64
+            let existing_paused = false
+            let existing_idx: Option<u64> = .None
+            for i in 0u64..st.conns[ci].tabs.len() {
+                if st.conns[ci].tabs[i].tab_id == tid {
+                    existing_paused = st.conns[ci].tabs[i].paused
+                    existing_idx = .Some(i)
+                    break
+                }
+            }
+            let tab = parse_delegated_tab_cursor(tc, sid, existing_paused)
+            match existing_idx {
+                .Some(idx) => { st.conns[ci].tabs[idx] = tab }
+                .None => { st.conns[ci].tabs.push(tab) }
+            }
+        }
+        return
+    }
+    if mtype == "revoke_tab" {
+        let tid = cur.i64_or("tabId", 0i64) ?? 0i64
+        let reason = cur.str_or("reason", "Delegation revoked") ?? "Delegation revoked"
+        let kept: Vec<DelegatedTab> = []
+        for t in st.conns[ci].tabs {
+            if t.tab_id != tid { kept.push(t.clone()) }
+        }
+        st.conns[ci].tabs = move kept
+        ardia_reject_actions(mut st, sid, .Some(tid), "failed", reason)
+        return
+    }
+    if mtype == "action_result" {
+        if (try cur.field("result")) is .Ok(rc) {
+            let req_id = rc.str_or("requestId", "") ?? ""
+            let raw_res = match (try rc.raw()) {
+                .Ok(rb) => std.text.from_utf8_slice(rb) ?? "{}"
+                .Err(_) => "{}"
+            }
+            let res_ok = rc.bool_or("ok", false) ?? false
+            let res_url = rc.str_or("url", "") ?? ""
+            let res_title = rc.str_or("title", "") ?? ""
+            let res_err = rc.str_or("error", "") ?? ""
+            for i in 0u64..st.pending_actions.len() {
+                if !st.pending_actions[i].done && st.pending_actions[i].request_id == req_id && st.pending_actions[i].session_id == sid {
+                    let ptid = st.pending_actions[i].tab_id
+                    for ti in 0u64..st.conns[ci].tabs.len() {
+                        if st.conns[ci].tabs[ti].tab_id == ptid {
+                            if res_url.len() > 0u64 { st.conns[ci].tabs[ti].url = res_url.clone() }
+                            if res_title.len() > 0u64 { st.conns[ci].tabs[ti].title = res_title.clone() }
+                            break
+                        }
+                    }
+                    st.pending_actions[i].done = true
+                    st.pending_actions[i].outcome = ArdiaActionOutcome {
+                        ok: res_ok,
+                        request_id: req_id.clone(),
+                        result_json: raw_res,
+                        url: res_url,
+                        title: res_title,
+                        error: res_err,
+                        error_code: if res_ok { "" } else { "failed" },
+                    }
+                    break
+                }
+            }
+        }
+        return
+    }
+    if mtype == "human_takeover" {
+        let tid = cur.i64_or("tabId", 0i64) ?? 0i64
+        let active = cur.bool_or("active", false) ?? false
+        for ti in 0u64..st.conns[ci].tabs.len() {
+            if st.conns[ci].tabs[ti].tab_id == tid {
+                st.conns[ci].tabs[ti].paused = active
+                break
+            }
+        }
+        if active {
+            ardia_reject_actions(mut st, sid, .Some(tid), "human_takeover", "Human takeover is active")
+        }
+        return
+    }
+    if mtype == "stop_all" {
+        let reason = cur.str_or("reason", "Emergency stop") ?? "Emergency stop"
+        st.conns[ci].tabs = []
+        ardia_reject_actions(mut st, sid, .None, "stopped", reason)
+        return
+    }
+    if mtype == "open_tab_result" || mtype == "close_tab_result" {
+        let req_id = cur.str_or("requestId", "") ?? ""
+        let ok = cur.bool_or("ok", false) ?? false
+        let err_s = cur.str_or("error", "") ?? ""
+        let tab_opt: Option<DelegatedTab> = if mtype == "open_tab_result" {
+            match (try cur.field("tab")) {
+                .Ok(tc) => .Some(parse_delegated_tab_cursor(tc, sid.clone(), false))
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        for i in 0u64..st.pending_tab_ops.len() {
+            if !st.pending_tab_ops[i].done
+                && st.pending_tab_ops[i].request_id == req_id
+                && st.pending_tab_ops[i].session_id == sid
+                && st.pending_tab_ops[i].expected_type == mtype {
+                if mtype == "open_tab_result" && ok {
+                    if tab_opt is .Some(t_new) {
+                        let found = false
+                        for ti in 0u64..st.conns[ci].tabs.len() {
+                            if st.conns[ci].tabs[ti].tab_id == t_new.tab_id {
+                                st.conns[ci].tabs[ti] = t_new.clone()
+                                found = true
+                                break
+                            }
+                        }
+                        if !found { st.conns[ci].tabs.push(t_new.clone()) }
+                    }
+                }
+                st.pending_tab_ops[i].done = true
+                st.pending_tab_ops[i].outcome = ArdiaTabOpOutcome {
+                    ok,
+                    tab: tab_opt,
+                    error: err_s,
+                    error_code: if ok { "" } else { "failed" },
+                }
+                break
+            }
+        }
+        return
+    }
+    if mtype == "error" {
+        let req_id = cur.str_or("requestId", "") ?? ""
+        let emsg = cur.str_or("message", "Ardia error") ?? "Ardia error"
+        if req_id.len() > 0u64 {
+            for i in 0u64..st.pending_actions.len() {
+                if !st.pending_actions[i].done && st.pending_actions[i].request_id == req_id && st.pending_actions[i].session_id == sid {
+                    st.pending_actions[i].done = true
+                    st.pending_actions[i].outcome = ArdiaActionOutcome { ok: false, request_id: req_id.clone(), error: emsg.clone(), error_code: "failed" }
+                    break
+                }
+            }
+            for i in 0u64..st.pending_tab_ops.len() {
+                if !st.pending_tab_ops[i].done && st.pending_tab_ops[i].request_id == req_id && st.pending_tab_ops[i].session_id == sid {
+                    st.pending_tab_ops[i].done = true
+                    st.pending_tab_ops[i].outcome = ArdiaTabOpOutcome { ok: false, tab: .None, error: emsg.clone(), error_code: "failed" }
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn ardia_step_network(mut st: ArdiaHubState, now_ms: i64) needs { std.sys.Net } {
+    // 1. Read incoming bytes, decode WS frames, enforce hello/keepalive timers, flush outgoing frames
+    for ci in 0u64..st.conns.len() {
+        if st.conns[ci].dead { continue }
+        if st.conns[ci].raw_fd >= 0i32 {
+            let chunk = std.bytes.Bytes.with_capacity(16384u64)
+            let fd = std.os.from_raw(st.conns[ci].raw_fd)
+            let rres = try std.sys.Net.recv_upto(fd, mut chunk, 16384u64)
+            let _ = std.os.into_raw(move fd)
+            match rres {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        st.conns[ci].dead = true
+                    } else {
+                        let cv = chunk.view_of()
+                        for k in 0u64..cv.len() { st.conns[ci].rx_buf.push(cv[k]) }
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock || e.kind is .TimedOut) {
+                        st.conns[ci].dead = true
+                    }
+                }
+            }
+        }
+
+        // Decode frames
+        let off: u64 = 0u64
+        while !st.conns[ci].dead {
+            let .Some(fr) = ws_try_decode_frame(st.conns[ci].rx_buf, off) else { break }
+            off += fr.consumed
+            if fr.opcode == 0x8u8 {
+                ardia_close_with(mut st.conns[ci], 1000u16, "")
+                ardia_flush_tx(mut st.conns[ci])
+                st.conns[ci].dead = true
+            } else if fr.opcode == 0x9u8 {
+                let pf = ws_encode_server_frame(0xAu8, fr.payload)
+                ardia_queue_bytes(mut st.conns[ci], pf)
+            } else if fr.opcode == 0x1u8 {
+                let txt = std.text.from_utf8_slice(fr.payload) ?? ""
+                ardia_handle_text_frame(mut st, ci, txt, now_ms)
+            }
+        }
+        if off > 0u64 {
+            let rem: Vec<u8> = []
+            for k in off..st.conns[ci].rx_buf.len() { rem.push(st.conns[ci].rx_buf[k]) }
+            st.conns[ci].rx_buf = move rem
+        }
+
+        // Hello timeout (10s) & Keepalive ping/pong (20s)
+        if !st.conns[ci].dead && !st.conns[ci].closing {
+            if !st.conns[ci].authed {
+                if now_ms - st.conns[ci].opened_ms >= ARDIA_HELLO_TIMEOUT_MS {
+                    ardia_close_with(mut st.conns[ci], 4001u16, "hello timeout")
+                }
+            } else if st.keepalive_ms > 0i64 && now_ms - st.conns[ci].last_ping_sent_ms >= st.keepalive_ms {
+                if st.conns[ci].pending_ping.len() > 0u64 {
+                    ardia_close_with(mut st.conns[ci], 4005u16, "keepalive timeout")
+                } else {
+                    st.next_seq += 1u64
+                    let nonce = "ping_${std.json.encode(st.next_seq)}"
+                    st.conns[ci].pending_ping = nonce.clone()
+                    st.conns[ci].last_ping_sent_ms = now_ms
+                    ardia_send_json(mut st.conns[ci], "{\"type\":\"ping\",\"nonce\":${std.json.encode(nonce)}}")
+                }
+            }
+        }
+
+        ardia_flush_tx(mut st.conns[ci])
+    }
+
+    // 2. Reap dead connections & reject their pending requests
+    let alive: Vec<ArdiaConn> = []
+    let dead_sids: Vec<str> = []
+    for ci in 0u64..st.conns.len() {
+        let c = st.conns[ci].clone()
+        if c.dead {
+            if c.raw_fd >= 0i32 {
+                let fd = std.os.from_raw(c.raw_fd)
+                std.sys.Net.close_quiet(move fd)
+            }
+            dead_sids.push(c.session_id.clone())
+        } else {
+            alive.push(c)
+        }
+    }
+    st.conns = move alive
+    for dsid in dead_sids {
+        ardia_reject_actions(mut st, dsid.clone(), .None, "unavailable", "Ardia disconnected")
+        ardia_reject_tab_ops(mut st, dsid, "unavailable", "Ardia disconnected")
+    }
+}
+
+/// Thread-safe handle to the live `/ws/chrome-ext` Ardia bridge.
+pub linear struct ArdiaHub {
+    priv state: std.sync.Shared<std.sync.Mutex<ArdiaHubState>>
+    priv stop: std.sync.Shared<std.sync.Atomic<u64>>
+    priv thread: Option<std.sys.Thread<u64>>
+}
+
+priv linear struct ArdiaBgArgs {
+    state: std.sync.Shared<std.sync.Mutex<ArdiaHubState>>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn ardia_bg_loop(move args: ArdiaBgArgs) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let ArdiaBgArgs { state, stop } = move args
+    while std.sync.Shared.with(stop, |a| a.load(.SeqCst)) == 0u64 {
+        let now_m = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        std.sync.Shared.with(state, |m| {
+            std.sync.Mutex.with(m) { mut st =>
+                ardia_step_network(mut st, now_m)
+            }
+        })
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    // Clean shutdown of all live sockets
+    std.sync.Shared.with(state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            for ci in 0u64..st.conns.len() {
+                ardia_close_with(mut st.conns[ci], 1001u16, "daemon stopping")
+                ardia_flush_tx(mut st.conns[ci])
+                if st.conns[ci].raw_fd >= 0i32 {
+                    let fd = std.os.from_raw(st.conns[ci].raw_fd)
+                    std.sys.Net.close_quiet(move fd)
+                    st.conns[ci].raw_fd = -1i32
+                }
+            }
+            st.conns = []
+        }
+    })
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move state)
+    0u64
+}
+
+pub fn ArdiaHub.start(
+    pod_id: str,
+    tokens: Vec<str>,
+    keepalive_ms: i64,
+) -> ArdiaHub needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    let st = ArdiaHubState {
+        pod_id: pod_id.clone(),
+        tokens: tokens.clone(),
+        keepalive_ms: if keepalive_ms > 0i64 { keepalive_ms } else { ARDIA_KEEPALIVE_MS },
+        next_seq: 0u64,
+        conns: [],
+        pending_actions: [],
+        pending_tab_ops: [],
+    }
+    let shared_st = std.sync.Shared.new(std.sync.Mutex.new(move st))
+    let shared_stop = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let bg_args = ArdiaBgArgs {
+        state: std.sync.Shared.share(shared_st),
+        stop: std.sync.Shared.share(shared_stop),
+    }
+    let th_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(move bg_args, std.sys.Thread.Options {}, |move a| { ardia_bg_loop(move a) }) {
+        .Ok(t) => .Some(move t),
+        .Err(se) => {
+            let ArdiaBgArgs { state: os, stop: ost } = move se.arg
+            std.sync.Shared.release_atomic(move ost)
+            std.sync.Shared.release_mutex(move os)
+            .None
+        }
+    }
+    ArdiaHub { state: move shared_st, stop: move shared_stop, thread: move th_opt }
+}
+
+/// Register an upgraded `/ws/chrome-ext` non-blocking socket with the Ardia hub.
+pub fn ArdiaHub.add_connection(h: view ArdiaHub, raw_fd: i32, prebuf: [u8], retired: bool) needs { std.sys.Clock, std.sys.Net } {
+    let now_m = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            st.next_seq += 1u64
+            let sid = "chs_${std.json.encode(st.next_seq)}"
+            let rx: Vec<u8> = []
+            for i in 0u64..prebuf.len() { rx.push(prebuf[i]) }
+            let conn = ArdiaConn {
+                session_id: sid,
+                raw_fd,
+                retired,
+                authed: false,
+                auth_token: "",
+                opened_ms: now_m,
+                last_ping_sent_ms: now_m,
+                pending_ping: "",
+                tabs: [],
+                rx_buf: move rx,
+                tx_buf: [],
+                tx_off: 0u64,
+                closing: false,
+                dead: false,
+            }
+            if retired {
+                ardia_send_json(mut conn, "{\"type\":\"auth_failed\",\"reason\":${std.json.encode(BROWSER_RETIRED_EXTENSION)}}")
+                ardia_close_with(mut conn, 4004u16, "retired")
+                ardia_flush_tx(mut conn)
+            }
+            st.conns.push(move conn)
+        }
+    })
+}
+
+pub fn ArdiaHub.set_tokens(h: view ArdiaHub, tokens: Vec<str>) {
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            st.tokens = tokens.clone()
+        }
+    })
+}
+
+pub fn ArdiaHub.disconnect_by_token(h: view ArdiaHub, token: str) needs { std.sys.Net } {
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            for ci in 0u64..st.conns.len() {
+                if st.conns[ci].authed && st.conns[ci].auth_token.len() > 0u64 && safe_eq_str(st.conns[ci].auth_token.clone(), token.clone()) {
+                    ardia_close_with(mut st.conns[ci], 4004u16, "Main key rotated")
+                    ardia_flush_tx(mut st.conns[ci])
+                }
+            }
+        }
+    })
+}
+
+pub fn ArdiaHub.connected(h: view ArdiaHub) -> bool {
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { st =>
+            for c in st.conns {
+                if c.authed && !c.dead && !c.closing { return true }
+            }
+            false
+        }
+    })
+}
+
+pub fn ArdiaHub.status(h: view ArdiaHub) -> ArdiaStatus {
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { st =>
+            let sessions: Vec<ArdiaSessionStatus> = []
+            let total_tabs: u64 = 0u64
+            for c in st.conns {
+                if c.authed && !c.dead && !c.closing {
+                    let n = c.tabs.len()
+                    total_tabs += n
+                    sessions.push(ArdiaSessionStatus { id: c.session_id.clone(), tabs: n })
+                }
+            }
+            ArdiaStatus {
+                connected: sessions.len() > 0u64,
+                delegated_tabs: total_tabs,
+                sessions: move sessions,
+            }
+        }
+    })
+}
+
+pub fn ArdiaHub.tabs(h: view ArdiaHub) -> Vec<DelegatedTab> {
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { st =>
+            let out: Vec<DelegatedTab> = []
+            for c in st.conns {
+                if c.authed && !c.dead && !c.closing {
+                    for t in c.tabs { out.push(t.clone()) }
+                }
+            }
+            out
+        }
+    })
+}
+
+pub fn ArdiaHub.pick_tab(h: view ArdiaHub, tab_id: Option<i64>) -> Option<DelegatedTab> {
+    let all = h.tabs()
+    match tab_id {
+        .Some(tid) => {
+            let matches: Vec<DelegatedTab> = []
+            for t in all {
+                if t.tab_id == tid { matches.push(t.clone()) }
+            }
+            if matches.len() == 1u64 { .Some(matches[0u64].clone()) } else { .None }
+        }
+        .None => {
+            for t in all {
+                if !t.paused && t.active { return .Some(t.clone()) }
+            }
+            for t in all {
+                if !t.paused { return .Some(t.clone()) }
+            }
+            .None
+        }
+    }
+}
+
+pub fn ArdiaHub.open_tab(
+    h: view ArdiaHub,
+    url_opt: Option<str>,
+    activate: bool,
+) -> Result<DelegatedTab, BrowserError> needs { std.sys.Clock, std.sys.Net } {
+    let norm_url = match url_opt {
+        .Some(u) => browser_ardia_url(u),
+        .None => "",
+    }
+    let req_res: Result<str, BrowserError> = std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            let target_ci: Option<u64> = .None
+            for ci in 0u64..st.conns.len() {
+                if st.conns[ci].authed && !st.conns[ci].dead && !st.conns[ci].closing {
+                    target_ci = .Some(ci)
+                }
+            }
+            let .Some(ci) = target_ci else {
+                return .Err(browser_err("no_session", BROWSER_NOT_CONNECTED))
+            }
+            st.next_seq += 1u64
+            let req_id = "ot_${std.json.encode(st.next_seq)}"
+            let sid = st.conns[ci].session_id.clone()
+            let msg = if norm_url.len() > 0u64 {
+                "{\"type\":\"open_tab\",\"requestId\":${std.json.encode(req_id.clone())},\"url\":${std.json.encode(norm_url.clone())},\"activate\":${if activate { "true" } else { "false" }}}"
+            } else {
+                "{\"type\":\"open_tab\",\"requestId\":${std.json.encode(req_id.clone())},\"activate\":${if activate { "true" } else { "false" }}}"
+            }
+            st.pending_tab_ops.push(ArdiaPendingTabOp {
+                request_id: req_id.clone(),
+                session_id: sid,
+                expected_type: "open_tab_result",
+                done: false,
+                outcome: ArdiaTabOpOutcome { ok: false },
+            })
+            ardia_send_json(mut st.conns[ci], msg)
+            ardia_flush_tx(mut st.conns[ci])
+            .Ok(req_id)
+        }
+    })
+    let req_id = req_res?
+
+    let deadline = std.sys.Clock.now() + ARDIA_TAB_OP_TIMEOUT_MS.to_u64() * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let got: Option<ArdiaTabOpOutcome> = std.sync.Shared.with(h.state, |m| {
+            std.sync.Mutex.with(m) { mut st =>
+                for i in 0u64..st.pending_tab_ops.len() {
+                    if st.pending_tab_ops[i].request_id == req_id && st.pending_tab_ops[i].done {
+                        let out = st.pending_tab_ops[i].outcome.clone()
+                        let kept: Vec<ArdiaPendingTabOp> = []
+                        for k in 0u64..st.pending_tab_ops.len() {
+                            if k != i { kept.push(st.pending_tab_ops[k].clone()) }
+                        }
+                        st.pending_tab_ops = move kept
+                        return .Some(out)
+                    }
+                }
+                .None
+            }
+        })
+        if got is .Some(res) {
+            if res.ok {
+                if res.tab is .Some(t) { return .Ok(t) }
+            }
+            let emsg = if res.error.len() > 0u64 { res.error } else { "The browser could not open the tab" }
+            let ecode = if res.error_code.len() > 0u64 { res.error_code } else { "failed" }
+            return .Err(browser_err(ecode, emsg))
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    .Err(browser_err("timeout", "open_tab timed out"))
+}
+
+pub fn ArdiaHub.close_tab(h: view ArdiaHub, tab_id: i64) -> Result<(), BrowserError> needs { std.sys.Clock, std.sys.Net } {
+    let req_res: Result<(str, str), BrowserError> = std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            let matches: Vec<u64> = []
+            for ci in 0u64..st.conns.len() {
+                if !st.conns[ci].authed || st.conns[ci].dead || st.conns[ci].closing { continue }
+                for t in st.conns[ci].tabs {
+                    if t.tab_id == tab_id { matches.push(ci); break }
+                }
+            }
+            if matches.len() != 1u64 {
+                return .Err(browser_err("no_tab", "tab ${std.json.encode(tab_id)} is not delegated to Helm"))
+            }
+            let ci = matches[0u64]
+            st.next_seq += 1u64
+            let req_id = "ct_${std.json.encode(st.next_seq)}"
+            let sid = st.conns[ci].session_id.clone()
+            st.pending_tab_ops.push(ArdiaPendingTabOp {
+                request_id: req_id.clone(),
+                session_id: sid.clone(),
+                expected_type: "close_tab_result",
+                done: false,
+                outcome: ArdiaTabOpOutcome { ok: false },
+            })
+            ardia_send_json(mut st.conns[ci], "{\"type\":\"close_tab\",\"requestId\":${std.json.encode(req_id.clone())},\"tabId\":${std.json.encode(tab_id)}}")
+            ardia_flush_tx(mut st.conns[ci])
+            .Ok((req_id, sid))
+        }
+    })
+    let (req_id, sid) = req_res?
+
+    let deadline = std.sys.Clock.now() + ARDIA_TAB_OP_TIMEOUT_MS.to_u64() * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let got: Option<ArdiaTabOpOutcome> = std.sync.Shared.with(h.state, |m| {
+            std.sync.Mutex.with(m) { mut st =>
+                for i in 0u64..st.pending_tab_ops.len() {
+                    if st.pending_tab_ops[i].request_id == req_id && st.pending_tab_ops[i].done {
+                        let out = st.pending_tab_ops[i].outcome.clone()
+                        let kept: Vec<ArdiaPendingTabOp> = []
+                        for k in 0u64..st.pending_tab_ops.len() {
+                            if k != i { kept.push(st.pending_tab_ops[k].clone()) }
+                        }
+                        st.pending_tab_ops = move kept
+                        if out.ok {
+                            for ci in 0u64..st.conns.len() {
+                                if st.conns[ci].session_id == sid {
+                                    let kt: Vec<DelegatedTab> = []
+                                    for t in st.conns[ci].tabs {
+                                        if t.tab_id != tab_id { kt.push(t.clone()) }
+                                    }
+                                    st.conns[ci].tabs = move kt
+                                }
+                            }
+                            ardia_reject_actions(mut st, sid.clone(), .Some(tab_id), "failed", "Tab was closed")
+                        }
+                        return .Some(out)
+                    }
+                }
+                .None
+            }
+        })
+        if got is .Some(res) {
+            if res.ok { return .Ok(()) }
+            let emsg = if res.error.len() > 0u64 { res.error } else { "The browser could not close the tab" }
+            return .Err(browser_err(if res.error_code.len() > 0u64 { res.error_code } else { "failed" }, emsg))
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    .Err(browser_err("timeout", "close_tab timed out"))
+}
+
+pub fn ArdiaHub.action(
+    h: view ArdiaHub,
+    tab_id: i64,
+    action_json: str,
+    timeout_ms: u64,
+    run_id_opt: Option<str>,
+) -> Result<ArdiaActionOutcome, BrowserError> needs { std.sys.Clock, std.sys.Net } {
+    let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { 15_000u64 }
+    let req_res: Result<str, BrowserError> = std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            let matches: Vec<u64> = []
+            for ci in 0u64..st.conns.len() {
+                if !st.conns[ci].authed || st.conns[ci].dead || st.conns[ci].closing { continue }
+                for t in st.conns[ci].tabs {
+                    if t.tab_id == tab_id { matches.push(ci); break }
+                }
+            }
+            if matches.len() != 1u64 {
+                return .Err(browser_err("no_tab", "tab ${std.json.encode(tab_id)} is not delegated to Helm"))
+            }
+            let ci = matches[0u64]
+            for t in st.conns[ci].tabs {
+                if t.tab_id == tab_id && t.paused {
+                    return .Err(browser_err("human_takeover", "Human takeover is active on this tab"))
+                }
+            }
+            st.next_seq += 1u64
+            let req_id = "ba_${std.json.encode(st.next_seq)}"
+            let sid = st.conns[ci].session_id.clone()
+            let run_part = match run_id_opt {
+                .Some(rid) => if rid.starts_with("run_") { ",\"runId\":${std.json.encode(rid)}" } else { "" },
+                .None => "",
+            }
+            let msg = "{\"type\":\"action\",\"request\":{\"id\":${std.json.encode(req_id.clone())},\"tabId\":${std.json.encode(tab_id)},\"action\":${action_json},\"timeoutMs\":${std.json.encode(eff_timeout)}${run_part}}}"
+            st.pending_actions.push(ArdiaPendingAction {
+                request_id: req_id.clone(),
+                session_id: sid,
+                tab_id,
+                done: false,
+                outcome: ArdiaActionOutcome { ok: false, request_id: req_id.clone() },
+            })
+            ardia_send_json(mut st.conns[ci], msg)
+            ardia_flush_tx(mut st.conns[ci])
+            .Ok(req_id)
+        }
+    })
+    let req_id = req_res?
+
+    let deadline = std.sys.Clock.now() + (eff_timeout + 5_000u64) * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let got: Option<ArdiaActionOutcome> = std.sync.Shared.with(h.state, |m| {
+            std.sync.Mutex.with(m) { mut st =>
+                for i in 0u64..st.pending_actions.len() {
+                    if st.pending_actions[i].request_id == req_id && st.pending_actions[i].done {
+                        let out = st.pending_actions[i].outcome.clone()
+                        let kept: Vec<ArdiaPendingAction> = []
+                        for k in 0u64..st.pending_actions.len() {
+                            if k != i { kept.push(st.pending_actions[k].clone()) }
+                        }
+                        st.pending_actions = move kept
+                        return .Some(out)
+                    }
+                }
+                .None
+            }
+        })
+        if got is .Some(res) {
+            if !res.ok && (res.error_code == "human_takeover" || res.error_code == "stopped" || res.error_code == "unavailable") {
+                return .Err(browser_err(res.error_code, res.error))
+            }
+            return .Ok(res)
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    .Err(browser_err("timeout", "browser action timed out. ${BROWSER_MAY_HAVE_WORKED}"))
+}
+
+pub fn ArdiaHub.request_takeover(h: view ArdiaHub, tab_id: i64, reason: str) -> Result<(), BrowserError> needs { std.sys.Net } {
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            let matches: Vec<u64> = []
+            for ci in 0u64..st.conns.len() {
+                if !st.conns[ci].authed || st.conns[ci].dead || st.conns[ci].closing { continue }
+                for t in st.conns[ci].tabs {
+                    if t.tab_id == tab_id { matches.push(ci); break }
+                }
+            }
+            if matches.len() != 1u64 {
+                return .Err(browser_err("no_tab", "tab ${std.json.encode(tab_id)} is not delegated to Helm"))
+            }
+            let ci = matches[0u64]
+            for ti in 0u64..st.conns[ci].tabs.len() {
+                if st.conns[ci].tabs[ti].tab_id == tab_id {
+                    st.conns[ci].tabs[ti].paused = true
+                    break
+                }
+            }
+            let sid = st.conns[ci].session_id.clone()
+            let msg = "{\"type\":\"human_takeover\",\"tabId\":${std.json.encode(tab_id)},\"initiatedBy\":\"agent\",\"reason\":${std.json.encode(reason.clone())},\"active\":true}"
+            ardia_send_json(mut st.conns[ci], msg)
+            ardia_flush_tx(mut st.conns[ci])
+            ardia_reject_actions(mut st, sid, .Some(tab_id), "human_takeover", "Human takeover is active")
+            .Ok(())
+        }
+    })
+}
+
+pub fn ArdiaHub.stop_all(h: view ArdiaHub, reason: str) needs { std.sys.Net } {
+    let r = if reason.len() > 0u64 { reason.clone() } else { "Emergency stop from Helm" }
+    std.sync.Shared.with(h.state, |m| {
+        std.sync.Mutex.with(m) { mut st =>
+            let sids: Vec<str> = []
+            for ci in 0u64..st.conns.len() {
+                if st.conns[ci].authed && !st.conns[ci].dead {
+                    st.conns[ci].tabs = []
+                    ardia_send_json(mut st.conns[ci], "{\"type\":\"stop_all\",\"reason\":${std.json.encode(r.clone())}}")
+                    ardia_flush_tx(mut st.conns[ci])
+                    sids.push(st.conns[ci].session_id.clone())
+                }
+            }
+            for sid in sids {
+                ardia_reject_actions(mut st, sid, .None, "stopped", r.clone())
+            }
+        }
+    })
+}
+
+pub fn ArdiaHub.shutdown(move h: ArdiaHub) needs { std.sys.Threads } {
+    let ArdiaHub { state, stop, thread } = move h
+    std.sync.Shared.with(stop, |a| a.store(1u64, .SeqCst))
+    match move thread {
+        .Some(th) => { let _ = std.sys.Thread.join(move th) }
+        .None => {}
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move state)
+}

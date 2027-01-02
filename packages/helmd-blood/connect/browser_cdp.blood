@@ -1,0 +1,1819 @@
+namespace helmd_connect
+
+// ============================================================================
+// Own Chromium over Chrome DevTools Protocol (CDP):
+//   - Chromium binary detection & credential-scrubbed launch
+//   - Crash-proof zero-CPU stdin-pipe guardian + PID-file orphan reaper
+//     (guarantees NO Chrome process ever outlives a crash, even SIGKILL)
+//   - Full tab lifecycle, MAX_TABS=20 LRU eviction, downloads tracking & limits,
+//     all 13 BrowserAction kinds, timeouts, target-crash cleanup, idle shutdown,
+//     and Blood Browser remote-CDP support.
+// Mirrors `packages/daemon/src/browser/{cdp-transport,cdp-browser}.ts`.
+// ============================================================================
+
+pub struct BrowserError {
+    /// One of: "no_session", "no_tab", "human_takeover", "timeout", "unavailable", "stopped", "failed"
+    pub code: str
+    pub message: str
+}
+
+pub fn browser_err(code: str, message: str) -> BrowserError {
+    BrowserError { code: code.clone(), message: message.clone() }
+}
+
+pub struct BrowserDetection {
+    pub available: bool
+    pub binary_path: str = ""
+    pub engine: str = "chromium"
+    pub error: str = ""
+}
+
+pub struct PodBrowserTab {
+    pub tab_id: i64
+    pub url: str
+    pub title: str
+    pub fav_icon_url: str = ""
+    pub app_id: str = ""
+    pub pinned: bool = false
+    pub active: bool = false
+    pub agent_active: bool = false
+    pub loading: bool = false
+    pub can_go_back: bool = false
+    pub can_go_forward: bool = false
+}
+
+pub fn pod_tab_to_json(t: PodBrowserTab, compact: bool) -> str {
+    let url = if compact { browser_clip_url(t.url.clone(), BROWSER_COMPACT_URL_CHARS) } else { t.url.clone() }
+    let title = if compact { browser_clip_text(t.title.clone(), BROWSER_COMPACT_TEXT_CHARS) } else { t.title.clone() }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"tabId\":${std.json.encode(t.tab_id)},\"url\":${std.json.encode(url)}")
+    if !compact || title.len() > 0u64 {
+        out.push_str(",\"title\":${std.json.encode(title)}")
+    }
+    if !compact && t.fav_icon_url.len() > 0u64 {
+        out.push_str(",\"favIconUrl\":${std.json.encode(t.fav_icon_url)}")
+    }
+    if t.app_id.len() > 0u64 {
+        out.push_str(",\"appId\":${std.json.encode(t.app_id)}")
+    }
+    if !compact || t.pinned {
+        out.push_str(",\"pinned\":${if t.pinned { "true" } else { "false" }}")
+    }
+    if !compact || t.active {
+        out.push_str(",\"active\":${if t.active { "true" } else { "false" }}")
+    }
+    if !compact || t.agent_active {
+        out.push_str(",\"agentActive\":${if t.agent_active { "true" } else { "false" }}")
+    }
+    if !compact || t.loading {
+        out.push_str(",\"loading\":${if t.loading { "true" } else { "false" }}")
+    }
+    if !compact || t.can_go_back {
+        out.push_str(",\"canGoBack\":${if t.can_go_back { "true" } else { "false" }}")
+    }
+    if !compact || t.can_go_forward {
+        out.push_str(",\"canGoForward\":${if t.can_go_forward { "true" } else { "false" }}")
+    }
+    out.push_str("}")
+    std.text.from_utf8_slice(out.view_of()) ?? "{}"
+}
+
+pub struct BrowserDownload {
+    pub guid: str
+    pub url: str
+    pub suggested_filename: str
+    pub saved_path: str
+    pub state: str // "inProgress" | "completed" | "canceled" | "limitExceeded"
+    pub received_bytes: i64
+    pub total_bytes: i64
+    pub started_at_ms: i64
+}
+
+pub fn browser_download_to_json(d: BrowserDownload) -> str {
+    "{\"guid\":${std.json.encode(d.guid)},\"url\":${std.json.encode(d.url)},\"suggestedFilename\":${std.json.encode(d.suggested_filename)},\"savedPath\":${std.json.encode(d.saved_path)},\"state\":${std.json.encode(d.state)},\"receivedBytes\":${std.json.encode(d.received_bytes)},\"totalBytes\":${std.json.encode(d.total_bytes)},\"startedAtMs\":${std.json.encode(d.started_at_ms)}}"
+}
+
+// ---------------------------------------------------------------------------
+// Chromium detection, launch args, credential scrubbing & orphan reaping
+// ---------------------------------------------------------------------------
+
+fn file_is_executable(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 { return false }
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(meta) => meta.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// Detect a local Chrome / Chromium / Brave binary (or `HELM_CHROMIUM_PATH` override).
+pub fn detect_chromium_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HELM_CHROMIUM_PATH") is .Some(override_p) {
+        if file_is_executable(override_p.clone()) { return .Some(override_p) }
+    }
+    let known = [
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ]
+    for p in known {
+        if file_is_executable(p.clone()) { return .Some(p.clone()) }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let names = ["google-chrome", "chromium", "chromium-browser"]
+        for dir in path_env.split(":") {
+            if dir.len() == 0u64 { continue }
+            for name in names {
+                let cand = "${dir}/${name}"
+                if file_is_executable(cand.clone()) { return .Some(cand) }
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let caches = ["${home}/.cache/ms-playwright", "${home}/Library/Caches/ms-playwright"]
+        for cache in caches {
+            if (try std.sys.Fs.list(cache.clone())) is .Ok(entries) {
+                for ent in entries {
+                    if !ent.name.starts_with("chromium-") { continue }
+                    let vdir = "${cache}/${ent.name}"
+                    if (try std.sys.Fs.list(vdir.clone())) is .Ok(plats) {
+                        for p in plats {
+                            let cand = if p.name.starts_with("chrome-linux") {
+                                "${vdir}/${p.name}/chrome"
+                            } else if p.name.starts_with("chrome-mac") {
+                                "${vdir}/${p.name}/Chromium.app/Contents/MacOS/Chromium"
+                            } else {
+                                ""
+                            }
+                            if cand.len() > 0u64 && file_is_executable(cand.clone()) {
+                                return .Some(cand)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Exact Chromium launch arguments matching `chromiumArgs()` in `cdp-transport.ts`.
+pub fn chromium_args(profile_dir: str, headless: bool, mock_keychain: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "--user-data-dir=${profile_dir}",
+        "--remote-debugging-port=0",
+    ]
+    if headless {
+        args.push("--headless=new")
+    }
+    if mock_keychain {
+        args.push("--use-mock-keychain")
+        args.push("--password-store=basic")
+    }
+    args.push("--no-first-run")
+    args.push("--no-default-browser-check")
+    args.push("--disable-sync")
+    args.push("--disable-blink-features=AutomationControlled")
+    args.push("--disable-dev-shm-usage")
+    args.push("--disable-background-networking")
+    args.push("--window-size=1280,800")
+    args.push("about:blank")
+    args
+}
+
+fn env_var_is_sensitive(name: str) -> bool {
+    let up = std.text.upper(name)
+    up.starts_with("HELM_")
+        || up.contains("TOKEN")
+        || up.contains("SECRET")
+        || up.contains("PASSWORD")
+        || up.contains("KEY")
+}
+
+/// Build a credential-scrubbed environment for Chromium (no HELM_*, *TOKEN*, *SECRET*, *PASSWORD*, *KEY*).
+pub fn scrub_browser_env(raw_entries: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in raw_entries {
+        let eq = entry.len()
+        for i in 0u64..entry.len() {
+            if entry.byte(i) == 61u8 { eq = i; break }
+        }
+        let name = if eq < entry.len() { entry[0u64..eq].clone() } else { entry.clone() }
+        if !env_var_is_sensitive(name) {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+pub fn build_scrubbed_host_env() -> Vec<str> needs { std.sys.Env } {
+    // Pass only safe minimal OS vars (never secrets, tokens, keys, passwords, or HELM_*).
+    let allow = ["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SHELL", "SystemRoot"]
+    let out: Vec<str> = []
+    for name in allow {
+        if env_var_is_sensitive(name.clone()) { continue }
+        if std.sys.Env.var(name.clone()) is .Some(val) {
+            out.push("${name}=${val}")
+        }
+    }
+    out
+}
+
+fn pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    match (try std.sys.Process.kill(pid, 0i32)) {
+        .Ok(_) => true
+        .Err(e) => e.code == 1i32 // EPERM => alive under another user
+    }
+}
+
+fn kill_process_and_children(root_pid: u64, grace_ms: u64) needs { std.sys.Process, std.sys.Clock } {
+    if root_pid == 0u64 { return }
+    let _ = try std.sys.Process.kill(root_pid, 15i32) // SIGTERM
+    let deadline = std.sys.Clock.now() + grace_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline && pid_is_alive(root_pid) {
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    if pid_is_alive(root_pid) {
+        // Kill children first via pkill -KILL -P, then SIGKILL root
+        let pcmd = std.sys.Command {
+            program: "pkill",
+            args: ["-KILL", "-P", std.json.encode(root_pid)],
+            cwd: "",
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 2_000_000_000u64,
+        }
+        let _ = try std.sys.Process.run_status(pcmd)
+        let _ = try std.sys.Process.kill(root_pid, 9i32) // SIGKILL
+    }
+}
+
+/// Reap any orphan Chromium left behind by a crashed previous daemon for `profile_dir`.
+pub fn reap_orphan_chromium(profile_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid_file = "${profile_dir}/.helm-chromium.pid"
+    let .Ok(bytes) = (try std.sys.Fs.read(pid_file.clone())) else { return false }
+    let text = (std.text.from_utf8_slice(bytes.view_of()) ?? "").trim().clone()
+    let parts = text.split(":")
+    if parts.len() < 2u64 {
+        let _ = try std.sys.Fs.remove(pid_file)
+        return false
+    }
+    let cp_opt: Option<i64> = try std.num.parse_i64(parts[0u64].clone())
+    let pp_opt: Option<i64> = try std.num.parse_i64(parts[1u64].clone())
+    let chrome_pid = match cp_opt { .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+    let parent_pid = match pp_opt { .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+    let my_pid = std.sys.Process.pid().to_u64()
+
+    // Only reap if the recording parent process is dead (or is ourselves)
+    if parent_pid > 0u64 && parent_pid != my_pid && pid_is_alive(parent_pid) {
+        return false
+    }
+    let reaped = false
+    if chrome_pid > 0u64 && pid_is_alive(chrome_pid) {
+        kill_process_and_children(chrome_pid, 1500u64)
+        reaped = true
+    }
+    let _ = try std.sys.Fs.remove(pid_file)
+    reaped
+}
+
+fn extract_devtools_ws_url(buf: str) -> Option<str> {
+    let marker = "DevTools listening on "
+    let n = buf.len()
+    let mlen = marker.len()
+    if n < mlen { return .None }
+    for i in 0u64..(n - mlen + 1u64) {
+        if buf[i..(i + mlen)] == marker {
+            let start = i + mlen
+            let end = start
+            while end < n {
+                let b = buf.byte(end)
+                if b == 10u8 || b == 13u8 || b == 32u8 { break }
+                end += 1u64
+            }
+            if end > start {
+                let url = buf[start..end].clone()
+                if url.starts_with("ws://127.0.0.1:") && url.contains("/devtools/browser/") {
+                    return .Some(url)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn extract_chrome_pid_from_stderr(buf: str) -> u64 {
+    let marker = "HELM_CHROME_PID="
+    let n = buf.len()
+    let mlen = marker.len()
+    if n < mlen { return 0u64 }
+    for i in 0u64..(n - mlen + 1u64) {
+        if buf[i..(i + mlen)] == marker {
+            let start = i + mlen
+            let end = start
+            while end < n && buf.byte(end) >= 48u8 && buf.byte(end) <= 57u8 {
+                end += 1u64
+            }
+            if end > start {
+                let p_opt: Option<i64> = try std.num.parse_i64(buf[start..end].clone())
+                if p_opt is .Some(v) {
+                    if v > 0i64 { return v.to_u64() }
+                }
+            }
+        }
+    }
+    0u64
+}
+
+/// Active guarded Chromium process + DevTools WebSocket transport.
+pub linear struct GuardedCdpTransport {
+    pub ws: WsClientConn
+    priv guardian: Option<std.sys.IoChild>
+    pub guardian_pid: u64
+    pub chrome_pid: u64
+    pub profile_dir: str
+    pub is_owned_process: bool
+    pub next_id: i64
+}
+
+/// Launch Chromium behind a zero-CPU stdin-pipe parent-death guardian:
+/// if this process crashes or receives SIGKILL, the OS immediately closes the stdin pipe,
+/// waking the guardian to SIGTERM -> SIGKILL Chromium and its helpers in < 1.5 s.
+pub fn GuardedCdpTransport.launch(
+    binary: str,
+    profile_dir: str,
+    headless: bool,
+    mock_keychain: bool,
+    launch_timeout_ms: u64,
+    scrubbed_env: Vec<str>,
+) -> Result<GuardedCdpTransport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let _ = try std.sys.Fs.make_dir_all(profile_dir.clone())
+    let _ = try std.sys.Fs.create_dir_mode(profile_dir.clone(), 448u32) // 0o700
+    let _ = reap_orphan_chromium(profile_dir.clone())
+
+    let err_file = "${profile_dir}/.helm-chromium.stderr"
+    let _ = try std.sys.Fs.write(err_file.clone(), std.bytes.of_str(""))
+
+    let guardian_script = r#"ERRFILE="$1"; shift
+trap '' TERM
+"$@" </dev/null >/dev/null 2>>"$ERRFILE" &
+CPID=$!
+echo "HELM_CHROME_PID=$CPID" >>"$ERRFILE"
+cat >/dev/null
+kill -TERM "$CPID" 2>/dev/null || true
+i=0; while [ "$i" -lt 15 ] && kill -0 "$CPID" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+if kill -0 "$CPID" 2>/dev/null; then pkill -KILL -P "$CPID" 2>/dev/null || true; kill -KILL "$CPID" 2>/dev/null || true; fi
+wait "$CPID" 2>/dev/null || true
+kill -TERM 0 2>/dev/null || true
+"#
+
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, guardian_script)
+    std.sys.arg(mut cmd, "helm-chrome-guard")
+    std.sys.arg(mut cmd, err_file.clone())
+    std.sys.arg(mut cmd, binary.clone())
+    let cargs = chromium_args(profile_dir.clone(), headless, mock_keychain)
+    for a in cargs {
+        std.sys.arg(mut cmd, a)
+    }
+    let eff_env: Vec<str> = if scrubbed_env.len() > 0u64 { scrubbed_env.clone() } else { ["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"] }
+    cmd.env = .Some(eff_env)
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("failed to spawn Chromium guardian: ${std.text.show(e.kind)}"),
+    }
+    let guardian_pid = child.pid().to_u64()
+
+    // Poll `err_file` until `DevTools listening on ws://127.0.0.1:<port>/devtools/browser/<id>`
+    let deadline = std.sys.Clock.now() + launch_timeout_ms * 1_000_000u64
+    let ws_url_opt: Option<str> = .None
+    let chrome_pid: u64 = 0u64
+
+    while ws_url_opt is .None {
+        if (try std.sys.Fs.read(err_file.clone())) is .Ok(ebytes) {
+            let txt = std.text.from_utf8_lossy(ebytes.view_of())
+            if chrome_pid == 0u64 {
+                chrome_pid = extract_chrome_pid_from_stderr(txt.clone())
+            }
+            ws_url_opt = extract_devtools_ws_url(txt)
+            if ws_url_opt is .Some(_) { break }
+        }
+        if (try child.try_wait()) is .Ok(.Some(_)) {
+            let _ = child.close_stdin()
+            let _ = try child.wait()
+            if chrome_pid > 0u64 { kill_process_and_children(chrome_pid, 500u64) }
+            let _ = try std.sys.Fs.remove(err_file)
+            return .Err("Chromium exited before opening DevTools")
+        }
+        if std.sys.Clock.now() >= deadline {
+            let _ = child.close_stdin()
+            let _ = try std.sys.Process.kill(guardian_pid, 9i32)
+            let _ = try child.wait()
+            if chrome_pid > 0u64 { kill_process_and_children(chrome_pid, 1000u64) }
+            let _ = try std.sys.Fs.remove(err_file)
+            return .Err("Timed out starting Chromium DevTools")
+        }
+        std.sys.Clock.sleep(std.time.millis(30i64))
+    }
+
+    // Record `<chrome_pid>:<parent_pid>` for startup orphan reaping
+    if chrome_pid > 0u64 {
+        let my_pid = std.sys.Process.pid().to_u64()
+        let pid_line = "${std.json.encode(chrome_pid)}:${std.json.encode(my_pid)}\n"
+        let _ = try std.sys.Fs.write("${profile_dir}/.helm-chromium.pid", std.bytes.of_str(pid_line))
+    }
+
+    let .Some(ws_url) = ws_url_opt else {
+        let _ = child.close_stdin()
+        let _ = try std.sys.Process.kill(guardian_pid, 9i32)
+        let _ = try child.wait()
+        return .Err("Missing Chromium DevTools URL")
+    }
+
+    let ws = match WsClientConn.connect(ws_url, .None, 10_000u64) {
+        .Ok(conn) => conn,
+        .Err(e) => {
+            let _ = child.close_stdin()
+            let _ = try std.sys.Process.kill(guardian_pid, 9i32)
+            let _ = try child.wait()
+            if chrome_pid > 0u64 { kill_process_and_children(chrome_pid, 1000u64) }
+            let _ = try std.sys.Fs.remove("${profile_dir}/.helm-chromium.pid")
+            return .Err("Failed to connect to Chromium DevTools: ${e}")
+        }
+    }
+
+    .Ok(GuardedCdpTransport {
+        ws,
+        guardian: .Some(move child),
+        guardian_pid,
+        chrome_pid,
+        profile_dir: profile_dir.clone(),
+        is_owned_process: true,
+        next_id: 0i64,
+    })
+}
+
+/// Connect to an already-running remote CDP endpoint (e.g. Blood Browser or fake CDP server in tests).
+/// Does NOT own or stop the remote process on `close()`.
+pub fn GuardedCdpTransport.connect_remote(
+    url: str,
+    bearer_token: Option<str>,
+    timeout_ms: u64,
+) -> Result<GuardedCdpTransport, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ws = WsClientConn.connect(url, bearer_token, timeout_ms)?
+    .Ok(GuardedCdpTransport {
+        ws,
+        guardian: .None,
+        guardian_pid: 0u64,
+        chrome_pid: 0u64,
+        profile_dir: "",
+        is_owned_process: false,
+        next_id: 0i64,
+    })
+}
+
+pub struct CdpEventMsg {
+    pub method: str
+    pub session_id: str
+    pub params_json: str
+}
+
+/// Send one CDP command and wait for its matching response id, collecting any interleaved CDP events.
+pub fn GuardedCdpTransport.send_cdp(
+    mut tr: GuardedCdpTransport,
+    method: str,
+    params_json: str,
+    session_id: str,
+    timeout_ms: u64,
+    mut events_out: Vec<CdpEventMsg>,
+) -> Result<str, BrowserError> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if tr.ws.closed_flag {
+        return .Err(browser_err("unavailable", "Browser DevTools is disconnected"))
+    }
+    tr.next_id += 1i64
+    let req_id = tr.next_id
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    req.push_str("{\"id\":${std.json.encode(req_id)},\"method\":${std.json.encode(method.clone())}")
+    if params_json.len() > 0u64 {
+        req.push_str(",\"params\":${params_json}")
+    }
+    if session_id.len() > 0u64 {
+        req.push_str(",\"sessionId\":${std.json.encode(session_id)}")
+    }
+    req.push_str("}")
+    let req_str = std.text.from_utf8_slice(req.view_of()) ?? "{}"
+    if tr.ws.send_text(req_str) is .Err(e) {
+        return .Err(browser_err("unavailable", "CDP send failed: ${e}"))
+    }
+
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err(browser_err("timeout", "Browser command timed out: ${method}"))
+        }
+        let rem_ms = (deadline - now) / 1_000_000u64 + 1u64
+        match tr.ws.recv_text(rem_ms) {
+            .Text(msg) => {
+                let mb = std.bytes.of_str(msg.clone())
+                let cur = std.json.Cursor.new(mb.view_of())
+                if (try cur.field("id")) is .Ok(id_cur) {
+                    let got_id = id_cur.as_i64() ?? -1i64
+                    if got_id == req_id {
+                        if (try cur.field("error")) is .Ok(ec) {
+                            let emsg = ec.str_or("message", "CDP error") ?? "CDP error"
+                            return .Err(browser_err("failed", emsg))
+                        }
+                        if (try cur.field("result")) is .Ok(rc) {
+                            let raw_b = rc.raw() ?? std.bytes.of_str("{}").view_of()
+                            let res_s = std.text.from_utf8_slice(raw_b) ?? "{}"
+                            return .Ok(res_s)
+                        }
+                        return .Ok("{}")
+                    }
+                } else {
+                    let emethod = cur.str_or("method", "") ?? ""
+                    let esid = cur.str_or("sessionId", "") ?? ""
+                    let eparams = match (try cur.field("params")) {
+                        .Ok(pc) => {
+                            let rb = pc.raw() ?? std.bytes.of_str("{}").view_of()
+                            std.text.from_utf8_slice(rb) ?? "{}"
+                        }
+                        .Err(_) => "{}"
+                    }
+                    if emethod.len() > 0u64 {
+                        events_out.push(CdpEventMsg { method: emethod, session_id: esid, params_json: eparams })
+                    }
+                }
+            }
+            .TimedOut => {
+                return .Err(browser_err("timeout", "Browser command timed out: ${method}"))
+            }
+            .Closed => {
+                return .Err(browser_err("unavailable", "Browser DevTools disconnected"))
+            }
+            .Error(e) => {
+                return .Err(browser_err("unavailable", e))
+            }
+        }
+    }
+    .Err(browser_err("timeout", "Browser command timed out: ${method}"))
+}
+
+/// Gracefully close CDP (`Browser.close`), close WS, close guardian stdin pipe, and ensure zero survivors.
+pub fn GuardedCdpTransport.close(move tr: GuardedCdpTransport) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let GuardedCdpTransport { ws, guardian, guardian_pid, chrome_pid, profile_dir, is_owned_process, next_id: _ } = move tr
+    if is_owned_process && !ws.closed_flag {
+        let _ = ws.send_text("{\"id\":999999,\"method\":\"Browser.close\"}")
+        let _ = ws.recv_text(400u64)
+    }
+    ws.close()
+    match move guardian {
+        .Some(ch) => {
+            let _ = ch.close_stdin()
+            // Give guardian up to 1.5s to cleanly finish Browser.close / SIGTERM
+            let deadline = std.sys.Clock.now() + 1_500_000_000u64
+            let exited = false
+            while std.sys.Clock.now() < deadline {
+                if (try ch.try_wait()) is .Ok(.Some(_)) {
+                    exited = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(30i64))
+            }
+            if !exited {
+                let _ = try std.sys.Process.kill(guardian_pid, 9i32)
+            }
+            let _ = try ch.wait()
+        }
+        .None => {}
+    }
+    if is_owned_process {
+        if chrome_pid > 0u64 && pid_is_alive(chrome_pid) {
+            kill_process_and_children(chrome_pid, 800u64)
+        }
+        if guardian_pid > 0u64 && pid_is_alive(guardian_pid) {
+            kill_process_and_children(guardian_pid, 300u64)
+        }
+        if profile_dir.len() > 0u64 {
+            let _ = try std.sys.Fs.remove("${profile_dir}/.helm-chromium.pid")
+            let _ = try std.sys.Fs.remove("${profile_dir}/.helm-chromium.stderr")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CdpBrowserPod — Full Pod Browser Controller (tabs, actions, downloads, limits)
+// ---------------------------------------------------------------------------
+
+pub struct CdpBrowserConfig {
+    pub profile_dir: str
+    pub headless: bool = true
+    pub mock_keychain: bool = false
+    pub enabled: bool = true
+    /// Optional remote CDP endpoint (`ws://127.0.0.1:<port>/...`) for Blood Browser or fake CDP test server.
+    pub remote_url: str = ""
+    pub remote_token: str = ""
+    pub is_blood_browser: bool = false
+    pub idle_ms: u64 = 0u64
+    pub launch_timeout_ms: u64 = 15_000u64
+    /// Pre-detected Chromium binary path & scrubbed host env (populated once on main thread so worker threads never need `std.sys.Env`).
+    pub binary_path: str = ""
+    pub scrubbed_env: Vec<str> = []
+}
+
+/// Snapshot `HELM_CHROMIUM_PATH` / `PATH` / `HOME` detection and scrubbed host env once on the main thread.
+pub fn CdpBrowserConfig.with_host_env(cfg: CdpBrowserConfig) -> CdpBrowserConfig needs { std.sys.Env, std.sys.Fs } {
+    let out = cfg.clone()
+    if out.binary_path.len() == 0u64 && out.remote_url.len() == 0u64 {
+        if detect_chromium_binary() is .Some(p) { out.binary_path = p }
+    }
+    if out.scrubbed_env.len() == 0u64 {
+        out.scrubbed_env = build_scrubbed_host_env()
+    }
+    out
+}
+
+priv struct LiveTab {
+    info: PodBrowserTab
+    target_id: str
+    session_id: str
+    context_id: str
+    used_at_ms: i64
+    main_frame_id: str
+}
+
+pub struct CdpActionResult {
+    pub ok: bool
+    pub request_id: str
+    pub tab_id: i64
+    pub url: str = ""
+    pub title: str = ""
+    pub aria_snapshot: str = ""
+    pub screenshot_mime: str = ""
+    pub screenshot_base64: str = ""
+    pub error: str = ""
+    pub error_code: str = ""
+    pub duration_ms: i64 = 0i64
+}
+
+pub fn cdp_action_result_to_json(r: CdpActionResult, cap_aria: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"requestId\":${std.json.encode(r.request_id)},\"tabId\":${std.json.encode(r.tab_id)},\"ok\":${if r.ok { "true" } else { "false" }}")
+    if r.url.len() > 0u64 { out.push_str(",\"url\":${std.json.encode(r.url)}") }
+    if r.title.len() > 0u64 { out.push_str(",\"title\":${std.json.encode(r.title)}") }
+    if r.aria_snapshot.len() > 0u64 {
+        let snap = if cap_aria { browser_cap_aria_snapshot(r.aria_snapshot.clone()) } else { r.aria_snapshot.clone() }
+        out.push_str(",\"ariaSnapshot\":${std.json.encode(snap)}")
+    }
+    if r.screenshot_base64.len() > 0u64 {
+        let mime = if r.screenshot_mime.len() > 0u64 { r.screenshot_mime.clone() } else { "image/jpeg" }
+        out.push_str(",\"screenshot\":{\"mimeType\":${std.json.encode(mime)},\"base64\":${std.json.encode(r.screenshot_base64)}}")
+    }
+    if r.error.len() > 0u64 { out.push_str(",\"error\":${std.json.encode(r.error)}") }
+    out.push_str(",\"durationMs\":${std.json.encode(r.duration_ms)}}")
+    std.text.from_utf8_slice(out.view_of()) ?? "{}"
+}
+
+pub linear struct CdpBrowserPod {
+    pub cfg: CdpBrowserConfig
+    priv transport: Option<GuardedCdpTransport>
+    priv tabs: Vec<LiveTab>
+    priv downloads: Vec<BrowserDownload>
+    priv next_tab_id: i64
+    priv user_agent: str
+    priv stops: u64
+    priv stop_reason: str
+    priv stopping: bool
+    priv last_used_ms: i64
+    priv cached_detection: Option<BrowserDetection>
+}
+
+pub fn CdpBrowserPod.new(cfg: CdpBrowserConfig) -> CdpBrowserPod {
+    let start_id = if cfg.is_blood_browser { 2_000_000_000i64 } else { 1_000_000_000i64 }
+    CdpBrowserPod {
+        cfg: cfg.clone(),
+        transport: .None,
+        tabs: [],
+        downloads: [],
+        next_tab_id: start_id,
+        user_agent: "",
+        stops: 0u64,
+        stop_reason: "",
+        stopping: false,
+        last_used_ms: 0i64,
+        cached_detection: .None,
+    }
+}
+
+pub fn CdpBrowserPod.engine(b: view CdpBrowserPod) -> str {
+    if b.cfg.is_blood_browser { "blood" } else { "chromium" }
+}
+
+pub fn CdpBrowserPod.running(b: view CdpBrowserPod) -> bool {
+    b.transport is .Some(_)
+}
+
+pub fn CdpBrowserPod.chrome_pid(b: view CdpBrowserPod) -> u64 {
+    match b.transport {
+        .Some(tr) => tr.chrome_pid,
+        .None => 0u64,
+    }
+}
+
+pub fn CdpBrowserPod.has_tab(b: view CdpBrowserPod, tab_id: Option<i64>) -> bool {
+    match tab_id {
+        .None => b.tabs.len() > 0u64,
+        .Some(tid) => {
+            for t in b.tabs {
+                if t.info.tab_id == tid { return true }
+            }
+            false
+        }
+    }
+}
+
+pub fn CdpBrowserPod.detect(mut b: CdpBrowserPod) -> BrowserDetection needs { std.sys.Fs } {
+    if b.cached_detection is .Some(d) { return d.clone() }
+    let det = if !b.cfg.enabled {
+        BrowserDetection { available: false, engine: b.engine(), error: "Managed browser is disabled" }
+    } else if b.cfg.remote_url.len() > 0u64 {
+        BrowserDetection { available: true, engine: b.engine() }
+    } else if b.cfg.binary_path.len() > 0u64 && file_is_executable(b.cfg.binary_path.clone()) {
+        BrowserDetection { available: true, binary_path: b.cfg.binary_path.clone(), engine: b.engine() }
+    } else {
+        let sys_paths: Vec<str> = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+        ]
+        let found: Option<str> = .None
+        for p in sys_paths {
+            if file_is_executable(p.clone()) { found = .Some(p.clone()); break }
+        }
+        match found {
+            .Some(bin) => BrowserDetection { available: true, binary_path: bin, engine: b.engine() },
+            .None => BrowserDetection { available: false, engine: b.engine(), error: "No Chrome or Chromium executable detected" },
+        }
+    }
+    b.cached_detection = .Some(det.clone())
+    det
+}
+
+fn now_ms_clock() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+fn downloads_dir_for(profile_dir: str) -> str {
+    if profile_dir.len() > 0u64 { "${profile_dir}/downloads" } else { "" }
+}
+
+priv fn apply_cdp_events(mut b: CdpBrowserPod, events: [CdpEventMsg]) needs { std.sys.Clock } {
+    let dl_dir = downloads_dir_for(b.cfg.profile_dir.clone())
+    for ev in events {
+        if ev.method == "Browser.downloadWillBegin" {
+            let pb = std.bytes.of_str(ev.params_json.clone())
+            let c = std.json.Cursor.new(pb.view_of())
+            let guid = c.str_or("guid", "") ?? ""
+            let url = c.str_or("url", "") ?? ""
+            let fname = c.str_or("suggestedFilename", "download") ?? "download"
+            if guid.len() > 0u64 {
+                if b.downloads.len() >= BROWSER_MAX_DOWNLOADS {
+                    // Drop oldest completed/canceled entry to stay within cap
+                    let kept: Vec<BrowserDownload> = []
+                    for i in 1u64..b.downloads.len() { kept.push(b.downloads[i].clone()) }
+                    b.downloads = move kept
+                }
+                let saved = if dl_dir.len() > 0u64 { "${dl_dir}/${guid}" } else { fname.clone() }
+                b.downloads.push(BrowserDownload {
+                    guid, url, suggested_filename: fname, saved_path: saved,
+                    state: "inProgress", received_bytes: 0i64, total_bytes: 0i64,
+                    started_at_ms: now_ms_clock(),
+                })
+            }
+            continue
+        }
+        if ev.method == "Browser.downloadProgress" {
+            let pb = std.bytes.of_str(ev.params_json.clone())
+            let c = std.json.Cursor.new(pb.view_of())
+            let guid = c.str_or("guid", "") ?? ""
+            let state = c.str_or("state", "") ?? ""
+            let recv = c.i64_or("receivedBytes", 0i64) ?? 0i64
+            let tot = c.i64_or("totalBytes", 0i64) ?? 0i64
+            for i in 0u64..b.downloads.len() {
+                if b.downloads[i].guid == guid {
+                    b.downloads[i].received_bytes = recv
+                    b.downloads[i].total_bytes = tot
+                    if recv.to_u64() > BROWSER_MAX_DOWNLOAD_BYTES {
+                        b.downloads[i].state = "limitExceeded"
+                    } else if state.len() > 0u64 {
+                        b.downloads[i].state = state.clone()
+                    }
+                    break
+                }
+            }
+            continue
+        }
+
+        // Match tab by sessionId or targetId
+        let pb = std.bytes.of_str(ev.params_json.clone())
+        let c = std.json.Cursor.new(pb.view_of())
+        let tid_param = c.str_or("targetId", "") ?? ""
+        let ti_tid = match (try c.field("targetInfo")) {
+            .Ok(tic) => tic.str_or("targetId", "") ?? ""
+            .Err(_) => ""
+        }
+        let match_idx: Option<u64> = .None
+        for i in 0u64..b.tabs.len() {
+            if ev.session_id.len() > 0u64 && b.tabs[i].session_id == ev.session_id {
+                match_idx = .Some(i)
+                break
+            }
+            if (tid_param.len() > 0u64 && b.tabs[i].target_id == tid_param)
+                || (ti_tid.len() > 0u64 && b.tabs[i].target_id == ti_tid) {
+                match_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = match_idx else { continue }
+
+        if ev.method == "Target.targetDestroyed" || ev.method == "Target.detachedFromTarget" || ev.method == "Target.targetCrashed" {
+            let kept: Vec<LiveTab> = []
+            let was_active = b.tabs[idx].info.active
+            for i in 0u64..b.tabs.len() {
+                if i != idx { kept.push(b.tabs[i].clone()) }
+            }
+            b.tabs = move kept
+            if was_active && b.tabs.len() > 0u64 {
+                let last = b.tabs.len() - 1u64
+                b.tabs[last].info.active = true
+            }
+        } else if ev.method == "Target.targetInfoChanged" {
+            if (try c.field("targetInfo")) is .Ok(tic) {
+                let t = tic.str_or("title", "") ?? ""
+                let u = tic.str_or("url", "") ?? ""
+                if t.len() > 0u64 { b.tabs[idx].info.title = t }
+                if u.len() > 0u64 { b.tabs[idx].info.url = u }
+            }
+        } else if ev.method == "Page.frameNavigated" {
+            if (try c.field("frame")) is .Ok(fc) {
+                let parent = fc.str_or("parentId", "") ?? ""
+                if parent.len() == 0u64 {
+                    b.tabs[idx].main_frame_id = fc.str_or("id", "") ?? ""
+                    b.tabs[idx].info.url = fc.str_or("url", b.tabs[idx].info.url.clone()) ?? b.tabs[idx].info.url.clone()
+                    b.tabs[idx].info.fav_icon_url = ""
+                }
+            }
+        } else if ev.method == "Page.navigatedWithinDocument" {
+            let fid = c.str_or("frameId", "") ?? ""
+            if b.tabs[idx].main_frame_id.len() == 0u64 || b.tabs[idx].main_frame_id == fid {
+                b.tabs[idx].info.url = c.str_or("url", b.tabs[idx].info.url.clone()) ?? b.tabs[idx].info.url.clone()
+            }
+        } else if ev.method == "Page.frameStartedLoading" {
+            b.tabs[idx].info.loading = true
+        } else if ev.method == "Page.frameStoppedLoading" || ev.method == "Page.loadEventFired" {
+            b.tabs[idx].info.loading = false
+        }
+    }
+}
+
+priv fn cdp_cmd(
+    mut b: CdpBrowserPod,
+    method: str,
+    params_json: str,
+    session_id: str,
+    timeout_ms: u64,
+) -> Result<str, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(tr) = b.transport.take() else {
+        return .Err(browser_err("unavailable", "Browser is not connected"))
+    }
+    let evs: Vec<CdpEventMsg> = []
+    let res = tr.send_cdp(method, params_json, session_id, timeout_ms, mut evs)
+    if std.mem.replace(mut b.transport, .Some(move tr)) is .Some(old_tr) {
+        old_tr.close()
+    }
+    if evs.len() > 0u64 {
+        apply_cdp_events(mut b, evs)
+    }
+    match res {
+        .Ok(val) => .Ok(val)
+        .Err(e) => {
+            if e.code == "unavailable" || (e.code == "timeout" && session_id.len() == 0u64 && !b.cfg.is_blood_browser) {
+                b.drop_transport()
+            }
+            .Err(BrowserError { code: e.code.clone(), message: e.message.clone() })
+        }
+    }
+}
+
+pub fn CdpBrowserPod.drop_transport(mut b: CdpBrowserPod) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    b.tabs = []
+    if b.transport.take() is .Some(tr) {
+        tr.close()
+    }
+}
+
+pub fn CdpBrowserPod.connect(mut b: CdpBrowserPod) -> Result<(), BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    if b.stopping { return .Err(browser_err("unavailable", "Browser is stopping")) }
+    if b.transport is .Some(_) { return .Ok(()) }
+    let det = b.detect()
+    if !det.available {
+        return .Err(browser_err("unavailable", if det.error.len() > 0u64 { det.error } else { "Chromium unavailable" }))
+    }
+
+    let tr_res = if b.cfg.remote_url.len() > 0u64 {
+        let tok: Option<str> = if b.cfg.remote_token.len() > 0u64 { .Some(b.cfg.remote_token.clone()) } else { .None }
+        GuardedCdpTransport.connect_remote(b.cfg.remote_url.clone(), tok, 10_000u64)
+    } else {
+        GuardedCdpTransport.launch(det.binary_path, b.cfg.profile_dir.clone(), b.cfg.headless, b.cfg.mock_keychain, b.cfg.launch_timeout_ms, b.cfg.scrubbed_env.clone())
+    }
+    let tr = match tr_res {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(browser_err("unavailable", e)),
+    }
+    if std.mem.replace(mut b.transport, .Some(move tr)) is .Some(old_tr) {
+        old_tr.close()
+    }
+
+    // Query version & scrub HeadlessChrome/ -> Chrome/
+    let ver_res = cdp_cmd(mut b, "Browser.getVersion", "{}", "", 10_000u64)
+    match ver_res {
+        .Ok(vj) => {
+            let vb = std.bytes.of_str(vj)
+            let vc = std.json.Cursor.new(vb.view_of())
+            let raw_ua = vc.str_or("userAgent", "") ?? ""
+            b.user_agent = raw_ua.replace("HeadlessChrome/", "Chrome/")
+        }
+        .Err(e) => {
+            b.drop_transport()
+            return .Err(e)
+        }
+    }
+    if cdp_cmd(mut b, "Target.setDiscoverTargets", "{\"discover\":true}", "", 10_000u64) is .Err(e) {
+        b.drop_transport()
+        return .Err(e)
+    }
+
+    // Configure bounded downloads folder if we own a profile dir (non-fatal if remote mock doesn't implement it)
+    let dl_dir = downloads_dir_for(b.cfg.profile_dir.clone())
+    if dl_dir.len() > 0u64 && !b.cfg.is_blood_browser {
+        let _ = try std.sys.Fs.make_dir_all(dl_dir.clone())
+        let dl_params = "{\"behavior\":\"allowAndName\",\"downloadPath\":${std.json.encode(dl_dir)},\"eventsEnabled\":true}"
+        let _ = cdp_cmd(mut b, "Browser.setDownloadBehavior", dl_params, "", 3_000u64)
+    }
+
+    b.last_used_ms = now_ms_clock()
+    .Ok(())
+}
+
+pub fn CdpBrowserPod.ordered_tabs(b: view CdpBrowserPod) -> Vec<PodBrowserTab> {
+    let out: Vec<PodBrowserTab> = []
+    for t in b.tabs {
+        if t.info.pinned { out.push(t.info.clone()) }
+    }
+    for t in b.tabs {
+        if !t.info.pinned { out.push(t.info.clone()) }
+    }
+    out
+}
+
+pub fn CdpBrowserPod.list_tabs(mut b: CdpBrowserPod) -> Result<Vec<PodBrowserTab>, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if b.transport is .Some(_) && b.tabs.len() > 0u64 {
+        let res = cdp_cmd(mut b, "Target.getTargets", "{}", "", 10_000u64)?
+        let rb = std.bytes.of_str(res)
+        let rc = std.json.Cursor.new(rb.view_of())
+        let live_ids: Vec<str> = []
+        if (try rc.field("targetInfos")) is .Ok(arr_c) {
+            let ac = arr_c
+            while true {
+                let .Ok(.Some(ec)) = (try ac.next_elem()) else { break }
+                let tid = ec.str_or("targetId", "") ?? ""
+                if tid.len() > 0u64 { live_ids.push(tid) }
+            }
+        }
+        let kept: Vec<LiveTab> = []
+        for t in b.tabs {
+            let alive = false
+            for lid in live_ids {
+                if lid == t.target_id { alive = true; break }
+            }
+            if alive { kept.push(t.clone()) }
+        }
+        b.tabs = move kept
+    }
+    .Ok(b.ordered_tabs())
+}
+
+pub fn CdpBrowserPod.list_downloads(b: view CdpBrowserPod) -> Vec<BrowserDownload> {
+    let out: Vec<BrowserDownload> = []
+    for d in b.downloads { out.push(d.clone()) }
+    out
+}
+
+priv fn make_room_for_new_tab(mut b: CdpBrowserPod) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    while b.tabs.len() >= BROWSER_MAX_TABS {
+        // Evict longest-unused tab that is neither pinned nor agentActive
+        let victim: Option<u64> = .None
+        let oldest_ms: i64 = 9_223_372_036_854_775_807i64
+        for i in 0u64..b.tabs.len() {
+            if b.tabs[i].info.pinned || b.tabs[i].info.agent_active { continue }
+            if b.tabs[i].used_at_ms < oldest_ms {
+                oldest_ms = b.tabs[i].used_at_ms
+                victim = .Some(i)
+            }
+        }
+        let .Some(vi) = victim else { break }
+        let v_target = b.tabs[vi].target_id.clone()
+        let v_ctx = b.tabs[vi].context_id.clone()
+        let kept: Vec<LiveTab> = []
+        for i in 0u64..b.tabs.len() {
+            if i != vi { kept.push(b.tabs[i].clone()) }
+        }
+        b.tabs = move kept
+        let _ = cdp_cmd(mut b, "Target.closeTarget", "{\"targetId\":${std.json.encode(v_target)}}", "", 3_000u64)
+        if v_ctx.len() > 0u64 {
+            let _ = cdp_cmd(mut b, "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(v_ctx)}}", "", 2_000u64)
+        }
+    }
+}
+
+priv fn find_tab_idx(b: view CdpBrowserPod, tab_id: i64) -> Option<u64> {
+    for i in 0u64..b.tabs.len() {
+        if b.tabs[i].info.tab_id == tab_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn evaluate_js_raw(
+    mut b: CdpBrowserPod,
+    session_id: str,
+    expression: str,
+    timeout_ms: u64,
+) -> Result<str, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let params = "{\"expression\":${std.json.encode(expression)},\"returnByValue\":true}"
+    let reply = cdp_cmd(mut b, "Runtime.evaluate", params, session_id, timeout_ms)?
+    let rb = std.bytes.of_str(reply)
+    let rc = std.json.Cursor.new(rb.view_of())
+    if (try rc.field("exceptionDetails")) is .Ok(exc) {
+        let desc = match (try exc.field("exception")) {
+            .Ok(inner) => inner.str_or("description", "") ?? ""
+            .Err(_) => ""
+        }
+        let msg = if desc.len() > 0u64 { desc } else { exc.str_or("text", "JavaScript exception") ?? "JavaScript exception" }
+        return .Err(browser_err("failed", msg))
+    }
+    if (try rc.field("result")) is .Ok(res_c) {
+        if (try res_c.field("value")) is .Ok(val_c) {
+            let raw_b = val_c.raw() ?? std.bytes.of_str("null").view_of()
+            return .Ok(std.text.from_utf8_slice(raw_b) ?? "null")
+        }
+    }
+    .Ok("null")
+}
+
+priv fn refresh_tab_meta(mut b: CdpBrowserPod, tab_id: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(idx) = find_tab_idx(b, tab_id) else { return }
+    let sid = b.tabs[idx].session_id.clone()
+
+    if cdp_cmd(mut b, "Page.getNavigationHistory", "{}", sid.clone(), 5_000u64) is .Ok(hj) {
+        let hb = std.bytes.of_str(hj)
+        let hc = std.json.Cursor.new(hb.view_of())
+        let cur_idx = hc.i64_or("currentIndex", 0i64) ?? 0i64
+        let urls: Vec<str> = []
+        if (try hc.field("entries")) is .Ok(ec0) {
+            let ec = ec0
+            while true {
+                let .Ok(.Some(item)) = (try ec.next_elem()) else { break }
+                urls.push(item.str_or("url", "") ?? "")
+            }
+        }
+        if find_tab_idx(b, tab_id) is .Some(i2) {
+            b.tabs[i2].info.can_go_back = cur_idx > 0i64
+            b.tabs[i2].info.can_go_forward = cur_idx + 1i64 < urls.len().to_i64()
+            if cur_idx >= 0i64 && cur_idx.to_u64() < urls.len() {
+                let u = urls[cur_idx.to_u64()].clone()
+                if u.len() > 0u64 { b.tabs[i2].info.url = u }
+            }
+        }
+    }
+
+    if evaluate_js_raw(mut b, sid, "({ title: document.title, icon: document.querySelector('link[rel~=icon]')?.href || '' })", 5_000u64) is .Ok(pj) {
+        let pb = std.bytes.of_str(pj)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let title = pc.str_or("title", "") ?? ""
+        let icon = pc.str_or("icon", "") ?? ""
+        if find_tab_idx(b, tab_id) is .Some(i2) {
+            b.tabs[i2].info.title = title
+            b.tabs[i2].info.fav_icon_url = icon
+        }
+    }
+}
+
+priv fn navigate_tab(
+    mut b: CdpBrowserPod,
+    tab_id: i64,
+    url_opt: Option<str>,
+    action_opt: Option<str>,
+    timeout_ms: u64,
+) -> Result<(), BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(idx) = find_tab_idx(b, tab_id) else {
+        return .Err(browser_err("no_tab", "Browser tab is closed"))
+    }
+    let sid = b.tabs[idx].session_id.clone()
+    if action_opt is .Some(act) {
+        if act == "reload" {
+            let _ = cdp_cmd(mut b, "Page.reload", "{}", sid, timeout_ms)?
+        } else if act == "back" || act == "forward" {
+            let hj = cdp_cmd(mut b, "Page.getNavigationHistory", "{}", sid.clone(), timeout_ms)?
+            let hb = std.bytes.of_str(hj)
+            let hc = std.json.Cursor.new(hb.view_of())
+            let cur_idx = hc.i64_or("currentIndex", 0i64) ?? 0i64
+            let target_idx = cur_idx + (if act == "back" { -1i64 } else { 1i64 })
+            let entry_ids: Vec<i64> = []
+            if (try hc.field("entries")) is .Ok(ec0) {
+                let ec = ec0
+                while true {
+                    let .Ok(.Some(item)) = (try ec.next_elem()) else { break }
+                    entry_ids.push(item.i64_or("id", -1i64) ?? -1i64)
+                }
+            }
+            if target_idx >= 0i64 && target_idx.to_u64() < entry_ids.len() {
+                let eid = entry_ids[target_idx.to_u64()]
+                let _ = cdp_cmd(mut b, "Page.navigateToHistoryEntry", "{\"entryId\":${std.json.encode(eid)}}", sid, timeout_ms)?
+            }
+        }
+    } else if url_opt is .Some(raw_u) {
+        let nav_url = match browser_navigation_url(raw_u) {
+            .Ok(u) => u,
+            .Err(e) => return .Err(browser_err("failed", e)),
+        }
+        let nres = cdp_cmd(mut b, "Page.navigate", "{\"url\":${std.json.encode(nav_url.clone())}}", sid.clone(), timeout_ms)?
+        let nb = std.bytes.of_str(nres)
+        let nc = std.json.Cursor.new(nb.view_of())
+        let err_txt = nc.str_or("errorText", "") ?? ""
+        let is_dl = nc.bool_or("isDownload", false) ?? false
+        if err_txt.len() > 0u64 {
+            return .Err(browser_err("failed", err_txt))
+        }
+        if is_dl {
+            return .Err(browser_err("failed", "Navigation opened a download"))
+        }
+        if find_tab_idx(b, tab_id) is .Some(i2) {
+            b.tabs[i2].info.url = nav_url
+        }
+        // Wait briefly for initial loadEventFired / readyState interactive
+        let wait_end = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < wait_end {
+            let st_s = match evaluate_js_raw(mut b, sid.clone(), "document.readyState", 1_000u64) {
+                .Ok(v) => v,
+                .Err(_) => "\"loading\"",
+            }
+            if st_s.contains("complete") || st_s.contains("interactive") { break }
+            std.sys.Clock.sleep(std.time.millis(30i64))
+        }
+    } else {
+        return .Err(browser_err("failed", "A URL or navigation action is required"))
+    }
+    refresh_tab_meta(mut b, tab_id)
+    .Ok(())
+}
+
+pub struct OpenTabOutcome {
+    pub tab: PodBrowserTab
+    pub tabs: Vec<PodBrowserTab>
+}
+
+pub fn CdpBrowserPod.open_tab(
+    mut b: CdpBrowserPod,
+    url_opt: Option<str>,
+    app_id: str,
+    pinned: bool,
+    activate: bool,
+) -> Result<OpenTabOutcome, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let start_stops = b.stops
+    // Deduplicate existing Web App tab
+    if app_id.len() > 0u64 {
+        let _ = b.list_tabs()
+        for t in b.tabs {
+            if t.info.app_id == app_id {
+                return b.update_tab(t.info.tab_id, .Some(pinned), .Some(true))
+            }
+        }
+    }
+
+    let destination = match url_opt {
+        .Some(u) => match browser_navigation_url(u) {
+            .Ok(ok_u) => ok_u,
+            .Err(e) => return .Err(browser_err("failed", e)),
+        },
+        .None => "about:blank",
+    }
+
+    b.connect()?
+    if b.stops != start_stops { return .Err(browser_err("stopped", b.stop_reason.clone())) }
+    make_room_for_new_tab(mut b)
+
+    let context_id = ""
+    if b.cfg.is_blood_browser {
+        let ctx_res = cdp_cmd(mut b, "Target.createBrowserContext", "{\"disposeOnDetach\":true}", "", 10_000u64)?
+        let cb = std.bytes.of_str(ctx_res)
+        let cc = std.json.Cursor.new(cb.view_of())
+        context_id = cc.str_or("browserContextId", "") ?? ""
+    }
+
+    let ct_params = if context_id.len() > 0u64 {
+        "{\"url\":\"about:blank\",\"background\":${if activate { "false" } else { "true" }},\"browserContextId\":${std.json.encode(context_id.clone())}}"
+    } else {
+        "{\"url\":\"about:blank\",\"background\":${if activate { "false" } else { "true" }}}"
+    }
+    let ct_res = cdp_cmd(mut b, "Target.createTarget", ct_params, "", 15_000u64)?
+    let ctb = std.bytes.of_str(ct_res)
+    let ctc = std.json.Cursor.new(ctb.view_of())
+    let target_id = ctc.str_or("targetId", "") ?? ""
+    if target_id.len() == 0u64 {
+        return .Err(browser_err("failed", "Target.createTarget returned no targetId"))
+    }
+
+    let at_res = cdp_cmd(mut b, "Target.attachToTarget", "{\"targetId\":${std.json.encode(target_id.clone())},\"flatten\":true}", "", 15_000u64)
+    let session_id = match at_res {
+        .Ok(aj) => {
+            let ab = std.bytes.of_str(aj)
+            let ac = std.json.Cursor.new(ab.view_of())
+            ac.str_or("sessionId", "") ?? ""
+        }
+        .Err(e) => {
+            let _ = cdp_cmd(mut b, "Target.closeTarget", "{\"targetId\":${std.json.encode(target_id)}}", "", 3_000u64)
+            return .Err(e)
+        }
+    }
+
+    let tab_id = b.next_tab_id
+    b.next_tab_id += 1i64
+    let now_m = now_ms_clock()
+    b.tabs.push(LiveTab {
+        info: PodBrowserTab {
+            tab_id,
+            url: "about:blank",
+            title: "",
+            app_id: app_id.clone(),
+            pinned,
+            active: false,
+            agent_active: false,
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+        },
+        target_id: target_id.clone(),
+        session_id: session_id.clone(),
+        context_id,
+        used_at_ms: now_m,
+        main_frame_id: "",
+    })
+
+    let _ = cdp_cmd(mut b, "Page.enable", "{}", session_id.clone(), 10_000u64)?
+    if b.user_agent.len() > 0u64 {
+        let ua_p = "{\"userAgent\":${std.json.encode(b.user_agent.clone())}}"
+        let _ = cdp_cmd(mut b, "Network.setUserAgentOverride", ua_p.clone(), session_id.clone(), 5_000u64)
+        let _ = cdp_cmd(mut b, "Emulation.setUserAgentOverride", ua_p, session_id.clone(), 5_000u64)
+    }
+    let stealth = "{\"source\":\"Object.defineProperty(navigator, 'webdriver', { get: () => undefined });\"}"
+    let _ = cdp_cmd(mut b, "Page.addScriptToEvaluateOnNewDocument", stealth, session_id.clone(), 5_000u64)
+
+    if destination != "about:blank" {
+        if navigate_tab(mut b, tab_id, .Some(destination), .None, 15_000u64) is .Err(e) {
+            let _ = b.close_tab(tab_id)
+            return .Err(e)
+        }
+    }
+
+    b.last_used_ms = now_ms_clock()
+    b.update_tab(tab_id, .None, .Some(activate))
+}
+
+pub fn CdpBrowserPod.update_tab(
+    mut b: CdpBrowserPod,
+    tab_id: i64,
+    pinned: Option<bool>,
+    active: Option<bool>,
+) -> Result<OpenTabOutcome, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(idx) = find_tab_idx(b, tab_id) else {
+        return .Err(browser_err("no_tab", "No pod browser tab ${std.json.encode(tab_id)}. It may have been closed because it was not used for long: open the page again."))
+    }
+    if active is .Some(true) {
+        let tid = b.tabs[idx].target_id.clone()
+        b.tabs[idx].used_at_ms = now_ms_clock()
+        if b.transport is .Some(_) {
+            let _ = cdp_cmd(mut b, "Target.activateTarget", "{\"targetId\":${std.json.encode(tid)}}", "", 5_000u64)
+        }
+        for i in 0u64..b.tabs.len() {
+            b.tabs[i].info.active = b.tabs[i].info.tab_id == tab_id
+        }
+    } else if active is .Some(false) {
+        if find_tab_idx(b, tab_id) is .Some(i2) {
+            b.tabs[i2].info.active = false
+        }
+    }
+    if pinned is .Some(pv) {
+        if find_tab_idx(b, tab_id) is .Some(i2) {
+            b.tabs[i2].info.pinned = pv
+        }
+    }
+    let .Some(i3) = find_tab_idx(b, tab_id) else {
+        return .Err(browser_err("no_tab", "Browser tab is closed"))
+    }
+    .Ok(OpenTabOutcome { tab: b.tabs[i3].info.clone(), tabs: b.ordered_tabs() })
+}
+
+pub fn CdpBrowserPod.close_tab(
+    mut b: CdpBrowserPod,
+    tab_id: i64,
+) -> Result<(bool, Vec<PodBrowserTab>), BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(idx) = find_tab_idx(b, tab_id) else {
+        return .Ok((false, b.ordered_tabs()))
+    }
+    let target_id = b.tabs[idx].target_id.clone()
+    let ctx_id = b.tabs[idx].context_id.clone()
+    let was_active = b.tabs[idx].info.active
+    let ok = true
+    if b.transport is .Some(_) {
+        if cdp_cmd(mut b, "Target.closeTarget", "{\"targetId\":${std.json.encode(target_id)}}", "", 5_000u64) is .Ok(res_j) {
+            let rb = std.bytes.of_str(res_j)
+            let rc = std.json.Cursor.new(rb.view_of())
+            ok = rc.bool_or("success", true) ?? true
+        }
+        if ctx_id.len() > 0u64 {
+            let _ = cdp_cmd(mut b, "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(ctx_id)}}", "", 3_000u64)
+        }
+    }
+    let kept: Vec<LiveTab> = []
+    for i in 0u64..b.tabs.len() {
+        if b.tabs[i].info.tab_id != tab_id { kept.push(b.tabs[i].clone()) }
+    }
+    b.tabs = move kept
+    if was_active && b.tabs.len() > 0u64 {
+        let last = b.tabs.len() - 1u64
+        b.tabs[last].info.active = true
+    }
+    .Ok((ok, b.ordered_tabs()))
+}
+
+/// Emergency stop: closes every tab and verifies closure.
+pub fn CdpBrowserPod.stop_all(mut b: CdpBrowserPod, reason: str) -> Result<(), BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    b.stops += 1u64
+    b.stop_reason = if reason.len() > 0u64 { reason.clone() } else { "Browser actions stopped" }
+    if b.transport is .None {
+        b.tabs = []
+        return .Ok(())
+    }
+    let targets: Vec<(str, str)> = []
+    for t in b.tabs {
+        targets.push((t.target_id.clone(), t.context_id.clone()))
+    }
+    b.tabs = []
+    let failed: Vec<str> = []
+    for pair in targets {
+        let (tid, ctx_id) = pair
+        let closed_ok = match cdp_cmd(mut b, "Target.closeTarget", "{\"targetId\":${std.json.encode(tid.clone())}}", "", 5_000u64) {
+            .Ok(rj) => {
+                let rb = std.bytes.of_str(rj)
+                std.json.Cursor.new(rb.view_of()).bool_or("success", false) ?? false
+            }
+            .Err(_) => false,
+        }
+        if ctx_id.len() > 0u64 {
+            let _ = cdp_cmd(mut b, "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(ctx_id)}}", "", 2_000u64)
+        }
+        if !closed_ok { failed.push(tid.clone()) }
+    }
+    if failed.len() > 0u64 && b.transport is .Some(_) {
+        if cdp_cmd(mut b, "Target.getTargets", "{}", "", 5_000u64) is .Ok(tj) {
+            let tb = std.bytes.of_str(tj)
+            let tc = std.json.Cursor.new(tb.view_of())
+            let still_open: u64 = 0u64
+            if (try tc.field("targetInfos")) is .Ok(arr0) {
+                let arr = arr0
+                while true {
+                    let .Ok(.Some(ec)) = (try arr.next_elem()) else { break }
+                    let tid = ec.str_or("targetId", "") ?? ""
+                    for f in failed {
+                        if f == tid { still_open += 1u64; break }
+                    }
+                }
+            }
+            if still_open > 0u64 {
+                let s = if still_open == 1u64 { "" } else { "s" }
+                return .Err(browser_err("failed", "Agents were stopped, but ${std.json.encode(still_open)} browser tab${s} did not close"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Close Chromium if it has been idle longer than `cfg.idle_ms` with no active agent action.
+pub fn CdpBrowserPod.reap_if_idle(mut b: CdpBrowserPod) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if b.cfg.idle_ms == 0u64 || b.transport is .None { return false }
+    for t in b.tabs {
+        if t.info.agent_active { return false }
+    }
+    let elapsed = now_ms_clock() - b.last_used_ms
+    if elapsed >= b.cfg.idle_ms.to_i64() {
+        b.drop_transport()
+        return true
+    }
+    false
+}
+
+/// Check whether Blood Browser can display `tab_id` (waits up to `wait_ms` for load).
+pub fn CdpBrowserPod.check_public_page(
+    mut b: CdpBrowserPod,
+    tab_id: i64,
+    wait_ms: u64,
+) -> Result<Option<str>, BrowserError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let start_stops = b.stops
+    let .Some(idx) = find_tab_idx(b, tab_id) else {
+        return .Err(browser_err("no_tab", "Browser tab is closed"))
+    }
+    let sid = b.tabs[idx].session_id.clone()
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    while true {
+        if b.stops != start_stops { return .Err(browser_err("stopped", b.stop_reason.clone())) }
+        match evaluate_js_raw(mut b, sid.clone(), BROWSER_PAGE_FACTS_SCRIPT, 3_000u64) {
+            .Ok(fj) => {
+                let fb = std.bytes.of_str(fj)
+                let fc = std.json.Cursor.new(fb.view_of())
+                let facts = BrowserPageFacts {
+                    loaded: fc.bool_or("loaded", false) ?? false,
+                    status: fc.i64_or("status", 0i64) ?? 0i64,
+                    title: fc.str_or("title", "") ?? "",
+                    text: fc.i64_or("text", 0i64) ?? 0i64,
+                    picture: fc.bool_or("picture", false) ?? false,
+                    media: fc.bool_or("media", false) ?? false,
+                    challenge: fc.bool_or("challenge", false) ?? false,
+                }
+                if (facts.loaded && !browser_page_is_blank(facts.clone()))
+                    || browser_is_blocked_status(facts.status)
+                    || std.sys.Clock.now() >= deadline {
+                    refresh_tab_meta(mut b, tab_id)
+                    return .Ok(browser_why_not_blood(facts))
+                }
+            }
+            .Err(e) => {
+                if e.code == "no_tab" || e.code == "unavailable" || std.sys.Clock.now() >= deadline {
+                    return .Err(e)
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(150i64))
+    }
+    .Ok(.None)
+}
+
+/// Probe whether Chromium is still responsive after an action timeout; drops broken Chromium.
+priv fn probe_chromium_health(mut b: CdpBrowserPod) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if b.transport is .None || b.cfg.is_blood_browser { return }
+    if cdp_cmd(mut b, "Target.createTarget", "{\"url\":\"about:blank\",\"background\":true}", "", 5_000u64) is .Ok(res) {
+        let rb = std.bytes.of_str(res)
+        let tid = std.json.Cursor.new(rb.view_of()).str_or("targetId", "") ?? ""
+        if tid.len() > 0u64 {
+            let _ = cdp_cmd(mut b, "Target.closeTarget", "{\"targetId\":${std.json.encode(tid)}}", "", 3_000u64)
+        }
+    }
+}
+
+/// Execute any of the 13 `BrowserAction` kinds on `tab_id` (opening a blank tab when `tab_id` is None and no tab exists).
+pub fn CdpBrowserPod.action(
+    mut b: CdpBrowserPod,
+    request_id: str,
+    tab_id_opt: Option<i64>,
+    action_json: str,
+    timeout_ms: u64,
+) -> CdpActionResult needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let t0 = now_ms_clock()
+    let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { 15_000u64 }
+
+    let tab_id: i64 = match tab_id_opt {
+        .Some(tid) => {
+            if find_tab_idx(b, tid) is .None {
+                return CdpActionResult {
+                    ok: false, request_id: request_id.clone(), tab_id: tid,
+                    error: "No pod browser tab ${std.json.encode(tid)}. It may have been closed because it was not used for long: open the page again.",
+                    error_code: "no_tab", duration_ms: now_ms_clock() - t0,
+                }
+            }
+            tid
+        }
+        .None => {
+            let chosen: Option<i64> = .None
+            for t in b.tabs {
+                if t.info.active { chosen = .Some(t.info.tab_id); break }
+            }
+            if chosen is .None && b.tabs.len() > 0u64 {
+                chosen = .Some(b.tabs[b.tabs.len() - 1u64].info.tab_id)
+            }
+            match chosen {
+                .Some(cid) => cid,
+                .None => {
+                    match b.open_tab(.None, "", false, true) {
+                        .Ok(opened) => opened.tab.tab_id,
+                        .Err(e) => {
+                            return CdpActionResult {
+                                ok: false, request_id: request_id.clone(), tab_id: 0i64,
+                                error: e.message, error_code: e.code, duration_ms: now_ms_clock() - t0,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(idx0) = find_tab_idx(b, tab_id) else {
+        return CdpActionResult { ok: false, request_id: request_id.clone(), tab_id, error: "Browser tab is closed", error_code: "no_tab", duration_ms: now_ms_clock() - t0 }
+    }
+    if b.tabs[idx0].info.agent_active {
+        return CdpActionResult { ok: false, request_id: request_id.clone(), tab_id, error: "Another agent action is active on this tab", error_code: "failed", duration_ms: now_ms_clock() - t0 }
+    }
+    b.tabs[idx0].info.agent_active = true
+    let sid = b.tabs[idx0].session_id.clone()
+
+    let ab = std.bytes.of_str(action_json)
+    let ac = std.json.Cursor.new(ab.view_of())
+    let kind = ac.str_or("kind", "") ?? ""
+
+    let out = CdpActionResult { ok: true, request_id: request_id.clone(), tab_id }
+    let deadline_ms = t0 + eff_timeout.to_i64()
+
+    // Blood Browser password-field guard
+    if b.cfg.is_blood_browser && (kind == "type" || kind == "press") {
+        let ref_s = ac.str_or("ref", "") ?? ""
+        let expr = if ref_s.len() > 0u64 { browser_find_ref(ref_s, BROWSER_IS_PASSWORD_BODY) } else { BROWSER_FOCUS_IS_PASSWORD }
+        if evaluate_js_raw(mut b, sid.clone(), expr, 3_000u64) is .Ok(pw_v) {
+            if pw_v == "true" {
+                if find_tab_idx(b, tab_id) is .Some(ic) { b.tabs[ic].info.agent_active = false }
+                return CdpActionResult {
+                    ok: false, request_id: request_id.clone(), tab_id,
+                    error: "This is a password field in Blood Browser, whose encryption is unaudited. Open the page with mode managed-pod or user-chrome to sign in.",
+                    error_code: "failed", duration_ms: now_ms_clock() - t0,
+                }
+            }
+        }
+    }
+
+    let step_err: Option<BrowserError> = .None
+    if kind == "snapshot_aria" {
+        match evaluate_js_raw(mut b, sid.clone(), BROWSER_SNAPSHOT_SCRIPT, eff_timeout) {
+            .Ok(raw_v) => {
+                let vb = std.bytes.of_str(raw_v)
+                out.aria_snapshot = std.json.Cursor.new(vb.view_of()).as_str() ?? ""
+            }
+            .Err(e) => { step_err = .Some(e) }
+        }
+    } else if kind == "click" || kind == "hover" {
+        let ref_s = ac.str_or("ref", "") ?? ""
+        match evaluate_js_raw(mut b, sid.clone(), browser_find_ref(ref_s, BROWSER_CLICK_POINT_BODY), eff_timeout) {
+            .Ok(pt_j) => {
+                let pb = std.bytes.of_str(pt_j)
+                let pc = std.json.Cursor.new(pb.view_of())
+                let px = cursor_f64_field(pc, "x", 0.0)
+                let py = cursor_f64_field(pc, "y", 0.0)
+                let move_p = "{\"x\":${std.json.encode(px)},\"y\":${std.json.encode(py)},\"type\":\"mouseMoved\",\"button\":\"none\",\"buttons\":0}"
+                if cdp_cmd(mut b, "Input.dispatchMouseEvent", move_p, sid.clone(), eff_timeout) is .Err(e) {
+                    step_err = .Some(e)
+                } else if kind == "click" {
+                    let down_p = "{\"x\":${std.json.encode(px)},\"y\":${std.json.encode(py)},\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":1,\"buttons\":1}"
+                    let up_p = "{\"x\":${std.json.encode(px)},\"y\":${std.json.encode(py)},\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1,\"buttons\":0}"
+                    if cdp_cmd(mut b, "Input.dispatchMouseEvent", down_p, sid.clone(), eff_timeout) is .Err(e) {
+                        step_err = .Some(e)
+                    } else if cdp_cmd(mut b, "Input.dispatchMouseEvent", up_p, sid.clone(), eff_timeout) is .Err(e) {
+                        step_err = .Some(e)
+                    }
+                }
+            }
+            .Err(e) => { step_err = .Some(e) }
+        }
+    } else if kind == "dialog" {
+        let accept = ac.bool_or("accept", true) ?? true
+        let has_prompt = (try ac.field("promptText")) is .Ok(_)
+        let ptxt = ac.str_or("promptText", "") ?? ""
+        let dp = if has_prompt {
+            "{\"accept\":${if accept { "true" } else { "false" }},\"promptText\":${std.json.encode(ptxt)}}"
+        } else {
+            "{\"accept\":${if accept { "true" } else { "false" }}}"
+        }
+        if cdp_cmd(mut b, "Page.handleJavaScriptDialog", dp, sid.clone(), eff_timeout) is .Err(e) {
+            step_err = .Some(browser_err("failed", "No JavaScript dialog is open on this tab (${e.message})"))
+        }
+    } else if kind == "type" {
+        let ref_s = ac.str_or("ref", "") ?? ""
+        let txt = ac.str_or("text", "") ?? ""
+        let submit = ac.bool_or("submit", false) ?? false
+        if evaluate_js_raw(mut b, sid.clone(), browser_find_ref(ref_s, BROWSER_TYPE_PREPARE_BODY), eff_timeout) is .Err(e) {
+            step_err = .Some(e)
+        } else {
+            if txt.len() > 0u64 {
+                if cdp_cmd(mut b, "Input.insertText", "{\"text\":${std.json.encode(txt)}}", sid.clone(), eff_timeout) is .Err(e) {
+                    step_err = .Some(e)
+                }
+            } else {
+                if browser_key_chord_events("Backspace", 0i64) is .Ok(kevs) {
+                    for kev in kevs {
+                        if cdp_cmd(mut b, "Input.dispatchKeyEvent", kev, sid.clone(), eff_timeout) is .Err(e) {
+                            step_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+            }
+            if step_err is .None && submit {
+                if browser_key_chord_events("Enter", 0i64) is .Ok(kevs) {
+                    for kev in kevs {
+                        if cdp_cmd(mut b, "Input.dispatchKeyEvent", kev, sid.clone(), eff_timeout) is .Err(e) {
+                            step_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    } else if kind == "select" {
+        let ref_s = ac.str_or("ref", "") ?? ""
+        let val = ac.str_or("value", "") ?? ""
+        if evaluate_js_raw(mut b, sid.clone(), browser_find_ref(ref_s, browser_dom_select_body(val)), eff_timeout) is .Err(e) {
+            step_err = .Some(e)
+        }
+    } else if kind == "press" {
+        let ref_s = ac.str_or("ref", "") ?? ""
+        let key_s = ac.str_or("key", "") ?? ""
+        let mods = ac.i64_or("modifiers", 0i64) ?? 0i64
+        if ref_s.len() > 0u64 {
+            if evaluate_js_raw(mut b, sid.clone(), browser_find_ref(ref_s, BROWSER_FOCUS_REF_BODY), eff_timeout) is .Err(e) {
+                step_err = .Some(e)
+            }
+        }
+        if step_err is .None {
+            match browser_key_chord_events(key_s, mods) {
+                .Ok(kevs) => {
+                    for kev in kevs {
+                        if cdp_cmd(mut b, "Input.dispatchKeyEvent", kev, sid.clone(), eff_timeout) is .Err(e) {
+                            step_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+                .Err(e) => { step_err = .Some(browser_err("failed", e)) }
+            }
+        }
+    } else if kind == "scroll" {
+        let dir = ac.str_or("direction", "down") ?? "down"
+        let amt = ac.i64_or("amount", 400i64) ?? 400i64
+        let sx = if dir == "left" { 0i64 - amt } else if dir == "right" { amt } else { 0i64 }
+        let sy = if dir == "up" { 0i64 - amt } else if dir == "down" { amt } else { 0i64 }
+        if evaluate_js_raw(mut b, sid.clone(), "window.scrollBy(${std.json.encode(sx)}, ${std.json.encode(sy)})", eff_timeout) is .Err(e) {
+            step_err = .Some(e)
+        }
+    } else if kind == "wait" {
+        let wait_text = ac.str_or("text", "") ?? ""
+        let wait_ms = ac.i64_or("ms", 500i64) ?? 500i64
+        if wait_text.len() > 0u64 {
+            let w_end = if wait_ms > 0i64 && (t0 + wait_ms) < deadline_ms { t0 + wait_ms } else { deadline_ms }
+            let expr = "document.body?.innerText.includes(${std.json.encode(wait_text)}) ?? false"
+            let found = false
+            while now_ms_clock() < w_end {
+                match evaluate_js_raw(mut b, sid.clone(), expr.clone(), 2_000u64) {
+                    .Ok(v) => { if v == "true" { found = true; break } }
+                    .Err(e) => { step_err = .Some(e); break }
+                }
+                std.sys.Clock.sleep(std.time.millis(100i64))
+            }
+            if !found && step_err is .None {
+                step_err = .Some(browser_err("timeout", "Timed out waiting for browser text"))
+            }
+        } else {
+            let cap_ms = if wait_ms > 0i64 { wait_ms } else { 500i64 }
+            let rem = deadline_ms - now_ms_clock()
+            let actual = if cap_ms < rem { cap_ms } else if rem > 0i64 { rem } else { 0i64 }
+            if actual > 0i64 { std.sys.Clock.sleep(std.time.millis(actual)) }
+        }
+    } else if kind == "navigate" {
+        let nav_u = ac.str_or("url", "") ?? ""
+        if navigate_tab(mut b, tab_id, .Some(nav_u), .None, eff_timeout) is .Err(e) {
+            step_err = .Some(e)
+        }
+    } else if kind == "go_back" {
+        if navigate_tab(mut b, tab_id, .None, .Some("back"), eff_timeout) is .Err(e) { step_err = .Some(e) }
+    } else if kind == "go_forward" {
+        if navigate_tab(mut b, tab_id, .None, .Some("forward"), eff_timeout) is .Err(e) { step_err = .Some(e) }
+    } else if kind == "reload" {
+        if navigate_tab(mut b, tab_id, .None, .Some("reload"), eff_timeout) is .Err(e) { step_err = .Some(e) }
+    } else if kind == "screenshot" {
+        let full_page = ac.bool_or("fullPage", false) ?? false
+        match cdp_cmd(mut b, "Page.getLayoutMetrics", "{}", sid.clone(), eff_timeout) {
+            .Ok(mj) => {
+                let mb = std.bytes.of_str(mj)
+                let mc = std.json.Cursor.new(mb.view_of())
+                let cw = cursor_nested_f64(mc, "contentSize", "width", 1280.0)
+                let css_w = cursor_nested_f64(mc, "cssContentSize", "width", 1280.0)
+                let css_h = cursor_nested_f64(mc, "cssContentSize", "height", 800.0)
+                let px = cursor_nested_f64(mc, "cssVisualViewport", "pageX", 0.0)
+                let py = cursor_nested_f64(mc, "cssVisualViewport", "pageY", 0.0)
+                let vw = cursor_nested_f64(mc, "cssVisualViewport", "clientWidth", 1280.0)
+                let vh = cursor_nested_f64(mc, "cssVisualViewport", "clientHeight", 800.0)
+                let sc = cursor_nested_f64(mc, "cssVisualViewport", "scale", 1.0)
+                let zm = cursor_nested_f64(mc, "cssVisualViewport", "zoom", 1.0)
+                let cap_params = browser_screenshot_params_json(cw, css_w, css_h, px, py, vw, vh, sc, zm, full_page)
+                match cdp_cmd(mut b, "Page.captureScreenshot", cap_params, sid.clone(), eff_timeout) {
+                    .Ok(sj) => {
+                        let sb = std.bytes.of_str(sj)
+                        out.screenshot_mime = "image/jpeg"
+                        out.screenshot_base64 = std.json.Cursor.new(sb.view_of()).str_or("data", "") ?? ""
+                    }
+                    .Err(e) => { step_err = .Some(e) }
+                }
+            }
+            .Err(e) => { step_err = .Some(e) }
+        }
+    } else {
+        step_err = .Some(browser_err("failed", "Unsupported browser action kind: ${kind}"))
+    }
+
+    if find_tab_idx(b, tab_id) is .Some(i_end) {
+        b.tabs[i_end].info.agent_active = false
+        b.tabs[i_end].used_at_ms = now_ms_clock()
+        out.url = b.tabs[i_end].info.url.clone()
+        out.title = b.tabs[i_end].info.title.clone()
+    }
+    b.last_used_ms = now_ms_clock()
+    out.duration_ms = now_ms_clock() - t0
+
+    if step_err is .Some(e) {
+        if e.code == "timeout" && kind != "wait" {
+            probe_chromium_health(mut b)
+        }
+        out.ok = false
+        out.error = e.message
+        out.error_code = e.code
+    }
+    out
+}
+
+priv fn cursor_f64_field(c: std.json.Cursor, field_key: str, fallback: f64) -> f64 {
+    let .Ok(fc) = (try c.field(field_key)) else { return fallback }
+    let .Ok(raw) = (try fc.raw()) else { return fallback }
+    let .Ok(s) = (try std.text.from_utf8_slice(raw)) else { return fallback }
+    match (try std.json.decode<f64>(s)) {
+        .Ok(v) => v,
+        .Err(_) => fallback,
+    }
+}
+
+priv fn cursor_nested_f64(c: std.json.Cursor, obj_key: str, field_key: str, fallback: f64) -> f64 {
+    let .Ok(sub) = (try c.field(obj_key)) else { return fallback }
+    cursor_f64_field(sub, field_key, fallback)
+}
+
+pub fn CdpBrowserPod.stop(mut b: CdpBrowserPod) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    b.stopping = true
+    b.drop_transport()
+}
+
+pub fn CdpBrowserPod.dispose(move b: CdpBrowserPod) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let mut_b = move b
+    mut_b.stop()
+    let CdpBrowserPod {
+        cfg: _,
+        transport,
+        tabs: _,
+        downloads: _,
+        next_tab_id: _,
+        user_agent: _,
+        stops: _,
+        stop_reason: _,
+        stopping: _,
+        last_used_ms: _,
+        cached_detection: _,
+    } = move mut_b
+    match move transport {
+        .Some(tr) => tr.close(),
+        .None => {}
+    }
+}

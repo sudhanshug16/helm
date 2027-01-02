@@ -1,0 +1,503 @@
+namespace helmd_connect
+
+// ============================================================================
+// In-page JS fragments, CDP key/screenshot helpers, URL validation, public-page
+// rules, and output compaction — exact wire parity with:
+//   - apps/desktop/ardia-plugin/src/shared/{action-scripts,agent-screenshot,aria-snapshot,cdp-input}.ts
+//   - packages/daemon/src/browser/{cdp-browser,public-page}.ts
+//   - packages/daemon/src/agents/tools.ts
+// ============================================================================
+
+pub const BROWSER_MAX_TABS: u64 = 20u64
+pub const BROWSER_COMPACT_TEXT_CHARS: u64 = 140u64
+pub const BROWSER_COMPACT_URL_CHARS: u64 = 160u64
+pub const BROWSER_ARIA_SNAPSHOT_CHARS: u64 = 24_000u64
+pub const BROWSER_MAX_DOWNLOADS: u64 = 64u64
+pub const BROWSER_MAX_DOWNLOAD_BYTES: u64 = 104_857_600u64 // 100 MiB safety cap
+
+pub const BROWSER_MAY_HAVE_WORKED: str = "It may have worked all the same: look at the page before you do it again."
+
+pub const BROWSER_BLOOD_NOTE: str = "This tab is in Blood Browser: signed out, sharing no cookies with any other tab, and gone when it closes. Its encryption is unaudited, so never type a password or secret here. Pass this tabId to act in it."
+
+pub const BROWSER_RETIRED_EXTENSION: str = "Helm no longer has a Chrome extension. Remove it: agents use the tabs of the Ardia browser."
+
+pub const BROWSER_NOT_CONNECTED: str = "Ardia is not connected, so there is no browser signed in as the owner. The owner has to open Ardia with Helm turned on in its Settings › Plugins. Pages that need no login work with mode managed-pod."
+
+pub const BROWSER_IS_PASSWORD_BODY: str = "return el.type === 'password';"
+
+pub const BROWSER_FOCUS_IS_PASSWORD: str = "(() => { let el = document.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; return el?.type === 'password'; })()"
+
+pub const BROWSER_CLICK_POINT_BODY: str = """
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) throw new Error('Element is not visible.');
+  const vw = innerWidth, vh = innerHeight;
+  if (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh) throw new Error('Element is outside the viewport.');
+  const clamp = (v, max) => Math.min(Math.max(v, 0), Math.max(0, max - 1));
+  const left = Math.max(0, rect.left), right = Math.min(vw, rect.right);
+  const top = Math.max(0, rect.top), bottom = Math.min(vh, rect.bottom);
+  const point = { x: clamp((left + right) / 2, vw), y: clamp((top + bottom) / 2, vh) };
+  return point;
+"""
+
+pub const BROWSER_FOCUS_REF_BODY: str = """
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  el.focus();
+  if (document.activeElement !== el && !el.contains(document.activeElement)) throw new Error('Element cannot be focused.');
+"""
+
+pub const BROWSER_TYPE_PREPARE_BODY: str = """
+  if (el instanceof HTMLSelectElement) throw new Error('Element is a <select> dropdown. Use action kind "select" instead of "type".');
+  el.focus();
+  if (document.activeElement !== el) throw new Error('Element cannot be focused.');
+  if (el.isContentEditable) {
+    getSelection().selectAllChildren(el);
+  } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    if (el.disabled || el.readOnly) throw new Error('Element is read-only.');
+    el.select();
+  } else {
+    throw new Error('Element is not editable.');
+  }
+"""
+
+pub fn browser_find_ref(ref_id: str, body: str) -> str {
+    let rj = std.json.encode(ref_id)
+    "(() => {\n  const el = document.querySelector('[data-helm-ref=' + CSS.escape(${rj}) + ']');\n  if (!el) throw new Error('Unknown ref. Take a fresh ARIA snapshot.');\n  ${body}\n})()"
+}
+
+pub fn browser_dom_select_body(value: str) -> str {
+    let vj = std.json.encode(value)
+    "  if (!(el instanceof HTMLSelectElement)) throw new Error('Element is not a select dropdown.');\n  if (el.disabled) throw new Error('Select element is disabled.');\n  const wanted = ${vj};\n  const trimmed = wanted.trim(), lower = trimmed.toLowerCase();\n  const options = Array.from(el.options).filter((o) => !o.disabled);\n  const text = (o) => (o.textContent || '').replace(/\\s+/g, ' ').trim();\n  const label = (o) => (o.label || '').replace(/\\s+/g, ' ').trim();\n  const match = options.find((o) => o.value === wanted)\n    || options.find((o) => text(o) === trimmed || label(o) === trimmed)\n    || options.find((o) => [o.value.trim(), text(o), label(o)].some((s) => s.toLowerCase() === lower));\n  if (!match) {\n    const names = options.slice(0, 25).map((o) => {\n      const name = label(o) || text(o);\n      return JSON.stringify(name) + (o.value !== name ? ' (value ' + JSON.stringify(o.value) + ')' : '');\n    });\n    const more = options.length > 25 ? ', … (+' + (options.length - 25) + ' more)' : '';\n    throw new Error('No enabled option matches ' + JSON.stringify(wanted) + '. Available options: ' + (names.join(', ') || '(none)') + more + '.');\n  }\n  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });\n  el.focus({ preventScroll: true });\n  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;\n  if (setter) setter.call(el, match.value); else el.value = match.value;\n  match.selected = true;\n  el.dispatchEvent(new Event('input', { bubbles: true }));\n  el.dispatchEvent(new Event('change', { bubbles: true }));\n  return { value: match.value, label: label(match) || text(match) };\n"
+}
+
+pub const BROWSER_SNAPSHOT_SCRIPT: str = r#"(() => {
+  const interactive = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=combobox],[role=textbox],[contenteditable=true]';
+  const structural = 'h1,h2,h3,h4,h5,h6,main,nav,header,footer,form,dialog,[role=dialog],[role=alert],label,p,li,img[alt]';
+  const roleOf = (el) => el.getAttribute('role') || ({A:'link',BUTTON:'button',INPUT:(el.type==='checkbox'?'checkbox':el.type==='radio'?'radio':el.type==='submit'||el.type==='button'?'button':'textbox'),SELECT:'combobox',TEXTAREA:'textbox',SUMMARY:'button',H1:'heading',H2:'heading',H3:'heading',H4:'heading',H5:'heading',H6:'heading',MAIN:'main',NAV:'navigation',HEADER:'banner',FOOTER:'contentinfo',FORM:'form',DIALOG:'dialog',LABEL:'label',P:'paragraph',LI:'listitem',IMG:'img'})[el.tagName] || el.tagName.toLowerCase();
+  const offscreen = (r) => r.right <= 0 || r.left >= innerWidth || r.bottom <= 0 || r.top >= innerHeight;
+  const inFixed = (el) => { for (let n = el; n && n !== document.documentElement; n = n.parentElement) if (getComputedStyle(n).position === 'fixed') return true; return false; };
+  const visible = (el) => {
+    const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    if (!(r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0')) return false;
+    if (el.closest('[inert], [aria-hidden="true"], dialog:not([open])')) return false;
+    return !(offscreen(r) && inFixed(el));
+  };
+  const hrefOf = (el) => {
+    if (el.tagName !== 'A' || !el.hasAttribute('href')) return '';
+    const raw = el.getAttribute('href').trim();
+    if (!raw || raw === '#' || /^javascript:/i.test(raw)) return '';
+    let u; try { u = new URL(el.href); } catch { return ''; }
+    const same = u.origin === location.origin && (u.protocol === 'http:' || u.protocol === 'https:');
+    return (same ? u.pathname + u.search : u.href).slice(0, 120);
+  };
+  const buttonLabel = (el) => el.tagName === 'INPUT' && ['submit', 'reset', 'button'].includes(el.type) ? el.value : '';
+  const nameOf = (el) => (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder') || (el.labels && el.labels[0] && el.labels[0].innerText) || (el.tagName === 'SELECT' ? '' : el.innerText) || buttonLabel(el) || '').replace(/\s+/g,' ').trim().slice(0,120);
+  const optionText = (o) => ((o.label || o.textContent || '') + '').replace(/\s+/g,' ').trim();
+  const selectInfo = (el) => {
+    let out = '';
+    const all = Array.from(el.options || []);
+    const current = all.find((o) => o.selected);
+    const card = /(^|\s)(one-time-code|cc-[a-z-]+)(\s|$)/i.test(el.getAttribute('autocomplete') || '');
+    if (current && !card) { const v = optionText(current) || current.value; if (v) out += ' [value=' + JSON.stringify(v.slice(0, 120)) + ']'; }
+    const seen = new Set(), names = [];
+    for (const o of all) { if (o.disabled) continue; const t = (optionText(o) || o.value || '').slice(0, 80); if (t && !seen.has(t)) { seen.add(t); names.push(t); } }
+    if (!names.length) return out;
+    let shown = [], len = 0;
+    for (const t of names) { if (shown.length >= 20 || (shown.length && len + t.length + 2 > 280)) break; shown.push(t); len += t.length + 2; }
+    const rest = names.length - shown.length;
+    return out + ' [options=' + JSON.stringify(shown.join(', ') + (rest ? ', … (+' + rest + ' more)' : '')) + ']';
+  };
+  document.querySelectorAll('[data-helm-ref]').forEach(e => e.removeAttribute('data-helm-ref'));
+  const lines = []; let n = 0;
+  for (const el of document.querySelectorAll(interactive + ',' + structural)) {
+    if (!visible(el)) continue;
+    const isInteractive = el.matches(interactive);
+    const name = nameOf(el);
+    if (!isInteractive && !name) continue;
+    let line = '- ' + roleOf(el) + (name ? ' ' + JSON.stringify(name) : '');
+    if (isInteractive) { const ref = 'e' + (++n); el.setAttribute('data-helm-ref', ref); line += ' [ref=' + ref + ']'; }
+    const href = hrefOf(el);
+    if (href) line += ' [href=' + JSON.stringify(href) + ']';
+    if (el.tagName === 'SELECT') line += selectInfo(el);
+    if (el.tagName.match(/^H[1-6]$/)) line += ' [level=' + el.tagName[1] + ']';
+    if (el.checked) line += ' [checked]';
+    if (el.disabled) line += ' [disabled]';
+    lines.push(line);
+    if (lines.length >= 1500) break;
+  }
+  return lines.join('\n');
+})()"#
+
+pub const BROWSER_PAGE_FACTS_SCRIPT: str = r#"(() => {
+  const all = (selector) => [...document.querySelectorAll(selector)];
+  return {
+    loaded: document.readyState === 'complete',
+    status: performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0,
+    title: document.title,
+    text: (document.body?.innerText ?? '').trim().length,
+    picture: all('img, svg, canvas, iframe, object, embed').some((el) => el.getBoundingClientRect().width > 20),
+    media: all('video, audio').some((el) => !(el.autoplay && el.muted)),
+    challenge: all('iframe').some((el) => /captcha|challenges\.cloudflare\.com/i.test(el.src)),
+  };
+})()"#
+
+pub struct BrowserPageFacts {
+    pub loaded: bool
+    pub status: i64
+    pub title: str
+    pub text: i64
+    pub picture: bool
+    pub media: bool
+    pub challenge: bool
+}
+
+pub fn browser_page_is_blank(p: BrowserPageFacts) -> bool {
+    p.text == 0i64 && !p.picture && !p.media
+}
+
+pub fn browser_is_blocked_status(status: i64) -> bool {
+    status == 403i64 || status == 429i64 || status == 503i64
+}
+
+fn title_is_challenge(title: str) -> bool {
+    let low = std.text.ascii_lower_str(title.trim().clone())
+    low.starts_with("just a moment")
+        || low.starts_with("attention required")
+        || low.starts_with("access denied")
+        || low.starts_with("verify that you are")
+        || low.starts_with("verify you are")
+        || low.starts_with("verifying that you are")
+        || low.starts_with("verifying you are")
+        || low.starts_with("are you a human")
+        || low.starts_with("are you human")
+        || low.starts_with("are you a robot")
+        || low.starts_with("are you robot")
+        || low.starts_with("one more step")
+}
+
+/// Exact parity with `whyNotBlood(page)` in `packages/daemon/src/browser/public-page.ts`.
+pub fn browser_why_not_blood(p: BrowserPageFacts) -> Option<str> {
+    if browser_is_blocked_status(p.status) {
+        return .Some("the site refused it (HTTP ${std.json.encode(p.status)})")
+    }
+    if title_is_challenge(p.title.clone()) || (p.challenge && p.text < 600i64) {
+        return .Some("the site asks for proof of a human visitor")
+    }
+    if browser_page_is_blank(p.clone()) {
+        return .Some("the page stayed blank in it")
+    }
+    if p.media {
+        return .Some("the page has audio or video, which it can't play")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// URL validation & normalization
+// ---------------------------------------------------------------------------
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 43u8 || b == 45u8 || b == 46u8
+}
+
+fn has_host_with_port(s: str) -> bool {
+    let n = s.len()
+    let colon: Option<u64> = .None
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 47u8 { return false }
+        if b == 58u8 { colon = .Some(i); break }
+    }
+    let .Some(cpos) = colon else { return false }
+    if cpos == 0u64 || cpos + 1u64 >= n { return false }
+    let p = cpos + 1u64
+    let digits: u64 = 0u64
+    while p < n && is_ascii_digit(s.byte(p)) {
+        digits += 1u64
+        p += 1u64
+    }
+    if digits == 0u64 { return false }
+    if p == n { return true }
+    let nxt = s.byte(p)
+    nxt == 47u8 || nxt == 63u8 || nxt == 35u8
+}
+
+fn has_explicit_scheme(s: str) -> bool {
+    let n = s.len()
+    if n < 2u64 || !is_ascii_alpha(s.byte(0u64)) { return false }
+    for i in 1u64..n {
+        let b = s.byte(i)
+        if b == 58u8 { return true }
+        if !is_scheme_char(b) { return false }
+    }
+    false
+}
+
+/// Exact parity with `navigationUrl(raw)` in `cdp-browser.ts`.
+pub fn browser_navigation_url(raw: str) -> Result<str, str> {
+    let input = raw.trim().clone()
+    if input.len() == 0u64 {
+        return .Err("Browser tabs require an HTTP or HTTPS URL")
+    }
+    if input == "about:blank" {
+        return .Ok("about:blank")
+    }
+    let low = std.text.ascii_lower_str(input.clone())
+    if low.starts_with("file:") || low.starts_with("javascript:") || low.starts_with("data:") {
+        return .Err("Browser tabs require an HTTP or HTTPS URL")
+    }
+    let with_scheme = if has_explicit_scheme(input.clone()) && !has_host_with_port(input.clone()) {
+        input.clone()
+    } else {
+        "https://${input}"
+    }
+    let wlow = std.text.ascii_lower_str(with_scheme.clone())
+    if !wlow.starts_with("http://") && !wlow.starts_with("https://") {
+        return .Err("Browser tabs require an HTTP or HTTPS URL")
+    }
+    let rest_start: u64 = if wlow.starts_with("https://") { 8u64 } else { 7u64 }
+    if with_scheme.len() <= rest_start {
+        return .Err("Browser tabs require an HTTP or HTTPS URL")
+    }
+    // Reject spaces/control characters in authority/host (matching JS `new URL()`)
+    let host_end = with_scheme.len()
+    for i in rest_start..with_scheme.len() {
+        let b = with_scheme.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { host_end = i; break }
+        if b <= 32u8 || b == 127u8 {
+            return .Err("Browser tabs require an HTTP or HTTPS URL")
+        }
+    }
+    if host_end <= rest_start {
+        return .Err("Browser tabs require an HTTP or HTTPS URL")
+    }
+    .Ok(with_scheme)
+}
+
+/// Normalization used by `ArdiaHub.openTab` (localhost / 127.* -> http://, others -> https://).
+pub fn browser_ardia_url(raw: str) -> str {
+    let input = raw.trim().clone()
+    if input.len() == 0u64 { return "" }
+    if has_explicit_scheme(input.clone()) && !has_host_with_port(input.clone()) {
+        return input
+    }
+    let low = std.text.ascii_lower_str(input.clone())
+    if low.starts_with("localhost") || low.starts_with("127.") || low.starts_with("[") {
+        return "http://${input}"
+    }
+    "https://${input}"
+}
+
+// ---------------------------------------------------------------------------
+// CDP keyboard chord builder (parity with apps/desktop/ardia-plugin/src/shared/cdp-input.ts)
+// ---------------------------------------------------------------------------
+
+fn modifier_bit(name: str) -> Option<i64> {
+    if name == "Alt" { return .Some(1i64) }
+    if name == "Control" || name == "Ctrl" { return .Some(2i64) }
+    if name == "Meta" { return .Some(4i64) }
+    if name == "Shift" { return .Some(8i64) }
+    .None
+}
+
+fn named_key_code(key: str) -> Option<i64> {
+    if key == "Backspace" { return .Some(8i64) }
+    if key == "Tab" { return .Some(9i64) }
+    if key == "Enter" { return .Some(13i64) }
+    if key == "Shift" { return .Some(16i64) }
+    if key == "Control" { return .Some(17i64) }
+    if key == "Alt" { return .Some(18i64) }
+    if key == "Escape" { return .Some(27i64) }
+    if key == " " { return .Some(32i64) }
+    if key == "PageUp" { return .Some(33i64) }
+    if key == "PageDown" { return .Some(34i64) }
+    if key == "End" { return .Some(35i64) }
+    if key == "Home" { return .Some(36i64) }
+    if key == "ArrowLeft" { return .Some(37i64) }
+    if key == "ArrowUp" { return .Some(38i64) }
+    if key == "ArrowRight" { return .Some(39i64) }
+    if key == "ArrowDown" { return .Some(40i64) }
+    if key == "Insert" { return .Some(45i64) }
+    if key == "Delete" { return .Some(46i64) }
+    if key == "Meta" { return .Some(91i64) }
+    if key.len() == 1u64 {
+        let b = key.byte(0u64)
+        if b >= 97u8 && b <= 122u8 { return .Some((b - 32u8).to_i64()) }
+        if (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) { return .Some(b.to_i64()) }
+    }
+    if key.starts_with("F") && key.len() >= 2u64 && key.len() <= 3u64 {
+        let rest = key[1u64..key.len()].clone()
+        let fn_opt: Option<i64> = try std.num.parse_i64(rest)
+        if fn_opt is .Some(fn_num) {
+            if fn_num >= 1i64 && fn_num <= 12i64 {
+                return .Some(111i64 + fn_num)
+            }
+        }
+    }
+    .None
+}
+
+fn cdp_dom_code(key: str) -> str {
+    if key == " " { return "Space" }
+    if key.len() == 1u64 {
+        let b = key.byte(0u64)
+        if b >= 97u8 && b <= 122u8 {
+            let up = std.text.upper(key.clone())
+            return "Key${up}"
+        }
+        if b >= 65u8 && b <= 90u8 { return "Key${key}" }
+        if b >= 48u8 && b <= 57u8 { return "Digit${key}" }
+    }
+    if modifier_bit(key.clone()) is .Some(_) { return "${key}Left" }
+    key.clone()
+}
+
+fn build_key_event_json(is_up: bool, key: str, modifiers: i64) -> str {
+    let has_text = !is_up && (modifiers & 7i64) == 0i64 && (key == "Enter" || key.len() == 1u64)
+    let ev_type = if is_up { "keyUp" } else if has_text { "keyDown" } else { "rawKeyDown" }
+    let code = cdp_dom_code(key.clone())
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"type\":${std.json.encode(ev_type)},\"key\":${std.json.encode(key.clone())},\"code\":${std.json.encode(code)}")
+    if has_text {
+        let txt = if key == "Enter" { "\r" } else { key.clone() }
+        out.push_str(",\"text\":${std.json.encode(txt)}")
+    }
+    if named_key_code(key) is .Some(vk) {
+        out.push_str(",\"windowsVirtualKeyCode\":${std.json.encode(vk)}")
+    }
+    out.push_str(",\"modifiers\":${std.json.encode(modifiers)}}")
+    std.text.from_utf8_slice(out.view_of()) ?? "{}"
+}
+
+/// Returns the `[down, up]` CDP `Input.dispatchKeyEvent` JSON parameter payloads for a key chord.
+pub fn browser_key_chord_events(chord: str, initial_modifiers: i64) -> Result<Vec<str>, str> {
+    let mods = initial_modifiers
+    let key = ""
+    if chord == "+" {
+        key = "+"
+    } else {
+        let parts = chord.split("+")
+        if parts.len() == 0u64 {
+            key = "+"
+        } else {
+            let last_idx = parts.len() - 1u64
+            let raw_last = parts[last_idx].clone()
+            key = if raw_last.len() > 0u64 { raw_last } else { "+" }
+            for i in 0u64..last_idx {
+                let mp = parts[i].clone()
+                match modifier_bit(mp.clone()) {
+                    .Some(bit) => { mods = mods | bit }
+                    .None => { return .Err("Unknown key modifier: ${mp}") }
+                }
+            }
+        }
+    }
+    .Ok([build_key_event_json(false, key.clone(), mods), build_key_event_json(true, key, mods)])
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot parameters (parity with apps/desktop/ardia-plugin/src/shared/agent-screenshot.ts)
+// ---------------------------------------------------------------------------
+
+pub fn browser_screenshot_params_json(
+    content_width: f64,
+    css_width: f64,
+    css_height: f64,
+    page_x: f64,
+    page_y: f64,
+    client_width: f64,
+    client_height: f64,
+    pinch_scale: f64,
+    page_zoom: f64,
+    full_page: bool,
+) -> str {
+    let zoom = if page_zoom > 0.0 { page_zoom } else { 1.0 }
+    let pscale = if pinch_scale > 0.0 { pinch_scale } else { 1.0 }
+    let density = if css_width > 0.0 { content_width / css_width } else { 1.0 }
+    let scale = if density > 1.0 { 1.0 / density } else { 1.0 }
+    let cbv = if full_page { "true" } else { "false" }
+    if !full_page && scale == 1.0 {
+        return "{\"format\":\"jpeg\",\"quality\":80,\"captureBeyondViewport\":false}"
+    }
+    if full_page {
+        let w = css_width * zoom
+        let h = css_height * zoom
+        return "{\"format\":\"jpeg\",\"quality\":80,\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":${std.json.encode(w)},\"height\":${std.json.encode(h)},\"scale\":${std.json.encode(scale)}}}"
+    }
+    let cx = page_x * zoom
+    let cy = page_y * zoom
+    let cw = client_width * zoom
+    let ch = client_height * zoom
+    let cs = scale * pscale
+    "{\"format\":\"jpeg\",\"quality\":80,\"captureBeyondViewport\":${cbv},\"clip\":{\"x\":${std.json.encode(cx)},\"y\":${std.json.encode(cy)},\"width\":${std.json.encode(cw)},\"height\":${std.json.encode(ch)},\"scale\":${std.json.encode(cs)}}}"
+}
+
+// ---------------------------------------------------------------------------
+// Output compaction & caps (parity with packages/daemon/src/agents/tools.ts)
+// ---------------------------------------------------------------------------
+
+pub fn browser_clip_text(text: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let cut_at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let next = std.text.next_grapheme(text, at)
+        if next <= at { break }
+        count += 1u64
+        if count + 1u64 == max_chars { cut_at = next }
+        if count > max_chars {
+            let prefix = if cut_at > 0u64 { text[0u64..cut_at].clone() } else { "" }
+            return "${prefix}…"
+        }
+        at = next
+    }
+    text.clone()
+}
+
+pub fn browser_clip_url(url: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    for _ch in url.chars() { count += 1u64 }
+    if count <= max_chars { return url.clone() }
+    let q_pos: Option<u64> = .None
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b == 63u8 || b == 35u8 { q_pos = .Some(i); break }
+    }
+    if q_pos is .Some(qi) {
+        let bare = url[0u64..qi].clone()
+        let bcount: u64 = 0u64
+        for _ch in bare.chars() { bcount += 1u64 }
+        if bcount + 2u64 <= max_chars {
+            return "${bare}?…"
+        }
+    }
+    browser_clip_text(url, max_chars)
+}
+
+pub fn browser_cap_aria_snapshot(snapshot: str) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let cut_at: u64 = 0u64
+    let n = snapshot.len()
+    while at < n {
+        let next = std.text.next_grapheme(snapshot, at)
+        if next <= at { break }
+        count += 1u64
+        if count == BROWSER_ARIA_SNAPSHOT_CHARS { cut_at = next }
+        at = next
+    }
+    if count <= BROWSER_ARIA_SNAPSHOT_CHARS {
+        return snapshot.clone()
+    }
+    let head = snapshot[0u64..cut_at].clone()
+    "${head}\n… [truncated ${std.json.encode(count - BROWSER_ARIA_SNAPSHOT_CHARS)} chars]"
+}

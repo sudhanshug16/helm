@@ -1,0 +1,59 @@
+namespace helmd_blood
+
+// ============================================================================
+// Extension Area: The Outside World (`browser.*`, `/ws/chrome-ext`,
+// `/api/mesh/browser/action`, `helm_browser_*`, dictation, Slack & GitHub).
+//
+// Owned by Connect helper (branch `xd/blood-connect`).
+// Core implementation lives in the standalone library `packages/helmd-blood/connect/`
+// (`namespace helmd_connect`) so it builds and tests cleanly without touching
+// shared files (`alone.blood`, `alone_registry.blood`, `daemon/package.blood`,
+// `workspace.blood`).
+//
+// Requested 1-line registrations from EXTENSIONS.md's owner when joining:
+//   1. `workspace.blood` + `daemon/package.blood`: add `helmd_connect = { path = "../connect" }`.
+//   2. `alone_registry.blood`: call `area_connect_rpc`, `area_connect_http`,
+//      `area_connect_start`, `area_connect_stop`, `area_connect_on_op`.
+//   3. `alone.blood` (`/ws/chrome-ext` upgrade branch): forward upgraded socket
+//      `(raw_fd, prebuf, origin_header)` to `area_connect_accept_chrome_ext_ws`.
+//   4. `mcp_server.blood`: include `helmd_connect.connect_browser_tool_defs()` and
+//      route `helm_browser_*` calls to `area_connect_call_mcp_tool`.
+// ============================================================================
+
+pub fn area_connect_rpc(
+    mut _st: AloneState,
+    _ctx: AloneRpcCtx,
+    _ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    // Wired to `helmd_connect.BrowserSubsystem.handle_browser_rpc` once `helmd_connect`
+    // is added to `daemon/package.blood` & `alone_registry.blood`.
+    AloneRpcDispatch.Unhandled
+}
+
+pub fn area_connect_http(
+    mut _st: AloneState,
+    _ctx: AloneHttpCtx,
+    _req: http.Request,
+    _ws_hub: view AloneWsHub,
+) -> AloneHttpDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    // Wired to `POST /api/mesh/browser/action` (+ Part 2 dictation HTTP routes) once joined.
+    AloneHttpDispatch.Unhandled
+}
+
+pub fn area_connect_start(
+    _writer: view AloneWriter,
+    _ws_hub: view AloneWsHub,
+) needs { helmd_sqlite.Sqlite, std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls } {
+}
+
+pub fn area_connect_stop() needs { std.sys.Host } {
+}
+
+pub fn area_connect_on_op(
+    _table: str,
+    _entity_id: str,
+    _kind: str,
+    _fields_json: str,
+    _is_remote: bool,
+) {
+}
