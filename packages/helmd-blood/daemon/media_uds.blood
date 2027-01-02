@@ -350,7 +350,7 @@ pub fn MediaUdsServer.start(
         .Err(_) => return .None,
     }
     let env_cloud_dir = std.sys.Env.var("HELM_CLOUD_WORKSPACE_DIR") ?? ""
-    let home_dir = std.sys.Env.var("HOME") ?? "/tmp"
+    let home_dir = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "/tmp")
     let stop = std.sync.Shared.new_atomic(0u64)
     let stop_for_thread = std.sync.Shared.share(stop)
     let args = MediaUdsThreadArgs {

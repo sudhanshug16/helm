@@ -98,6 +98,23 @@ function nextRpcId(): string {
   return `wc_${rpcSeq}`;
 }
 
+function winBaseEnv(homeDir: string): Record<string, string> {
+  const t = process.env.TMPDIR || tmpdir();
+  const base: Record<string, string> = {
+    TMPDIR: t,
+    TEMP: t,
+    TMP: t,
+    USERPROFILE: homeDir,
+  };
+  if (process.platform === "win32") {
+    for (const k of ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "OS", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"]) {
+      const v = process.env[k];
+      if (v) base[k] = v;
+    }
+  }
+  return base;
+}
+
 export async function startHelmd(opts?: {
   ownerToken?: string;
   meshToken?: string;
@@ -105,7 +122,7 @@ export async function startHelmd(opts?: {
   extraEnv?: Record<string, string>;
   cmdOverride?: string[];
 }): Promise<SpawnedHelmd> {
-  const root = mkdtempSync(join(process.env.TMPDIR || "/private/tmp", "helm-wc-"));
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "helm-wc-"));
   const homeDir = join(root, "home");
   const dataDir = join(root, "data");
   const dbPath = join(dataDir, "helm.db");
@@ -135,6 +152,7 @@ export async function startHelmd(opts?: {
   ];
 
   const env: Record<string, string> = {
+    ...winBaseEnv(homeDir),
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     HOME: homeDir,
     HELM_DATA_DIR: dataDir,
@@ -145,7 +163,6 @@ export async function startHelmd(opts?: {
     HELM_UPDATE_CHECK_MS: "0",
     NODE_ENV: "test",
     TZ: "UTC",
-    TMPDIR: process.env.TMPDIR || "/private/tmp",
     ...(opts?.extraEnv ?? {}),
   };
 
@@ -412,7 +429,7 @@ export async function startHelmd(opts?: {
 }
 
 export async function startThrowawayHub(): Promise<SpawnedHub> {
-  const root = mkdtempSync(join(process.env.TMPDIR || "/private/tmp", "helm-wc-hub-"));
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "helm-wc-hub-"));
   const homeDir = join(root, "home");
   const dataDir = join(root, "hub-data");
   mkdirSync(homeDir, { recursive: true });
@@ -427,13 +444,13 @@ export async function startThrowawayHub(): Promise<SpawnedHub> {
     {
       cwd: REPO_ROOT,
       env: {
+        ...winBaseEnv(homeDir),
         PATH: process.env.PATH ?? "/usr/bin:/bin",
         HOME: homeDir,
         HELM_HUB_DATA_DIR: dataDir,
         HELM_HUB_ADMIN_KEY: adminKey,
         HELM_TAILSCALE: "0",
         HELM_TELEMETRY: "0",
-        TMPDIR: process.env.TMPDIR || "/private/tmp",
       },
       stdin: "ignore",
       stdout: "pipe",

@@ -6,6 +6,7 @@
  */
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { HelmCore } from "../../packages/core/src/index";
 import { getFreePort } from "./harness";
@@ -71,12 +72,24 @@ export async function spawnOnDir(
       : [BUN_BIN, join(REPO_ROOT, "packages/daemon/src/cli.ts"), "daemon", "--host", "127.0.0.1", "--port", String(port), "--data-dir", dataDir, "--db", dbPath];
 
   const t0 = performance.now();
+  const winEnv: Record<string, string> = {};
+  if (process.platform === "win32") {
+    for (const k of ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "OS", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"]) {
+      const v = process.env[k];
+      if (v) winEnv[k] = v;
+    }
+  }
+  const tmp = process.env.TMPDIR || tmpdir();
   const proc = Bun.spawn(cmd, {
     cwd: REPO_ROOT,
     env: {
+      ...winEnv,
       PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
       HOME: homeDir,
-      TMPDIR: process.env.TMPDIR || "/private/tmp",
+      USERPROFILE: homeDir,
+      TMPDIR: tmp,
+      TEMP: tmp,
+      TMP: tmp,
       HELM_DATA_DIR: dataDir,
       HELM_HOST: "127.0.0.1",
       HELM_PORT: String(port),

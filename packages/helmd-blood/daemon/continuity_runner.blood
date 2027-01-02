@@ -59,10 +59,12 @@ pub fn os_stop_cont_signals() -> (i32, i32) needs { std.sys.Fs } {
 }
 
 /// Collect `root_pid`, all of its descendants, and any processes sharing its process group.
+/// On Windows, returns `[root_pid]` (Windows tree teardown uses `taskkill /F /T /PID`).
 pub fn list_process_tree_pids(root_pid: u64) -> Vec<u64> needs { std.sys.Process } {
     let found: Vec<u64> = []
     if root_pid <= 1u64 { return found }
     found.push(root_pid)
+    if std.os.target() is .Windows { return found }
     let cmd = std.sys.command("/bin/ps")
     std.sys.arg(mut cmd, "-axo")
     std.sys.arg(mut cmd, "pid=,ppid=,pgid=")
@@ -140,8 +142,9 @@ priv fn parse_three_u64s(line: str) -> (u64, u64, u64) {
 }
 
 /// Freeze a root PID and all its descendants (`SIGSTOP` in two rounds so no newly spawned shell escapes).
+/// On Windows, POSIX `SIGSTOP` does not exist; no-op (documented in platform capabilities).
 pub fn freeze_pid_tree(root_pid: u64) needs { std.sys.Fs, std.sys.Process } {
-    if root_pid <= 1u64 { return }
+    if root_pid <= 1u64 || (std.os.target() is .Windows) { return }
     let (sig_stop, _) = os_stop_cont_signals()
     let _ = try std.sys.Process.kill(root_pid, sig_stop)
     for _round in 0u64..2u64 {
@@ -153,8 +156,9 @@ pub fn freeze_pid_tree(root_pid: u64) needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// Thaw a frozen root PID and its descendants (`SIGCONT`, children first then root).
+/// On Windows, POSIX `SIGCONT` does not exist; no-op.
 pub fn thaw_pid_tree(root_pid: u64) needs { std.sys.Fs, std.sys.Process } {
-    if root_pid <= 1u64 { return }
+    if root_pid <= 1u64 || (std.os.target() is .Windows) { return }
     let (_, sig_cont) = os_stop_cont_signals()
     let tree = list_process_tree_pids(root_pid)
     let n = tree.len()
@@ -165,9 +169,22 @@ pub fn thaw_pid_tree(root_pid: u64) needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-/// Kill a root PID and its entire tree (`SIGSTOP` first so no new forks occur, then `SIGKILL`).
+/// Kill a root PID and its entire tree (`SIGSTOP` + `SIGKILL` on POSIX, `taskkill /F /T /PID` on Windows).
 pub fn kill_pid_tree(root_pid: u64) needs { std.sys.Fs, std.sys.Process } {
     if root_pid <= 1u64 { return }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.Command {
+            program: "taskkill",
+            args: ["/F", "/T", "/PID", std.text.show(root_pid)],
+            cwd: "",
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let _ = try std.sys.Process.run_status(cmd)
+        return
+    }
     freeze_pid_tree(root_pid)
     let tree = list_process_tree_pids(root_pid)
     for i in 0u64..tree.len() {
@@ -370,7 +387,9 @@ pub fn continuity_append_live_tool(
 
 /// Spawn a tiny POSIX pipe-EOF orphan watcher for `root_pid`: if `helmd-blood` dies by `SIGKILL`,
 /// the pipe closes immediately and the watcher kills `root_pid` and all its descendants (`killed`, `S10`, `S17`).
+/// On Windows, returns `.None` cleanly (no `/bin/sh`; parent-death cleanup uses startup `active_pids.json` reaping + `taskkill /F /T /PID`).
 pub fn spawn_orphan_watcher(root_pid: u64) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if std.os.target() is .Windows { return .None }
     let script = "cat >/dev/null; r=${std.text.show(root_pid)}; kill -STOP \"$$r\" 2>/dev/null; pids=$$(/bin/ps -axo pid=,ppid= 2>/dev/null | awk -v r=\"$$r\" 'BEGIN{f[r]=1} {p[$$1]=$$2} END{for(m=1;m;){m=0;for(x in p)if(!(x in f)&&(p[x] in f)){f[x]=1;m=1}} for(x in f)print x}'); kill -9 $$pids 2>/dev/null"
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")

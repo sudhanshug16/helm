@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
 const ROOT = resolve(import.meta.dir, "../..");
-const BLOOD_BIN = join(ROOT, "packages/helmd-blood/target/helmd-blood");
+const BLOOD_BIN = join(ROOT, "packages/helmd-blood/target", process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood");
 const MOCK_ACP = join(ROOT, "packages/daemon/src/__tests__/fixtures/mock-acp-agent.ts");
 const BUN_BIN = process.execPath;
 
@@ -63,7 +63,10 @@ async function startBlood(home: string, port: number, token: string, extraEnv: R
       env: {
         PATH: process.env.PATH ?? "/usr/bin:/bin",
         HOME: home,
-        TMPDIR: "/private/tmp",
+        USERPROFILE: home,
+        TMPDIR: process.env.TMPDIR || tmpdir(),
+        TEMP: process.env.TEMP || tmpdir(),
+        TMP: process.env.TMP || tmpdir(),
         HELM_DATA_DIR: dataDir,
         HELM_TOKEN: token,
         HELM_TAILSCALE: "0",
@@ -108,7 +111,7 @@ async function waitRunTerminal(base: string, token: string, runId: string, timeo
 }
 
 async function main() {
-  const home = mkdtempSync(join("/private/tmp", "helm-r2-rt-"));
+  const home = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "helm-r2-rt-"));
   const { caPath, keyPem, certPem } = generateCaAndLeafCert(home);
   const token = "r2_owner_token_0123456789abcdef";
 

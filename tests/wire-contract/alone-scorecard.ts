@@ -16,7 +16,7 @@ import { ROUTE_ACCESS_TABLE, RPC_ACCESS_TABLE } from "./access-matrix";
 import { startHelmd } from "./harness";
 
 const ROOT = resolve(import.meta.dir, "../..");
-const ALONE_BIN = join(ROOT, "packages/helmd-blood/target/helmd-blood");
+const ALONE_BIN = join(ROOT, "packages/helmd-blood/target", process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood");
 
 function areaOfRoute(routeKey: string): string {
   const path = routeKey.split(" ")[1] ?? routeKey;
@@ -134,6 +134,11 @@ export async function runAloneScorecard(printMissing = true): Promise<ScorecardR
     if (printMissing) {
       console.log(`\nMissing routes (${routesMissing.length}): ${routesMissing.join(", ")}`);
       console.log(`Missing RPCs (${rpcsMissing.length}): ${rpcsMissing.join(", ")}`);
+    }
+    if (process.platform === "win32") {
+      console.log(`\nPlatform notes (windows-x64):`);
+      console.log(`  - browser.crash_orphan_guardian: NOT_ON_WINDOWS (direct Chromium launch + taskkill /F /T teardown + startup PID reaper; POSIX SIGKILL stdin-pipe guardian is Unix-only)`);
+      console.log(`  - continuity.orphan_watcher_and_freeze: NOT_ON_WINDOWS (tree teardown uses taskkill /F /T /PID; POSIX SIGSTOP/SIGCONT freeze/thaw and /bin/sh pipe-EOF watcher are Unix-only)`);
     }
     return { routesDone, routesMissing, rpcsDone, rpcsMissing, byArea };
   } finally {

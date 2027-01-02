@@ -7,6 +7,7 @@
  *
  *   UPDATE_SNAPSHOTS=1 bun tests/wire-contract/run.ts
  */
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runAloneScorecard } from "./alone-scorecard";
 
@@ -36,7 +37,7 @@ for (const file of GROUPS) {
       ...process.env,
       ...envExtra,
       HELM_TAILSCALE: "0",
-      TMPDIR: process.env.TMPDIR || "/private/tmp",
+      TMPDIR: process.env.TMPDIR || tmpdir(),
     },
     stdout: "pipe",
     stderr: "pipe",

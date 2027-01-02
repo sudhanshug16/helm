@@ -133,7 +133,21 @@ fn test_ws_upgrade_server(fd: view std.os.Fd) -> Option<(str, Vec<u8>)> needs { 
     .Some((head_str, extra))
 }
 
+fn test_tmp_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(v) {
+        if v.trim().len() > 0u64 { return v }
+    }
+    if std.sys.Env.var("TEMP") is .Some(v) {
+        if v.trim().len() > 0u64 { return v }
+    }
+    if std.sys.Env.var("TMP") is .Some(v) {
+        if v.trim().len() > 0u64 { return v }
+    }
+    if std.os.target() is .Windows { "C:/Windows/Temp" } else { "/tmp" }
+}
+
 fn test_pgrep_count(pattern: str) -> u64 needs { std.sys.Process } {
+    if std.os.target() is .Windows { return 0u64 }
     let cmd = std.sys.command("pgrep")
     std.sys.arg(mut cmd, "-f")
     std.sys.arg(mut cmd, pattern)
@@ -538,7 +552,7 @@ test "CdpBrowserPod wire protocol: UA scrub, actions, MAX_TABS=20 LRU eviction, 
     })
 
     let pod = CdpBrowserPod.new(CdpBrowserConfig {
-        profile_dir: "/private/tmp/helm-fake-cdp-test",
+        profile_dir: "${test_tmp_root()}/helm-fake-cdp-test",
         remote_url: "ws://127.0.0.1:${std.json.encode(port.to_i64())}/devtools/browser/fake",
         is_blood_browser: false,
     })
@@ -1187,7 +1201,7 @@ test "Real Headless Chrome E2E (throwaway profile): snapshot, type, select, clic
     }
 
     let pid_tag = std.json.encode(std.sys.Process.pid().to_u64())
-    let profile_dir = "/private/tmp/helm-blood-chrome-e2e-${pid_tag}"
+    let profile_dir = "${test_tmp_root()}/helm-blood-chrome-e2e-${pid_tag}"
     let _ = try std.sys.Fs.remove_tree(profile_dir.clone())
 
     let pod = CdpBrowserPod.new(CdpBrowserConfig.with_host_env(CdpBrowserConfig {
@@ -1273,10 +1287,11 @@ test "Real Headless Chrome E2E (throwaway profile): snapshot, type, select, clic
 
 test "Crash-orphan proof: SIGKILL on parent holding guarded Chrome leaves 0 Chrome processes" {
     provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+    if std.os.target() is .Windows { return }
     let .Some(chrome_bin) = detect_chromium_binary() else { return }
 
     let pid_tag = std.json.encode(std.sys.Process.pid().to_u64())
-    let profile_dir = "/private/tmp/helm-blood-chrome-kill-${pid_tag}"
+    let profile_dir = "${test_tmp_root()}/helm-blood-chrome-kill-${pid_tag}"
     let _ = try std.sys.Fs.remove_tree(profile_dir.clone())
     let _ = try std.sys.Fs.make_dir_all(profile_dir.clone())
     let err_file = "${profile_dir}/.helm-chromium.stderr"

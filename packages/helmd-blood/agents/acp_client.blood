@@ -186,7 +186,7 @@ priv fn acp_handle_agent_request(
             return
         }
         let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
-        if !path.starts_with("/") {
+        if !is_abs_path(path.clone()) {
             acp_send_error(mut proc, id_raw, ACP_ERR_INVALID_PARAMS, "path must be absolute")
             return
         }
@@ -333,7 +333,7 @@ pub fn AcpSession.connect_with_env(cfg: AcpConfig, base_env: Vec<EnvEntry>) -> R
     } else {
         "[]"
     }
-    let cwd_eff = if cfg.cwd.len() > 0u64 { cfg.cwd.clone() } else { "/tmp" }
+    let cwd_eff = if cfg.cwd.len() > 0u64 { cfg.cwd.clone() } else if std.os.target() is .Windows { "." } else { "/tmp" }
     let sess_params = "{\"cwd\":${std.json.encode(cwd_eff)},\"mcpServers\":${mcp_json}}"
     if acp_send_request(mut p, 2i64, "session/new", sess_params) is .Err(e) {
         p.kill_and_close()

@@ -199,7 +199,7 @@ priv fn mux_auto_handle_orphan_request(mut proc: ManagedProcess, id_raw: str, me
     }
     if method == "fs/read_text_file" {
         let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
-        if !path.starts_with("/") {
+        if !is_abs_path(path.clone()) {
             let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
             return
         }
@@ -217,7 +217,7 @@ priv fn mux_auto_handle_orphan_request(mut proc: ManagedProcess, id_raw: str, me
     if method == "fs/write_text_file" {
         let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
         let content = match (try params_cur.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
-        if !path.starts_with("/") {
+        if !is_abs_path(path.clone()) {
             let _ = proc.write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
             return
         }
@@ -599,7 +599,7 @@ pub fn AcpMuxHandle.open_session(
     helm_thread_id: str,
     timeout_ms: u64,
 ) -> Result<str, (str, bool)> needs { std.sys.Clock } {
-    let eff_cwd = if cwd.len() > 0u64 { cwd } else { "/tmp" }
+    let eff_cwd = if cwd.len() > 0u64 { cwd } else if std.os.target() is .Windows { "." } else { "/tmp" }
     let mcp_arr = if h.supports_http_mcp && mcp_url.len() > 0u64 {
         let hdrs = std.bytes.Bytes.with_capacity(128u64)
         hdrs.push_byte(91u8)
@@ -735,7 +735,7 @@ priv fn mux_handle_session_request(
     }
     if method == "fs/read_text_file" {
         let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
-        if !path.starts_with("/") {
+        if !is_abs_path(path.clone()) {
             h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
             return
         }
@@ -753,7 +753,7 @@ priv fn mux_handle_session_request(
     if method == "fs/write_text_file" {
         let path = match (try params_cur.opt_str("path")) { .Ok(.Some(v)) => v, _ => "" }
         let content = match (try params_cur.opt_str("content")) { .Ok(.Some(v)) => v, _ => "" }
-        if !path.starts_with("/") {
+        if !is_abs_path(path.clone()) {
             h.send_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"path must be absolute\"}}")
             return
         }

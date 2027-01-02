@@ -103,6 +103,27 @@ pub fn connect_scorecard() -> Vec<ScorecardEntry> {
         })
     }
 
+    // --- 4. Platform-specific process guardrails ---
+    let is_win = std.os.target() is .Windows
+    entries.push(ScorecardEntry {
+        area: "platform", kind: "os", name: "browser.crash_orphan_guardian",
+        status: if is_win { "NOT_ON_WINDOWS" } else { "DONE" },
+        detail: if is_win {
+            "Direct Chromium launch + taskkill /F /T teardown + startup PID reaper; POSIX SIGKILL stdin-pipe guardian is Unix-only"
+        } else {
+            "Zero-CPU POSIX stdin-pipe guardian + startup PID reaper"
+        },
+    })
+    entries.push(ScorecardEntry {
+        area: "platform", kind: "os", name: "continuity.orphan_watcher_and_freeze",
+        status: if is_win { "NOT_ON_WINDOWS" } else { "DONE" },
+        detail: if is_win {
+            "Tree teardown uses taskkill /F /T /PID; POSIX SIGSTOP/SIGCONT freeze/thaw and /bin/sh pipe-EOF watcher are Unix-only"
+        } else {
+            "POSIX SIGSTOP/SIGCONT tree freeze/thaw + pipe-EOF orphan watcher"
+        },
+    })
+
     entries
 }
 

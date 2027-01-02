@@ -2287,7 +2287,7 @@ pub fn start_agents_coordinator_service(
         .None => 50u64,
     }
     let base_env = helmd_agents.snapshot_env()
-    let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp_dir = helmd_agents.os_temp_dir()
     let bge = capture_bg_env()
     let cargs = CoordinatorArgs {
         writer: writer.share(),

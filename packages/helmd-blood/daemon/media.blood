@@ -24,7 +24,7 @@ pub fn resolve_cloud_folder_with_env(helm_db: helmd_sqlite.Db, env_cloud_dir: st
 
 pub fn resolve_cloud_folder(helm_db: helmd_sqlite.Db) -> str needs { helmd_sqlite.Sqlite, std.sys.Env } {
     let env_cloud = std.sys.Env.var("HELM_CLOUD_WORKSPACE_DIR") ?? ""
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "/tmp")
     resolve_cloud_folder_with_env(helm_db, env_cloud, home)
 }
 

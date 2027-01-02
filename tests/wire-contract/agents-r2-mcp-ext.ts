@@ -10,11 +10,12 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 
 const ROOT = resolve(import.meta.dir, "../..");
-const BLOOD_BIN = join(ROOT, "packages/helmd-blood/target/helmd-blood");
+const BLOOD_BIN = join(ROOT, "packages/helmd-blood/target", process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood");
 const BUN_BIN = process.execPath;
 
 let failed = 0;
@@ -45,7 +46,10 @@ async function startBlood(home: string, port: number, token: string) {
       env: {
         PATH: process.env.PATH ?? "/usr/bin:/bin",
         HOME: home,
-        TMPDIR: "/private/tmp",
+        USERPROFILE: home,
+        TMPDIR: process.env.TMPDIR || tmpdir(),
+        TEMP: process.env.TEMP || tmpdir(),
+        TMP: process.env.TMP || tmpdir(),
         HELM_DATA_DIR: dataDir,
         HELM_TOKEN: token,
         HELM_TAILSCALE: "0",
@@ -77,7 +81,7 @@ async function rpc(base: string, token: string, method: string, params: Record<s
 }
 
 async function main() {
-  const home = mkdtempSync(join("/private/tmp", "helm-r2-ext-"));
+  const home = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "helm-r2-ext-"));
   const token = "r2_ext_token_0123456789abcdef";
 
   // 1. Write a real local stdio MCP server script

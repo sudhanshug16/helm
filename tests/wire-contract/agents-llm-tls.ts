@@ -5,12 +5,13 @@
  * `/p/<slug>` with `x-helm-chat: <threadId>`) over real local HTTPS/TLS 1.3 with streaming SSE.
  */
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { getFreePort, startHelmd, type SpawnedHelmd, type WireWsClient } from "./harness";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
-const BLOOD_BIN = join(REPO_ROOT, "packages/helmd-blood/target/helmd-blood");
+const BLOOD_BIN = join(REPO_ROOT, "packages/helmd-blood/target", process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood");
 
 function assertEq(label: string, actual: unknown, expected: unknown): void {
   const a = JSON.stringify(actual);
@@ -135,7 +136,7 @@ async function runDirectTurn(d: SpawnedHelmd, ws: WireWsClient, prompt: string) 
 }
 
 async function main(): Promise<void> {
-  const tlsDir = mkdtempSync(join(process.env.TMPDIR || "/private/tmp", "helm-tls-"));
+  const tlsDir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "helm-tls-"));
   const { caPath, certPem, keyPem } = generateTestTlsChain(tlsDir);
   const httpsPort = await getFreePort();
   const recorded: RecordedReq[] = [];

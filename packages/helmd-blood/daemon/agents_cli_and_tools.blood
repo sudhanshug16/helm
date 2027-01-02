@@ -144,7 +144,7 @@ priv fn valid_cli_name(name: str) -> bool {
 }
 
 priv fn resolve_on_path(bin: str) -> Option<str> needs { std.sys.Fs } {
-    if bin.starts_with("/") {
+    if helmd_agents.is_abs_path(bin.clone()) {
         let ex = match (try std.sys.Fs.exists(bin.clone())) { .Ok(b) => b, .Err(_) => false }
         return if ex { .Some(bin.clone()) } else { .None }
     }
@@ -341,7 +341,7 @@ pub fn handle_cli_rpc(
         if !valid_cli_name(name.clone()) {
             return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "invalid CLI name"), event: .None }
         }
-        if path.len() > 0u64 && !path.starts_with("/") {
+        if path.len() > 0u64 && !helmd_agents.is_abs_path(path.clone()) {
             return .Reply { status: 200u16, body: helmd_protocol.rpc_error_json(ctx.id, "bad_request", "custom CLI path must be absolute"), event: .None }
         }
         let resolved: Option<str> = if path.len() > 0u64 {

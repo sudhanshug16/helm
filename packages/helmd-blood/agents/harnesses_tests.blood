@@ -13,6 +13,27 @@ priv fn fs_path_exists(p: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn resolve_bun_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BUN_BIN") is .Some(b) {
+        if b.trim().len() > 0u64 && fs_path_exists(b.clone()) { return b }
+    }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("USERPROFILE") is .Some(up) {
+            let p = "${up}/.bun/bin/bun.exe"
+            if fs_path_exists(p.clone()) { return p }
+        }
+        if std.sys.Env.var("HOME") is .Some(h) {
+            let p = "${h}/.bun/bin/bun.exe"
+            if fs_path_exists(p.clone()) { return p }
+        }
+        if std.sys.Env.var("PATH") is .Some(pe) {
+            for dir in pe.split(";") {
+                if dir.len() == 0u64 { continue }
+                let cand = "${dir}/bun.exe"
+                if fs_path_exists(cand.clone()) { return cand }
+            }
+        }
+        return "bun.exe"
+    }
     if std.sys.Env.var("HOME") is .Some(h) {
         let p = "${h}/.bun/bin/bun"
         if fs_path_exists(p.clone()) { return p }
@@ -23,10 +44,16 @@ priv fn resolve_bun_bin() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn resolve_fixtures_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("GITHUB_WORKSPACE") is .Some(ws) {
+        let p = "${ws}/packages/daemon/src/__tests__/fixtures"
+        if fs_path_exists("${p}/mock-acp-agent.ts") { return p }
+    }
     let cwd = match std.sys.Env.var("PWD") {
         .Some(p) => p,
         .None => {
-            let cmd = std.sys.command("/bin/pwd")
+            let cmd = std.sys.command(resolve_bun_bin())
+            std.sys.arg(mut cmd, "-e")
+            std.sys.arg(mut cmd, "console.log(process.cwd())")
             match (try std.sys.Process.run_status(cmd)) {
                 .Ok(out) => out.stdout.trim().clone(),
                 .Err(_) => ".",
@@ -42,28 +69,47 @@ priv fn resolve_fixtures_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
     "${cwd}/../daemon/src/__tests__/fixtures"
 }
 
-priv fn make_throwaway_home(prefix: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let dir = "/private/tmp/helm-blood-test-${prefix}-${agents_new_id("h")}"
+priv fn make_throwaway_home(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tmp = os_temp_dir()
+    let base = if tmp.ends_with("/") || tmp.ends_with("\\") { tmp } else { "${tmp}/" }
+    let dir = "${base}helm-blood-test-${prefix}-${agents_new_id("h")}"
     let _ = try std.sys.Fs.make_dir_all(dir.clone())
     dir
 }
 
-priv fn remove_dir_rf(dir: str) needs { std.sys.Process } {
-    if !dir.starts_with("/private/tmp/helm-blood-test-") { return }
-    let cmd = std.sys.command("/bin/rm")
-    std.sys.arg(mut cmd, "-rf")
-    std.sys.arg(mut cmd, dir)
-    let _ = try std.sys.Process.run_status(cmd)
+priv fn remove_dir_rf(dir: str) needs { std.sys.Fs } {
+    if !dir.contains("helm-blood-test-") { return }
+    let _ = try std.sys.Fs.remove_tree(dir)
 }
 
 priv fn make_fixture_env(home_dir: str, extra: Vec<EnvEntry>, cmd: str) -> Vec<str> needs { std.sys.Env } {
+    let tmp = os_temp_dir()
     let all: Vec<EnvEntry> = [
         EnvEntry { key: "HOME", value: home_dir.clone() },
+        EnvEntry { key: "USERPROFILE", value: home_dir.clone() },
         EnvEntry { key: "HELM_TAILSCALE", value: "0" },
-        EnvEntry { key: "TMPDIR", value: "/private/tmp" },
+        EnvEntry { key: "TMPDIR", value: tmp.clone() },
+        EnvEntry { key: "TEMP", value: tmp.clone() },
+        EnvEntry { key: "TMP", value: tmp },
     ]
     for i in 0u64..extra.len() { all.push(extra[i].clone()) }
     build_safe_child_env(.None, all, [], [], .None, cmd)
+}
+
+priv struct DelayedTouchArgs {
+    path: str
+    delay_ms: i64
+}
+
+priv fn spawn_delayed_touch(path: str, delay_ms: i64) -> Option<std.sys.Thread<u64>> needs { std.sys.Threads, std.sys.Clock, std.sys.Fs } {
+    match std.sys.Thread.spawn(DelayedTouchArgs { path: path.clone(), delay_ms }, std.sys.Thread.Options {}, |move a| {
+        std.sys.Clock.sleep(std.time.millis(a.delay_ms))
+        let _ = try std.sys.Fs.write(a.path, std.bytes.of_str("done"))
+        0u64
+    }) {
+        .Ok(t) => .Some(move t),
+        .Err(_) => .None,
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -462,7 +508,7 @@ test "Codex app-server: sign-in probe and expired login error against fake-hub-c
 // ----------------------------------------------------------------------------
 
 test "ACP: normal turn, PARAGRAPHS order, permissions, FSWRITE, OpenCode steer, and Antigravity takeover" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let bun = resolve_bun_bin()
         let mock_acp = "${resolve_fixtures_dir()}/mock-acp-agent.ts"
         let home = make_throwaway_home("acp")
@@ -521,23 +567,17 @@ test "ACP: normal turn, PARAGRAPHS order, permissions, FSWRITE, OpenCode steer, 
         assert(s_oc.supports_steering_ext)
         // Touch work_file slightly later via background helper? Even simpler: cancel after steer or create file
         let _ = try std.sys.Fs.write(work_file.clone(), std.bytes.of_str("done"))
-        // Actually run a turn where WORK waits for a file that we create after 150ms via /bin/sh
+        // Run a turn where WORK waits for a file that we create after 250ms via a portable background thread
         let delayed_file = "${home}/work-delayed.done"
-        let toucher = std.sys.command("/bin/sh")
-        std.sys.arg(mut toucher, "-c")
-        std.sys.arg(mut toucher, "sleep 0.25 && touch \"${delayed_file}\"")
-        let tc1 = try std.sys.spawn_io(toucher, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })
+        let tc1 = spawn_delayed_touch(delayed_file.clone(), 250i64)
         let r_oc = s_oc.run_turn("WORK:${delayed_file}", .None, .Some("status check"))
-        match move tc1 { .Ok(c) => std.sys.IoChild.abort(move c), .Err(_) => () }
+        match move tc1 { .Some(c) => { let _ = std.sys.Thread.join(move c) }, .None => () }
         s_oc.close()
         assert(r_oc.ok && r_oc.text.contains("answer to: status check"))
 
         // 3. Antigravity second `session/prompt` takeover
         let agy_file = "${home}/agy-delayed.done"
-        let toucher2 = std.sys.command("/bin/sh")
-        std.sys.arg(mut toucher2, "-c")
-        std.sys.arg(mut toucher2, "sleep 0.25 && touch \"${agy_file}\"")
-        let tc2 = try std.sys.spawn_io(toucher2, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })
+        let tc2 = spawn_delayed_touch(agy_file.clone(), 250i64)
         let cfg_agy = AcpConfig {
             command: bun,
             args: [mock_acp, "--steer=prompt"],
@@ -546,12 +586,12 @@ test "ACP: normal turn, PARAGRAPHS order, permissions, FSWRITE, OpenCode steer, 
             preset: "antigravity-acp",
         }
         let .Ok(sess_agy) = AcpSession.connect(cfg_agy) else {
-            match move tc2 { .Ok(c) => std.sys.IoChild.abort(move c), .Err(_) => () }
+            match move tc2 { .Some(c) => { let _ = std.sys.Thread.join(move c) }, .None => () }
             assert(false); return
         }
         let s_agy = move sess_agy
         let r_agy = s_agy.run_turn("WORK:${agy_file}", .None, .Some("steer agy"))
-        match move tc2 { .Ok(c) => std.sys.IoChild.abort(move c), .Err(_) => () }
+        match move tc2 { .Some(c) => { let _ = std.sys.Thread.join(move c) }, .None => () }
         s_agy.close()
         assert(r_agy.ok && r_agy.text.contains("answer to: steer agy") && r_agy.text.contains("the command is done"))
     }

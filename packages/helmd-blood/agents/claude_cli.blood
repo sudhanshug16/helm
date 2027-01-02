@@ -439,7 +439,7 @@ pub fn run_claude_turn_live(
     steer_rx: Option<view std.sync.Receiver<str>>,
 ) -> TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
     let base_env = snapshot_env()
-    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp = os_temp_dir()
     run_claude_turn_live_with_env(cfg, prompt, prev_session_cost, cancel_flag_opt, pre_queued_steers, live_tx, steer_rx, base_env, tmp)
 }
 
@@ -461,7 +461,7 @@ priv struct ClaudeAttemptResult {
 /// Create a private `0700` temp directory and write `mcp.json` atomically with `0600` mode from its first byte
 /// (`std.sys.Fs.write` uses `save_atomic` with `O_CREAT | O_EXCL` mode `0600`, never exposing the bearer token).
 pub fn make_claude_temp_mcp_file_in(cfg: ClaudeCliConfig, tmp: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let base = if tmp.ends_with("/") { tmp } else { "${tmp}/" }
+    let base = if tmp.ends_with("/") || tmp.ends_with("\\") { tmp } else { "${tmp}/" }
     let dir = "${base}helm-claude-${agents_new_id("mcp")}"
     let _ = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
     let file = "${dir}/mcp.json"
@@ -473,7 +473,7 @@ pub fn make_claude_temp_mcp_file_in(cfg: ClaudeCliConfig, tmp: str) -> Option<(s
 }
 
 pub fn make_claude_temp_mcp_file(cfg: ClaudeCliConfig) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp = os_temp_dir()
     make_claude_temp_mcp_file_in(cfg, tmp)
 }
 

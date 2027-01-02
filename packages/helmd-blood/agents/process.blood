@@ -248,6 +248,31 @@ pub fn known_bin_locations(home: str) -> Vec<str> {
     out
 }
 
+pub fn is_abs_path(path: str) -> bool {
+    if path.starts_with("/") || path.starts_with("\\\\") { return true }
+    if path.len() >= 3u64 {
+        let b0 = path.byte(0u64)
+        let b1 = path.byte(1u64)
+        let b2 = path.byte(2u64)
+        let is_alpha = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+        if is_alpha && b1 == 58u8 && (b2 == 47u8 || b2 == 92u8) { return true }
+    }
+    false
+}
+
+pub fn os_temp_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(v) {
+        if v.trim().len() > 0u64 { return v }
+    }
+    if std.sys.Env.var("TEMP") is .Some(v) {
+        if v.trim().len() > 0u64 { return v }
+    }
+    if std.sys.Env.var("TMP") is .Some(v) {
+        if v.trim().len() > 0u64 { return v }
+    }
+    if std.os.target() is .Windows { "C:/Windows/Temp" } else { "/tmp" }
+}
+
 pub fn path_sep() -> str {
     match std.os.target() {
         .Windows => ";",
@@ -255,16 +280,24 @@ pub fn path_sep() -> str {
     }
 }
 
+priv fn env_key_eq(a: str, b: str) -> bool {
+    if std.os.target() is .Windows {
+        std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+    } else {
+        a == b
+    }
+}
+
 priv fn env_get(entries: view Vec<EnvEntry>, key: str) -> Option<str> {
     for i in 0u64..entries.len() {
-        if entries[i].key == key { return .Some(entries[i].value.clone()) }
+        if env_key_eq(entries[i].key.clone(), key.clone()) { return .Some(entries[i].value.clone()) }
     }
     .None
 }
 
 pub fn env_set(mut entries: Vec<EnvEntry>, key: str, value: str) {
     for i in 0u64..entries.len() {
-        if entries[i].key == key {
+        if env_key_eq(entries[i].key.clone(), key.clone()) {
             entries[i].value = value.clone()
             return
         }
@@ -275,7 +308,7 @@ pub fn env_set(mut entries: Vec<EnvEntry>, key: str, value: str) {
 pub fn env_remove(entries: Vec<EnvEntry>, key: str) -> Vec<EnvEntry> {
     let out: Vec<EnvEntry> = []
     for i in 0u64..entries.len() {
-        if entries[i].key != key { out.push(entries[i].clone()) }
+        if !env_key_eq(entries[i].key.clone(), key.clone()) { out.push(entries[i].clone()) }
     }
     out
 }
@@ -643,12 +676,29 @@ pub fn freeze_trees(roots: Vec<u64>, known: Vec<ProcessMark>) -> Vec<ProcessMark
     out
 }
 
+priv fn windows_taskkill_tree(pid: u64) needs { std.sys.Process } {
+    if pid <= 1u64 { return }
+    let cmd = std.sys.Command {
+        program: "taskkill",
+        args: ["/F", "/T", "/PID", std.text.show(pid)],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
 /// Kill `roots` and their entire descendant + process-group trees immediately (also when stopped).
 pub fn kill_trees(roots: Vec<u64>) needs { std.sys.Fs, std.sys.Process } {
     if roots.len() == 0u64 { return }
     let kill_sig = sig_kill()
     if std.os.target() is .Windows {
-        for i in 0u64..roots.len() { send_signal_quiet(roots[i], kill_sig) }
+        for i in 0u64..roots.len() {
+            windows_taskkill_tree(roots[i])
+            send_signal_quiet(roots[i], kill_sig)
+        }
         return
     }
     let frozen = freeze_trees(roots.clone(), [])

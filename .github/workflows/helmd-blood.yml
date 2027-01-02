@@ -89,6 +89,9 @@ jobs:
           done
           exit 1
 
+      - name: Install JS workspace dependencies
+        run: bun install --frozen-lockfile
+
       - name: Blood check and build helmd-blood (--opt 2)
         working-directory: packages/helmd-blood
         run: |
@@ -100,9 +103,6 @@ jobs:
       - name: Blood unit tests (all workspace crates)
         working-directory: packages/helmd-blood
         run: blood test
-
-      - name: Install JS workspace dependencies
-        run: bun install --frozen-lockfile
 
       - name: Wire-contract suite (alone)
         run: bun tests/wire-contract/run.ts alone
@@ -226,6 +226,20 @@ jobs:
           }
           exit 1
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~\.bun\install\cache
+          key: bun-win-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-win-${{ env.BUN_VERSION }}-
+
+      - name: Install JS workspace dependencies
+        run: bun install --frozen-lockfile
+
       - name: Blood check and build helmd-blood.exe (--opt 2)
         working-directory: packages/helmd-blood
         run: |
@@ -243,25 +257,14 @@ jobs:
           blood test --timeout 30 --format=compact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Cache Bun install cache
-        uses: actions/cache@v6
-        with:
-          path: ~\.bun\install\cache
-          key: bun-win-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-win-${{ env.BUN_VERSION }}-
-
-      - name: Install JS workspace dependencies
-        run: bun install --frozen-lockfile
-
       - name: Wire-contract suite (alone)
         run: bun tests/wire-contract/run.ts alone
 
       - name: Strict TS-vs-Blood agents differential suite (agents-diff)
         run: bun tests/wire-contract/agents-diff.ts
+
+      - name: Agents native /mcp suite (agents-mcp)
+        run: bun tests/wire-contract/agents-mcp.ts
 
       - name: Bidirectional TS <-> Blood handover (alone-switchover)
         run: bun tests/wire-contract/alone-switchover.ts

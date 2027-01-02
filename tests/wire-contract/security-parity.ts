@@ -6,11 +6,12 @@
  * Any failure is a real security fault to fix!
  */
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 
 const ROOT = resolve(import.meta.dir, "../..");
-const BLOOD_BIN = join(ROOT, "packages/helmd-blood/target/helmd-blood");
+const BLOOD_BIN = join(ROOT, "packages/helmd-blood/target", process.platform === "win32" ? "helmd-blood.exe" : "helmd-blood");
 
 let failed = 0;
 let passed = 0;
@@ -44,7 +45,10 @@ async function startBlood(home: string, port: number, extraEnv: Record<string, s
       env: {
         PATH: process.env.PATH ?? "/usr/bin:/bin",
         HOME: home,
-        TMPDIR: "/private/tmp",
+        USERPROFILE: home,
+        TMPDIR: process.env.TMPDIR || tmpdir(),
+        TEMP: process.env.TEMP || tmpdir(),
+        TMP: process.env.TMP || tmpdir(),
         HELM_DATA_DIR: dataDir,
         HELM_TAILSCALE: "0",
         ...extraEnv,
@@ -102,7 +106,7 @@ async function rawHttp(port: number, rawRequest: string): Promise<string> {
 }
 
 async function main() {
-  const home = mkdtempSync(join("/private/tmp", "helm-sec-parity-"));
+  const home = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "helm-sec-parity-"));
   const port = await getFreePort();
   // Note: Do NOT pin HELM_TOKEN so credentials.json rotation (R7) can also be tested!
   const daemon = await startBlood(home, port);

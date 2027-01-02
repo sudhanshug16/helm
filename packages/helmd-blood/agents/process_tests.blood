@@ -67,24 +67,42 @@ test "parse_ps_table and parse_linux_proc_stat handle spaces, parens, and zombie
     assert(parse_linux_proc_stat(421u64, linux_z) is .None)
 }
 
+test "is_abs_path accepts POSIX, Windows drive, and UNC paths and rejects relative paths" {
+    assert(is_abs_path("/tmp/foo.txt"))
+    assert(is_abs_path("C:\\Users\\demo\\a.txt"))
+    assert(is_abs_path("D:/work/helm/b.txt"))
+    assert(is_abs_path("\\\\server\\share\\file"))
+    assert(!is_abs_path("relative/path.txt"))
+    assert(!is_abs_path("C:relative.txt"))
+    assert(!is_abs_path(""))
+}
+
 test "ManagedProcess bidirectional pipes, stderr capture, and secret-free env" {
     provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
+        let base_env: Vec<EnvEntry> = [
+            EnvEntry { key: "PATH", value: std.sys.Env.var("PATH") ?? "/usr/bin:/bin" },
+            EnvEntry { key: "HELM_TOKEN", value: "must_not_appear" },
+            EnvEntry { key: "HELM_SECRET_KEY", value: "must_not_appear_2" },
+            EnvEntry { key: "SAFE_FLAG", value: "ok_val" },
+        ]
+        for k in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "HOME", "TMPDIR", "TEMP", "TMP"] {
+            if std.sys.Env.var(k.clone()) is .Some(v) {
+                base_env.push(EnvEntry { key: k.clone(), value: v })
+            }
+        }
         let env = build_safe_child_env(
-            .Some([
-                EnvEntry { key: "PATH", value: "/usr/bin:/bin" },
-                EnvEntry { key: "HELM_TOKEN", value: "must_not_appear" },
-                EnvEntry { key: "HELM_SECRET_KEY", value: "must_not_appear_2" },
-                EnvEntry { key: "SAFE_FLAG", value: "ok_val" },
-            ]),
+            .Some(base_env),
             [],
             [],
             ["super_secret_hub_key"],
             .None,
-            "/bin/sh",
+            bun.clone(),
         )
+        let js = "console.log('env:' + (process.env.HELM_TOKEN ?? '') + ':' + (process.env.HELM_SECRET_KEY ?? '') + ':' + (process.env.SAFE_FLAG ?? '')); console.error('err_line'); process.stdin.setEncoding('utf8'); let b=''; process.stdin.on('data', c => { b += c; const i = b.indexOf('\\n'); if (i >= 0) { console.log('got:' + b.slice(0, i).replace(/\\r$/, '')); process.exit(0); } });"
         let cfg = ProcessConfig {
-            command: "/bin/sh",
-            args: ["-c", "echo \"env:$$HELM_TOKEN:$$HELM_SECRET_KEY:$$SAFE_FLAG\"; echo \"err_line\" >&2; read line; echo \"got:$$line\""],
+            command: bun,
+            args: ["-e", js],
             env: .Some(env),
             own_group: true,
         }
@@ -115,10 +133,11 @@ test "ManagedProcess bidirectional pipes, stderr capture, and secret-free env" {
 
 test "ManagedProcess enforces line and total output byte limits" {
     provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
         // 1. Line byte limit
         let cfg1 = ProcessConfig {
-            command: "/bin/sh",
-            args: ["-c", "python3 -c 'print(\"x\" * 5000)'"],
+            command: bun.clone(),
+            args: ["-e", "process.stdout.write('x'.repeat(5000) + '\\n')"],
             max_line_bytes: 1024u64,
         }
         let .Ok(p1) = ManagedProcess.spawn(cfg1) else {
@@ -131,8 +150,8 @@ test "ManagedProcess enforces line and total output byte limits" {
 
         // 2. Total output byte limit
         let cfg2 = ProcessConfig {
-            command: "/bin/sh",
-            args: ["-c", "python3 -c 'for _ in range(50): print(\"y\" * 100)'"],
+            command: bun,
+            args: ["-e", "for (let i = 0; i < 50; i++) process.stdout.write('y'.repeat(100) + '\\n')"],
             max_line_bytes: 1024u64,
             max_output_bytes: 1000u64,
         }
@@ -234,9 +253,10 @@ test "freeze_trees, thaw_trees, and kill_marked handle live processes and PID-re
 
 test "ManagedProcess streams a 5 MB single line without truncation" {
     provide { std.sys.Host } {
+        let bun = resolve_bun_bin()
         let cfg = ProcessConfig {
-            command: "/bin/sh",
-            args: ["-c", "python3 -c 'import sys; sys.stdout.write(\"a\" * (5 * 1024 * 1024) + \"\\n\"); sys.stdout.flush()'"],
+            command: bun,
+            args: ["-e", "process.stdout.write('a'.repeat(5 * 1024 * 1024) + '\\n')"],
             max_line_bytes: 8u64 * 1024u64 * 1024u64,
             max_output_bytes: 16u64 * 1024u64 * 1024u64,
         }

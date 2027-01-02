@@ -110,6 +110,39 @@ pub fn detect_chromium_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs }
     if std.sys.Env.var("HELM_CHROMIUM_PATH") is .Some(override_p) {
         if file_is_executable(override_p.clone()) { return .Some(override_p) }
     }
+    if std.os.target() is .Windows {
+        let win_known = [
+            "C:/Program Files/Google/Chrome/Application/chrome.exe",
+            "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+            "C:/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe",
+            "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+            "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+        ]
+        for p in win_known {
+            if file_is_executable(p.clone()) { return .Some(p.clone()) }
+        }
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            let user_win = [
+                "${la}/Google/Chrome/Application/chrome.exe",
+                "${la}/Chromium/Application/chrome.exe",
+                "${la}/BraveSoftware/Brave-Browser/Application/brave.exe",
+            ]
+            for p in user_win {
+                if file_is_executable(p.clone()) { return .Some(p.clone()) }
+            }
+        }
+        if std.sys.Env.var("PATH") is .Some(path_env) {
+            let names = ["chrome.exe", "chromium.exe", "msedge.exe"]
+            for dir in path_env.split(";") {
+                if dir.len() == 0u64 { continue }
+                for name in names {
+                    let cand = "${dir}/${name}"
+                    if file_is_executable(cand.clone()) { return .Some(cand) }
+                }
+            }
+        }
+        return .None
+    }
     let known = [
         "/usr/bin/google-chrome",
         "/usr/bin/google-chrome-stable",
@@ -211,7 +244,12 @@ pub fn scrub_browser_env(raw_entries: [str]) -> Vec<str> {
 
 pub fn build_scrubbed_host_env() -> Vec<str> needs { std.sys.Env } {
     // Pass only safe minimal OS vars (never secrets, tokens, keys, passwords, or HELM_*).
-    let allow = ["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SHELL", "SystemRoot"]
+    let allow = [
+        "PATH", "Path", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+        "SHELL", "SystemRoot", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+        "ProgramData", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "OS",
+    ]
     let out: Vec<str> = []
     for name in allow {
         if env_var_is_sensitive(name.clone()) { continue }
@@ -224,6 +262,7 @@ pub fn build_scrubbed_host_env() -> Vec<str> needs { std.sys.Env } {
 
 fn pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0u64 { return false }
+    if std.os.target() is .Windows { return false }
     match (try std.sys.Process.kill(pid, 0i32)) {
         .Ok(_) => true
         .Err(e) => e.code == 1i32 // EPERM => alive under another user
@@ -232,6 +271,19 @@ fn pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
 
 fn kill_process_and_children(root_pid: u64, grace_ms: u64) needs { std.sys.Process, std.sys.Clock } {
     if root_pid == 0u64 { return }
+    if std.os.target() is .Windows {
+        let tcmd = std.sys.Command {
+            program: "taskkill",
+            args: ["/F", "/T", "/PID", std.json.encode(root_pid)],
+            cwd: "",
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let _ = try std.sys.Process.run_status(tcmd)
+        return
+    }
     let _ = try std.sys.Process.kill(root_pid, 15i32) // SIGTERM
     let deadline = std.sys.Clock.now() + grace_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline && pid_is_alive(root_pid) {
@@ -355,6 +407,88 @@ pub fn GuardedCdpTransport.launch(
     let _ = try std.sys.Fs.make_dir_all(profile_dir.clone())
     let _ = try std.sys.Fs.create_dir_mode(profile_dir.clone(), 448u32) // 0o700
     let _ = reap_orphan_chromium(profile_dir.clone())
+
+    // On Windows, spawn Chromium directly (no `/bin/sh` guardian) and read DevTools URL from stderr pipe;
+    // teardown uses `Browser.close` + `taskkill /F /T /PID`.
+    if std.os.target() is .Windows {
+        let wcmd = std.sys.command(binary.clone())
+        let wcargs = chromium_args(profile_dir.clone(), headless, mock_keychain)
+        for a in wcargs {
+            std.sys.arg(mut wcmd, a)
+        }
+        if scrubbed_env.len() > 0u64 {
+            wcmd.env = .Some(scrubbed_env.clone())
+        }
+        let wopts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: false,
+        }
+        let wchild = match (try std.sys.spawn_io(wcmd, wopts)) {
+            .Ok(c) => move c,
+            .Err(e) => return .Err("failed to spawn Chromium on Windows: ${std.text.show(e.kind)}"),
+        }
+        let w_chrome_pid = wchild.pid().to_u64()
+        let w_deadline = std.sys.Clock.now() + launch_timeout_ms * 1_000_000u64
+        let w_ws_url_opt: Option<str> = .None
+        let w_stderr_acc = std.bytes.Bytes.with_capacity(4096u64)
+        let w_chunk = std.bytes.Bytes.with_capacity(4096u64)
+        while w_ws_url_opt is .None {
+            w_chunk.clear()
+            match (try wchild.read_stderr_within(mut w_chunk, 30_000_000u64)) {
+                .Ok(n) => {
+                    if n > 0u64 {
+                        w_stderr_acc.push_bytes(w_chunk.view_of())
+                        let txt = std.text.from_utf8_lossy(w_stderr_acc.view_of())
+                        w_ws_url_opt = extract_devtools_ws_url(txt)
+                        if w_ws_url_opt is .Some(_) { break }
+                    }
+                }
+                .Err(_) => {}
+            }
+            if (try wchild.try_wait()) is .Ok(.Some(_)) {
+                std.sys.IoChild.abort(move wchild)
+                kill_process_and_children(w_chrome_pid, 500u64)
+                return .Err("Chromium exited before opening DevTools")
+            }
+            if std.sys.Clock.now() >= w_deadline {
+                kill_process_and_children(w_chrome_pid, 1000u64)
+                std.sys.IoChild.abort(move wchild)
+                return .Err("Timed out starting Chromium DevTools")
+            }
+        }
+        if w_chrome_pid > 0u64 {
+            let my_pid = std.sys.Process.pid().to_u64()
+            let pid_line = "${std.json.encode(w_chrome_pid)}:${std.json.encode(my_pid)}\n"
+            let _ = try std.sys.Fs.write("${profile_dir}/.helm-chromium.pid", std.bytes.of_str(pid_line))
+        }
+        let .Some(w_ws_url) = w_ws_url_opt else {
+            kill_process_and_children(w_chrome_pid, 500u64)
+            std.sys.IoChild.abort(move wchild)
+            return .Err("Missing Chromium DevTools URL")
+        }
+        let w_ws = match WsClientConn.connect(w_ws_url, .None, 10_000u64) {
+            .Ok(conn) => conn,
+            .Err(e) => {
+                kill_process_and_children(w_chrome_pid, 1000u64)
+                std.sys.IoChild.abort(move wchild)
+                let _ = try std.sys.Fs.remove("${profile_dir}/.helm-chromium.pid")
+                return .Err("Failed to connect to Chromium DevTools: ${e}")
+            }
+        }
+        return .Ok(GuardedCdpTransport {
+            ws: w_ws,
+            guardian: .Some(move wchild),
+            guardian_pid: 0u64,
+            chrome_pid: w_chrome_pid,
+            profile_dir: profile_dir.clone(),
+            is_owned_process: true,
+            next_id: 0i64,
+        })
+    }
 
     let err_file = "${profile_dir}/.helm-chromium.stderr"
     let _ = try std.sys.Fs.write(err_file.clone(), std.bytes.of_str(""))
@@ -585,21 +719,37 @@ pub fn GuardedCdpTransport.close(move tr: GuardedCdpTransport) needs { std.sys.F
     ws.close()
     match move guardian {
         .Some(ch) => {
-            let _ = ch.close_stdin()
-            // Give guardian up to 1.5s to cleanly finish Browser.close / SIGTERM
-            let deadline = std.sys.Clock.now() + 1_500_000_000u64
-            let exited = false
-            while std.sys.Clock.now() < deadline {
-                if (try ch.try_wait()) is .Ok(.Some(_)) {
-                    exited = true
-                    break
+            if std.os.target() is .Windows {
+                let deadline = std.sys.Clock.now() + 1_500_000_000u64
+                let exited = false
+                while std.sys.Clock.now() < deadline {
+                    if (try ch.try_wait()) is .Ok(.Some(_)) {
+                        exited = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(30i64))
                 }
-                std.sys.Clock.sleep(std.time.millis(30i64))
+                if !exited && chrome_pid > 0u64 {
+                    kill_process_and_children(chrome_pid, 800u64)
+                }
+                std.sys.IoChild.abort(move ch)
+            } else {
+                let _ = ch.close_stdin()
+                // Give guardian up to 1.5s to cleanly finish Browser.close / SIGTERM
+                let deadline = std.sys.Clock.now() + 1_500_000_000u64
+                let exited = false
+                while std.sys.Clock.now() < deadline {
+                    if (try ch.try_wait()) is .Ok(.Some(_)) {
+                        exited = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(30i64))
+                }
+                if !exited {
+                    let _ = try std.sys.Process.kill(guardian_pid, 9i32)
+                }
+                let _ = try ch.wait()
             }
-            if !exited {
-                let _ = try std.sys.Process.kill(guardian_pid, 9i32)
-            }
-            let _ = try ch.wait()
         }
         .None => {}
     }
