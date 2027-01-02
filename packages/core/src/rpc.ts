@@ -144,7 +144,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return task ? { thread, task } : { thread };
     },
     "threads.bulk": async (p) => {
-      for (const threadId of p.threadIds) core.threads.requireVisible(threadId);
+      for (const threadId of p.threadIds) {
+        if (core.threads.get(threadId)?.kind === "system_internal") core.threads.requireVisible(threadId);
+      }
       const changed = core.bulkUpdateThreads(p.threadIds, p.action);
       return { updated: changed.length, threadIds: changed.map((thread) => thread.id) };
     },
