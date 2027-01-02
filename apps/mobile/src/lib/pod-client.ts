@@ -262,6 +262,8 @@ export class PodClient {
   private podListeners = new Set<() => void>();
   /** Serializes pod list writes so concurrent edits never interleave. */
   private podWrites: Promise<unknown> = Promise.resolve();
+  /** Single queue serializing everything that mutates saved computers, keys, pending purges, or mesh membership. */
+  private podLock: Promise<unknown> = Promise.resolve();
   private autoFailover = true;
   private failoverPending = false;
   private lastFailoverAt = 0;
@@ -279,6 +281,8 @@ export class PodClient {
   onMeshSwitch?: (fromMesh: string, toMesh: string) => void;
   /** Optional host hook called when a pod discovers its shared mesh id (migrates isolated SQLite/outbox entries). */
   onMeshMigrate?: (fromMesh: string, toMesh: string) => void;
+  /** Optional host hook called once on `restore()` to stamp pre-upgrade unscoped outbox entries with the last-used mesh. */
+  onLegacyUnscopedMesh?: (meshKey: string) => void;
   /** Optional host hook returning how many unsent outbox messages belong to `meshKey`. */
   countUnsentForMesh?: (meshKey: string) => number;
   private activeMesh = "";
@@ -340,6 +344,7 @@ export class PodClient {
 
   /** Account/mesh key for `url` (or the active pod). Computers sharing a mesh/Hub account share one key. */
   meshKey = (url?: string): string => {
+    if (!url && this.settings && this.activeMesh) return this.activeMesh;
     const target = url ?? this.settings?.url;
     if (!target) return "";
     const saved = this.pods.find((entry) => entry.url === target);
@@ -428,14 +433,24 @@ export class PodClient {
     if (next.length !== existing.length) await this.writePendingPurges(next);
   }
 
+  /** Serializes every operation that changes saved computers, keys, pending purges, or mesh membership. */
+  private withPodLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.podLock.catch(() => undefined).then(task);
+    this.podLock = run.catch(() => undefined);
+    return run;
+  }
+
   /** Completes any sign-out or disconnect that was interrupted before all stores finished purging. */
-  private async finishPendingPurges(): Promise<void> {
+  private async finishPendingPurgesLocked(onlyUrl?: string): Promise<void> {
     const pending = await this.readPendingPurges();
-    if (!pending.length) return;
-    let saved = await this.readPods();
+    const matching = onlyUrl
+      ? pending.filter((item) => item.url === onlyUrl || item.urls?.includes(onlyUrl))
+      : pending;
+    if (!matching.length) return;
+    let saved = this.pods.length ? [...this.pods] : await this.readPods();
     const origin = await AsyncStorage.getItem(ORIGIN_KEY);
     let clearOrigin = false;
-    for (const item of pending) {
+    for (const item of matching) {
       const urls = item.urls?.length ? item.urls : [item.url];
       for (const u of urls) {
         await writeSecure(podTokenKey(u), null);
@@ -445,7 +460,7 @@ export class PodClient {
       await this.persistPods(saved);
       if (clearOrigin) await AsyncStorage.removeItem(ORIGIN_KEY);
       for (const u of urls) await this.triggerCompanyPurge(item.reason, u, item.meshKey);
-      if (item.reason === "remote_sign_out") {
+      if (item.reason === "remote_sign_out" && !onlyUrl) {
         const notice = remoteSignOutNotice(item.unsentCount ?? 0);
         await AsyncStorage.setItem(REMOTE_SIGNOUT_NOTICE_KEY, notice);
         this.update({ remoteSignOutNotice: notice });
@@ -456,7 +471,7 @@ export class PodClient {
 
   async restore() {
     const signal = this.session.signal;
-    await this.finishPendingPurges();
+    await this.withPodLock(() => this.finishPendingPurgesLocked());
     if (signal.aborted) return;
     const [pods, origin, failover, savedNotice] = await Promise.all([
       this.readPods(), AsyncStorage.getItem(ORIGIN_KEY), AsyncStorage.getItem(AUTO_FAILOVER_KEY),
@@ -479,6 +494,8 @@ export class PodClient {
       this.chosenUrl = active.url;
       this.use(podSettings(active.url, token));
       if (origin !== active.url) await AsyncStorage.setItem(ORIGIN_KEY, active.url);
+      // One-time assignment at start: pre-upgrade unscoped outbox entries belong to the computer last used.
+      this.onLegacyUnscopedMesh?.(this.meshKey(active.url));
     } catch {
       // A stored origin that no longer validates stays listed so the owner can remove it.
     }
@@ -486,19 +503,23 @@ export class PodClient {
 
   async addPod(value: string, token: string, name?: string, activate = true): Promise<SavedPod> {
     const settings = podSettings(value, token);
-    const existing = this.pods.find((pod) => pod.url === settings.url);
-    if (!existing && this.pods.length >= MAX_SAVED_PODS) throw new Error(`Save up to ${MAX_SAVED_PODS} pods`);
-    const trimmed = name?.trim().slice(0, 80);
-    const pod: SavedPod = existing
-      ? { ...existing, ...(trimmed !== undefined && { name: trimmed || undefined }), lastError: undefined }
-      : { url: settings.url, ...(trimmed && { name: trimmed }) };
-    await writeSecure(podTokenKey(settings.url), settings.token);
-    await this.persistPods(existing ? this.pods.map((entry) => entry.url === pod.url ? pod : entry) : [...this.pods, pod]);
-    if (activate) {
-      await this.choose(settings.url);
-      this.use(settings);
-    }
-    return pod;
+    return this.withPodLock(async () => {
+      // Finish any interrupted purge that names this address first, so nothing of the new session is deleted later.
+      await this.finishPendingPurgesLocked(settings.url);
+      const existing = this.pods.find((pod) => pod.url === settings.url);
+      if (!existing && this.pods.length >= MAX_SAVED_PODS) throw new Error(`Save up to ${MAX_SAVED_PODS} pods`);
+      const trimmed = name?.trim().slice(0, 80);
+      const pod: SavedPod = existing
+        ? { ...existing, ...(trimmed !== undefined && { name: trimmed || undefined }), lastError: undefined }
+        : { url: settings.url, ...(trimmed && { name: trimmed }) };
+      await writeSecure(podTokenKey(settings.url), settings.token);
+      await this.persistPods(existing ? this.pods.map((entry) => entry.url === pod.url ? pod : entry) : [...this.pods, pod]);
+      if (activate) {
+        await this.choose(settings.url);
+        this.use(settings);
+      }
+      return pod;
+    });
   }
 
   /** Makes a pod the owner's choice. */
@@ -535,13 +556,18 @@ export class PodClient {
   }
 
   /**
-   * Crash-safe removal order (R15-F2d):
+   * Crash-safe removal order (R15-F2d, R16-F3, R16-F6):
    * 1. Persist pending-purge marker first.
    * 2. Delete SecureStore token and remove the pod from `PODS_LIST_KEY` next.
-   * 3. Purge the stores for that mesh.
-   * 4. Clear the pending-purge marker (or resume automatically on next `restore()`).
+   * 3. Purge the leaving mesh FIRST (before switching, so the next mesh's memory caches are untouched).
+   * 4. Switch to another remaining pod (or unpair).
+   * 5. Clear the pending-purge marker (or resume automatically on next `restore()`).
    */
-  async removePod(url: string) {
+  removePod(url: string): Promise<void> {
+    return this.withPodLock(() => this.removePodLocked(url));
+  }
+
+  private async removePodLocked(url: string) {
     const meshKey = this.meshKey(url);
     // While another computer of the same person stays, so does everything that is theirs.
     const last = !this.pods.some((pod) => pod.url !== url && this.meshKey(pod.url) === meshKey);
@@ -553,6 +579,9 @@ export class PodClient {
     await this.persistPods(remaining);
     if (this.queue.some((entry) => entry.podUrl === url)) this.setQueue(this.queue.filter((entry) => entry.podUrl !== url));
     const wasActive = this.settings?.url === url;
+    // 3. Purge the leaving mesh FIRST, before switching active pods
+    await this.triggerCompanyPurge(last ? "disconnect" : "sign_out", url, meshKey);
+    // 4. Switch to another saved pod, or unpair
     if (wasActive) {
       let switched = false;
       for (const next of remaining) {
@@ -572,15 +601,8 @@ export class PodClient {
     } else if (this.chosenUrl === url && this.settings) {
       await this.choose(this.settings.url);
     }
-    if (!last) {
-      // What it showed of its company goes; the others bring back what they show too.
-      await this.triggerCompanyPurge("sign_out", url, meshKey);
-      return;
-    }
-    // 3. Purge stores (if killed before finishing, `restore()` finishes on next start)
-    await this.triggerCompanyPurge("disconnect", url, meshKey);
-    // 4. Clear pending-purge mark
-    await this.clearPendingPurge(url);
+    // 5. Clear pending-purge mark
+    if (last) await this.clearPendingPurge(url);
   }
 
   /**
@@ -594,13 +616,13 @@ export class PodClient {
     if (this.signingOut.has(token)) return;
     this.signingOut.add(token);
     try {
-      await this.signOutRemotely(url, token);
+      await this.withPodLock(() => this.signOutRemotelyLocked(url, token));
     } finally {
       this.signingOut.delete(token);
     }
   }
 
-  private async signOutRemotely(url: string, token: string) {
+  private async signOutRemotelyLocked(url: string, token: string) {
     // Refused with a key that was replaced or removed meanwhile.
     if (await readSecure(podTokenKey(url)) !== token) return;
     const meshKey = this.meshKey(url);
@@ -608,7 +630,7 @@ export class PodClient {
     const keys = new Map(await Promise.all(mesh.map(async (u) => [u, await readSecure(podTokenKey(u))] as const)));
     const doomedUrls = mesh.filter((u) => !keys.get(u) || keys.get(u) === token);
     if (doomedUrls.length < mesh.length) {
-      for (const u of doomedUrls) await this.removePod(u);
+      for (const u of doomedUrls) await this.removePodLocked(u);
       return;
     }
     const unsentCount = this.countUnsentForMesh?.(meshKey) ?? 0;
@@ -623,6 +645,9 @@ export class PodClient {
       this.setQueue(this.queue.filter((entry) => !doomedUrls.includes(entry.podUrl)));
     }
     const wasActive = this.settings ? doomedUrls.includes(this.settings.url) : false;
+    // 3. Purge the leaving mesh FIRST, before switching active pods
+    for (const u of doomedUrls) await this.triggerCompanyPurge("remote_sign_out", u, meshKey);
+    // 4. Switch to another saved pod, or unpair
     if (wasActive) {
       let switched = false;
       for (const next of remaining) {
@@ -642,9 +667,7 @@ export class PodClient {
     } else if (this.chosenUrl && doomedUrls.includes(this.chosenUrl) && this.settings) {
       await this.choose(this.settings.url);
     }
-    // 3. Purge all stores for that mesh
-    for (const u of doomedUrls) await this.triggerCompanyPurge("remote_sign_out", u, meshKey);
-    // 4. Record notice and clear pending-purge mark
+    // 5. Record notice and clear pending-purge mark
     await AsyncStorage.setItem(REMOTE_SIGNOUT_NOTICE_KEY, notice);
     this.update({ remoteSignOutNotice: notice });
     await this.clearPendingPurge(url);
@@ -667,14 +690,16 @@ export class PodClient {
   }
 
   /** Writes probe results onto the current list, keeping edits that happened while probing (renames, removals). */
-  private async mergeProbes(results: SavedPod[]): Promise<SavedPod[]> {
-    const byUrl = new Map(results.map((pod) => [pod.url, pod]));
-    const merged = this.pods.map((pod) => {
-      const probed = byUrl.get(pod.url);
-      return probed ? { ...pod, lastLatencyMs: probed.lastLatencyMs, lastOkAt: probed.lastOkAt, lastError: probed.lastError } : pod;
+  private mergeProbes(results: SavedPod[]): Promise<SavedPod[]> {
+    return this.withPodLock(async () => {
+      const byUrl = new Map(results.map((pod) => [pod.url, pod]));
+      const merged = this.pods.map((pod) => {
+        const probed = byUrl.get(pod.url);
+        return probed ? { ...pod, lastLatencyMs: probed.lastLatencyMs, lastOkAt: probed.lastOkAt, lastError: probed.lastError } : pod;
+      });
+      await this.persistPods(merged);
+      return merged;
     });
-    await this.persistPods(merged);
-    return merged;
   }
 
   /** Probes every saved pod's `system.health` in parallel (5s each) and records latency or the error. */
@@ -706,11 +731,40 @@ export class PodClient {
     return this.meshSync;
   }
 
+  /**
+   * True when `url` accepts `token` on `system.health` (HTTP 200, valid protocol, matching `podId` if known).
+   * Uses `fetchPod` directly so a 401 from another mesh never triggers remote sign-out.
+   */
+  private async acceptsKey(url: string, token: string, expectedPodId?: string): Promise<boolean> {
+    try {
+      const response = await this.fetchPod(
+        { url, token },
+        "/api/rpc",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ id: "mesh-check", method: "system.health", params: {} }),
+        },
+        FAILOVER_PROBE_TIMEOUT_MS,
+      );
+      if (response.status !== 200) return false;
+      const payload = await response.json();
+      const envelope = RpcResponse.safeParse(payload);
+      if (!envelope.success || !envelope.data.ok) return false;
+      const health = RpcMethods["system.health"].output.parse(envelope.data.result);
+      if (!health.ok || health.protocolVersion !== PROTOCOL_VERSION) return false;
+      if (expectedPodId && health.podId !== expectedPodId) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async discoverMeshPeers(): Promise<number> {
     const settings = this.settings;
     if (!settings || this.snapshot.state !== "online") return 0;
     const status = await this.callSystem("mesh.status", {}).catch(() => undefined);
-    if (!status || this.settings?.url !== settings.url) return 0;
+    if (!status || this.settings?.url !== settings.url || this.settings?.token !== settings.token) return 0;
 
     const peerToken = settings.token.trim();
     const candidates = new Map<string, MeshCandidate>();
@@ -725,74 +779,123 @@ export class PodClient {
     for (const node of status.pods) consider(node.baseUrl, node.id, node.name, node.tailscaleIp);
     for (const peer of status.peers) consider(peer.baseUrl, peer.podId, peer.podName);
 
-    // Token writes first so a saved pod always has its secret.
-    const fresh: MeshCandidate[] = [];
-    for (const candidate of candidates.values()) {
-      const saved = this.pods.find((pod) => pod.url === candidate.url);
-      const sameMachine = candidate.podId && this.pods.some((pod) => pod.podId === candidate.podId && pod.url !== candidate.url);
-      if (saved ? !saved.discoveredViaMesh : sameMachine) continue;
-      if (!saved && this.pods.length + fresh.length >= MAX_SAVED_PODS) continue;
-      await writeSecure(podTokenKey(candidate.url), peerToken);
-      if (!saved) fresh.push(candidate);
-    }
-    if (this.settings?.url !== settings.url) return 0;
-
-    const prevMeshKeys = new Map<string, string>();
-    for (const pod of this.pods) prevMeshKeys.set(pod.url, this.meshKey(pod.url));
-    const knownPeerIds = [...new Set([
+    const claimedPeerIds = new Set<string>([
       status.podId,
       ...status.pods.map((node) => node.id),
       ...status.peers.map((peer) => peer.podId),
       ...[...candidates.values()].map((c) => c.podId),
-    ].filter((id): id is string => Boolean(id)))].sort();
-    const existingMeshId = this.pods.find((pod) =>
-      pod.url === settings.url || candidates.has(pod.url) || (pod.podId && knownPeerIds.includes(pod.podId)),
-    )?.meshId;
-    const sharedMeshId = existingMeshId ?? `mesh:${knownPeerIds[0]}`;
+    ].filter((id): id is string => Boolean(id)));
 
-    const refreshed = this.pods.map((pod): SavedPod => {
-      if (pod.url === settings.url) {
-        return {
-          ...pod,
-          podId: pod.podId ?? status.podId,
-          meshId: sharedMeshId,
-          name: pod.name ?? (status.podName.trim().slice(0, 80) || undefined),
-        };
+    // Proof of shared mesh (R16-F1): probe any already-saved peer that has a different key and no conflicting meshId.
+    const activeBefore = this.pods.find((pod) => pod.url === settings.url);
+    const keyAcceptedByUrl = new Map<string, boolean>();
+    const claimedSaved = this.pods.filter((pod) =>
+      pod.url !== settings.url && (candidates.has(pod.url) || Boolean(pod.podId && claimedPeerIds.has(pod.podId))),
+    );
+    for (const pod of claimedSaved) {
+      const savedToken = await readSecure(podTokenKey(pod.url));
+      if (savedToken === peerToken) {
+        keyAcceptedByUrl.set(pod.url, true);
+        continue;
       }
-      const candidate = pod.discoveredViaMesh ? candidates.get(pod.url) : undefined;
-      const inSameMesh = Boolean(candidate || candidates.has(pod.url) || (pod.podId && knownPeerIds.includes(pod.podId)));
-      if (candidate) {
-        return {
-          ...pod,
-          meshId: sharedMeshId,
-          ...(candidate.podId && { podId: candidate.podId }),
-          ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }),
-        };
+      // Never adopt or probe into a saved computer that already belongs to another mesh with its own key.
+      if (pod.meshId && pod.meshId !== activeBefore?.meshId) {
+        keyAcceptedByUrl.set(pod.url, false);
+        continue;
       }
-      return inSameMesh ? { ...pod, meshId: sharedMeshId } : pod;
-    });
-    const added = fresh.map((candidate): SavedPod => ({
-      url: candidate.url, discoveredViaMesh: true, meshId: sharedMeshId,
-      ...(candidate.podId && { podId: candidate.podId }),
-      ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }),
-    }));
-    const next = [...refreshed, ...added];
-    if (JSON.stringify(next) !== JSON.stringify(this.pods)) await this.persistPods(next);
-    const migratedFrom = new Set<string>();
-    for (const pod of next) {
-      if (pod.meshId !== sharedMeshId) continue;
-      const prev = prevMeshKeys.get(pod.url);
-      if (prev && prev !== sharedMeshId && !migratedFrom.has(prev)) {
-        migratedFrom.add(prev);
-        migrateDraftScope(prev, sharedMeshId);
-        this.onMeshMigrate?.(prev, sharedMeshId);
-        if (this.activeMesh === prev) {
-          this.activeMesh = sharedMeshId;
-          setActiveDraftScope(sharedMeshId);
+      keyAcceptedByUrl.set(pod.url, await this.acceptsKey(pod.url, peerToken, pod.podId));
+    }
+
+    return this.withPodLock(async () => {
+      if (this.settings?.url !== settings.url || this.settings?.token !== settings.token) return 0;
+      const activePod = this.pods.find((pod) => pod.url === settings.url);
+      if (!activePod) return 0;
+
+      // Re-verify saved tokens under the lock so concurrent addPod/removePod cannot slip in between.
+      const verifiedSameKey = new Set<string>();
+      const verifiedSameMesh = new Set<string>();
+      for (const pod of this.pods) {
+        if (pod.url === settings.url) continue;
+        const claimed = candidates.has(pod.url) || Boolean(pod.podId && claimedPeerIds.has(pod.podId));
+        if (!claimed) continue;
+        const savedToken = await readSecure(podTokenKey(pod.url));
+        if (savedToken === peerToken) {
+          verifiedSameKey.add(pod.url);
+          verifiedSameMesh.add(pod.url);
+          continue;
+        }
+        if (pod.meshId && pod.meshId !== activePod.meshId) continue;
+        if (keyAcceptedByUrl.get(pod.url)) verifiedSameMesh.add(pod.url);
+      }
+
+      // Never take over a meshId from a computer belonging to another mesh; only reuse activePod's or a same-key peer's.
+      const sameKeyMeshId = this.pods.find((pod) => verifiedSameKey.has(pod.url) && pod.meshId)?.meshId;
+      const sharedMeshId = activePod.meshId ?? sameKeyMeshId ?? `mesh:${status.podId}`;
+
+      // Write keys only for freshly discovered computers (or already-same-mesh discovered peers).
+      const fresh: MeshCandidate[] = [];
+      for (const candidate of candidates.values()) {
+        const saved = this.pods.find((pod) => pod.url === candidate.url);
+        if (saved) {
+          if (saved.discoveredViaMesh && saved.meshId === sharedMeshId && verifiedSameMesh.has(saved.url)) {
+            await writeSecure(podTokenKey(candidate.url), peerToken);
+          }
+          continue;
+        }
+        const sameMachine = candidate.podId && this.pods.some((pod) => pod.podId === candidate.podId && pod.url !== candidate.url);
+        if (sameMachine || this.pods.length + fresh.length >= MAX_SAVED_PODS) continue;
+        await writeSecure(podTokenKey(candidate.url), peerToken);
+        fresh.push(candidate);
+      }
+
+      const prevMeshKeys = new Map<string, string>();
+      for (const pod of this.pods) prevMeshKeys.set(pod.url, this.meshKey(pod.url));
+
+      const refreshed = this.pods.map((pod): SavedPod => {
+        if (pod.url === settings.url) {
+          return {
+            ...pod,
+            podId: pod.podId ?? status.podId,
+            meshId: sharedMeshId,
+            name: pod.name ?? (status.podName.trim().slice(0, 80) || undefined),
+          };
+        }
+        if (!verifiedSameMesh.has(pod.url)) return pod;
+        const candidate = pod.discoveredViaMesh && pod.meshId === sharedMeshId ? candidates.get(pod.url) : undefined;
+        if (candidate) {
+          return {
+            ...pod,
+            meshId: sharedMeshId,
+            ...(candidate.podId && { podId: candidate.podId }),
+            ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }),
+          };
+        }
+        return { ...pod, meshId: sharedMeshId };
+      });
+      const added = fresh.map((candidate): SavedPod => ({
+        url: candidate.url, discoveredViaMesh: true, meshId: sharedMeshId,
+        ...(candidate.podId && { podId: candidate.podId }),
+        ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }),
+      }));
+      const next = [...refreshed, ...added];
+      if (JSON.stringify(next) !== JSON.stringify(this.pods)) await this.persistPods(next);
+
+      const migratedFrom = new Set<string>();
+      for (const pod of next) {
+        if (pod.meshId !== sharedMeshId) continue;
+        const prev = prevMeshKeys.get(pod.url);
+        if (prev && prev !== sharedMeshId && !migratedFrom.has(prev)) {
+          migratedFrom.add(prev);
+          await migrateDraftScope(prev, sharedMeshId);
+          this.onMeshMigrate?.(prev, sharedMeshId);
+          if (this.activeMesh === prev) {
+            this.activeMesh = sharedMeshId;
+            setActiveDraftScope(sharedMeshId);
+          }
         }
       }
-    }
-    return added.length;
+      return added.length;
+    });
   }
 
   /**
@@ -842,7 +945,8 @@ export class PodClient {
     const from = this.settings?.url;
     if (!this.autoFailover || !this.enabled || !from || this.failoverPending || this.snapshot.state !== "offline") return;
     if (Date.now() - this.lastFailoverAt < FAILOVER_COOLDOWN_MS) return;
-    const others = this.pods.filter((pod) => pod.url !== from);
+    const fromMesh = this.meshKey(from);
+    const others = this.pods.filter((pod) => pod.url !== from && this.meshKey(pod.url) === fromMesh);
     if (others.length === 0) return;
     this.failoverPending = true;
     this.lastFailoverAt = Date.now();
@@ -986,7 +1090,11 @@ export class PodClient {
       if (activeUrl && health.podId) {
         const saved = this.pods.find((pod) => pod.url === activeUrl);
         if (saved && !saved.podId) {
-          void this.persistPods(this.pods.map((pod) => pod.url === activeUrl ? { ...pod, podId: health.podId } : pod));
+          void this.withPodLock(async () => {
+            const current = this.pods.find((pod) => pod.url === activeUrl);
+            if (!current || current.podId) return;
+            await this.persistPods(this.pods.map((pod) => pod.url === activeUrl ? { ...pod, podId: health.podId } : pod));
+          });
         }
       }
       this.update({ state: "online", health, error: undefined });

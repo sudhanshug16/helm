@@ -350,7 +350,7 @@ export class ChatStore {
   /** Forgets cached inline UIs (which may hold company app snapshots) without wiping personal chats. */
   clearUis(scope?: string): void {
     if (scope !== undefined) {
-      this.write((sql) => sql.run("DELETE FROM chat_uis WHERE mesh_key = ? OR mesh_key = ''", [scope]));
+      this.write((sql) => sql.run("DELETE FROM chat_uis WHERE mesh_key = ?", [scope]));
     } else {
       this.write((sql) => sql.run("DELETE FROM chat_uis", []));
     }
@@ -383,9 +383,9 @@ export class ChatStore {
       this.write((sql) => sql.run("DELETE FROM outbox", []), "unsent");
       return;
     }
-    this.rescued = this.rescued.filter((entry) => entry.meshKey && entry.meshKey !== meshKey);
+    this.rescued = this.rescued.filter((entry) => entry.meshKey !== meshKey);
     const all = this.outbox();
-    const doomed = all.filter((entry) => !entry.meshKey || entry.meshKey === meshKey);
+    const doomed = all.filter((entry) => entry.meshKey === meshKey);
     if (!doomed.length) return;
     this.write((sql) => sql.tx(() => {
       for (const entry of doomed) sql.run("DELETE FROM outbox WHERE id = ?", [entry.id]);
@@ -427,9 +427,9 @@ function setMeta(sql: Sql, scope: string, key: "cursor" | "ahead", value: SyncCu
 function dropChats(sql: Sql, scope?: string) {
   if (scope !== undefined) {
     for (const table of ["threads", "messages", "runs", "chat_uis"]) {
-      sql.run(`DELETE FROM ${table} WHERE mesh_key = ? OR mesh_key = ''`, [scope]);
+      sql.run(`DELETE FROM ${table} WHERE mesh_key = ?`, [scope]);
     }
-    sql.run("DELETE FROM meta WHERE key IN (?, ?, 'cursor', 'ahead')", [scopedMetaKey(scope, "cursor"), scopedMetaKey(scope, "ahead")]);
+    sql.run("DELETE FROM meta WHERE key IN (?, ?)", [scopedMetaKey(scope, "cursor"), scopedMetaKey(scope, "ahead")]);
     return;
   }
   for (const table of ["threads", "messages", "runs", "chat_uis", "meta"]) sql.run(`DELETE FROM ${table}`, []);

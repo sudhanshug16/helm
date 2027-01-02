@@ -1,10 +1,10 @@
 import { beforeEach, expect, test } from "bun:test";
-import { android, androidCalls, emitAndroid, resetNative } from "./helpers/native-mocks";
+import { android, androidCalls, emitAndroid, resetNative, secure, storage } from "./helpers/native-mocks";
 import { FakeSocket, healthFixture, installRpc, now } from "./helpers/fixtures";
 import { newId } from "@helm/protocol";
 
 const { DictationController, createNativeCapture, joinDictatedText } = await import("../lib/dictation");
-const { PodClient, PodRpcError } = await import("../lib/pod-client");
+const { PODS_LIST_KEY, PodClient, PodRpcError, podTokenKey } = await import("../lib/pod-client");
 type Capture = import("../lib/dictation").AudioCapture;
 type Pod = import("../lib/dictation").DictationPod;
 
@@ -404,8 +404,14 @@ test("with the real client: failover keeps the upload, forgetting the pod drops 
   const uploads = () => rpc.calls.filter((call) => call.method === "dictation.transcribe").map((call) => new URL(call.url).origin);
   try {
     controller.start();
-    await pod.addPod(LAPTOP.url, "b", LAPTOP.name, false);
-    await pod.addPod(DESKTOP.url, "a", DESKTOP.name);
+    storage.set(PODS_LIST_KEY, JSON.stringify([
+      { url: LAPTOP.url, name: LAPTOP.name, meshId: "mesh:shared" },
+      { url: DESKTOP.url, name: DESKTOP.name, meshId: "mesh:shared" },
+    ]));
+    storage.set("helm.pod.origin", DESKTOP.url);
+    secure.set(podTokenKey(LAPTOP.url), "b");
+    secure.set(podTokenKey(DESKTOP.url), "a");
+    await pod.restore();
     pod.start();
     await until(() => pod.getSnapshot().state === "online");
     await controller.startRecording("dictate");

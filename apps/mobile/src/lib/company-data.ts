@@ -6,7 +6,6 @@ import {
 } from "../components/apps/offline-cache";
 import { clearFeedBlockCache } from "../components/chat/feed-blocks";
 import { clearThreadScrollPositions } from "../components/chat/feed-scroll";
-import type { AndroidBridge } from "./android-bridge";
 import type { ChatStore } from "./chat-store";
 import type { DictationController } from "./dictation";
 import { clearCompanyAppDrafts, DRAFT_STORAGE_PREFIX } from "./drafts";
@@ -27,12 +26,12 @@ export interface MobileCompanyPurgeContext {
   company?: string;
   /** Known company app ids to clear even if untagged. */
   companyAppIds?: Iterable<string>;
-  pod?: Pick<PodClient, "clearResponseCache">;
+  pod?: Pick<PodClient, "clearResponseCache"> & Partial<Pick<PodClient, "getPods" | "meshKey">>;
   chats?: Partial<Pick<ChatStore, "clear" | "clearUis" | "clearOutbox">>;
   outbox?: Pick<ChatOutbox, "clear">;
   threadCache?: Pick<ThreadDataCache, "clear">;
   streamStore?: Pick<HelmStreamStore, "clearCompanyViews"> & Partial<Pick<HelmStreamStore, "clearAll">>;
-  bridge?: Pick<AndroidBridge, "clearSessionData">;
+  bridge?: { clearSessionData: (opts?: { full?: boolean }) => void | Promise<void> };
   dictation?: Pick<DictationController, "clearSessionData">;
 }
 
@@ -57,6 +56,23 @@ export interface MobileCompanyDataEntry {
  */
 const isFullSessionPurge = ({ reason, company }: MobileCompanyPurgeContext): boolean =>
   reason === "disconnect" || reason === "remote_sign_out" || (reason === "disabled" && !company);
+
+/** True when the purge targets the currently active mesh (or is unscoped), so in-memory caches belong to it. */
+const isLeavingActiveMesh = (ctx: MobileCompanyPurgeContext): boolean => {
+  if (!ctx.meshKey || !ctx.pod?.meshKey) return true;
+  const active = ctx.pod.meshKey();
+  return !active || active === ctx.meshKey;
+};
+
+/** True when another saved computer outside the leaving mesh still remains on the phone. */
+const hasRemainingPods = (ctx: MobileCompanyPurgeContext): boolean => {
+  if (!ctx.pod?.getPods) return false;
+  return ctx.pod.getPods().some((p) => {
+    if (ctx.podUrl && p.url === ctx.podUrl) return false;
+    if (ctx.meshKey && ctx.pod?.meshKey && ctx.pod.meshKey(p.url) === ctx.meshKey) return false;
+    return true;
+  });
+};
 
 /** Plain sentence shown before signing out or removing a computer when unsent messages will be deleted. */
 export function unsentDeleteWarning(count: number): string {
@@ -144,14 +160,14 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     medium: "memory",
     what: "In-memory open/prefetched thread messages, runs, and inline UIs",
     sourceFile: "src/lib/thread-cache.ts",
-    clear: ({ threadCache }) => threadCache?.clear(),
+    clear: (ctx) => { if (isLeavingActiveMesh(ctx)) ctx.threadCache?.clear(); },
   },
   {
     id: "pod-rpc-memory-cache",
     medium: "memory",
     what: "In-memory pod RPC list and message cache",
     sourceFile: "src/lib/pod-client.ts",
-    clear: ({ pod }) => pod?.clearResponseCache(),
+    clear: (ctx) => { if (isLeavingActiveMesh(ctx)) ctx.pod?.clearResponseCache(); },
   },
   {
     id: "stream-store-memory-cache",
@@ -159,6 +175,7 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     what: "In-memory chat lists, live streams, runs, secret requests, and inline views",
     sourceFile: "src/lib/stream-store.ts",
     clear: (ctx) => {
+      if (!isLeavingActiveMesh(ctx)) return;
       if (isFullSessionPurge(ctx) && ctx.streamStore?.clearAll) {
         ctx.streamStore.clearAll();
       } else {
@@ -171,7 +188,8 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     medium: "memory",
     what: "In-memory parsed Markdown document LRU cache",
     sourceFile: "src/components/chat/MarkdownText.tsx",
-    clear: async () => {
+    clear: async (ctx) => {
+      if (!isLeavingActiveMesh(ctx)) return;
       const { clearMarkdownCache } = await import("../components/chat/MarkdownText");
       clearMarkdownCache();
     },
@@ -181,21 +199,22 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     medium: "memory",
     what: "In-memory settled Markdown block split cache",
     sourceFile: "src/components/chat/feed-blocks.ts",
-    clear: () => clearFeedBlockCache(),
+    clear: (ctx) => { if (isLeavingActiveMesh(ctx)) clearFeedBlockCache(); },
   },
   {
     id: "feed-scroll-memory-cache",
     medium: "memory",
     what: "In-memory per-thread scroll positions",
     sourceFile: "src/components/chat/feed-scroll.ts",
-    clear: () => clearThreadScrollPositions(),
+    clear: (ctx) => { if (isLeavingActiveMesh(ctx)) clearThreadScrollPositions(); },
   },
   {
     id: "transcript-fold-memory-cache",
     medium: "memory",
     what: "In-memory message collapse/fold measurements keyed by message id",
     sourceFile: "src/components/chat/Transcript.tsx",
-    clear: async () => {
+    clear: async (ctx) => {
+      if (!isLeavingActiveMesh(ctx)) return;
       const { clearTranscriptCache } = await import("../components/chat/Transcript");
       clearTranscriptCache();
     },
@@ -205,14 +224,17 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     medium: "memory",
     what: "Notification/SMS previews, voice events, native forwarding, and cached voice credentials/recordings",
     sourceFile: "src/lib/android-bridge.ts",
-    clear: (ctx) => ctx.bridge?.clearSessionData({ full: isFullSessionPurge(ctx) }),
+    clear: (ctx) => {
+      if (!isLeavingActiveMesh(ctx)) return;
+      return ctx.bridge?.clearSessionData({ full: isFullSessionPurge(ctx) && !hasRemainingPods(ctx) });
+    },
   },
   {
     id: "dictation-session",
     medium: "memory",
     what: "In-memory dictation recordings, transcripts, history, and voice config",
     sourceFile: "src/lib/dictation.ts",
-    clear: ({ dictation }) => dictation?.clearSessionData(),
+    clear: (ctx) => { if (isLeavingActiveMesh(ctx)) return ctx.dictation?.clearSessionData(); },
   },
 ] as const;
 

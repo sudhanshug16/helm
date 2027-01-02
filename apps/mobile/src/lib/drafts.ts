@@ -100,9 +100,10 @@ const drafts = new Map<string, string>();
 const draftOwners = new Map<string, DraftOwner>();
 const touchedInSession = new Set<string>();
 const listeners = new Map<string, Set<() => void>>();
+const scopeRedirects = new Map<string, string>();
 let activeDraftScope = "";
 let webRestored = false;
-let asyncHydrateStarted = false;
+let hydratePromise: Promise<void> | undefined;
 
 const SCOPE_SEP = "\u0000";
 
@@ -113,6 +114,16 @@ function scopedKey(key: string, scope = activeDraftScope): string {
 function splitScopedKey(stored: string): { scope: string; key: string } {
   const idx = stored.indexOf(SCOPE_SEP);
   return idx === -1 ? { scope: "", key: stored } : { scope: stored.slice(0, idx), key: stored.slice(idx + 1) };
+}
+
+function resolveScope(scope: string): string {
+  let cur = scope;
+  for (let i = 0; i < 8; i++) {
+    const next = scopeRedirects.get(cur);
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return cur;
 }
 
 /** Switches the active account/mesh draft namespace so drafts from another mesh are kept apart and never shown here. */
@@ -128,10 +139,7 @@ export function getActiveDraftScope(): string {
   return activeDraftScope;
 }
 
-/** Migrates drafts stored under `fromScope` into `toScope` (e.g. when a pod discovers its shared mesh id). */
-export function migrateDraftScope(fromScope: string, toScope: string): void {
-  if (!fromScope || !toScope || fromScope === toScope) return;
-  ensureHydrated();
+function moveInMemoryDraftScope(fromScope: string, toScope: string): void {
   const prefix = `${fromScope}${SCOPE_SEP}`;
   const movedKeys = new Set<string>();
   for (const [stored, value] of [...drafts.entries()]) {
@@ -156,6 +164,19 @@ export function migrateDraftScope(fromScope: string, toScope: string): void {
   for (const rawKey of movedKeys) emit(rawKey);
 }
 
+/**
+ * Migrates drafts stored under `fromScope` into `toScope` (e.g. when a pod discovers its shared mesh id).
+ * Records the redirect immediately so any later hydration reads follow into `toScope`, and awaits hydration
+ * so cold-start drafts on disk are moved instead of orphaned.
+ */
+export async function migrateDraftScope(fromScope: string, toScope: string): Promise<void> {
+  if (!fromScope || !toScope || fromScope === toScope) return;
+  scopeRedirects.set(fromScope, toScope);
+  moveInMemoryDraftScope(fromScope, toScope);
+  await (hydratePromise ?? (hydratePromise = hydrateMobileDrafts()));
+  moveInMemoryDraftScope(fromScope, toScope);
+}
+
 function webStorage(): Storage | undefined {
   try {
     return typeof sessionStorage === "undefined" ? undefined : sessionStorage;
@@ -178,18 +199,29 @@ function restoreWeb() {
       const name = store.key(i);
       if (!name?.startsWith(DRAFT_STORAGE_PREFIX)) continue;
       if (name.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
-        const key = name.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+        const storedKey = name.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+        const { scope, key: rawKey } = splitScopedKey(storedKey);
+        const mappedScope = resolveScope(scope);
+        const key = mappedScope === scope ? storedKey : scopedKey(rawKey, mappedScope);
         const owner = parseOwnerJson(store.getItem(name));
         if (owner && !draftOwners.has(key) && !touchedInSession.has(key)) draftOwners.set(key, owner);
         continue;
       }
-      const key = name.slice(DRAFT_STORAGE_PREFIX.length);
+      const storedKey = name.slice(DRAFT_STORAGE_PREFIX.length);
+      const { scope, key: rawKey } = splitScopedKey(storedKey);
+      const mappedScope = resolveScope(scope);
+      const key = mappedScope === scope ? storedKey : scopedKey(rawKey, mappedScope);
       const value = store.getItem(name);
       if (value !== null && !drafts.has(key) && !touchedInSession.has(key)) drafts.set(key, value);
     }
   } catch {
     // Memory still works.
   }
+}
+
+async function readStoragePairs(keys: readonly string[]): Promise<readonly [string, string | null][]> {
+  if (typeof AsyncStorage.multiGet === "function") return AsyncStorage.multiGet(keys);
+  return Promise.all(keys.map(async (k): Promise<[string, string | null]> => [k, await AsyncStorage.getItem(k)]));
 }
 
 /** Hydrate persisted drafts from AsyncStorage once (never overwrites anything already typed this session). */
@@ -199,20 +231,35 @@ export async function hydrateMobileDrafts(): Promise<void> {
     const allKeys = await AsyncStorage.getAllKeys();
     const draftKeys = allKeys.filter((k) => k.startsWith(DRAFT_STORAGE_PREFIX));
     if (!draftKeys.length) return;
-    const pairs = await AsyncStorage.multiGet(draftKeys);
+    const pairs = await readStoragePairs(draftKeys);
     for (const [fullKey, value] of pairs) {
       if (value === null) continue;
       if (fullKey.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
-        const key = fullKey.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+        const storedKey = fullKey.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+        const { scope, key: rawKey } = splitScopedKey(storedKey);
+        const mappedScope = resolveScope(scope);
+        const key = mappedScope === scope ? storedKey : scopedKey(rawKey, mappedScope);
         const owner = parseOwnerJson(value);
-        if (owner && !touchedInSession.has(key) && !draftOwners.has(key)) draftOwners.set(key, owner);
+        if (mappedScope !== scope) {
+          mirrorOwner(storedKey, undefined);
+          if (owner && !touchedInSession.has(key) && !draftOwners.has(key)) {
+            draftOwners.set(key, owner);
+            mirrorOwner(key, owner);
+          }
+        } else if (owner && !touchedInSession.has(key) && !draftOwners.has(key)) {
+          draftOwners.set(key, owner);
+        }
         continue;
       }
-      const key = fullKey.slice(DRAFT_STORAGE_PREFIX.length);
+      const storedKey = fullKey.slice(DRAFT_STORAGE_PREFIX.length);
+      const { scope, key: rawKey } = splitScopedKey(storedKey);
+      const mappedScope = resolveScope(scope);
+      const key = mappedScope === scope ? storedKey : scopedKey(rawKey, mappedScope);
+      if (mappedScope !== scope) mirror(storedKey, undefined);
       if (touchedInSession.has(key) || drafts.has(key)) continue;
       drafts.set(key, value);
-      const { scope, key: rawKey } = splitScopedKey(key);
-      if (scope === activeDraftScope) emit(rawKey);
+      if (mappedScope !== scope) mirror(key, value);
+      if (mappedScope === activeDraftScope) emit(rawKey);
     }
   } catch {
     // Memory still works.
@@ -221,9 +268,8 @@ export async function hydrateMobileDrafts(): Promise<void> {
 
 function ensureHydrated() {
   restoreWeb();
-  if (!asyncHydrateStarted) {
-    asyncHydrateStarted = true;
-    void hydrateMobileDrafts();
+  if (!hydratePromise) {
+    hydratePromise = hydrateMobileDrafts();
   }
 }
 
@@ -360,9 +406,10 @@ export function clearAllDrafts(): void {
     mirrorOwner(key, undefined);
   }
   touchedInSession.clear();
+  scopeRedirects.clear();
   activeDraftScope = "";
   webRestored = false;
-  asyncHydrateStarted = false;
+  hydratePromise = undefined;
 }
 
 const APP_DRAFT_RE = /^app\.(?:form|comment|share)\.([^.]+)/;
@@ -389,7 +436,8 @@ export async function clearCompanyAppDrafts(opts: {
   const targetScope = opts.scope;
   const shouldClear = (storedKey: string, ownerOverride?: DraftOwner): boolean => {
     const { scope, key } = splitScopedKey(storedKey);
-    if (targetScope !== undefined && scope !== targetScope && scope !== "") return false;
+    const effectiveScope = resolveScope(scope);
+    if (targetScope !== undefined && effectiveScope !== targetScope) return false;
     if (opts.includeAllDrafts) return true;
     const owner = ownerOverride ?? draftOwners.get(storedKey);
     const m = APP_DRAFT_RE.exec(key);
@@ -456,7 +504,7 @@ export async function clearCompanyAppDrafts(opts: {
       const ownerKeys = draftKeys.filter((k) => k.startsWith(DRAFT_OWNER_STORAGE_PREFIX));
       const storedOwners = new Map<string, DraftOwner>();
       if (ownerKeys.length > 0) {
-        const ownerPairs = await AsyncStorage.multiGet(ownerKeys);
+        const ownerPairs = await readStoragePairs(ownerKeys);
         for (const [fullKey, raw] of ownerPairs) {
           const parsed = parseOwnerJson(raw);
           if (parsed) storedOwners.set(fullKey.slice(DRAFT_OWNER_STORAGE_PREFIX.length), parsed);
@@ -479,6 +527,15 @@ export async function clearCompanyAppDrafts(opts: {
     }
   } catch {
     // Best-effort
+  }
+  if (opts.includeAllDrafts) {
+    if (targetScope === undefined) {
+      scopeRedirects.clear();
+    } else {
+      for (const [from, to] of [...scopeRedirects.entries()]) {
+        if (from === targetScope || to === targetScope) scopeRedirects.delete(from);
+      }
+    }
   }
 }
 

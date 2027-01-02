@@ -272,7 +272,7 @@ test("a full phone still shows what a sync brought, and lists the chats as the p
   expect(t.store.cursor()).toEqual(core.getSyncCursor());
 });
 
-test("live events are stored at once; removing the last pod removes its chats", async () => {
+test("live events are stored at once; clearing the active url alone never deletes cached chats", async () => {
   const core = newCore();
   const t = phone(core);
   await t.catchUp();
@@ -282,8 +282,10 @@ test("live events are stored at once; removing the last pod removes its chats", 
   t.emit({ type: "message.created", message });
   expect(t.store.messages(thread.id)).toEqual([message]);
   expect(titles(t.store)).toContain("Live");
+  // Deletion is solely the job of the purge list, never ChatSync noticing an empty active url.
   t.use(undefined);
-  expect([titles(t.store), t.store.messages(thread.id), t.store.cursor()]).toEqual([[], [], undefined]);
+  expect(titles(t.store)).toContain("Live");
+  expect(t.store.messages(thread.id)).toEqual([message]);
 });
 
 test("the answer of a pod the phone has left is not stored", async () => {

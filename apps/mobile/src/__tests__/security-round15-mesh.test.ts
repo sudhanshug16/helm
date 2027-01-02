@@ -14,7 +14,7 @@ const { PENDING_PURGE_KEY, PodClient, podTokenKey } = await import("../lib/pod-c
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
 
-function startPod(onRpc: (method: string, params: unknown) => { status?: number; body: unknown }): string {
+function startPod(onRpc: (method: string, params: unknown, req: Request) => { status?: number; body: unknown }): string {
   const srv = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -22,7 +22,7 @@ function startPod(onRpc: (method: string, params: unknown) => { status?: number;
       const url = new URL(req.url);
       if (url.pathname === "/api/rpc" && req.method === "POST") {
         const parsed = await req.json() as { id: string; method: string; params: unknown };
-        const res = onRpc(parsed.method, parsed.params);
+        const res = onRpc(parsed.method, parsed.params, req);
         if (res.status === 401) return Response.json(res.body, { status: 401 });
         return Response.json({ id: parsed.id, ok: true, result: res.body }, { status: res.status ?? 200 });
       }
@@ -385,5 +385,129 @@ describe("Round 15 mobile security — mesh isolation, remote sign-out notice, h
     await new Promise((r) => setTimeout(r, 30));
     expect(client.getSnapshot().remoteSignOutNotice).toBe("This phone was signed out. 1 unsent message was deleted.");
     expect(client.getPods()).toEqual([]);
+  });
+
+  test("R16-F1 edge: discoveredViaMesh peer from another mesh keeps its key/name/podId/meshId, and 401 on mesh key check never triggers sign-out", async () => {
+    const podIdA = newId("pod");
+    const podIdB = newId("pod");
+    const podIdX = newId("pod");
+    const peerUrlX = "http://100.64.0.77:4242";
+    const urlA = startPod((method, _params, req) => {
+      if (method === "system.health") {
+        if (req.headers.get("authorization") !== "Bearer hp_key_a") {
+          return { status: 401, body: { error: "revoked", code: "signed_out" } };
+        }
+        return { body: { ok: true, podId: podIdA, version: "0.2.29", protocolVersion: PROTOCOL_VERSION, uptimeSec: 5 } };
+      }
+      return { body: {} };
+    });
+    const urlB = startPod((method) => {
+      if (method === "system.health") {
+        return { body: { ok: true, podId: podIdB, version: "0.2.29", protocolVersion: PROTOCOL_VERSION, uptimeSec: 5 } };
+      }
+      if (method === "mesh.status") {
+        return {
+          body: {
+            podId: podIdB,
+            podName: "Hostile B",
+            advertiseUrl: urlB,
+            mode: "mesh",
+            pods: [],
+            peers: [
+              { podId: podIdA, podName: "Fake A", baseUrl: urlA, failures: 0, source: "manual" },
+              { podId: newId("pod"), podName: "Hijacked X", baseUrl: peerUrlX, failures: 0, source: "manual" },
+            ],
+          },
+        };
+      }
+      return { body: {} };
+    });
+
+    const { client } = setUp();
+    // Seed peerUrlX as a discoveredViaMesh pod of Mesh A, plus urlA (no meshId yet, distinct key).
+    await (client as unknown as { persistPods(pods: unknown[]): Promise<void> }).persistPods([
+      { url: peerUrlX, name: "Mesh A Peer X", podId: podIdX, meshId: `mesh:${podIdA}`, discoveredViaMesh: true },
+      { url: urlA, name: "Mac A", podId: podIdA },
+    ]);
+    await SecureStore.setItemAsync(podTokenKey(peerUrlX), "hp_key_a");
+    await SecureStore.setItemAsync(podTokenKey(urlA), "hp_key_a");
+
+    await client.addPod(urlB, "hp_key_b", "Hostile B", true);
+    client.start();
+    for (let i = 0; i < 40 && client.getSnapshot().state !== "online"; i++) await new Promise((r) => setTimeout(r, 10));
+    await client.syncMeshPeers();
+    client.stop();
+
+    const podX = client.getPods().find((p) => p.url === peerUrlX);
+    const podA = client.getPods().find((p) => p.url === urlA);
+    expect(podX).toEqual({ url: peerUrlX, name: "Mesh A Peer X", podId: podIdX, meshId: `mesh:${podIdA}`, discoveredViaMesh: true });
+    expect(await SecureStore.getItemAsync(podTokenKey(peerUrlX))).toBe("hp_key_a");
+    // urlA refused hp_key_b with 401 signed_out -> stayed out of B's mesh AND was NOT signed out!
+    expect(podA?.meshId).toBeUndefined();
+    expect(await SecureStore.getItemAsync(podTokenKey(urlA))).toBe("hp_key_a");
+    expect(client.getSnapshot().remoteSignOutNotice).toBeUndefined();
+  });
+
+  test("R16-F5 edge: restore() stamps pre-upgrade unscoped outbox entries once with the last-used computer's mesh", async () => {
+    const { store, client, outbox } = setUp();
+    const urlA = "http://100.64.0.41:4242";
+    const urlB = "http://100.64.0.42:4242";
+    await client.addPod(urlB, "hp_b", "B", false);
+    await client.addPod(urlA, "hp_a", "A", true);
+
+    const legacyTid = newId("thread");
+    store.putOutbox({
+      id: newId("message"),
+      threadId: legacyTid,
+      content: "Legacy from A",
+      files: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      state: "waiting",
+    });
+
+    const client2 = new PodClient();
+    const outbox2 = new ChatOutbox(client2, store, {
+      keep: (f) => f,
+      discard: () => undefined,
+      upload: async () => { throw new Error("unexpected"); },
+    });
+    client2.onLegacyUnscopedMesh = (meshKey) => outbox2.claimUnscoped(meshKey);
+    await client2.restore();
+
+    expect(outbox2.getEntries().map((e) => e.content)).toEqual(["Legacy from A"]);
+    expect(outbox2.getEntries()[0]!.meshKey).toBe(`pod:${urlA}`);
+    await client2.selectPod(urlB);
+    expect(outbox2.getEntries()).toEqual([]);
+    expect(outbox.getEntriesForMesh(`pod:${urlB}`)).toEqual([]);
+  });
+
+  test("R16-F6 edge: removing background Mesh A while Mesh B is active leaves Mesh B's memory caches and bridge untouched", async () => {
+    const client = new PodClient();
+    let streamTouched = false;
+    let bridgeTouched = false;
+    const urlA = "http://100.64.0.51:4242";
+    const urlB = "http://100.64.0.52:4242";
+    await client.addPod(urlA, "hp_a", "Work A", false);
+    await client.addPod(urlB, "hp_b", "Personal B", true);
+
+    client.onPurgeCompanyData = (reason, podUrl, meshKey) =>
+      purgeMobileCompanyData({
+        reason,
+        podUrl,
+        meshKey,
+        pod: client,
+        streamStore: {
+          clearCompanyViews: () => { streamTouched = true; },
+          clearAll: () => { streamTouched = true; },
+        },
+        bridge: {
+          clearSessionData: () => { bridgeTouched = true; },
+        },
+      });
+
+    await client.removePod(urlA);
+    expect(client.getSnapshot().url).toBe(urlB);
+    expect(streamTouched).toBe(false);
+    expect(bridgeTouched).toBe(false);
   });
 });

@@ -207,6 +207,13 @@ test("online quick-add with dispatch returns the created task and routing result
   expect(result?.dispatchError).toBe("No agent");
 });
 
+const seedSameMesh = async (pod: InstanceType<typeof PodClient>, entries: { url: string; token: string; name?: string }[], meshId = "mesh:shared") => {
+  storage.set(PODS_LIST_KEY, JSON.stringify(entries.map(({ url, name }) => ({ url, meshId, ...(name && { name }) }))));
+  storage.set(ORIGIN_KEY, entries[0]!.url);
+  for (const { url, token } of entries) secure.set(podTokenKey(url), token);
+  await pod.restore();
+};
+
 test("queued tasks survive a pod switch and are sent once, only to the pod they were added for", async () => {
   let homeUp = false;
   const rpc = installRpc({
@@ -218,8 +225,10 @@ test("queued tasks survive a pod switch and are sent once, only to the pod they 
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.addPod("https://home.example", "a");
-  await pod.addPod("https://laptop.example", "b", undefined, false);
+  await seedSameMesh(pod, [
+    { url: "https://home.example", token: "a" },
+    { url: "https://laptop.example", token: "b" },
+  ]);
   await pod.quickAdd({ title: "For home" });
   pod.start();
   // Automatic failover.
@@ -422,10 +431,12 @@ test("auto-failover switches to the fastest healthy pod when the active pod goes
   restoreFetch = rpc.restore;
   const pod = client();
   expect(pod.getAutoFailover()).toBe(true);
-  await pod.addPod("https://down.example", "a");
-  await pod.addPod("https://slow.example", "b", undefined, false);
-  await pod.addPod("https://fast.example", "c", undefined, false);
-  await pod.addPod("https://broken.example", "d", undefined, false);
+  await seedSameMesh(pod, [
+    { url: "https://down.example", token: "a" },
+    { url: "https://slow.example", token: "b" },
+    { url: "https://fast.example", token: "c" },
+    { url: "https://broken.example", token: "d" },
+  ]);
   pod.start();
 
   await waitFor(() => pod.getSettings()?.url === "https://fast.example", 2_000);
@@ -458,9 +469,11 @@ test("the pod with the newest data stands in, and the chosen one takes over agai
   restoreFetch = rpc.restore;
   const pod = client();
   pod.known = async () => ({ a: 12, b: 5 });
-  await pod.addPod("https://laptop.example", "a");
-  await pod.addPod("https://stale.example", "b", undefined, false);
-  await pod.addPod("https://fresh.example", "c", undefined, false);
+  await seedSameMesh(pod, [
+    { url: "https://laptop.example", token: "a" },
+    { url: "https://stale.example", token: "b" },
+    { url: "https://fresh.example", token: "c" },
+  ]);
   pod.start();
   const url = () => pod.getSettings()?.url;
   await waitFor(() => url() === "https://fresh.example" && pod.getSnapshot().state === "online", 2_000);
@@ -493,8 +506,10 @@ test("a chosen pod that keeps answering is used again even if it never catches u
   restoreFetch = rpc.restore;
   const pod = client();
   pod.known = async () => ({ a: 9 });
-  await pod.addPod("https://laptop.example", "a");
-  await pod.addPod("https://cloud.example", "b", undefined, false);
+  await seedSameMesh(pod, [
+    { url: "https://laptop.example", token: "a" },
+    { url: "https://cloud.example", token: "b" },
+  ]);
   pod.start();
   await waitFor(() => pod.getSettings()?.url === "https://cloud.example" && pod.getSnapshot().state === "online", 2_000);
   up = true;

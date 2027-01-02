@@ -63,6 +63,9 @@ pod.onMeshMigrate = (fromMesh, toMesh) => {
   chats.migrateScope(fromMesh, toMesh);
   outbox.migrateMesh(fromMesh, toMesh);
 };
+pod.onLegacyUnscopedMesh = (meshKey) => {
+  outbox.claimUnscoped(meshKey);
+};
 pod.onMeshSwitch = () => {
   threadCache.clear();
   streamStore.clearAll();

@@ -89,7 +89,7 @@ export class ChatOutbox {
 
   private filterForMesh(list: readonly OutboxEntry[], mesh: string): readonly OutboxEntry[] {
     if (!mesh) return list;
-    const filtered = list.filter((entry) => !entry.meshKey || entry.meshKey === mesh);
+    const filtered = list.filter((entry) => entry.meshKey === mesh);
     return filtered.length === list.length ? list : filtered;
   }
 
@@ -112,7 +112,7 @@ export class ChatOutbox {
   };
   /** Returns unsent entries belonging to one specific account/mesh (even when another mesh is active). */
   getEntriesForMesh = (meshKey: string): readonly OutboxEntry[] =>
-    meshKey ? this.allEntries.filter((entry) => !entry.meshKey || entry.meshKey === meshKey) : this.allEntries;
+    meshKey ? this.allEntries.filter((entry) => entry.meshKey === meshKey) : this.allEntries;
   getThreadEntries = (threadId: string | undefined): readonly OutboxEntry[] => {
     this.refreshMesh();
     return threadId ? (this.byThread.get(threadId) ?? EMPTY_OUTBOX) : EMPTY_OUTBOX;
@@ -229,9 +229,23 @@ export class ChatOutbox {
     if (changed) this.set(next);
   }
 
+  /** Assigns `meshKey` once at start to pre-upgrade entries that have no mesh yet; after that, unscoped entries never send. */
+  claimUnscoped(meshKey: string) {
+    if (!meshKey) return;
+    let changed = false;
+    const next = this.allEntries.map((entry) => {
+      if (entry.meshKey) return entry;
+      changed = true;
+      const updated = { ...entry, meshKey };
+      this.store.putOutbox(updated);
+      return updated;
+    });
+    if (changed) this.set(next);
+  }
+
   /** Deletes unsent messages and copied attachment files (for `meshKey` when given, else every mesh) on sign-out / disconnect. */
   clear(meshKey?: string) {
-    const matches = (entry: OutboxEntry) => meshKey === undefined || !entry.meshKey || entry.meshKey === meshKey;
+    const matches = (entry: OutboxEntry) => meshKey === undefined || entry.meshKey === meshKey;
     const doomed = [...this.allEntries, ...this.store.outbox()].filter(matches);
     const seenFiles = new Set<string>();
     for (const entry of doomed) {
@@ -296,7 +310,7 @@ export class ChatOutbox {
   private async attempt(entry: OutboxEntry): Promise<boolean> {
     const { id, threadId, content, pinnedPodId, runOn } = entry;
     const activeMesh = this.currentMeshKey();
-    if (entry.meshKey && activeMesh && entry.meshKey !== activeMesh) return false;
+    if (activeMesh && entry.meshKey !== activeMesh) return false;
     const { url } = this.pod.getSnapshot();
     const triedElsewhere = this.mayBeElsewhere(entry);
     try {
