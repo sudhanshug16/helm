@@ -157,7 +157,9 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
     const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
-    ctx.store.syncCloud.upsertMeshPeer(user.id, requireKeyId(c), {
+    const keyId = requireKeyId(c);
+    ctx.store.markKeyAsComputerIfUnset(keyId);
+    ctx.store.syncCloud.upsertMeshPeer(user.id, keyId, {
       podId: body.data.podId,
       podName: body.data.podName,
       advertiseUrl,
@@ -165,6 +167,9 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       os: body.data.os ?? null,
       arch: body.data.arch ?? null,
       version: body.data.version ?? null,
+      ...(body.data.browsers !== undefined ? { browsers: body.data.browsers } : {}),
+      ...(body.data.harnesses !== undefined ? { harnesses: body.data.harnesses } : {}),
+      ...(body.data.alwaysOn !== undefined ? { alwaysOn: body.data.alwaysOn } : {}),
     });
     const peers = ctx.store.syncCloud.listMeshPeers(user.id);
     return c.json({ meshToken, peers });

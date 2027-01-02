@@ -116,6 +116,27 @@ mock.module("expo-sqlite", () => ({
   },
 }));
 
+export const device = {
+  deviceName: "Pixel 9" as string | null,
+  manufacturer: "Google" as string | null,
+  brand: "google" as string | null,
+  modelName: "Pixel 9" as string | null,
+  modelId: null as string | null,
+};
+export const constants = {
+  deviceName: "Pixel 9" as string | undefined,
+};
+mock.module("expo-device", () => ({
+  get deviceName() { return device.deviceName; },
+  get manufacturer() { return device.manufacturer; },
+  get brand() { return device.brand; },
+  get modelName() { return device.modelName; },
+  get modelId() { return device.modelId; },
+}));
+mock.module("expo-constants", () => ({
+  default: constants,
+}));
+
 export function resetNative() {
   storage.clear();
   secure.clear();
@@ -123,5 +144,11 @@ export function resetNative() {
   androidListeners.clear();
   platform.OS = "ios";
   android.isSupported = false;
+  device.deviceName = "Pixel 9";
+  device.manufacturer = "Google";
+  device.brand = "google";
+  device.modelName = "Pixel 9";
+  device.modelId = null;
+  constants.deviceName = "Pixel 9";
   for (const key of Object.keys(routeParams)) delete routeParams[key];
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { Check, ChevronDown, Laptop } from "lucide-react";
-import { pickPod, type PodId, type RunOn } from "@helm/protocol";
+import { formatComputerFacts, pickPod, resolveComputerFacts, type PodId, type RunOn } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { computerName, podMachineLabel } from "../lib/pod-config";
 import { computerOrder, podAway } from "../lib/run-place";
@@ -61,8 +61,8 @@ export function RunOnPicker({
   /** Plain word for the explanatory sentence ("chat", "task", "schedule"). */
   noun?: "chat" | "task" | "schedule";
 }) {
-  const state = useHelmStore(useShallow(({ pods, podNames, computers, podConfig, origin, connectedPodId, placement: runPlacement, openSettings }) =>
-    ({ pods, podNames, computers, podConfig, origin, connectedPodId, placement: runPlacement, openSettings })));
+  const state = useHelmStore(useShallow(({ pods, podNames, computers, computerFacts, podConfig, origin, connectedPodId, placement: runPlacement, openSettings }) =>
+    ({ pods, podNames, computers, computerFacts, podConfig, origin, connectedPodId, placement: runPlacement, openSettings })));
   const { placement: runPlacement, connectedPodId } = state;
   const [open, setOpen] = useState(false);
   const [menuStyle, setMenuStyle] = useState<CSSProperties | undefined>(undefined);
@@ -150,9 +150,9 @@ export function RunOnPicker({
     focusables[nextIndex]?.focus();
   };
 
-  const row = (podId: PodId | undefined, text: string, detail?: string) => {
+  const row = (podId: PodId | undefined, text: string, detail?: string, title?: string) => {
     const selected = podId ? value?.podId === podId : !value;
-    return <button key={podId ?? "auto"} type="button" role="menuitemradio" aria-checked={selected}
+    return <button key={podId ?? "auto"} type="button" role="menuitemradio" aria-checked={selected} title={title}
       onClick={() => pick(podId ? { podId, only: value?.only ?? true } : undefined)}
       className={cx("flex h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-left text-xs transition-colors hover:bg-hover", selected ? "bg-active text-fg" : "text-fg-2")}>
       <span className="min-w-0 flex-1 truncate font-medium">{text}</span>
@@ -192,7 +192,14 @@ export function RunOnPicker({
       className={cx("z-50 flex flex-col gap-0.5 overflow-y-auto rounded-xl border border-line-2 bg-raised p-1.5 shadow-pop animate-pop-in", !menuStyle && fallbackClass)}>
       <p className="px-2 pt-1 pb-1.5 text-2xs text-fg-3">Run on</p>
       {row(undefined, "Auto", next && `now ${inText(next)}`)}
-      {computers.map((podId) => row(podId, computerName(podId, state), off(podId) ? "Runs no agents" : away(podId) ? "Offline" : undefined))}
+      {computers.map((podId) => {
+        const facts = formatComputerFacts(resolveComputerFacts({
+          podId,
+          pod: state.pods.find((item) => item.id === podId),
+          facts: state.computerFacts[podId],
+        }));
+        return row(podId, computerName(podId, state), off(podId) ? "Runs no agents" : away(podId) ? "Offline" : undefined, facts.summary);
+      })}
       {value && <div className="mt-1 border-t border-line px-2 pt-2 pb-1">
         <Toggle checked={value.only} disabled={disabled || saving.busy} onChange={(only) => pick({ podId: value.podId, only }, false)}
           label={<span className="text-xs font-medium text-fg">Only this computer</span>}

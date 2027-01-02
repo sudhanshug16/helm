@@ -39,7 +39,9 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
     hubConfigure: (patch: Params<"hub.configure">["config"], apiKey?: string) => callSystem("hub.configure", { config: patch, ...(apiKey && { apiKey }) }),
     /** The person's devices, and what was done to their account. */
     hubAccount: (signal?: AbortSignal) => callSystem("hub.account", {}, signal),
+    hubListDevices: (signal?: AbortSignal) => callSystem("hub.devices.list", {}, signal),
     hubSignOutDevice: (id: string, signal?: AbortSignal) => callSystem("hub.devices.signOut", { id }, signal),
+    hubRenameDevice: (id: string, label: string, signal?: AbortSignal) => callSystem("hub.devices.rename", { id, label }, signal),
     /** A link that signs in another phone or computer of this person. */
     hubInviteDevice: (signal?: AbortSignal) => callSystem("hub.devices.invite", {}, signal),
     hubTest: (input: Params<"hub.test"> = {}, signal?: AbortSignal) => callSystem("hub.test", input, signal),

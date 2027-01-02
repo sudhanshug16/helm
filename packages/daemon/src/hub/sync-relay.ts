@@ -7,6 +7,7 @@ import {
   HubFleetSyncStatusSchema,
   HubMeshDirectoryResponseSchema,
   type Attachment,
+  type BrowserCapability,
   type HubActiveTransfer,
   type HubCloudFolderStatus,
   type HubFleetSyncStatus,
@@ -15,6 +16,7 @@ import {
   type HubSyncFileNamespace,
   type OpLogEntry,
   type PeerSyncProgress,
+  type PodHarness,
   type SyncProblem,
   type ThreadMessage,
   type UnsentFile,
@@ -73,6 +75,9 @@ export interface HubMeshSyncHooks {
     os: string;
     arch: string;
     version: string;
+    browsers?: BrowserCapability[];
+    harnesses?: PodHarness[];
+    alwaysOn?: boolean;
     currentMeshToken: string;
   };
   applyDirectory: (directory: HubMeshDirectoryResponse) => Promise<void> | void;
@@ -409,6 +414,9 @@ export class HubSyncRelay {
         os: self.os,
         arch: self.arch,
         version: self.version,
+        ...(self.browsers !== undefined ? { browsers: self.browsers } : {}),
+        ...(self.harnesses !== undefined ? { harnesses: self.harnesses } : {}),
+        ...(self.alwaysOn !== undefined ? { alwaysOn: self.alwaysOn } : {}),
         ...(ownToken && self.currentMeshToken.length >= 16 ? { currentMeshToken: self.currentMeshToken } : {}),
       },
       allowStatus: [404, 405],

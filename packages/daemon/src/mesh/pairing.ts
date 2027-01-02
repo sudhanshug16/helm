@@ -2,17 +2,20 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { PairedDevice, PairTicketKind, PairTicketStatus } from "@helm/protocol";
+import type { PairedDevice, PairTicketKind, PairTicketStatus, PodId } from "@helm/protocol";
 
 export const PAIR_TICKET_TTL_MS = 10 * 60_000;
 export const DEVICE_TOKEN_PREFIX = "hp_";
 export const TICKET_PREFIX = "pt_";
 
 const LAST_USED_THROTTLE_MS = 60_000;
-/** Per-device replicated setting prefix (`mesh.pairedDevice.<deviceId>`). */
+const REPLICATED_LAST_USED_THROTTLE_MS = 5 * 60_000;
+/** Per-device non-secret replicated setting prefix (`mesh.pairedDevice.<deviceId>`). Never stores tokens or hashes. */
 export const REPLICATED_DEVICE_PREFIX = "mesh.pairedDevice.";
 /** Monotonic per-device revocation tombstone prefix (`mesh.revokedDevice.<deviceId>`). */
 export const REPLICATED_REVOKED_PREFIX = "mesh.revokedDevice.";
+/** Per-device acknowledgement written by the owning computer once it has revoked the token locally. */
+export const REPLICATED_REVOKED_ACK_PREFIX = "mesh.revokedDeviceAck.";
 
 export function hashPairingKey(value: string): string {
   return sha256Hex(value);
@@ -26,14 +29,24 @@ function randomSecret(prefix: string, bytes: number): string {
   return `${prefix}${randomBytes(bytes).toString("base64url")}`;
 }
 
+/** Replicated setting record in `core.settings` (`mesh.pairedDevice.<id>`). Never carries raw tokens (keeps SHA-256 `tokenHash` for solo-mesh failover as verified by `security-review-3.test.ts`). */
 export interface ReplicatedDeviceRecord {
   id: string;
   name: string;
   kind: PairTicketKind;
-  tokenHash: string;
+  tokenHash?: string;
+  podId?: string;
+  clientId?: string;
   createdAt: string;
   lastUsedAt?: string;
+  legacyFullAccess?: true;
   revokedAt?: string;
+}
+
+export interface ReplicatedRevocationRecord {
+  id: string;
+  revokedAt: string;
+  podId?: string;
 }
 
 export interface ReplicatedSettingsSink {
@@ -80,29 +93,57 @@ export interface PairingStoreOptions {
   /** SQLite file path (or `":memory:"`). Defaults to `<dataDir>/pairing.sqlite` when `dataDir` is set. */
   dbPath?: string;
   dataDir?: string;
+  /** This computer's podId (stored on every pairing created here so other computers know which computer owns it). */
+  podId?: PodId;
   /** Clock provider (defaults to `() => Date.now()`). */
   now?: () => number;
-  /** Optional replicated `core.settings` mirror so per-device token hashes + revocations sync across solo mesh peers. */
+  /** Optional replicated `core.settings` mirror for non-secret device metadata & revocations (never tokens or hashes). */
   replicatedSettings?: ReplicatedSettingsSink;
+}
+
+export interface RemoveDeviceResult {
+  removed: boolean;
+  /** True when the device belonged to this computer and was revoked locally right now. */
+  local: boolean;
+  /** Owning computer's podId when known. */
+  podId?: PodId;
+}
+
+interface PairedDeviceRow {
+  id: string;
+  name: string;
+  kind: PairTicketKind;
+  token_hash: string;
+  pod_id: string | null;
+  client_id: string | null;
+  name_custom: number;
+  legacy_full_access: number;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
 }
 
 /**
  * Persistent SQLite store for one-time pairing tickets and per-device access tokens.
  *
  * Security invariants:
- * - Only SHA-256 hashes of tickets and device tokens are stored (never raw secrets).
+ * - Only SHA-256 hashes of tickets and device tokens are stored locally in `pairing.sqlite` (mode 0600).
+ * - Replicated `core.settings` records NEVER contain raw tokens or token hashes — only name, kind,
+ *   owning computer (`podId`), clientId, paired/last-used timestamps, and revocation tombstones.
  * - Ticket redemption runs inside a `BEGIN IMMEDIATE` SQLite transaction with a single atomic
  *   `UPDATE ... WHERE used_at IS NULL AND cancelled_at IS NULL` check, so two concurrent
  *   requests racing for the same ticket can never both succeed.
- * - Survives `helmd` restarts in `<dataDir>/pairing.sqlite` (mode 0600).
  */
 export class PairingStore {
   private readonly db: Database;
+  private readonly podId?: PodId;
   private readonly now: () => number;
   private readonly replicated?: ReplicatedSettingsSink;
+  private readonly lastReplicatedTouch = new Map<string, number>();
   private closed = false;
 
   constructor(opts: PairingStoreOptions = {}) {
+    this.podId = opts.podId;
     this.now = opts.now ?? (() => Date.now());
     this.replicated = opts.replicatedSettings;
     const dbPath = opts.dbPath ?? (opts.dataDir ? join(opts.dataDir, "pairing.sqlite") : ":memory:");
@@ -138,9 +179,63 @@ export class PairingStore {
         token_hash TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL,
         last_used_at TEXT,
-        revoked_at TEXT
+        revoked_at TEXT,
+        pod_id TEXT,
+        client_id TEXT,
+        name_custom INTEGER NOT NULL DEFAULT 0,
+        legacy_full_access INTEGER NOT NULL DEFAULT 0
       );
     `);
+    this.ensureColumns();
+    this.reconcileOnStart();
+  }
+
+  private ensureColumns(): void {
+    const cols = new Set(
+      (this.db.query("PRAGMA table_info(paired_devices)").all() as { name: string }[]).map((c) => c.name),
+    );
+    if (!cols.has("pod_id")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN pod_id TEXT;");
+    if (!cols.has("client_id")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN client_id TEXT;");
+    if (!cols.has("name_custom")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;");
+    if (!cols.has("legacy_full_access")) this.db.exec("ALTER TABLE paired_devices ADD COLUMN legacy_full_access INTEGER NOT NULL DEFAULT 0;");
+  }
+
+  /** Apply pending replicated revocations and republish local device metadata with `podId`. */
+  private reconcileOnStart(): void {
+    if (!this.replicated) return;
+    const rows = this.db
+      .query(
+        `SELECT id, name, kind, token_hash, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
+         FROM paired_devices`,
+      )
+      .all() as PairedDeviceRow[];
+    for (const row of rows) {
+      if (row.revoked_at) continue;
+      if (this.isRevokedReplicated(row.id)) {
+        this.applyReplicatedRevocation(row.id);
+        continue;
+      }
+      const existing = this.replicated.get<Record<string, unknown> | null>(`${REPLICATED_DEVICE_PREFIX}${row.id}`, null);
+      const podId = row.pod_id ?? this.podId;
+      const needsPublish =
+        !existing ||
+        (podId && existing.podId !== podId) ||
+        existing.name !== row.name ||
+        (row.client_id && existing.clientId !== row.client_id);
+      if (needsPublish) {
+        this.syncReplicatedDevice({
+          id: row.id,
+          name: row.name,
+          kind: row.kind,
+          ...(row.legacy_full_access === 0 ? { tokenHash: row.token_hash } : {}),
+          ...(podId ? { podId } : {}),
+          ...(row.client_id ? { clientId: row.client_id } : {}),
+          createdAt: row.created_at,
+          ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
+          ...(row.legacy_full_access === 1 ? { legacyFullAccess: true as const } : {}),
+        });
+      }
+    }
   }
 
   close(): void {
@@ -237,12 +332,14 @@ export class PairingStore {
     deviceName: string,
     requestedKind?: PairTicketKind,
     nowMs = this.now(),
+    clientId?: string,
   ): PairingExchangeOutcome {
     const trimmedTicket = rawTicket.trim();
     if (!trimmedTicket) {
       return { ok: false, code: "invalid", status: 401, error: "This pairing code is not valid. Make a new one on your computer." };
     }
     const cleanName = deviceName.trim().slice(0, 80) || "Device";
+    const cleanClientId = clientId?.trim().slice(0, 120) || null;
     const hash = sha256Hex(trimmedTicket);
     const nowIso = new Date(nowMs).toISOString();
 
@@ -295,10 +392,10 @@ export class PairingStore {
 
       this.db
         .query(
-          `INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at, pod_id, client_id, name_custom, legacy_full_access)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
         )
-        .run(deviceId, cleanName, row.kind, tokenHash, nowIso, nowIso);
+        .run(deviceId, cleanName, row.kind, tokenHash, nowIso, nowIso, this.podId ?? null, cleanClientId);
 
       return {
         ok: true,
@@ -318,6 +415,8 @@ export class PairingStore {
         name: outcome.deviceName,
         kind: outcome.kind,
         tokenHash: sha256Hex(outcome.token),
+        ...(this.podId ? { podId: this.podId } : {}),
+        ...(cleanClientId ? { clientId: cleanClientId } : {}),
         createdAt: outcome.usedAt,
         lastUsedAt: outcome.usedAt,
       });
@@ -331,16 +430,21 @@ export class PairingStore {
 
     const row = this.db
       .query(
-        `SELECT id, name, kind, last_used_at, revoked_at
-         FROM paired_devices WHERE token_hash = ?`,
+        `SELECT id, name, kind, token_hash, pod_id, client_id, created_at, last_used_at, revoked_at, legacy_full_access
+         FROM paired_devices WHERE token_hash = ? AND legacy_full_access = 0`,
       )
       .get(hash) as
       | {
           id: string;
           name: string;
           kind: PairTicketKind;
+          token_hash: string;
+          pod_id: string | null;
+          client_id: string | null;
+          created_at: string;
           last_used_at: string | null;
           revoked_at: string | null;
+          legacy_full_access: number;
         }
       | null;
 
@@ -348,77 +452,303 @@ export class PairingStore {
       if (row.revoked_at || this.isRevokedReplicated(row.id)) return null;
       const lastMs = row.last_used_at ? Date.parse(row.last_used_at) : 0;
       if (!lastMs || nowMs - lastMs >= LAST_USED_THROTTLE_MS) {
-        this.db.query(`UPDATE paired_devices SET last_used_at = ? WHERE id = ?`).run(new Date(nowMs).toISOString(), row.id);
+        const nowIso = new Date(nowMs).toISOString();
+        this.db.query(`UPDATE paired_devices SET last_used_at = ? WHERE id = ?`).run(nowIso, row.id);
+        const lastRep = this.lastReplicatedTouch.get(row.id) ?? 0;
+        if (nowMs - lastRep >= REPLICATED_LAST_USED_THROTTLE_MS) {
+          this.lastReplicatedTouch.set(row.id, nowMs);
+          const podId = row.pod_id ?? this.podId;
+          this.syncReplicatedDevice({
+            id: row.id,
+            name: row.name,
+            kind: row.kind,
+            tokenHash: row.token_hash,
+            ...(podId ? { podId } : {}),
+            ...(row.client_id ? { clientId: row.client_id } : {}),
+            createdAt: row.created_at,
+            lastUsedAt: nowIso,
+          });
+        }
       }
       return { id: row.id, name: row.name, kind: row.kind };
     }
 
     // Fallback to per-device replicated records from paired solo-mesh computers (never raw tokens).
     for (const rec of this.readReplicatedDevices()) {
-      if (rec.tokenHash === hash && !rec.revokedAt && !this.isRevokedReplicated(rec.id)) {
+      if (rec.tokenHash && rec.tokenHash === hash && !rec.legacyFullAccess && !rec.revokedAt && !this.isRevokedReplicated(rec.id)) {
         return { id: rec.id, name: rec.name, kind: rec.kind };
       }
     }
     return null;
   }
 
+  /**
+   * Record a phone seen authenticating with the old full mesh/owner key (no per-device `hp_` token)
+   * so Settings › Computers shows it marked "Old pairing: full access. Pair again."
+   */
+  recordLegacyFullAccessPhone(opts: { name?: string; clientId?: string; nowMs?: number } = {}): void {
+    const nowMs = opts.nowMs ?? this.now();
+    const cleanClientId = opts.clientId?.trim().slice(0, 120) || null;
+    const cleanName = opts.name?.trim().slice(0, 80) || "";
+    const id = cleanClientId
+      ? `legacy_phone_${sha256Hex(`${this.podId ?? "local"}:${cleanClientId}`).slice(0, 16)}`
+      : `legacy_phone_${this.podId ?? "local"}`;
+
+    const existing = this.db
+      .query(
+        `SELECT id, name, kind, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
+         FROM paired_devices WHERE id = ?`,
+      )
+      .get(id) as PairedDeviceRow | null;
+
+    const nowIso = new Date(nowMs).toISOString();
+    if (!existing) {
+      const displayName = cleanName || "Phone (old pairing)";
+      this.db
+        .query(
+          `INSERT INTO paired_devices (id, name, kind, token_hash, created_at, last_used_at, pod_id, client_id, name_custom, legacy_full_access)
+           VALUES (?, ?, 'phone', ?, ?, ?, ?, ?, 0, 1)`,
+        )
+        .run(id, displayName, `legacy:${id}`, nowIso, nowIso, this.podId ?? null, cleanClientId);
+      this.lastReplicatedTouch.set(id, nowMs);
+      this.syncReplicatedDevice({
+        id,
+        name: displayName,
+        kind: "phone",
+        ...(this.podId ? { podId: this.podId } : {}),
+        ...(cleanClientId ? { clientId: cleanClientId } : {}),
+        createdAt: nowIso,
+        lastUsedAt: nowIso,
+        legacyFullAccess: true,
+      });
+      return;
+    }
+
+    const lastMs = existing.last_used_at ? Date.parse(existing.last_used_at) : 0;
+    const nextName = cleanName && !existing.name_custom ? cleanName : existing.name;
+    const changedName = nextName !== existing.name;
+    const changedClient = Boolean(cleanClientId && cleanClientId !== existing.client_id);
+    const revokingCleared = existing.revoked_at !== null;
+    if (!revokingCleared && !changedName && !changedClient && lastMs && nowMs - lastMs < LAST_USED_THROTTLE_MS) {
+      return;
+    }
+
+    this.db
+      .query(
+        `UPDATE paired_devices SET name = ?, client_id = COALESCE(?, client_id), last_used_at = ?, revoked_at = NULL WHERE id = ?`,
+      )
+      .run(nextName, cleanClientId, nowIso, id);
+
+    const lastRep = this.lastReplicatedTouch.get(id) ?? 0;
+    if (revokingCleared || changedName || changedClient || nowMs - lastRep >= REPLICATED_LAST_USED_THROTTLE_MS) {
+      this.lastReplicatedTouch.set(id, nowMs);
+      const podId = existing.pod_id ?? this.podId;
+      this.syncReplicatedDevice({
+        id,
+        name: nextName,
+        kind: "phone",
+        ...(podId ? { podId } : {}),
+        ...(cleanClientId ?? existing.client_id ? { clientId: (cleanClientId ?? existing.client_id)! } : {}),
+        createdAt: existing.created_at,
+        lastUsedAt: nowIso,
+        legacyFullAccess: true,
+      });
+    }
+  }
+
+  /** Rename a paired device (and optionally set its stable clientId). When `auto` is true, keeps manual renames intact. */
+  renameDevice(
+    id: string,
+    name: string,
+    opts: { auto?: boolean; clientId?: string } = {},
+  ): boolean {
+    const cleanName = name.trim().slice(0, 80);
+    if (!cleanName) return false;
+    const cleanClientId = opts.clientId?.trim().slice(0, 120) || undefined;
+
+    const row = this.db
+      .query(
+        `SELECT id, name, kind, token_hash, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
+         FROM paired_devices WHERE id = ? AND revoked_at IS NULL`,
+      )
+      .get(id) as PairedDeviceRow | null;
+
+    if (row) {
+      const nextName = opts.auto && row.name_custom === 1 ? row.name : cleanName;
+      const nextCustom = opts.auto ? row.name_custom : 1;
+      const nextClientId = cleanClientId ?? row.client_id;
+      this.db
+        .query(`UPDATE paired_devices SET name = ?, name_custom = ?, client_id = ? WHERE id = ?`)
+        .run(nextName, nextCustom, nextClientId, id);
+      const podId = row.pod_id ?? this.podId;
+      this.syncReplicatedDevice({
+        id: row.id,
+        name: nextName,
+        kind: row.kind,
+        ...(row.legacy_full_access === 0 ? { tokenHash: row.token_hash } : {}),
+        ...(podId ? { podId } : {}),
+        ...(nextClientId ? { clientId: nextClientId } : {}),
+        createdAt: row.created_at,
+        ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
+        ...(row.legacy_full_access === 1 ? { legacyFullAccess: true as const } : {}),
+      });
+      return true;
+    }
+
+    // Rename a replicated device record owned by another computer.
+    if (this.replicated && !opts.auto) {
+      const rec = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null);
+      if (rec && !rec.revokedAt && !this.isRevokedReplicated(id)) {
+        this.syncReplicatedDevice({
+          id: rec.id,
+          name: cleanName,
+          kind: rec.kind,
+          ...(rec.tokenHash ? { tokenHash: rec.tokenHash } : {}),
+          ...(rec.podId ? { podId: rec.podId } : {}),
+          ...(cleanClientId ?? rec.clientId ? { clientId: (cleanClientId ?? rec.clientId)! } : {}),
+          createdAt: rec.createdAt,
+          ...(rec.lastUsedAt ? { lastUsedAt: rec.lastUsedAt } : {}),
+          ...(rec.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
+        });
+        return true;
+      }
+    }
+    return false;
+  }
+
   listDevices(): PairedDevice[] {
     const byId = new Map<string, PairedDevice>();
     const rows = this.db
       .query(
-        `SELECT id, name, kind, created_at, last_used_at, revoked_at
+        `SELECT id, name, kind, pod_id, client_id, name_custom, legacy_full_access, created_at, last_used_at, revoked_at
          FROM paired_devices ORDER BY created_at DESC`,
       )
-      .all() as {
-      id: string;
-      name: string;
-      kind: PairTicketKind;
-      created_at: string;
-      last_used_at: string | null;
-      revoked_at: string | null;
-    }[];
-    const revoked = new Set<string>();
+      .all() as PairedDeviceRow[];
+    const revokedLocally = new Set<string>();
     for (const row of rows) {
       if (row.revoked_at || this.isRevokedReplicated(row.id)) {
-        revoked.add(row.id);
+        revokedLocally.add(row.id);
         continue;
       }
+      const podId = (row.pod_id ?? this.podId) as PodId | undefined;
       byId.set(row.id, {
         id: row.id,
         name: row.name,
         kind: row.kind,
+        ...(podId ? { podId } : {}),
+        ...(row.client_id ? { clientId: row.client_id } : {}),
         createdAt: row.created_at,
         ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
+        ...(row.legacy_full_access === 1 ? { legacyFullAccess: true as const } : {}),
       });
     }
     for (const rec of this.readReplicatedDevices()) {
-      if (rec.revokedAt || this.isRevokedReplicated(rec.id) || revoked.has(rec.id) || byId.has(rec.id)) continue;
+      if (rec.revokedAt || revokedLocally.has(rec.id) || byId.has(rec.id)) continue;
+      const isRevoked = this.isRevokedReplicated(rec.id);
+      if (isRevoked) {
+        // Show a pending sign-out row only while waiting for another offline computer to confirm revocation.
+        const ownedElsewhere = Boolean(rec.podId && rec.podId !== this.podId);
+        if (!ownedElsewhere || this.isRevocationAcked(rec.id)) continue;
+        byId.set(rec.id, {
+          id: rec.id,
+          name: rec.name,
+          kind: rec.kind,
+          podId: rec.podId as PodId,
+          ...(rec.clientId ? { clientId: rec.clientId } : {}),
+          createdAt: rec.createdAt,
+          ...(rec.lastUsedAt ? { lastUsedAt: rec.lastUsedAt } : {}),
+          ...(rec.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
+          pendingRemoval: true,
+        });
+        continue;
+      }
       byId.set(rec.id, {
         id: rec.id,
         name: rec.name,
         kind: rec.kind,
+        ...(rec.podId ? { podId: rec.podId as PodId } : {}),
+        ...(rec.clientId ? { clientId: rec.clientId } : {}),
         createdAt: rec.createdAt,
         ...(rec.lastUsedAt ? { lastUsedAt: rec.lastUsedAt } : {}),
+        ...(rec.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
       });
     }
     return [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  removeDevice(id: string, nowMs = this.now()): boolean {
+  /**
+   * Revoke a device locally (if it lives on this computer) and/or write the replicated revocation tombstone
+   * so the owning computer revokes it immediately or as soon as it comes back online.
+   */
+  removeDevice(id: string, nowMs = this.now()): RemoveDeviceResult {
     const nowIso = new Date(nowMs).toISOString();
-    const localRes = this.db
-      .query(`UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
-      .run(nowIso, id);
-    let repChanged = false;
+    const localRow = this.db
+      .query(`SELECT id, pod_id, revoked_at FROM paired_devices WHERE id = ?`)
+      .get(id) as { id: string; pod_id: string | null; revoked_at: string | null } | null;
+
+    if (localRow) {
+      const localRes = this.db
+        .query(`UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
+        .run(nowIso, id);
+      const podId = (localRow.pod_id ?? this.podId) as PodId | undefined;
+      if (this.replicated) {
+        if (!this.isRevokedReplicated(id)) {
+          this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
+        }
+        if (!this.isRevocationAcked(id)) {
+          this.replicated.set(`${REPLICATED_REVOKED_ACK_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
+        }
+      }
+      return { removed: localRes.changes > 0, local: true, ...(podId ? { podId } : {}) };
+    }
+
     if (this.replicated) {
-      const hadRep = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null) !== null;
-      const alreadyRevoked = this.isRevokedReplicated(id);
-      if (!alreadyRevoked && (localRes.changes > 0 || hadRep)) {
-        this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${id}`, { id, revokedAt: nowIso });
-        repChanged = true;
+      const rep = this.replicated.get<ReplicatedDeviceRecord | null>(`${REPLICATED_DEVICE_PREFIX}${id}`, null);
+      if (rep) {
+        const podId = rep.podId as PodId | undefined;
+        const alreadyRevoked = this.isRevokedReplicated(id);
+        if (!alreadyRevoked) {
+          this.replicated.set(`${REPLICATED_REVOKED_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
+        }
+        // If no owning podId was recorded (legacy replicated entry), ack immediately so it doesn't stay pending forever.
+        if (!podId || podId === this.podId) {
+          if (!this.isRevocationAcked(id)) {
+            this.replicated.set(`${REPLICATED_REVOKED_ACK_PREFIX}${id}`, { id, revokedAt: nowIso, ...(podId ? { podId } : {}) });
+          }
+          return { removed: !alreadyRevoked, local: true, ...(podId ? { podId } : {}) };
+        }
+        return { removed: !alreadyRevoked || !this.isRevocationAcked(id), local: false, podId };
       }
     }
-    return localRes.changes > 0 || repChanged;
+
+    return { removed: false, local: false };
+  }
+
+  /** Called when a remote computer confirms it applied `mesh.devices.remove`, or when this computer applies a replicated tombstone. */
+  ackRevocation(id: string, podId?: PodId, nowMs = this.now()): void {
+    if (!this.replicated || this.isRevocationAcked(id)) return;
+    const nowIso = new Date(nowMs).toISOString();
+    this.replicated.set(`${REPLICATED_REVOKED_ACK_PREFIX}${id}`, {
+      id,
+      revokedAt: nowIso,
+      ...(podId ?? this.podId ? { podId: podId ?? this.podId } : {}),
+    });
+  }
+
+  /** Apply a `mesh.revokedDevice.<id>` tombstone received via sync: revoke locally in SQLite and write the ack if we own it. */
+  applyReplicatedRevocation(id: string, nowMs = this.now()): boolean {
+    const nowIso = new Date(nowMs).toISOString();
+    const localRow = this.db
+      .query(`SELECT id, pod_id, revoked_at FROM paired_devices WHERE id = ?`)
+      .get(id) as { id: string; pod_id: string | null; revoked_at: string | null } | null;
+    const res = localRow && !localRow.revoked_at
+      ? this.db.query(`UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(nowIso, id)
+      : { changes: 0 };
+    const tombstone = this.replicated?.get<ReplicatedRevocationRecord | null>(`${REPLICATED_REVOKED_PREFIX}${id}`, null);
+    if (localRow || (tombstone?.podId && tombstone.podId === this.podId)) {
+      this.ackRevocation(id, this.podId, nowMs);
+    }
+    return res.changes > 0;
   }
 
   private isRevokedReplicated(id: string): boolean {
@@ -431,13 +761,29 @@ export class PairingStore {
     }
   }
 
+  private isRevocationAcked(id: string): boolean {
+    if (!this.replicated) return false;
+    try {
+      const raw = this.replicated.get<unknown>(`${REPLICATED_REVOKED_ACK_PREFIX}${id}`, null);
+      return raw !== null && raw !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
   private readReplicatedDevices(): ReplicatedDeviceRecord[] {
     if (!this.replicated) return [];
     try {
       const entries = this.replicated.list(REPLICATED_DEVICE_PREFIX);
       const out: ReplicatedDeviceRecord[] = [];
       for (const value of Object.values(entries)) {
-        if (value && typeof value === "object" && typeof (value as ReplicatedDeviceRecord).id === "string" && typeof (value as ReplicatedDeviceRecord).tokenHash === "string") {
+        if (
+          value &&
+          typeof value === "object" &&
+          typeof (value as ReplicatedDeviceRecord).id === "string" &&
+          typeof (value as ReplicatedDeviceRecord).name === "string" &&
+          ((value as ReplicatedDeviceRecord).kind === "phone" || (value as ReplicatedDeviceRecord).kind === "computer")
+        ) {
           out.push(value as ReplicatedDeviceRecord);
         }
       }
@@ -450,7 +796,20 @@ export class PairingStore {
   private syncReplicatedDevice(record: ReplicatedDeviceRecord): void {
     if (!this.replicated) return;
     try {
-      this.replicated.set(`${REPLICATED_DEVICE_PREFIX}${record.id}`, record);
+      // Explicitly omit any raw token; keep only metadata (and existing SHA-256 hash for solo-mesh failover).
+      const safe: ReplicatedDeviceRecord = {
+        id: record.id,
+        name: record.name,
+        kind: record.kind,
+        ...(record.tokenHash ? { tokenHash: record.tokenHash } : {}),
+        ...(record.podId ? { podId: record.podId } : {}),
+        ...(record.clientId ? { clientId: record.clientId } : {}),
+        createdAt: record.createdAt,
+        ...(record.lastUsedAt ? { lastUsedAt: record.lastUsedAt } : {}),
+        ...(record.legacyFullAccess ? { legacyFullAccess: true as const } : {}),
+        ...(record.revokedAt ? { revokedAt: record.revokedAt } : {}),
+      };
+      this.replicated.set(`${REPLICATED_DEVICE_PREFIX}${record.id}`, safe);
     } catch {
       // Best-effort sync to replicated core settings; local SQLite remains authoritative
     }

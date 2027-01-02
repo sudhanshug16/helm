@@ -780,7 +780,7 @@ describe("Soundness controls (helmd)", () => {
     const closed = new Promise<void>((resolve) => {
       ws.onclose = () => resolve();
     });
-    expect(daemon.removePairedDevice(winner.deviceId).removed).toBe(true);
+    expect((await daemon.removePairedDevice(winner.deviceId)).removed).toBe(true);
     await closed;
     const afterRevoke = await rpcPost(baseUrl, "mesh.status", {}, { authorization: `Bearer ${winner.token}` });
     expect(afterRevoke.status).toBe(401);

@@ -104,8 +104,18 @@ export const PairedDevice = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   kind: PairTicketKind,
+  /** Pod id of the computer this pairing lives on. */
+  podId: PodId.optional(),
+  /** Display name of the computer this pairing lives on. */
+  podName: z.string().optional(),
+  /** Stable per-install device id when reported. */
+  clientId: z.string().optional(),
   createdAt: Timestamp,
   lastUsedAt: Timestamp.optional(),
+  /** True for an old pairing that authenticated with the full mesh/owner key instead of its own token. */
+  legacyFullAccess: z.literal(true).optional(),
+  /** True when Sign out was requested while the computer holding this pairing was offline. */
+  pendingRemoval: z.literal(true).optional(),
 });
 export type PairedDevice = z.infer<typeof PairedDevice>;
 
@@ -113,6 +123,7 @@ export const PairExchangeInput = z.object({
   ticket: z.string().min(1),
   deviceName: z.string().trim().min(1).max(80).default("Device"),
   kind: PairTicketKind.optional(),
+  clientId: z.string().trim().min(1).max(120).optional(),
 });
 export type PairExchangeInput = z.infer<typeof PairExchangeInput>;
 

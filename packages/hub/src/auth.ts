@@ -47,9 +47,26 @@ export function constantTimeEquals(a: string, b: string): boolean {
 }
 
 /** A new key. The Hub keeps only its digest, so `key` is there this once: give it to nobody but the user (or their container). */
-export function issueApiKey(store: HubStore, userId: string, label: string, kind: HubApiKey["kind"] = "device"): { record: HubApiKey; key: string } {
+export function issueApiKey(
+  store: HubStore,
+  userId: string,
+  label: string,
+  kind: HubApiKey["kind"] = "device",
+  meta?: { deviceKind?: "phone" | "computer" | null; clientId?: string | null },
+): { record: HubApiKey; key: string } {
   const key = `${API_KEY_PREFIX}${randomToken()}`;
-  return { key, record: store.insertApiKey({ userId, label, kind, prefix: key.slice(0, KEY_DISPLAY_PREFIX_LEN), hash: sha256Hex(key) }) };
+  return {
+    key,
+    record: store.insertApiKey({
+      userId,
+      label,
+      kind,
+      ...(meta?.deviceKind !== undefined ? { deviceKind: meta.deviceKind } : {}),
+      ...(meta?.clientId !== undefined ? { clientId: meta.clientId } : {}),
+      prefix: key.slice(0, KEY_DISPLAY_PREFIX_LEN),
+      hash: sha256Hex(key),
+    }),
+  };
 }
 
 /** Write a secret file atomically with mode 0600 (creating parent dirs). */

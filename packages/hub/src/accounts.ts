@@ -45,14 +45,22 @@ export function openInvite(ctx: HubContext, token: string): { invite: HubInvite;
 }
 
 /** Uses up an invite for the key of the device that opened it. */
-export function acceptInvite(ctx: HubContext, token: string, deviceName: string): { user: HubUser; key: string; record: HubApiKey } | { error: string } {
+export function acceptInvite(
+  ctx: HubContext,
+  token: string,
+  deviceName: string,
+  meta?: { kind?: "phone" | "computer"; clientId?: string },
+): { user: HubUser; key: string; record: HubApiKey } | { error: string } {
   const opened = openInvite(ctx, token);
   if ("error" in opened) return opened;
   const { user } = opened;
   const made = ctx.store.raw.transaction(() => {
     if (!ctx.store.useInvite(user.id)) return null;
     ctx.store.addAudit({ actorId: user.id, actor: user.email, action: "Signed in a device with an invite", userId: user.id, user: user.email, detail: deviceName });
-    return issueApiKey(ctx.store, user.id, deviceName);
+    return issueApiKey(ctx.store, user.id, deviceName, "device", {
+      ...(meta?.kind ? { deviceKind: meta.kind } : {}),
+      ...(meta?.clientId ? { clientId: meta.clientId } : {}),
+    });
   })();
   if (!made) return { error: "This invite link was already used." };
   // The container's key stopped with the account. It comes back with a new one.

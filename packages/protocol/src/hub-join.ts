@@ -32,8 +32,15 @@ export const HubInviteForPodSchema = HubInviteSchema.extend({
 });
 export type HubInviteForPod = z.infer<typeof HubInviteForPodSchema>;
 
+export const HubDeviceKindSchema = z.enum(["phone", "computer"]);
+export type HubDeviceKind = z.infer<typeof HubDeviceKindSchema>;
+
 export const HubInviteReadInputSchema = z.object({ token: z.string().min(20).max(200) });
-export const HubInviteAcceptInputSchema = HubInviteReadInputSchema.extend({ deviceName: z.string().trim().min(1).max(80) });
+export const HubInviteAcceptInputSchema = HubInviteReadInputSchema.extend({
+  deviceName: z.string().trim().min(1).max(80),
+  kind: HubDeviceKindSchema.optional(),
+  clientId: z.string().trim().min(1).max(120).optional(),
+});
 /** What `POST /api/invites/accept` answers. The key is shown this once. */
 export const HubInviteAcceptedSchema = z.object({ hubUrl: z.string(), email: z.string(), name: z.string(), apiKey: z.object({ key: z.string().min(1) }) });
 
@@ -76,7 +83,7 @@ export const helmJoinUri = (link: string): string => `helm://join?link=${encodeU
 export async function requestHubJoin<S extends z.ZodType>(
   join: HubJoinLink,
   schema: S,
-  opts: { accept?: { deviceName: string }; fetch: (url: string, init: RequestInit) => Promise<Response> },
+  opts: { accept?: { deviceName: string; kind?: HubDeviceKind; clientId?: string }; fetch: (url: string, init: RequestInit) => Promise<Response> },
 ): Promise<z.output<S>> {
   const host = new URL(join.hubUrl).host;
   // Not `AbortSignal.timeout`: React Native has none.

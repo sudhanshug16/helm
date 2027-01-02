@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, AppWindow, ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Settings2, SlidersHorizontal, Smartphone, Square, Workflow, X,
+  Activity, AppWindow, ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Pencil, Plug, Plus, RefreshCw, Repeat, Settings2, SlidersHorizontal, Smartphone, Square, Workflow, X,
   type LucideIcon,
 } from "lucide-react";
-import { isSyncActive, isTerminalRunStatus, isUpdateActive, NOBODY, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PairedDevice, type PeerSyncProgress, type PodHarness, type PodId, type PodNode, type RunPlacement } from "@helm/protocol";
+import {
+  formatComputerFacts, isSyncActive, isTerminalRunStatus, isUpdateActive, mergePhoneDevices, NOBODY, resolveComputerFacts,
+  type AgentRun, type ComputerFacts, type DaemonSystemOutput, type HubDevice, type MeshPeerState, type OtherSignIn, type PairedDevice, type PeerSyncProgress, type PodId, type PodNode, type RunPlacement, type UnifiedPhone,
+} from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AddPhoneModal, AddPodModal } from "../components/AddPodModal";
 import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
@@ -40,15 +43,8 @@ function Kpi({ label, value, detail, tone }: { label: string; value: string; det
 }
 
 type MeshStatus = DaemonSystemOutput<"mesh.status">;
+type HubDevicesResult = DaemonSystemOutput<"hub.devices.list">;
 
-const browserLabel = { chrome_extension: "Ardia", managed_playwright: "Built-in browser" } as const;
-const aiLabel: Record<PodHarness["preset"], string> = {
-  "claude-acp": "Claude Code",
-  "codex-acp": "Codex",
-  "antigravity-acp": "Antigravity",
-  "gemini-acp": "Gemini",
-  opencode: "OpenCode",
-};
 const podTone = (status?: PodNode["status"]): Tone => status === "online" ? "ok" : status === "degraded" ? "warn" : "quiet";
 
 interface PodRow {
@@ -56,6 +52,7 @@ interface PodRow {
   podId?: PodId;
   pod?: PodNode;
   peer?: MeshPeerState;
+  facts?: ComputerFacts;
   self: boolean;
   alwaysOn?: boolean;
   online: boolean;
@@ -70,11 +67,13 @@ function computerRows(
   peers: MeshPeerState[],
   computers: { podId: PodId; online: boolean; alwaysOn?: boolean }[],
   podNames: Record<string, string>,
+  computerFacts: Record<string, ComputerFacts>,
   placement: RunPlacement,
 ): PodRow[] {
   const rows: PodRow[] = pods.map((pod) => {
     const peer = peers.find((p) => p.podId === pod.id) ?? peers.find((p) => p.baseUrl === pod.baseUrl);
     const comp = computers.find((c) => c.podId === pod.id);
+    const facts = computerFacts[pod.id];
     const self = pod.id === selfId;
     const online = self ? true : (comp ? comp.online : pod.status === "online");
     return {
@@ -82,35 +81,42 @@ function computerRows(
       podId: pod.id,
       pod,
       peer,
+      facts,
       self,
-      alwaysOn: comp?.alwaysOn,
+      alwaysOn: comp?.alwaysOn ?? facts?.alwaysOn,
       online,
       name: pod.name,
-      lastSeenAt: peer?.lastOkAt ?? pod.lastHeartbeatAt,
+      lastSeenAt: peer?.lastOkAt ?? pod.lastHeartbeatAt ?? facts?.lastSeenAt,
     };
   });
   for (const peer of peers) {
     if (!rows.some((row) => row.peer === peer || (peer.podId && row.podId === peer.podId))) {
+      const facts = peer.podId ? computerFacts[peer.podId] : undefined;
       rows.push({
         key: peer.podId ?? peer.baseUrl,
         podId: peer.podId as PodId | undefined,
         peer,
+        facts,
         self: false,
+        alwaysOn: facts?.alwaysOn,
         online: false,
-        name: peer.podName ?? (peer.podId ? podNames[peer.podId] : undefined) ?? urlHost(peer.baseUrl),
-        lastSeenAt: peer.lastOkAt ?? undefined,
+        name: peer.podName ?? (peer.podId ? podNames[peer.podId] : undefined) ?? facts?.podName ?? urlHost(peer.baseUrl),
+        lastSeenAt: peer.lastOkAt ?? facts?.lastSeenAt ?? undefined,
       });
     }
   }
   for (const comp of computers) {
     if (!rows.some((row) => row.podId === comp.podId)) {
+      const facts = computerFacts[comp.podId];
       rows.push({
         key: comp.podId,
         podId: comp.podId,
+        facts,
         self: comp.podId === selfId,
-        alwaysOn: comp.alwaysOn,
+        alwaysOn: comp.alwaysOn ?? facts?.alwaysOn,
         online: comp.online,
-        name: podNames[comp.podId] ?? comp.podId,
+        name: podNames[comp.podId] ?? facts?.podName ?? comp.podId,
+        lastSeenAt: facts?.lastSeenAt,
       });
     }
   }
@@ -175,26 +181,11 @@ function useBrowserStatus() {
   return { browserStatus: browser?.session === session ? browser.status : undefined, browserLoaded: browser?.session === session };
 }
 
-function formatSignedInAis(harnesses: PodHarness[] | undefined): string {
-  if (!harnesses || harnesses.length === 0) return "No AI signed in";
-  const seen = new Set<string>();
-  const labels: string[] = [];
-  for (const h of harnesses) {
-    const base = aiLabel[h.preset] ?? h.preset;
-    const text = h.via === "hub" ? `${base} (company)` : base;
-    if (!seen.has(text)) {
-      seen.add(text);
-      labels.push(text);
-    }
-  }
-  return labels.join(", ");
-}
-
-/** Unified Computers page: every computer once (status, version & update, AIs, browser, priority order), Add computer, Add phone QR, and Details. */
+/** Unified Computers page: every computer once (status, version & update, AIs, browser, priority order), every phone once, Add computer, Add phone QR, and Details. */
 export function PodsPanel() {
   const { browserStatus, browserLoaded } = useBrowserStatus();
   const {
-    session, pods: storePods, connectedPodId, computers, podNames, placement, notLoaded, updateStatus,
+    session, pods: storePods, connectedPodId, computers, podNames, computerFacts: storeComputerFacts, placement, notLoaded, updateStatus,
     call, callSystem, refreshLive, notify, syncProgress,
   } = useHelmStore(useShallow((state) => ({
     session: state.session,
@@ -202,6 +193,7 @@ export function PodsPanel() {
     connectedPodId: state.connectedPodId,
     computers: state.computers,
     podNames: state.podNames,
+    computerFacts: state.computerFacts,
     placement: state.placement,
     notLoaded: state.notLoaded,
     updateStatus: state.updateStatus,
@@ -214,15 +206,19 @@ export function PodsPanel() {
   const [now, setNow] = useState(() => Date.now());
   const [mesh, setMesh] = useState<{ session: number; status: MeshStatus }>();
   const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
+  const [hubDevicesState, setHubDevicesState] = useState<{ session: number; data: HubDevicesResult }>();
   const [companyConnected, setCompanyConnected] = useState(false);
   const [adding, setAdding] = useState(false);
   const [addingPhone, setAddingPhone] = useState(false);
   const [busyRow, setBusyRow] = useState<string>();
   const [confirming, setConfirming] = useState<string>();
-  const [confirmingDevice, setConfirmingDevice] = useState<string>();
+  const [confirmingPhone, setConfirmingPhone] = useState<string>();
+  const [confirmingOther, setConfirmingOther] = useState<string>();
+  const [renamingPhone, setRenamingPhone] = useState<{ key: string; value: string }>();
   const savingOrder = useAction();
   const updating = useAction();
   const status = mesh?.session === session ? mesh.status : undefined;
+  const hubDevices = hubDevicesState?.session === session ? hubDevicesState.data : undefined;
 
   const loadMesh = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -238,19 +234,30 @@ export function PodsPanel() {
     } catch { /* best-effort */ }
   }, [callSystem]);
 
+  const loadHubDevices = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const next = await callSystem("hub.devices.list", {}, signal);
+      if (!signal?.aborted && next && Array.isArray(next.devices)) {
+        setHubDevicesState({ session, data: next });
+      }
+    } catch { /* older daemons without hub.devices.list */ }
+  }, [callSystem, session]);
+
   useEffect(() => {
     const controller = new AbortController();
     void loadMesh(controller.signal);
     void loadDevices(controller.signal);
+    void loadHubDevices(controller.signal);
     void callSystem("hub.status", {}, controller.signal)
       .then((hub) => { if (!controller.signal.aborted) setCompanyConnected(Boolean(hub.connected)); })
       .catch(() => {});
     const timer = setInterval(() => {
       void loadMesh(controller.signal);
       void loadDevices(controller.signal);
+      void loadHubDevices(controller.signal);
     }, 10_000);
     return () => { controller.abort(); clearInterval(timer); };
-  }, [callSystem, loadDevices, loadMesh]);
+  }, [callSystem, loadDevices, loadHubDevices, loadMesh]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 5000);
@@ -258,7 +265,8 @@ export function PodsPanel() {
   }, []);
 
   const selfId = status?.podId ?? connectedPodId;
-  const rows = computerRows(selfId, status?.pods ?? storePods, status?.peers ?? [], computers, podNames, placement);
+  const mergedFacts: Record<string, ComputerFacts> = { ...storeComputerFacts, ...(status?.computerFacts ?? {}) };
+  const rows = computerRows(selfId, status?.pods ?? storePods, status?.peers ?? [], computers, podNames, mergedFacts, placement);
   const multiple = rows.length >= 2;
   const placementLoaded = !notLoaded.includes("placement");
   const allPodIds = rows.map((r) => r.podId).filter((id): id is PodId => Boolean(id));
@@ -266,6 +274,20 @@ export function PodsPanel() {
   const fullOrder = computerOrder(placement, allPodIds, alwaysOnIds);
   const shownPodIds = rows.map((r) => r.podId).filter((id): id is PodId => Boolean(id));
   const preferHere = fullOrder[0] === "here";
+
+  const mergedPodNames: Record<string, string> = { ...podNames };
+  for (const r of rows) {
+    if (r.podId && r.name) mergedPodNames[r.podId] = r.name;
+  }
+  const selfPodName = status?.podName ?? rows.find((r) => r.self)?.name;
+  const { phones, otherSignIns } = mergePhoneDevices({
+    directDevices: pairedDevices,
+    hubDevices: (hubDevices?.devices ?? []) as HubDevice[],
+    hubHost: hubDevices?.hubHost,
+    podNames: mergedPodNames,
+    selfPodId: selfId,
+    selfPodName,
+  });
 
   const changePlacement = (next: RunPlacement) => void savingOrder.run(async () => {
     if (!placementLoaded) return;
@@ -291,13 +313,70 @@ export function PodsPanel() {
     changePlacement({ ...placement, off: [...placement.off.filter((off) => off !== podId), ...(on ? [] : [podId])] });
   };
 
-  async function removeDevice(device: PairedDevice) {
-    setConfirmingDevice(undefined);
-    setBusyRow(`device:${device.id}`);
+  async function signOutPhone(phone: UnifiedPhone) {
+    setConfirmingPhone(undefined);
+    setBusyRow(`phone:${phone.key}`);
     try {
-      const res = await callSystem("mesh.devices.remove", { id: device.id });
-      setPairedDevices(res.devices);
-      notify(`Removed ${device.name}`);
+      const pendingComputers: string[] = [];
+      let signedOutHub = false;
+      for (const way of phone.ways) {
+        if (way.legacyFullAccess) continue;
+        if (way.kind === "hub") {
+          await callSystem("hub.devices.signOut", { id: way.id });
+          signedOutHub = true;
+        } else {
+          const res = await callSystem("mesh.devices.remove", { id: way.id });
+          if (Array.isArray(res.devices)) setPairedDevices(res.devices);
+          if (res.pending) pendingComputers.push(way.through);
+        }
+      }
+      await Promise.all([loadDevices(), loadHubDevices()]);
+      if (pendingComputers.length > 0) {
+        const compList = [...new Set(pendingComputers)].join(", ");
+        notify(
+          signedOutHub
+            ? `Signed out ${phone.name} on ${hubDevices?.hubHost ?? "Helm Hub"}. ${compList} is offline and will sign it out when it is back.`
+            : `${compList} is offline. ${phone.name} will be signed out when it is back.`,
+        );
+      } else {
+        notify(`Signed out ${phone.name}`);
+      }
+    } catch (error) {
+      notify(errorText(error));
+    } finally {
+      setBusyRow(undefined);
+    }
+  }
+
+  async function savePhoneRename(phone: UnifiedPhone, rawName: string) {
+    const nextName = rawName.trim().slice(0, 80);
+    setRenamingPhone(undefined);
+    if (!nextName || nextName === phone.name) return;
+    setBusyRow(`phone:${phone.key}`);
+    try {
+      for (const way of phone.ways) {
+        if (way.kind === "hub") {
+          await callSystem("hub.devices.rename", { id: way.id, label: nextName });
+        } else if (!way.legacyFullAccess) {
+          await callSystem("mesh.devices.rename", { id: way.id, name: nextName });
+        }
+      }
+      await Promise.all([loadDevices(), loadHubDevices()]);
+      notify(`Renamed to ${nextName}`);
+    } catch (error) {
+      notify(errorText(error));
+    } finally {
+      setBusyRow(undefined);
+    }
+  }
+
+  async function signOutOtherSignIn(item: OtherSignIn) {
+    setConfirmingOther(undefined);
+    setBusyRow(`other:${item.id}`);
+    try {
+      await callSystem("hub.devices.signOut", { id: item.id });
+      await loadHubDevices();
+      notify(`Signed out ${item.label}`);
     } catch (error) {
       notify(errorText(error));
     } finally {
@@ -339,24 +418,6 @@ export function PodsPanel() {
     notify(res.started ? `Updating ${name} to v${res.targetVersion}…` : `No update available for ${name}.`);
   }
 
-  const browserSummaryFor = (row: PodRow): string => {
-    if (row.self) {
-      if (!browserStatus) return browserLoaded ? "Unavailable" : "Checking…";
-      const parts: string[] = [];
-      if (browserStatus.ardia.connected) {
-        const tabs = browserStatus.ardia.delegatedTabs;
-        parts.push(tabs > 0 ? `Ardia (${tabs} ${tabs === 1 ? "tab" : "tabs"})` : "Ardia");
-      }
-      if (browserStatus.managed.running || browserStatus.managed.available) {
-        parts.push("Built-in browser");
-      }
-      return parts.length ? parts.join(" · ") : "No browser connected";
-    }
-    const browsers = row.pod?.capabilities.browsers ?? [];
-    if (!browsers.length) return "No browser";
-    return browsers.map((b) => browserLabel[b]).join(" · ");
-  };
-
   const peerRows = rows.filter((r) => !r.self);
 
   return <Panel title="Computers" icon={Laptop} actions={<>
@@ -369,7 +430,7 @@ export function PodsPanel() {
   </>}>
     {multiple && (
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-field/40 px-4 py-2.5">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-[200px] flex-1">
           <p className="text-xs font-medium text-fg">Which computer takes new work</p>
           <p className="text-2xs text-fg-3">
             {preferHere
@@ -403,12 +464,25 @@ export function PodsPanel() {
         const progress = progressFor(row, syncProgress);
         const syncing = !!progress && isSyncActive(progress);
         const podUpdate = podId ? updateStatus?.pods.find((u) => u.podId === podId) : undefined;
-        const version = podUpdate?.daemonVersion ?? pod?.version;
         const canUpdate = Boolean(podUpdate?.updateAvailable && podId);
         const isUpdating = Boolean(podUpdate && isUpdateActive(podUpdate.phase));
         const runsAi = podId ? !placement.off.includes(podId) : true;
-        const aiText = formatSignedInAis(pod?.capabilities.harnesses);
-        const browserText = browserSummaryFor(row);
+        const resolvedFacts = resolveComputerFacts({
+          podId: podId ?? row.key,
+          pod,
+          facts: row.facts,
+          updateVersion: podUpdate?.daemonVersion,
+        });
+        const formattedFacts = formatComputerFacts(resolvedFacts, row.self ? {
+          selfBrowser: {
+            loaded: browserLoaded,
+            available: Boolean(browserStatus),
+            ardiaConnected: browserStatus?.ardia.connected,
+            ardiaDelegatedTabs: browserStatus?.ardia.delegatedTabs,
+            managedRunning: browserStatus?.managed.running,
+            managedAvailable: browserStatus?.managed.available,
+          },
+        } : {});
 
         const arrow = (by: -1 | 1) => {
           if (!podId || !multiple) return null;
@@ -425,7 +499,7 @@ export function PodsPanel() {
               {row.alwaysOn ? <Globe size={14} /> : <Laptop size={14} />}
               <Dot tone={tone} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-surface" />
             </span>
-            <div className="min-w-0 flex-1">
+            <div className="min-w-[180px] flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="truncate text-sm font-medium text-fg">{row.name}</span>
                 {row.self && <Pill tone="quiet">This computer</Pill>}
@@ -434,11 +508,13 @@ export function PodsPanel() {
                   · {statusText}
                 </span>
               </div>
-              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-fg-3">
-                {version && <span className="tnum">v{version}</span>}
-                <span>AI: <span className="text-fg-2">{aiText}</span></span>
-                <span>Browser: <span className="text-fg-2">{browserText}</span></span>
-              </div>
+              {(formattedFacts.versionText || formattedFacts.aiText !== undefined || formattedFacts.browserText !== undefined) && (
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-fg-3">
+                  {formattedFacts.versionText && <span className="tnum">{formattedFacts.versionText}</span>}
+                  {formattedFacts.aiText !== undefined && <span>AI: <span className="text-fg-2">{formattedFacts.aiText}</span></span>}
+                  {formattedFacts.browserText !== undefined && <span>Browser: <span className="text-fg-2">{formattedFacts.browserText}</span></span>}
+                </div>
+              )}
               {syncing && progress && <PeerSyncLine progress={progress} now={now} />}
             </div>
 
@@ -496,32 +572,162 @@ export function PodsPanel() {
       </div>
     )}
 
-    {pairedDevices.length > 0 && (
-      <div className="border-t border-line" data-paired-devices>
-        <div className="bg-field/40 px-4 py-2 text-2xs font-semibold tracking-wide text-fg-3 uppercase">
-          Paired phones &amp; devices
+    {(phones.length > 0 || Boolean(hubDevices?.error)) && (
+      <div className="border-t border-line" data-phones-list>
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-field/40 px-4 py-2">
+          <span className="text-2xs font-semibold tracking-wide text-fg-3 uppercase">Phones</span>
+          {hubDevices?.error && (
+            <span className="text-2xs text-warn">
+              Couldn&apos;t check phones through {hubDevices.hubHost || "Helm Hub"} right now.
+            </span>
+          )}
+        </div>
+        {phones.length > 0 && (
+          <ul className="divide-y divide-line">
+            {phones.map((phone) => {
+              const lastSeen = phone.lastUsedAt ? formatRelativeTime(phone.lastUsedAt, now) : "";
+              const waysText = phone.ways.map((way) => `through ${way.through}`).join(" · ");
+              const hasRevocable = phone.ways.some((way) => !way.legacyFullAccess);
+              const allPending = hasRevocable && phone.ways.filter((way) => !way.legacyFullAccess).every((way) => way.pendingRemoval);
+              const isRenaming = renamingPhone?.key === phone.key;
+              const busy = busyRow === `phone:${phone.key}`;
+              return <li key={phone.key} data-phone-row={phone.key} className="group flex flex-wrap items-center gap-3 px-4 py-3">
+                <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
+                  <Smartphone size={14} />
+                </span>
+                <div className="min-w-[180px] flex-1">
+                  {isRenaming ? (
+                    <form
+                      className="flex flex-wrap items-center gap-1.5"
+                      onSubmit={(e) => { e.preventDefault(); void savePhoneRename(phone, renamingPhone.value); }}
+                    >
+                      <input
+                        className="field h-7 min-w-[140px] max-w-[240px] flex-1 px-2 text-xs"
+                        value={renamingPhone.value}
+                        maxLength={80}
+                        autoFocus
+                        aria-label={`New name for ${phone.name}`}
+                        onChange={(e) => setRenamingPhone({ key: phone.key, value: e.target.value })}
+                        onKeyDown={(e) => { if (e.key === "Escape") setRenamingPhone(undefined); }}
+                      />
+                      <button type="submit" className="btn btn-primary h-7 px-2 text-xs" disabled={busy || !renamingPhone.value.trim()}>Save</button>
+                      <button type="button" className="btn h-7 px-2 text-xs" onClick={() => setRenamingPhone(undefined)}>Cancel</button>
+                    </form>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-sm font-medium text-fg">{phone.name}</span>
+                      {phone.legacyFullAccess && <Pill tone="warn">Old pairing: full access. Pair again.</Pill>}
+                    </div>
+                  )}
+                  <p className="mt-0.5 text-2xs text-fg-3">
+                    <span>{waysText}</span>
+                    <span> · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Paired"}</span>
+                  </p>
+                  {phone.pendingComputers.length > 0 && (
+                    <p className="mt-0.5 text-2xs text-warn">
+                      Will sign out when {phone.pendingComputers.join(", ")} is back.
+                    </p>
+                  )}
+                </div>
+                <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                  {hasRevocable && !allPending && !isRenaming && (
+                    <button
+                      type="button"
+                      className="icon-btn size-7 opacity-50 group-hover:opacity-100 focus-visible:opacity-100"
+                      title="Rename phone"
+                      aria-label={`Rename ${phone.name}`}
+                      disabled={!!busyRow}
+                      onClick={() => setRenamingPhone({ key: phone.key, value: phone.name })}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  )}
+                  {!hasRevocable ? (
+                    <button
+                      type="button"
+                      className="btn h-7 px-2.5 text-xs"
+                      disabled={!!busyRow}
+                      onClick={() => setAddingPhone(true)}
+                    >
+                      Pair again
+                    </button>
+                  ) : allPending ? (
+                    <Pill tone="warn">Pending</Pill>
+                  ) : confirmingPhone === phone.key ? (
+                    <button
+                      type="button"
+                      className="btn btn-danger h-7 px-2.5 text-xs"
+                      autoFocus
+                      disabled={!!busyRow}
+                      onBlur={() => setConfirmingPhone(undefined)}
+                      title="Immediately stops this phone from accessing Helm"
+                      onClick={() => void signOutPhone(phone)}
+                    >
+                      {busy ? <Spinner size={11} /> : null} Sign out?
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn h-7 px-2.5 text-xs"
+                      aria-label={`Sign out ${phone.name}`}
+                      disabled={!!busyRow}
+                      onClick={() => setConfirmingPhone(phone.key)}
+                    >
+                      {busy ? <Spinner size={11} /> : null} Sign out
+                    </button>
+                  )}
+                </div>
+              </li>;
+            })}
+          </ul>
+        )}
+      </div>
+    )}
+
+    {otherSignIns.length > 0 && (
+      <div className="border-t border-line" data-other-signins-list>
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-field/40 px-4 py-2">
+          <span className="text-2xs font-semibold tracking-wide text-fg-3 uppercase">Other sign-ins</span>
+          <span className="text-2xs text-fg-3">Keys from earlier sign-ins or tools</span>
         </div>
         <ul className="divide-y divide-line">
-          {pairedDevices.map((device) => {
-            const lastSeen = device.lastUsedAt ? formatRelativeTime(device.lastUsedAt, now) : "";
-            return <li key={device.id} data-paired-device={device.id} className="group flex flex-wrap items-center gap-3 px-4 py-3">
+          {otherSignIns.map((item) => {
+            const lastSeen = item.lastUsedAt ? formatRelativeTime(item.lastUsedAt, now) : "";
+            const busy = busyRow === `other:${item.id}`;
+            return <li key={item.id} data-other-signin={item.id} className="group flex flex-wrap items-center gap-3 px-4 py-3">
               <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
-                {device.kind === "phone" ? <Smartphone size={14} /> : <Laptop size={14} />}
+                <KeyRound size={14} />
               </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="truncate text-sm font-medium text-fg">{device.name}</span>
-                  <Pill tone="quiet">{device.kind === "phone" ? "Phone" : "Computer"}</Pill>
-                </div>
+              <div className="min-w-[180px] flex-1">
+                <span className="truncate text-sm font-medium text-fg">{item.label}</span>
                 <p className="mt-0.5 text-2xs text-fg-3">
-                  {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Paired"}
+                  through {item.through} · {lastSeen && lastSeen !== "never" ? `Last used ${lastSeen}` : "Never used"}
                 </p>
               </div>
-              {confirmingDevice === device.id
-                ? <button type="button" className="btn btn-danger h-7 px-2.5 text-xs" autoFocus disabled={!!busyRow} onBlur={() => setConfirmingDevice(undefined)}
-                    title="Immediately stops this device from accessing Helm" onClick={() => void removeDevice(device)}>Remove?</button>
-                : <button type="button" className="btn h-7 px-2.5 text-xs" aria-label={`Remove ${device.name}`}
-                    disabled={!!busyRow} onClick={() => setConfirmingDevice(device.id)}>Remove</button>}
+              <div className="ml-auto flex shrink-0 items-center">
+              {confirmingOther === item.id ? (
+                <button
+                  type="button"
+                  className="btn btn-danger h-7 px-2.5 text-xs"
+                  autoFocus
+                  disabled={!!busyRow}
+                  onBlur={() => setConfirmingOther(undefined)}
+                  onClick={() => void signOutOtherSignIn(item)}
+                >
+                  {busy ? <Spinner size={11} /> : null} Sign out?
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn h-7 px-2.5 text-xs"
+                  aria-label={`Sign out ${item.label}`}
+                  disabled={!!busyRow}
+                  onClick={() => setConfirmingOther(item.id)}
+                >
+                  {busy ? <Spinner size={11} /> : null} Sign out
+                </button>
+              )}
+              </div>
             </li>;
           })}
         </ul>
@@ -540,8 +746,9 @@ export function PodsPanel() {
           </div>
           <ul className="divide-y divide-line rounded-lg border border-line bg-surface">
             {rows.map((row) => {
-              const { pod, peer } = row;
+              const { pod, peer, podId } = row;
               const address = pod?.tailscaleIp ? `Tailscale ${pod.tailscaleIp}` : urlHost(peer?.baseUrl ?? pod?.baseUrl ?? "");
+              const detailsFacts = formatComputerFacts(resolveComputerFacts({ podId: podId ?? row.key, pod, facts: row.facts }));
               const progress = progressFor(row, syncProgress);
               const syncing = !!progress && isSyncActive(progress);
               const busy = busyRow === row.key;
@@ -549,7 +756,7 @@ export function PodsPanel() {
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-medium text-fg">{row.name}</p>
                   <p className="truncate font-mono text-2xs text-fg-3">
-                    {address || "Company cloud"}{pod ? ` · ${pod.capabilities.os}/${pod.capabilities.arch}` : ""}
+                    {address || "Company cloud"}{detailsFacts.osArch ? ` · ${detailsFacts.osArch}` : ""}
                     {peer?.source === "hub" ? " · via company" : peer?.source === "heartbeat" ? " · connected to this computer" : ""}
                     {peer?.lastError && peer.failures > 0 ? ` · ${peer.lastError}` : ""}
                   </p>
@@ -616,13 +823,13 @@ export function PodsPanel() {
       </div>
     </details>
 
-    {adding && <AddPodModal companyConnected={companyConnected} close={() => setAdding(false)} onConnected={() => { void Promise.all([loadDevices(), loadMesh(), refreshLive()]); }} onPaired={(result) => {
+    {adding && <AddPodModal companyConnected={companyConnected} close={() => setAdding(false)} onConnected={() => { void Promise.all([loadDevices(), loadHubDevices(), loadMesh(), refreshLive()]); }} onPaired={(result) => {
       notify(result.syncing
         ? `Connected to ${result.podName ?? result.peerUrl} · syncing in the background`
         : `Connected to ${result.podName ?? result.peerUrl}`);
-      void Promise.all([loadMesh(), loadDevices(), refreshLive()]);
+      void Promise.all([loadMesh(), loadDevices(), loadHubDevices(), refreshLive()]);
     }} />}
-    {addingPhone && <AddPhoneModal companyConnected={companyConnected} close={() => setAddingPhone(false)} onConnected={() => { void loadDevices(); }} />}
+    {addingPhone && <AddPhoneModal companyConnected={companyConnected} close={() => { setAddingPhone(false); void Promise.all([loadDevices(), loadHubDevices()]); }} onConnected={() => { void Promise.all([loadDevices(), loadHubDevices()]); }} />}
   </Panel>;
 }
 
@@ -816,12 +1023,12 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
     ? "Event connectors, webhooks, and Slack workspaces."
     : current.description;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
-  return <div className="flex min-h-0 flex-1 flex-col">
+  return <div className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />
-    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
       <nav aria-label="Settings"
         style={{ "--pane-w": `${navPane.size}px` } as CSSProperties}
-        className="flex shrink-0 gap-px overflow-x-auto border-b border-line px-2.5 py-2 md:w-[var(--pane-w)] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:py-3">
+        className="flex max-w-full shrink-0 gap-px overflow-x-auto border-b border-line px-2.5 py-2 md:w-[var(--pane-w)] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:py-3">
         {visibleTabs.map(({ id, label, icon: Icon }) => {
           const active = id === current.id;
           return <button key={id} type="button" onClick={() => onSelect(id)} aria-current={active ? "page" : undefined}

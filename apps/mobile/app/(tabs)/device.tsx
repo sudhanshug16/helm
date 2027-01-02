@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { AppState, Pressable, Switch, Text, View } from "react-native";
 import { useRouter, type Href } from "expo-router";
 import type { PermissionKind } from "@helm/android-control";
-import { parsePhonePairInput } from "@helm/protocol";
+import { formatComputerFacts, parsePhonePairInput, resolveComputerFacts } from "@helm/protocol";
 import {
   Banner, Button, Chip, Feedback, Field, Panel, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
@@ -140,6 +140,16 @@ export default function Device() {
   const keyboardReady = Boolean(capabilities?.voiceImeEnabled);
   const bubbleRunning = Boolean(capabilities?.voiceOverlayRunning);
   const activeComputerName = pods.find((item) => item.url === connection.url)?.name || connection.url.replace(/^https?:\/\//, "");
+  const cachedPods = pod.cached("mesh.pods.list", {});
+  const activePodId = connection.health?.podId;
+  const activeFacts = activePodId
+    ? formatComputerFacts(resolveComputerFacts({
+        podId: activePodId,
+        pod: cachedPods?.pods.find((item) => item.id === activePodId),
+        facts: cachedPods?.computerFacts?.[activePodId],
+        updateVersion: connection.health?.version,
+      }))
+    : undefined;
 
   const pairForm = (
     <View style={{ gap: 12 }}>
@@ -238,7 +248,13 @@ export default function Device() {
           <>
             {connection.health ? (
               <Text style={s.muted}>
-                Helm v{connection.health.version} · {uptimeMinutes} min uptime · {connection.streaming ? "live connection" : "checking for updates"}
+                {[
+                  activeFacts?.versionText ? `Helm ${activeFacts.versionText}` : `Helm v${connection.health.version}`,
+                  activeFacts?.aiText,
+                  activeFacts?.browserText,
+                  `${uptimeMinutes} min uptime`,
+                  connection.streaming ? "live connection" : "checking for updates",
+                ].filter(Boolean).join(" · ")}
               </Text>
             ) : null}
             <Feedback text={connection.error} error />

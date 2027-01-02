@@ -1050,7 +1050,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
       const read = await requestHubJoin(invite, HubInviteSchema, { fetch: fetchImpl });
       await agreeToJoin(read, boolFlag(flags, "--yes"), deps);
       agreed = read.commands.map(({ command }) => command);
-      key = (await requestHubJoin(invite, HubInviteAcceptedSchema, { accept: { deviceName: hostname().slice(0, 80) || "Computer" }, fetch: fetchImpl })).apiKey.key;
+      key = (await requestHubJoin(invite, HubInviteAcceptedSchema, { accept: { deviceName: hostname().slice(0, 80) || "Computer", kind: "computer" }, fetch: fetchImpl })).apiKey.key;
     }
     rawUrl = invite.hubUrl;
   }

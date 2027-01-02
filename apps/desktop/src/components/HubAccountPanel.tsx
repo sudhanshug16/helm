@@ -72,7 +72,8 @@ export function HubAccountPanel({ api, initial, serverDown = false }: { api: Hub
         {account.devices.map((device) => <li key={device.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-2 last:border-0">
           <div className="min-w-0 flex-1">
             <p className="flex min-w-0 items-center gap-1.5 text-sm text-fg"><span className="truncate">{device.label || "Unnamed"}</span>
-              {device.current && <Pill tone="ok">This one</Pill>}{device.kind === "cloud" && <Pill>Cloud computer</Pill>}</p>
+              {device.current && <Pill tone="ok">This one</Pill>}
+              {device.kind === "cloud" ? <Pill>Cloud computer</Pill> : device.deviceKind === "phone" ? <Pill tone="quiet">Phone</Pill> : device.deviceKind === "computer" ? <Pill tone="quiet">Computer</Pill> : null}</p>
             <p className="text-2xs text-fg-3">{device.lastUsedAt ? `Last used ${formatDate(device.lastUsedAt)}` : "Never used"}</p>
           </div>
           {confirming === device.id

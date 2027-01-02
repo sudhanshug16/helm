@@ -34,10 +34,14 @@ import {
   type ArdiaMessage,
   ClientId,
   ClientUpdateRegistration,
+  ComputerFacts,
   DEFAULT_MAIN_AGENT_ID,
   DIRECT_PROVIDER_MODELS,
   type DaemonSystemOutput,
+  type HubMeshPeer,
+  POD_FACTS_SETTING_PREFIX,
   PeerUpdateRequest,
+  RUN_POD_SETTING_PREFIX,
   UpdateRelayPath,
   encodePairCode,
   encodePhonePairUri,
@@ -46,8 +50,10 @@ import {
   PairExchangeResult,
   parsePairCode,
   parsePhonePairInput,
+  resolveComputerFacts,
   type PairedDevice,
   type PairTicketKind,
+  type PodId,
   type PodNode,
   HelmClientFrame,
   MAX_CLIP_UPLOAD_BYTES,
@@ -325,6 +331,8 @@ export class HelmDaemon {
   readonly pairingRateLimiter: PairingRateLimiter;
   private readonly deviceSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
   private readonly deviceControllers = new Map<string, Set<AbortController>>();
+  /** Every computer returned by Hub's `/api/mesh/announce` (including Hub-only cloud containers without `advertiseUrl`). */
+  private readonly hubMeshPeers = new Map<string, HubMeshPeer>();
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
   readonly sharedPods: SharedPodConfigStore;
   readonly ardiaHub: ArdiaHub;
@@ -608,6 +616,7 @@ export class HelmDaemon {
     this.meshPeers = MeshPeerStore.forDataDir(this.config.dataDir);
     this.pairingStore = new PairingStore({
       dataDir: this.config.dataDir,
+      podId: this.core.podId,
       now: () => this.core.clock().getTime(),
       replicatedSettings: this.core.settings,
     });
@@ -685,7 +694,10 @@ export class HelmDaemon {
         const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
         if (key.startsWith(REPLICATED_REVOKED_PREFIX)) {
           const revokedDeviceId = key.slice(REPLICATED_REVOKED_PREFIX.length);
-          if (revokedDeviceId) this.closeDeviceConnections(revokedDeviceId);
+          if (revokedDeviceId) {
+            this.pairingStore.applyReplicatedRevocation(revokedDeviceId);
+            this.closeDeviceConnections(revokedDeviceId);
+          }
         }
       }
     }));
@@ -816,6 +828,7 @@ export class HelmDaemon {
           const allowLoopback = !!this.opts.allowLoopbackHubMesh;
           const rawOs = platform();
           const os = rawOs === "darwin" ? "macos" : rawOs === "win32" ? "windows" : "linux";
+          const alwaysOn = env.HELM_CLOUD_POD === "1";
           return {
             podName: this.config.podName,
             advertiseUrl: !allowLoopback && isLoopbackUrl(advertised) ? "" : advertised,
@@ -823,6 +836,9 @@ export class HelmDaemon {
             os,
             arch: arch() === "arm64" ? "arm64" : "x64",
             version: HELMD_VERSION,
+            browsers: this.browser.localCapabilities(),
+            ...(this.harnessesChecked || !this.opts.probeHarnesses ? { harnesses: this.harnessAccess.list() } : {}),
+            ...(alwaysOn ? { alwaysOn: true } : {}),
             currentMeshToken: this.config.meshToken,
           };
         },
@@ -1094,7 +1110,84 @@ export class HelmDaemon {
       return res;
     };
     handlers["threads.setPod"] = async (p) => ({ thread: this.triggers.setThreadPod(p.threadId, p.podId, p.only) });
+    const listPods = handlers["mesh.pods.list"];
+    handlers["mesh.pods.list"] = async (p, ctx) => {
+      const res = await listPods(p, ctx);
+      const podNames: Record<string, string> = { ...(res.podNames ?? {}) };
+      for (const [podId, peer] of this.hubMeshPeers) {
+        if (peer.podName && !podNames[podId]) podNames[podId] = peer.podName;
+      }
+      const facts = this.computerFacts(res.pods);
+      for (const [podId, item] of Object.entries(facts)) {
+        if (item.podName && !podNames[podId]) podNames[podId] = item.podName;
+      }
+      return { ...res, podNames, computerFacts: facts };
+    };
     return handlers;
+  }
+
+  /** Publish this computer's non-secret facts (version, browsers, harnesses, OS/arch) to replicated settings. */
+  publishSelfFacts(): void {
+    const rawOs = platform();
+    const os = rawOs === "darwin" ? "macos" : rawOs === "win32" ? "windows" : "linux";
+    const alwaysOn = this.env.HELM_CLOUD_POD === "1";
+    const existing = ComputerFacts.safeParse(this.core.settings.get(`${POD_FACTS_SETTING_PREFIX}${this.core.podId}`, undefined)).data;
+    const harnesses = this.harnessesChecked || !this.opts.probeHarnesses ? this.harnessAccess.list() : existing?.harnesses;
+    const next: ComputerFacts = {
+      podId: this.core.podId,
+      podName: this.config.podName,
+      version: HELMD_VERSION,
+      os,
+      arch: arch() === "arm64" ? "arm64" : "x64",
+      browsers: this.browser.localCapabilities(),
+      ...(harnesses !== undefined ? { harnesses } : {}),
+      ...(alwaysOn ? { alwaysOn: true as const } : {}),
+    };
+    const comparable = (item: ComputerFacts | undefined) => {
+      if (!item) return null;
+      const { updatedAt: _u, lastSeenAt: _l, ...rest } = item;
+      return rest;
+    };
+    if (JSON.stringify(comparable(existing)) !== JSON.stringify(comparable(next))) {
+      this.core.settings.set(`${POD_FACTS_SETTING_PREFIX}${this.core.podId}`, {
+        ...next,
+        updatedAt: this.core.clock().toISOString(),
+      });
+    }
+  }
+
+  /**
+   * Resolve facts for every known computer (local pod, direct mesh pods, Hub-only computers such as
+   * the always-on container, and computers seen via `run_pod.*` / `mesh.podFacts.*`).
+   * Unknown fields stay `undefined` so no surface ever shows an unknown as "none".
+   */
+  computerFacts(knownPods: readonly PodNode[] = this.core.listPods().pods): Record<string, ComputerFacts> {
+    const podById = new Map(knownPods.map((pod) => [pod.id, pod]));
+    const replicatedFacts = this.core.settings.list(POD_FACTS_SETTING_PREFIX);
+    const replicatedRunPods = this.core.settings.list(RUN_POD_SETTING_PREFIX);
+
+    const ids = new Set<string>([this.core.podId]);
+    for (const pod of knownPods) ids.add(pod.id);
+    for (const peer of this.mesh.peerStates()) if (peer.podId) ids.add(peer.podId);
+    for (const podId of this.hubMeshPeers.keys()) ids.add(podId);
+    for (const key of Object.keys(replicatedFacts)) ids.add(key.slice(POD_FACTS_SETTING_PREFIX.length));
+    for (const key of Object.keys(replicatedRunPods)) ids.add(key.slice(RUN_POD_SETTING_PREFIX.length));
+
+    const out: Record<string, ComputerFacts> = {};
+    for (const podId of ids) {
+      if (!podId) continue;
+      const parsedFacts = ComputerFacts.safeParse(replicatedFacts[`${POD_FACTS_SETTING_PREFIX}${podId}`]).data;
+      const runPod = replicatedRunPods[`${RUN_POD_SETTING_PREFIX}${podId}`];
+      const hubPeer = this.hubMeshPeers.get(podId);
+      out[podId] = resolveComputerFacts({
+        podId,
+        pod: podById.get(podId as PodId),
+        facts: parsedFacts,
+        runPod,
+        hubPeer,
+      });
+    }
+    return out;
   }
 
   /** The Hub that decides which computer works on a turn, while data syncs with it. */
@@ -1270,8 +1363,13 @@ export class HelmDaemon {
    */
   private applyHubMeshDirectory(directory: {
     meshToken: string;
-    peers: readonly { podId: string; podName: string; advertiseUrl: string }[];
+    peers: readonly HubMeshPeer[];
   }): void {
+    // Remember every computer announced on this Hub account, including Hub-only containers with no direct `advertiseUrl`.
+    this.hubMeshPeers.clear();
+    for (const peer of directory.peers) {
+      if (peer.podId) this.hubMeshPeers.set(peer.podId, peer);
+    }
     const allowLoopback = !!this.opts.allowLoopbackHubMesh;
     let tokenChanged = false;
     if (
@@ -1433,9 +1531,17 @@ export class HelmDaemon {
     return { ok: true as const, cancelled: this.pairingStore.cancelTicket(ticketId) };
   }
 
-  /** `mesh.devices.list`: list paired phones and devices with their own revocable access tokens. */
+  /** `mesh.devices.list`: list paired phones and devices across this computer and other own computers. */
   listPairedDevices(): PairedDevice[] {
-    return this.pairingStore.listDevices();
+    const podNames = this.core.podNames();
+    podNames[this.core.podId] = this.config.podName;
+    for (const [podId, peer] of this.hubMeshPeers) {
+      if (peer.podName && !podNames[podId]) podNames[podId] = peer.podName;
+    }
+    return this.pairingStore.listDevices().map((device) => {
+      const podName = device.podName ?? (device.podId ? podNames[device.podId] : undefined);
+      return podName ? { ...device, podName } : device;
+    });
   }
 
   /** Close every open WebSocket and abort every active request belonging to a revoked device. */
@@ -1482,11 +1588,61 @@ export class HelmDaemon {
     };
   }
 
-  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it. */
-  removePairedDevice(id: string) {
-    const removed = this.pairingStore.removeDevice(id);
+  /** `mesh.devices.remove`: revoke a paired device's access token immediately and disconnect it (forwarding to the owning computer when remote). */
+  async removePairedDevice(id: string): Promise<{ ok: true; removed: boolean; pending?: boolean; pendingPodId?: PodId; devices: PairedDevice[] }> {
+    const res = this.pairingStore.removeDevice(id);
     this.closeDeviceConnections(id);
-    return { ok: true as const, removed, devices: this.pairingStore.listDevices() };
+    let pending = false;
+    let pendingPodId: PodId | undefined;
+
+    if (!res.local && res.podId && res.podId !== this.core.podId) {
+      const peerUrl =
+        this.mesh.peerStates().find((p) => p.podId === res.podId)?.baseUrl ??
+        this.core.listPods().pods.find((p) => p.id === res.podId)?.baseUrl ??
+        this.hubMeshPeers.get(res.podId)?.advertiseUrl;
+      let confirmed = false;
+      if (peerUrl && this.config.meshToken) {
+        try {
+          const doFetch = this.opts.fetch ?? globalThis.fetch.bind(globalThis);
+          const remote = await doFetch(`${peerUrl.replace(/\/$/, "")}/api/rpc`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${this.config.meshToken}`,
+            },
+            body: JSON.stringify({ id: `rm-dev-${Date.now()}`, method: "mesh.devices.remove", params: { id } }),
+            signal: AbortSignal.timeout(4_000),
+          });
+          if (remote.ok) {
+            const parsed = (await remote.json().catch(() => undefined)) as { ok?: boolean } | undefined;
+            if (parsed?.ok) {
+              this.pairingStore.ackRevocation(id, res.podId);
+              confirmed = true;
+            }
+          }
+        } catch {
+          // Remote computer is offline or unreachable directly; replicated tombstone will apply when it is back.
+        }
+      }
+      if (!confirmed) {
+        pending = true;
+        pendingPodId = res.podId;
+      }
+      if (this.hubSync.active) void this.hubSync.syncOps().catch(() => undefined);
+    }
+
+    return {
+      ok: true as const,
+      removed: res.removed,
+      ...(pending ? { pending: true, pendingPodId } : {}),
+      devices: this.listPairedDevices(),
+    };
+  }
+
+  /** `mesh.devices.rename`: update a paired device's name (and optional clientId). */
+  renamePairedDevice(id: string, name: string, opts: { auto?: boolean; clientId?: string } = {}) {
+    const updated = this.pairingStore.renameDevice(id, name, opts);
+    return { ok: true as const, updated, devices: this.listPairedDevices() };
   }
 
   /**
@@ -1865,6 +2021,7 @@ export class HelmDaemon {
     this.apps.runtime.startSchemaWatch();
     await Promise.all([this.cdpBrowser.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
+    this.publishSelfFacts();
     this.reconcileMesh();
     this.syncSharedPods();
     this.startTailscaleWatch();
@@ -1914,8 +2071,10 @@ export class HelmDaemon {
           this.harnessesChecked = true;
           if (next !== before) this.mesh.registerSelf();
           if (!wasChecked || next !== before) {
+            this.publishSelfFacts();
             this.computers.publish();
             this.continuity.news();
+            if (this.hubSync.active) void this.hubSync.announceMesh().catch(() => undefined);
           }
         } catch (e) {
           this.logger.warn("harness check failed", { error: errorMessage(e) });
@@ -2043,6 +2202,12 @@ export class HelmDaemon {
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
+      if (!auth.device && metadata.success && metadata.data.clientKind === "mobile") {
+        this.pairingStore.recordLegacyFullAccessPhone({
+          name: metadata.data.hostname,
+          clientId: metadata.data.clientId,
+        });
+      }
       if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), callerKind: auth.callerKind, deviceId: auth.device?.id, client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
@@ -2318,7 +2483,13 @@ export class HelmDaemon {
           return c.json({ error: "Too many wrong pairing attempts. Wait a moment and try again." }, 429);
         }
       }
-      const outcome = this.pairingStore.exchangeTicket(parsed.data.ticket, parsed.data.deviceName, parsed.data.kind);
+      const outcome = this.pairingStore.exchangeTicket(
+        parsed.data.ticket,
+        parsed.data.deviceName,
+        parsed.data.kind,
+        undefined,
+        parsed.data.clientId,
+      );
       if (!outcome.ok) {
         const rl = this.pairingRateLimiter.recordFailure(ip, ticketKey);
         if (rl.delayMs > 0) {
@@ -2706,6 +2877,13 @@ export class HelmDaemon {
         c.env?.allowSecretWait?.();
       }
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
+      const reqId = (body as { id?: unknown } | null)?.id;
+      if (!auth.device && typeof reqId === "string" && reqId.startsWith("mobile-") && c.req.header("authorization")) {
+        this.pairingStore.recordLegacyFullAccessPhone({
+          name: c.req.header("x-helm-device-name")?.trim() || undefined,
+          clientId: clientId.success ? clientId.data : undefined,
+        });
+      }
       const tracked = this.trackDeviceSignal(auth.device?.id, c.req.raw.signal);
       let response;
       try {
@@ -2759,6 +2937,11 @@ export class HelmDaemon {
       const gate = requireRoute(c, route, { requireBearer: true });
       if (!gate.ok) return { ok: false, res: gate.res };
       if ((c.req.header("x-helm-scope") ?? "owner") !== "owner") return { ok: false, res: unauthorized(c) };
+      if (!gate.auth.device) {
+        this.pairingStore.recordLegacyFullAccessPhone({
+          name: c.req.header("x-helm-device-name")?.trim() || undefined,
+        });
+      }
       return { ok: true };
     };
     app.post("/api/events/android", async (c) => {
