@@ -331,7 +331,6 @@ export function isValidCloudRoot(
   const normalized = canonicalPosixPath(rawPath);
   if (!normalized) return undefined;
   const effective = tryRealPosixPath(normalized) ?? normalized;
-  if (isSystemPath(normalized) || isSystemPath(effective)) return undefined;
 
   const ci = opts.caseInsensitive ?? isCaseInsensitiveDisk(effective);
   const cmp = (p: string) => (ci ? p.toLowerCase() : p);
@@ -358,6 +357,8 @@ export function isValidCloudRoot(
     const rel = relSegmentsInside(effective, h, ci);
     if (rel && !isPrivateHomeChild(rel[0]!)) return normalized;
   }
+  // Only after the home folder: some systems keep home itself under a system folder (`/var/home/<user>`).
+  if (isSystemPath(normalized) || isSystemPath(effective)) return undefined;
 
   // 1b. For a remote peer on another OS/username, accept standard OS user home folders at depth >= 1 outside private subfolders.
   if (opts.remotePeer) {
