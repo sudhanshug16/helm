@@ -128,6 +128,7 @@ import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
 import { DEFAULT_MAX_BODY_BYTES, limitBody, readJson } from "./util/body-limit";
 import { compressReply } from "./util/compress-reply";
+import { lockDataFolder } from "./util/data-folder-lock";
 import { escapeHtml } from "./util/html";
 import { createLogger, errorMessage, type Logger } from "./util/log";
 import { createDaemonDiagLog, runtimeLabel, teeDiagLogger } from "./util/diag-log";
@@ -162,6 +163,8 @@ export interface HelmDaemonOptions {
   memoryWriterSettleMs?: number;
   /** Wait after the last synced row of old memory before it is copied (default 5s). */
   oldMemorySettleMs?: number;
+  /** How long to wait for a helmd that still holds the data folder (one that is being replaced). Default 10 s. */
+  folderWaitMs?: number;
   slackWebSocket?: typeof WebSocket;
   logger?: Logger;
   /** Start background loops (mesh sync, triggers, Slack socket mode). Default true. */
@@ -357,6 +360,8 @@ export class HelmDaemon {
   /** Why the Tailscale listener could not bind, if it failed. */
   private tailnetBindError?: string;
   private readonly ownsCore: boolean;
+  /** Held from before the database is opened until it is closed: one helmd per data folder. */
+  private readonly folder?: { release(): void };
   private readonly unsubs: (() => void)[] = [];
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private harnessTimer?: ReturnType<typeof setInterval>;
@@ -385,7 +390,13 @@ export class HelmDaemon {
     this.diag = createDaemonDiagLog(persistent ? this.config.dataDir : undefined);
     this.logger = teeDiagLogger(opts.logger ?? createLogger(this.config.logLevel), this.diag);
     this.ownsCore = !opts.core;
-    this.core = opts.core ?? new HelmCore({ ...opts.coreOptions, path: this.config.dbPath });
+    this.folder = persistent && !opts.core ? lockDataFolder(this.config.dataDir, opts.folderWaitMs) : undefined;
+    try {
+      this.core = opts.core ?? new HelmCore({ ...opts.coreOptions, path: this.config.dbPath });
+    } catch (error) {
+      this.folder?.release();
+      throw error;
+    }
     this.oldMemory = new OldMemoryKeeper({
       core: this.core, dataDir: persistent ? this.config.dataDir : undefined, logger: this.logger, settleMs: opts.oldMemorySettleMs,
     });
@@ -1924,6 +1935,7 @@ export class HelmDaemon {
     this.pairingStore.close();
     if (this.config.dbPath === ":memory:") this.attachments.destroy();
     if (this.ownsCore) this.core.close();
+    this.folder?.release();
   }
 
   /* ================================= fetch ================================= */

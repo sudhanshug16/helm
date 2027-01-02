@@ -11,7 +11,7 @@
  *
  * Usage:
  *   bun scripts/play-company-apps.ts
- *   bun scripts/play-company-apps.ts --out=/tmp/helm-resume/apps/after
+ *   bun scripts/play-company-apps.ts --out=DIR
  *   bun scripts/play-company-apps.ts --skip-build
  */
 import {
@@ -43,7 +43,7 @@ const DESKTOP_DIST = join(DESKTOP_DIR, "dist");
 const MOBILE_DIR = join(REPO_ROOT, "apps/mobile");
 
 function parseArgs() {
-  let outDir = "/tmp/helm-resume/apps/after";
+  let outDir = join(tmpdir(), "helm-play");
   let skipBuild = false;
   for (const arg of process.argv.slice(2)) {
     if (arg.startsWith("--out=")) outDir = arg.slice("--out=".length);

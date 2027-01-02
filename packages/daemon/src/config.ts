@@ -147,9 +147,15 @@ const list = (v: string | undefined): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
+/** The data of the person at this computer. A test that forgets to name a folder must fail, not work on it. */
+function realDataDir(): string {
+  if (process.env.NODE_ENV === "test") throw new Error("A test needs its own data folder: set dataDir or HELM_DATA_DIR.");
+  return join(homedir(), ".helm");
+}
+
 /** Resolve configuration from env + overrides. Tokens auto-generate and persist under `dataDir`. */
 export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string, string | undefined> = process.env): DaemonConfig {
-  const dataDir = input.dataDir ?? env.HELM_DATA_DIR ?? join(homedir(), ".helm");
+  const dataDir = input.dataDir ?? env.HELM_DATA_DIR ?? realDataDir();
   const ownerToken = input.ownerToken || env.HELM_TOKEN || undefined;
   const chromeToken = input.chromeToken || env.HELM_CHROME_TOKEN || undefined;
   const meshToken = input.meshToken || env.HELM_MESH_TOKEN || undefined;
