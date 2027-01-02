@@ -1003,6 +1003,8 @@ describe("any online computer with a signed-in AI answers", () => {
     const box = await boot({ name: "relay-box", logins: {}, alwaysOn: true });
     setRoleModel(box.t, { provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
     await waitHarnessesSynced(box, [[box, []]]);
+    // Until it has asked its own AIs who is signed in, a computer first tries for itself and then hands on. Not what this is about.
+    await until(() => (box.t.daemon as unknown as { harnessesChecked: boolean }).harnessesChecked, 8_000);
 
     // Queue a NOBODY turn (like a phone message or schedule while nobody was signed in).
     const chat = await box.t.rpc<{ thread: { id: string } }>("threads.create", { kind: "side_chat", title: "Race" });
