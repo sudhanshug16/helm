@@ -15,12 +15,12 @@ import {
   type PodHarness,
 } from "@helm/protocol";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { Harness } from "../acp/access";
 import { findExecutable, type Env } from "../acp/presets";
 import type { LlmRouter } from "../llm/router";
+import { resolveHomeDir } from "../util/home-dir";
 
 /** Replicated setting prefix: what each pod can run, also for pods that only the Hub connects. */
 const COMPUTER_PREFIX = "run_pod.";
@@ -248,7 +248,7 @@ const FORBIDDEN_TOP_LEVEL_DIRS = new Set([
  *   any user home directory (`/Users/<user>`, `/home/<user>`, `C:/Users/<user>`, or `homeDir`),
  *   or any ancestor of `homeDir`.
  */
-export function isValidCloudRoot(rawPath: string | undefined, homeDir = homedir()): string | undefined {
+export function isValidCloudRoot(rawPath: string | undefined, homeDir = resolveHomeDir()): string | undefined {
   if (!rawPath || rawPath.includes("\0")) return undefined;
   const slash = rawPath.replaceAll("\\", "/");
   const isPosixAbs = slash.startsWith("/");
@@ -303,7 +303,7 @@ export function isValidCloudRoot(rawPath: string | undefined, homeDir = homedir(
  * Resolve a relative path strictly inside `localCloudRoot`, refusing `..` traversal and any
  * symlink (intermediate, leaf, or dangling) that escapes `localCloudRoot`.
  */
-export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, homeDir = homedir()): string | undefined {
+export function resolveInsideCloudRoot(localCloudRoot: string, rel: string, homeDir = resolveHomeDir()): string | undefined {
   const validRoot = isValidCloudRoot(localCloudRoot, homeDir);
   if (!validRoot || !existsSync(validRoot)) return undefined;
   if (rel.includes("\0")) return undefined;

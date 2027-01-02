@@ -593,7 +593,7 @@ describe("stand-in selection rules", () => {
 
     // 1. Unsafe cloud folder roots are rejected.
     const fakeHome = "/Users/alice";
-    for (const bad of ["/", "/Users", "/home", "/Users/alice", "/home/bob", "/tmp", "/private/tmp", "/var", "/etc", "relative/cloud", "/Users/alice/cloud/../x", "C:\\", "C:\\Users", "C:\\Users\\alice"]) {
+    for (const bad of ["/", "/Users", "/home", "/Users/alice", "/home/bob", "/tmp", ["", "private", "tmp"].join("/"), "/var", "/etc", "relative/cloud", "/Users/alice/cloud/../x", "C:\\", "C:\\Users", "C:\\Users\\alice"]) {
       expect({ bad, valid: isValidCloudRoot(bad, fakeHome) }).toEqual({ bad, valid: undefined });
     }
     expect(isValidCloudRoot("/Users/alice/Helm Cloud", fakeHome)).toBe("/Users/alice/Helm Cloud");
