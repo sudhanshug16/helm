@@ -101,6 +101,11 @@ export interface PairingStoreOptions {
   replicatedSettings?: ReplicatedSettingsSink;
   /** SHA-256 of this computer's current `ownerToken` so legacy full-access rows clear automatically after rotation/crash recovery. */
   currentOwnerTokenHash?: () => string;
+  /**
+   * The main key is set from outside (`HELM_TOKEN`), as the Hub does for its containers. The Hub uses that key for
+   * everyone it lets through, so a phone with it is not an old pairing, and a new key here would lock the Hub out.
+   */
+  ownerTokenPinned?: boolean;
 }
 
 export interface RemoveDeviceResult {
@@ -152,6 +157,7 @@ export class PairingStore {
   private readonly now: () => number;
   private readonly replicated?: ReplicatedSettingsSink;
   private readonly currentOwnerTokenHash?: () => string;
+  private readonly ownerTokenPinned: boolean;
   private readonly lastReplicatedTouch = new Map<string, number>();
   private pendingLegacyRotation = false;
   private closed = false;
@@ -161,6 +167,7 @@ export class PairingStore {
     this.now = opts.now ?? (() => Date.now());
     this.replicated = opts.replicatedSettings;
     this.currentOwnerTokenHash = opts.currentOwnerTokenHash;
+    this.ownerTokenPinned = opts.ownerTokenPinned ?? false;
     const dbPath = opts.dbPath ?? (opts.dataDir ? join(opts.dataDir, "pairing.sqlite") : ":memory:");
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
@@ -235,7 +242,8 @@ export class PairingStore {
       if (row.revoked_at) continue;
       if (row.legacy_full_access === 1) {
         // If `ownerToken` already rotated (e.g. crash right after writing credentials.json), clear the old row now.
-        if (ownerHash && row.owner_token_hash && row.owner_token_hash !== ownerHash) {
+        // With a key from outside there are no old pairings: rows of earlier versions were phones that came through the Hub.
+        if (this.ownerTokenPinned || (ownerHash && row.owner_token_hash && row.owner_token_hash !== ownerHash)) {
           const nowIso = new Date(this.now()).toISOString();
           this.db.query(`UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(nowIso, row.id);
           if (this.replicated) {
@@ -529,6 +537,7 @@ export class PairingStore {
    * so Settings › Computers shows it marked "Old pairing: full access. Pair again."
    */
   recordLegacyFullAccessPhone(opts: { name?: string; clientId?: string; nowMs?: number } = {}): void {
+    if (this.ownerTokenPinned) return;
     const nowMs = opts.nowMs ?? this.now();
     const cleanClientId = opts.clientId?.trim().slice(0, 120) || null;
     const cleanName = opts.name?.trim().slice(0, 80) || "";

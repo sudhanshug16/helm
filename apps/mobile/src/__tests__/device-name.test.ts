@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { resetNative } from "./helpers/native-mocks";
 import { PROTOCOL_VERSION } from "@helm/protocol";
-import { friendlyPhoneName, getPhoneDeviceName, looksLikeModelCode, resetPhoneClientIdForTests, setDeviceInfoForTests } from "../lib/device-name";
-import { HubJoin } from "../lib/hub-join";
-import { PodClient } from "../lib/pod-client";
+
+const { friendlyPhoneName, getPhoneDeviceName, looksLikeModelCode, resetPhoneClientIdForTests, setDeviceInfoForTests } = await import("../lib/device-name");
+const { HubJoin } = await import("../lib/hub-join");
+const { PodClient } = await import("../lib/pod-client");
 
 const originalFetch = globalThis.fetch;
 

@@ -14,7 +14,7 @@ import {
 } from "@helm/protocol";
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { issueApiKey } from "../../../hub/src/auth";
-import { REPLICATED_DEVICE_PREFIX } from "../mesh/pairing";
+import { PairingStore, REPLICATED_DEVICE_PREFIX } from "../mesh/pairing";
 import { storeOwnerToken } from "../config";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
@@ -284,8 +284,31 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     expect(afterBack.find((d) => d.id === phoneB.deviceId)).toBeUndefined();
   });
 
+  test("a container whose key the Hub holds never takes a phone for an old pairing and never changes that key", async () => {
+    const dataDir = tempDir("helm-hub-key-");
+    const config = { dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: "hcp_made_up_container_key_0001" };
+    // A row an earlier version wrote for a phone that came through the Hub.
+    const before = new PairingStore({ dataDir, now: () => Date.now() });
+    before.recordLegacyFullAccessPhone({ name: "Through the Hub", clientId: "mob_hub_1" });
+    expect(before.listDevices().map((d) => d.name)).toEqual(["Through the Hub"]);
+    before.close();
+
+    const pod = await startPod("cloud", { config });
+    const call = (method: string, params: unknown) => fetch(`${pod.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${config.ownerToken}`, "x-helm-client-id": "mob_hub_1" },
+      body: JSON.stringify({ id: "mobile-1-1", method, params }),
+    });
+    expect((await call("system.health", {})).status).toBe(200);
+    expect(pod.daemon.listPairedDevices()).toEqual([]);
+    expect(() => pod.daemon.rotateOwnerTokenForLegacySignOut()).toThrow("set from outside");
+    expect(pod.daemon.config.ownerToken).toBe(config.ownerToken);
+    expect((await call("system.health", {})).status).toBe(200);
+  });
+
   test("old pairing with the full owner key is detected and shown as legacyFullAccess", async () => {
-    const air = await startPod("MacBook Air");
+    const dataDir = tempDir("helm-legacy-seen-");
+    const air = await startPod("MacBook Air", { config: { dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: undefined, chromeToken: undefined } });
     const ownerToken = air.daemon.config.ownerToken;
 
     // Simulate an old mobile app calling /api/rpc with `id: "mobile-..."` and the computer's main key (ownerToken).
@@ -299,7 +322,7 @@ describe("Settings › Computers backend: Hub phones, cross-computer pairings, c
     });
     expect(rpcRes.status).toBe(200);
 
-    const devices = DaemonSystemMethods["mesh.devices.list"].output.parse(await air.rpc("mesh.devices.list")).devices;
+    const devices = DaemonSystemMethods["mesh.devices.list"].output.parse(await air.rpc("mesh.devices.list", {}, { authorization: `Bearer ${ownerToken}` })).devices;
     const legacy = devices.find((d) => d.legacyFullAccess);
     expect(legacy).toBeDefined();
     expect(legacy?.kind).toBe("phone");

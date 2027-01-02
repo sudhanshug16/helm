@@ -627,6 +627,7 @@ export class HelmDaemon {
       now: () => this.core.clock().getTime(),
       replicatedSettings: this.core.settings,
       currentOwnerTokenHash: () => hashPairingKey(this.config.ownerToken),
+      ownerTokenPinned: this.config.ownerTokenPinned,
     });
     this.pairingRateLimiter = new PairingRateLimiter({
       now: () => this.core.clock().getTime(),
@@ -1638,15 +1639,13 @@ export class HelmDaemon {
    * Never leaves the computer with no working key.
    */
   rotateOwnerTokenForLegacySignOut(excludeController?: AbortController): { rotated: true; revokedIds: string[] } {
+    if (this.config.ownerTokenPinned) throw new HelmError("conflict", "This computer's key is set from outside (HELM_TOKEN). Change it there.");
     const oldToken = this.config.ownerToken;
     const newToken = randomToken();
     storeOwnerToken(this.config.dataDir, newToken);
 
     this.retiredAgentMcpTokens.add(oldToken);
     this.config.ownerToken = newToken;
-    if (this.config.ownerTokenPinned) {
-      this.logger.warn("rotated main key (ownerToken), but HELM_TOKEN pins the old one at startup; update it to keep this after a restart");
-    }
 
     // Cut off every open WebSocket and in-flight HTTP request authenticated with the old ownerToken.
     for (const ws of [...this.ownerTokenSockets]) {
