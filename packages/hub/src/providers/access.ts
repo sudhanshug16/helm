@@ -391,7 +391,10 @@ export function mentionsAccountBehindHub(rawText: string, knownAccountTokens: re
     /\b(?:org|proj|acct|ws|acc|workspace|tenant|cust|cus|team)[-_][a-z0-9][a-z0-9_-]{2,64}\b/i.test(sample) ||
     /\b(?:projects|organizations)\/[a-z0-9][a-z0-9_.:-]{2,64}/i.test(sample) ||
     /\b(?:project(?:_number|_id)?[\s:#'"`]{1,4}\d{6,20}|consumer\s+['"`]?project)/i.test(sample) ||
-    /\b(?:sk-ant-|sk-proj-|sk-live-|AIza[0-9A-Za-z_-]{10,64})/i.test(sample)
+    // A project, account or customer that is named at all: `project acme-prod`, `account 9a8b7c6d-…`, `for project acme`.
+    /\b(?:project|account|customer|tenant)\s{1,3}['"`(]?(?=[a-z0-9_-]{0,40}[0-9-])[a-z0-9][a-z0-9_-]{2,64}/i.test(sample) ||
+    /\b(?:for|in|on|of|from|by)\s{1,3}(?:project|account|customer)\s{1,3}['"`(]?[a-z0-9]/i.test(sample) ||
+    /\b(?:sk-[a-z0-9_-]{6,64}|AIza[0-9A-Za-z_-]{10,64})/i.test(sample)
   ) {
     return true;
   }
@@ -485,13 +488,17 @@ const ALLOWED_VENDOR_ERROR_SENTENCES: readonly RegExp[] = [
   /\bExpected a string with maximum length \d{1,12}, but got a string with length \d{1,12} instead\.?/i,
   /\bThe input token count(?:\s*\(\d{1,12}\))?\s+exceeds the maximum number of tokens allowed(?:\s*\(\d{1,12}\))?(?:\s+for model [a-zA-Z0-9._:/-]{1,80})?\.?/i,
   /\bRequest payload size exceeds the limit:\s*\d{1,16}\s+bytes\.?/i,
+  /\brequest payload exceeds maximum size\.?/i,
+  /\bcontext window exceeds limit\.?/i,
+  /\b(?:prompt|input|request|conversation) is too long\.?/i,
 
   // 2. Image, PDF, and media limits
   /(?:\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*)?Could not process (?:image|PDF)\.?/i,
   /(?:\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*)?image exceeds \d{1,12} (?:MB|bytes|pixels) maximum(?::\s*\d{1,12} (?:MB|bytes|pixels) > \d{1,12} (?:MB|bytes|pixels))?\.?/i,
   /(?:\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*)?(?:PDF|document) (?:has too many pages|exceeds \d{1,8} pages|is password[- ]protected|exceeds maximum size)(?:[^.\n]{0,80})\.?/i,
   /\bAt most \d{1,6} (?:images|PDFs|documents) are allowed per request\.?/i,
-  /\bimage dimensions exceed max allowed size(?:[^.\n]{0,80})\.?/i,
+  // Claude Code makes the images smaller when it reads "base64.data: At least one of the image dimensions …".
+  /(?:\bmessages\.\d{1,6}(?:\.[a-zA-Z0-9_]{1,32}){1,8}:\s*)?(?:At least one of the )?image dimensions exceed max allowed size(?:[^.\n]{0,80})\.?/i,
   /\bInvalid (?:image data|audio input)\.?/i,
   /\bUnsupported (?:image|audio)(?:\s+(?:format|type))?\.?/i,
   /\bUnable to process input image\.?/i,
