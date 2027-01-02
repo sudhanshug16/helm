@@ -56,6 +56,7 @@ function makeUser(
     name: email.split("@")[0]!,
     role,
     allowedProviders: [],
+    monthlyTokenLimit: null,
   });
   const key = issueApiKey(hub.store, user.id, "laptop");
   return { user, key: key.key };
