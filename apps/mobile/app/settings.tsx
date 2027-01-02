@@ -10,6 +10,7 @@ import {
   Field,
   Icon,
   Menu,
+  OfflineBanner,
   Row,
   ScreenHeader,
   Section,
@@ -228,10 +229,11 @@ export default function SettingsScreen() {
 
         {!connected && connection.error ? (
           <View style={styles.gutter}>
-            <ErrorLine
-              error={connection.error}
-              onRetry={() => void pod.refreshHealth()}
-            />
+            {connection.state === "offline" ? (
+              <OfflineBanner whatWorks="Your saved chats stay readable." onRetry={() => void pod.refreshHealth()} />
+            ) : (
+              <ErrorLine error={connection.error} onRetry={() => void pod.refreshHealth()} />
+            )}
           </View>
         ) : null}
 
