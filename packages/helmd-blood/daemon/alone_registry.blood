@@ -532,6 +532,7 @@ pub fn alone_dispatch_registered_rpc(
     // --- Parallel helper areas (each helper edits ONLY its own `area_<name>.blood` file!) ---
     if area_continuity_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_agents_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
+    if area_apps_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     if area_scripts_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }
     // --- Core built-in areas ---
     if area_core_rpc(mut st, ctx.clone(), ws_hub) is .Reply { status, body, event } { return .Reply { status, body, event } }

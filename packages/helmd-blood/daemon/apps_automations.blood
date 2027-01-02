@@ -1,0 +1,871 @@
+namespace helmd_blood
+
+// ============================================================================
+// Automations Workspace, Git Store, Mesh Replication (`automations.mesh.<id>`),
+// Run History (`automation_runs`), KV Store (`automation_kv`), Budgets,
+// Confirmations, UI Render/Action, and All 10 `automations.*` RPCs.
+// ============================================================================
+
+priv const AUTO_MANIFEST_FILE: str = "automation.json"
+priv const AUTO_MESH_PREFIX: str = "automations.mesh."
+
+pub struct AutomationManifestData {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub kind: str          // "headless" | "ui"
+    pub scope: str         // "personal" | "shared"
+    pub version: str
+    pub enabled: bool
+    pub required_mcps: Vec<str>
+    pub max_mcp_calls: i64
+    pub max_calls_per_tool: i64
+    pub max_duration_ms: i64
+    pub max_rows_returned: i64
+    pub block_on_n_plus_one: bool
+    pub ui_mode: Option<str>
+    pub entry_file: str
+    pub ui_entry_file: Option<str>
+    pub author: Option<str>
+    pub tags: Vec<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct AutomationSourceData {
+    pub manifest: AutomationManifestData
+    pub code: str
+    pub ui_code: Option<str>
+    pub repo_path: str
+}
+
+pub fn is_valid_automation_id(id: str) -> bool {
+    let b = std.bytes.of_str(id)
+    let v = b.view_of()
+    let n = v.len()
+    if n < 2u64 || n > 64u64 { return false }
+    let c0 = v[0u64]
+    let ok0 = (c0 >= 97u8 && c0 <= 122u8) || (c0 >= 48u8 && c0 <= 57u8)
+    if !ok0 { return false }
+    for i in 1u64..n {
+        let c = v[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_automation_rel_path(rel: str) -> bool {
+    if rel.len() == 0u64 || rel.starts_with("/") || rel.starts_with("\\") { return false }
+    if (try rel.find("..")) is .Ok(_) || (try rel.find("\\")) is .Ok(_) { return false }
+    true
+}
+
+priv fn auto_workspace_root(data_dir: str) -> str { "${data_dir}/workspace" }
+priv fn auto_scope_dir(data_dir: str, scope: str) -> str {
+    if scope == "shared" { "${data_dir}/workspace/automations/shared" }
+    else { "${data_dir}/workspace/automations/personal" }
+}
+
+priv fn auto_run_git(cwd: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "tag.gpgsign=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.pager=cat")
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(o) => (true, o.stdout.trim().clone()),
+        .None => (false, ""),
+    }
+}
+
+priv fn auto_ensure_workspace(data_dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let root = auto_workspace_root(data_dir.clone())
+    let pdir = auto_scope_dir(data_dir.clone(), "personal")
+    let sdir = auto_scope_dir(data_dir.clone(), "shared")
+    let _ = try std.sys.Fs.make_dir_all(pdir)
+    let _ = try std.sys.Fs.make_dir_all(sdir)
+    if (try std.sys.Fs.stat("${root}/.git")) is .Err(_) {
+        let (ok, _) = auto_run_git(root.clone(), ["init", "-q", "-b", "main"])
+        if !ok {
+            let _ = auto_run_git(root.clone(), ["init", "-q"])
+            let _ = auto_run_git(root.clone(), ["symbolic-ref", "HEAD", "refs/heads/main"])
+        }
+    }
+    let gi = "${root}/.gitignore"
+    let cur_opt: Option<str> = try std.sys.Fs.read_text(gi.clone())
+    let cur = cur_opt ?? ""
+    if !cur.contains("automations/shared/") {
+        let next = if cur.len() > 0u64 && !cur.ends_with("\n") { "${cur}\nautomations/shared/\n" } else { "${cur}automations/shared/\n" }
+        let _ = try std.sys.write_text(gi, next)
+    }
+}
+
+priv fn auto_git_commit(repo_dir: str, rel_path: str, msg: str) -> Option<str> needs { std.sys.Process } {
+    let (ok_add, _) = auto_run_git(repo_dir.clone(), ["add", "-A", "--", rel_path.clone()])
+    if !ok_add { return .None }
+    let (no_diff, _) = auto_run_git(repo_dir.clone(), ["diff", "--cached", "--quiet"])
+    if !no_diff {
+        let _ = auto_run_git(repo_dir.clone(), ["-c", "user.name=Helm", "-c", "user.email=helm@localhost", "commit", "-q", "-m", msg.clone()])
+    }
+    let (ok_h, sha) = auto_run_git(repo_dir, ["rev-parse", "HEAD"])
+    if ok_h && sha.len() > 0u64 { .Some(sha) } else { .None }
+}
+
+pub fn encode_automation_manifest_json(m: AutomationManifestData) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(123u8)
+    json_push_kv_str(mut b, "id", m.id, true)
+    json_push_kv_str(mut b, "name", m.name, false)
+    json_push_kv_str(mut b, "description", m.description, false)
+    json_push_kv_str(mut b, "kind", m.kind.clone(), false)
+    json_push_kv_str(mut b, "scope", m.scope, false)
+    json_push_kv_str(mut b, "version", m.version, false)
+    json_push_kv_bool(mut b, "enabled", m.enabled, false)
+    b.push_str(",\"requiredMcps\":[")
+    for i in 0u64..m.required_mcps.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(std.json.encode(m.required_mcps[i].clone()))
+    }
+    b.push_str("],\"budget\":{\"maxMcpCalls\":${std.text.show(m.max_mcp_calls)},\"maxCallsPerTool\":${std.text.show(m.max_calls_per_tool)},\"maxDurationMs\":${std.text.show(m.max_duration_ms)},\"maxRowsReturned\":${std.text.show(m.max_rows_returned)},\"blockOnNPlusOne\":${if m.block_on_n_plus_one { "true" } else { "false" }}}")
+    if m.ui_mode is .Some(um) {
+        json_push_kv_str(mut b, "uiMode", um, false)
+    } else if m.kind == "ui" {
+        json_push_kv_str(mut b, "uiMode", "structured", false)
+    }
+    json_push_kv_str(mut b, "entryFile", m.entry_file, false)
+    if m.ui_entry_file is .Some(ue) { json_push_kv_str(mut b, "uiEntryFile", ue, false) }
+    if m.author is .Some(au) { json_push_kv_str(mut b, "author", au, false) }
+    b.push_str(",\"tags\":[")
+    for i in 0u64..m.tags.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(std.json.encode(m.tags[i].clone()))
+    }
+    b.push_byte(93u8)
+    if m.created_at.len() > 0u64 { json_push_kv_str(mut b, "createdAt", m.created_at, false) }
+    if m.updated_at.len() > 0u64 { json_push_kv_str(mut b, "updatedAt", m.updated_at, false) }
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+pub fn encode_automation_source_json(s: AutomationSourceData) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.code.len() + 512u64)
+    b.push_byte(123u8)
+    json_push_kv_raw(mut b, "manifest", encode_automation_manifest_json(s.manifest), true)
+    json_push_kv_str(mut b, "code", s.code, false)
+    if s.ui_code is .Some(uc) { json_push_kv_str(mut b, "uiCode", uc, false) }
+    if s.repo_path.len() > 0u64 { json_push_kv_str(mut b, "repoPath", s.repo_path, false) }
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+priv fn parse_manifest_cursor(c: std.json.Cursor, fallback_id: Option<str>, fallback_scope: Option<str>) -> Result<AutomationManifestData, str> {
+    let id = match (try c.opt_str("id")) {
+        .Ok(.Some(v)) => v,
+        _ => match fallback_id.clone() { .Some(fi) => fi, .None => return .Err("manifest.id is required") },
+    }
+    if !is_valid_automation_id(id.clone()) {
+        return .Err("automation id must be a lowercase slug (2-64 chars)")
+    }
+    let name = match (try c.opt_str("name")) {
+        .Ok(.Some(v)) => v.trim().clone(),
+        _ => return .Err("manifest.name is required"),
+    }
+    if name.len() == 0u64 || name.len() > 120u64 {
+        return .Err("manifest.name must be 1-120 chars")
+    }
+    let description = match (try c.opt_str("description")) { .Ok(.Some(v)) => v, _ => "" }
+    let kind = match (try c.opt_str("kind")) { .Ok(.Some(v)) => v, _ => "headless" }
+    if kind != "headless" && kind != "ui" {
+        return .Err("manifest.kind must be 'headless' or 'ui'")
+    }
+    let scope = match fallback_scope.clone() {
+        .Some(fs) => fs,
+        .None => match (try c.opt_str("scope")) { .Ok(.Some(v)) => v, _ => "personal" },
+    }
+    if scope != "personal" && scope != "shared" {
+        return .Err("manifest.scope must be 'personal' or 'shared'")
+    }
+    let version = match (try c.opt_str("version")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "1.0.0" }, _ => "1.0.0" }
+    let enabled = match (try c.opt_bool("enabled")) { .Ok(.Some(v)) => v, _ => true }
+    let required_mcps: Vec<str> = []
+    if (try c.opt_field("requiredMcps")) is .Ok(.Some(rc)) {
+        let cur = rc
+        while true {
+            match (try cur.next_elem()) {
+                .Ok(.Some(el)) => if (try el.as_str()) is .Ok(s) { if s.len() > 0u64 { required_mcps.push(s) } },
+                _ => break,
+            }
+        }
+    }
+    let max_mcp_calls = 20i64
+    let max_calls_per_tool = 5i64
+    let max_duration_ms = 30000i64
+    let max_rows_returned = 5000i64
+    let block_on_n_plus_one = false
+    if (try c.opt_field("budget")) is .Ok(.Some(bc)) {
+        if (try bc.opt_i64("maxMcpCalls")) is .Ok(.Some(v)) { if v > 0i64 { max_mcp_calls = v } }
+        if (try bc.opt_i64("maxCallsPerTool")) is .Ok(.Some(v)) { if v > 0i64 { max_calls_per_tool = v } }
+        if (try bc.opt_i64("maxDurationMs")) is .Ok(.Some(v)) { if v > 0i64 { max_duration_ms = v } }
+        if (try bc.opt_i64("maxRowsReturned")) is .Ok(.Some(v)) { if v > 0i64 { max_rows_returned = v } }
+        if (try bc.opt_bool("blockOnNPlusOne")) is .Ok(.Some(v)) { block_on_n_plus_one = v }
+    }
+    let ui_mode: Option<str> = match (try c.opt_str("uiMode")) {
+        .Ok(.Some(v)) => .Some(v),
+        _ => if kind == "ui" { .Some("structured") } else { .None },
+    }
+    let entry_file = match (try c.opt_str("entryFile")) { .Ok(.Some(v)) => if v.len() > 0u64 { v } else { "index.ts" }, _ => "index.ts" }
+    if !is_safe_automation_rel_path(entry_file.clone()) {
+        return .Err("automation file must stay inside the automation directory: ${entry_file}")
+    }
+    let ui_entry_file: Option<str> = match (try c.opt_str("uiEntryFile")) {
+        .Ok(.Some(v)) => {
+            if v.len() > 0u64 {
+                if !is_safe_automation_rel_path(v.clone()) { return .Err("invalid uiEntryFile: ${v}") }
+                .Some(v)
+            } else { .None }
+        },
+        _ => .None,
+    }
+    let author: Option<str> = match (try c.opt_str("author")) { .Ok(v) => v, _ => .None }
+    let tags: Vec<str> = []
+    if (try c.opt_field("tags")) is .Ok(.Some(tc)) {
+        let cur = tc
+        while true {
+            match (try cur.next_elem()) {
+                .Ok(.Some(el)) => if (try el.as_str()) is .Ok(s) { if s.len() > 0u64 { tags.push(s) } },
+                _ => break,
+            }
+        }
+    }
+    let created_at = match (try c.opt_str("createdAt")) { .Ok(.Some(v)) => v, _ => "" }
+    let updated_at = match (try c.opt_str("updatedAt")) { .Ok(.Some(v)) => v, _ => "" }
+    .Ok(AutomationManifestData {
+        id, name, description, kind, scope, version, enabled, required_mcps,
+        max_mcp_calls, max_calls_per_tool, max_duration_ms, max_rows_returned,
+        block_on_n_plus_one, ui_mode, entry_file, ui_entry_file, author, tags, created_at, updated_at,
+    })
+}
+
+pub fn auto_read_from_disk(data_dir: str, scope: str, id: str) -> Option<AutomationSourceData> needs { std.sys.Fs } {
+    if !is_valid_automation_id(id.clone()) { return .None }
+    let dir = "${auto_scope_dir(data_dir.clone(), scope.clone())}/${id}"
+    let mp = "${dir}/${AUTO_MANIFEST_FILE}"
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(mp)
+    let .Some(raw) = raw_opt else { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let .Ok(m) = parse_manifest_cursor(c, .Some(id.clone()), .Some(scope.clone())) else { return .None }
+    let code_opt: Option<str> = try std.sys.Fs.read_text("${dir}/${m.entry_file}")
+    let code = code_opt ?? ""
+    let ui_code: Option<str> = match m.ui_entry_file.clone() {
+        .Some(uf) => try std.sys.Fs.read_text("${dir}/${uf}"),
+        .None => .None,
+    }
+    let rp = "automations/${scope}/${id}"
+    .Some(AutomationSourceData { manifest: m, code, ui_code, repo_path: rp })
+}
+
+/// Reconcile replicated personal automations from `settings` (`automations.mesh.<id>`) onto disk.
+pub fn auto_reconcile_from_mesh(db: helmd_sqlite.Db, data_dir: str) needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Process } {
+    auto_ensure_workspace(data_dir.clone())
+    let .Some(rb) = db.query_rows_bin(
+        "SELECT key, value_json FROM settings WHERE key LIKE 'automations.mesh.%' ORDER BY key ASC",
+        "[]",
+    ) else { return }
+    let rv = rb.view_of()
+    if rv.len() < 8u64 { return }
+    let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+    let pos: u64 = 8u64
+    for _r in 0u64..nrows {
+        let (k, p1) = helmd_oplog.bin_str(rv, pos)
+        let (vj, p2) = helmd_oplog.bin_str(rv, p1)
+        pos = p2
+        let kb = std.bytes.of_str(k)
+        let aid = std.text.from_utf8_slice(kb.view_of()[17u64..kb.len()]) ?? ""
+        if !is_valid_automation_id(aid.clone()) { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(vj).view_of())
+        let deleted_at: Option<str> = match (try c.opt_str("deletedAt")) { .Ok(v) => v, _ => .None }
+        let local = auto_read_from_disk(data_dir.clone(), "personal", aid.clone())
+        if deleted_at is .Some(da) {
+            if local is .Some(loc) {
+                if da >= loc.manifest.updated_at {
+                    let _ = try std.sys.Fs.remove_tree("${auto_scope_dir(data_dir.clone(), "personal")}/${aid}")
+                }
+            }
+            continue
+        }
+        let .Ok(.Some(mc)) = (try c.opt_field("manifest")) else { continue }
+        let .Ok(rem_m) = parse_manifest_cursor(mc, .Some(aid.clone()), .Some("personal")) else { continue }
+        let should_apply = match local {
+            .None => true,
+            .Some(loc) => rem_m.updated_at > loc.manifest.updated_at,
+        }
+        if !should_apply { continue }
+        let code = match (try c.opt_str("code")) { .Ok(.Some(v)) => v, _ => "" }
+        let ui_code: Option<str> = match (try c.opt_str("uiCode")) { .Ok(v) => v, _ => .None }
+        let dir = "${auto_scope_dir(data_dir.clone(), "personal")}/${aid}"
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        let _ = try std.sys.write_text("${dir}/${rem_m.entry_file}", code)
+        if ui_code is .Some(uc) {
+            if rem_m.ui_entry_file.clone() is .Some(uf) {
+                let _ = try std.sys.write_text("${dir}/${uf}", uc)
+            }
+        }
+        let _ = try std.sys.write_text("${dir}/${AUTO_MANIFEST_FILE}", "${encode_automation_manifest_json(rem_m)}\n")
+        let _ = auto_git_commit(auto_workspace_root(data_dir.clone()), "automations/personal/${aid}", "chore(automation): sync ${aid}")
+    }
+}
+
+pub fn auto_get(db: helmd_sqlite.Db, data_dir: str, id: str) -> Option<AutomationSourceData> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Process } {
+    auto_reconcile_from_mesh(db, data_dir.clone())
+    if auto_read_from_disk(data_dir.clone(), "personal", id.clone()) is .Some(p) { return .Some(p) }
+    auto_read_from_disk(data_dir, "shared", id)
+}
+
+priv fn auto_list_ids_in(data_dir: str, scope: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let sdir = auto_scope_dir(data_dir, scope)
+    let .Ok(entries) = (try std.sys.Fs.list(sdir.clone())) else { return out }
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name.clone()
+        if nm.starts_with(".") || !is_valid_automation_id(nm.clone()) { continue }
+        if (try std.sys.Fs.stat("${sdir}/${nm}/${AUTO_MANIFEST_FILE}")) is .Ok(_) {
+            out.push(nm)
+        }
+    }
+    // Bubble sort ascending for deterministic order matching TS
+    let n = out.len()
+    for i in 0u64..n {
+        let j = i + 1u64
+        while j < n {
+            if out[j] < out[i] {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1u64
+        }
+    }
+    out
+}
+
+pub fn auto_summary_json(db: helmd_sqlite.Db, src: AutomationSourceData) -> str needs { helmd_sqlite.Sqlite } {
+    let aid = src.manifest.id.clone()
+    let last_at: Option<str> = .None
+    let last_st: Option<str> = .None
+    if db.query_rows_bin(
+        "SELECT started_at, status FROM automation_runs WHERE automation_id = ? ORDER BY started_at DESC, run_id DESC LIMIT 1",
+        "[${std.json.encode(aid.clone())}]",
+    ) is .Some(rb) {
+        let rv = rb.view_of()
+        if rv.len() >= 8u64 && helmd_oplog.bin_u32(rv, 0u64) > 0u32 {
+            let (sa, p1) = helmd_oplog.bin_str(rv, 8u64)
+            let (st, _) = helmd_oplog.bin_str(rv, p1)
+            last_at = .Some(sa)
+            last_st = .Some(st)
+        }
+    }
+    let err_cnt = 0i64
+    let n1_cnt = 0i64
+    if db.query_rows_bin(
+        "SELECT COALESCE(SUM(CASE WHEN status IN ('error','budget_exceeded') THEN 1 ELSE 0 END), 0), COALESCE(SUM(COALESCE(json_array_length(telemetry_json, '$.nPlusOneWarnings'), 0)), 0) FROM (SELECT status, telemetry_json FROM automation_runs WHERE automation_id = ? ORDER BY started_at DESC, run_id DESC LIMIT 20)",
+        "[${std.json.encode(aid)}]",
+    ) is .Some(rb2) {
+        let rv2 = rb2.view_of()
+        if rv2.len() >= 8u64 && helmd_oplog.bin_u32(rv2, 0u64) > 0u32 {
+            let (ec, p1) = helmd_oplog.bin_i64(rv2, 8u64)
+            let (nc, _) = helmd_oplog.bin_i64(rv2, p1)
+            err_cnt = ec
+            n1_cnt = nc
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(123u8)
+    json_push_kv_raw(mut b, "manifest", encode_automation_manifest_json(src.manifest), true)
+    match last_at { .Some(v) => json_push_kv_str(mut b, "lastRunAt", v, false), .None => b.push_str(",\"lastRunAt\":null") }
+    match last_st { .Some(v) => json_push_kv_str(mut b, "lastRunStatus", v, false), .None => b.push_str(",\"lastRunStatus\":null") }
+    json_push_kv_i64(mut b, "recentNPlusOneCount", n1_cnt, false)
+    json_push_kv_i64(mut b, "recentErrorCount", err_cnt, false)
+    b.push_byte(125u8)
+    helmd_oplog.bytes_to_str(b)
+}
+
+priv fn auto_write_and_publish(
+    mut st: AloneState,
+    m: AutomationManifestData,
+    code: str,
+    ui_code: Option<str>,
+) -> Result<(AutomationSourceData, Option<str>), str> needs { helmd_sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    auto_ensure_workspace(st.data_dir.clone())
+    let dir = "${auto_scope_dir(st.data_dir.clone(), m.scope.clone())}/${m.id}"
+    let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    if (try std.sys.write_text("${dir}/${m.entry_file}", code.clone())) is .Err(_) {
+        return .Err("failed to write entry file")
+    }
+    if ui_code.clone() is .Some(uc) {
+        if m.ui_entry_file.clone() is .Some(uf) {
+            let _ = try std.sys.write_text("${dir}/${uf}", uc)
+        }
+    }
+    let mj = encode_automation_manifest_json(m.clone())
+    if (try std.sys.write_text("${dir}/${AUTO_MANIFEST_FILE}", "${mj}\n")) is .Err(_) {
+        return .Err("failed to write manifest")
+    }
+    let repo = if m.scope == "shared" { auto_scope_dir(st.data_dir.clone(), "shared") } else { auto_workspace_root(st.data_dir.clone()) }
+    let rel = if m.scope == "shared" { m.id.clone() } else { "automations/personal/${m.id}" }
+    let sha = auto_git_commit(repo, rel, "feat(automation): save ${m.id}")
+    let src = AutomationSourceData { manifest: m.clone(), code: code.clone(), ui_code: ui_code.clone(), repo_path: "automations/${m.scope}/${m.id}" }
+    if m.scope == "personal" {
+        let mesh_val = encode_automation_source_json(src.clone())
+        let now = alone_now_iso()
+        let sf = "{\"key\":${std.json.encode("${AUTO_MESH_PREFIX}${m.id}")},\"value_json\":${std.json.encode(mesh_val)},\"updated_at\":${std.json.encode(now)}}"
+        let _ = st.eng.commit("settings", "${AUTO_MESH_PREFIX}${m.id}", "upsert", sf, false, .None, .None)
+    }
+    .Ok((src, sha))
+}
+
+priv fn record_automation_run_row(
+    db: helmd_sqlite.Db,
+    run_id: str,
+    m: AutomationManifestData,
+    trigger_kind: str,
+    sr: ScriptRunResult,
+    started_at: str,
+    finished_at: str,
+) -> str needs { helmd_sqlite.Sqlite } {
+    let st_wire = script_status_wire_str(sr.status.clone())
+    let logs_b = std.bytes.Bytes.with_capacity(128u64)
+    logs_b.push_byte(91u8)
+    for i in 0u64..sr.logs.len() {
+        if i > 0u64 { logs_b.push_byte(44u8) }
+        let l = sr.logs[i].clone()
+        logs_b.push_str("{\"ts\":${std.json.encode(l.ts)},\"level\":${std.json.encode(l.level)},\"message\":${std.json.encode(l.message)}}")
+    }
+    logs_b.push_byte(93u8)
+    let logs_j = helmd_oplog.bytes_to_str(logs_b)
+
+    let tel_j = "{\"mcpCalls\":${std.text.show(sr.telemetry.mcp_calls)},\"callsByTool\":{},\"sqlCount\":${std.text.show(sr.telemetry.sql_count)},\"rowsReturned\":${std.text.show(sr.telemetry.rows_returned)},\"nPlusOneWarnings\":[]}"
+    let res_col = if sr.status is .Ok { std.json.encode(sr.output_json.clone()) } else { "null" }
+    let err_col = if sr.error.len() > 0u64 { std.json.encode(sr.error.clone()) } else { "null" }
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO automation_runs (run_id, automation_id, automation_name, trigger_kind, trigger_event_id, status, started_at, finished_at, duration_ms, result_json, logs_json, telemetry_json, error) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "[${std.json.encode(run_id.clone())},${std.json.encode(m.id.clone())},${std.json.encode(m.name.clone())},${std.json.encode(trigger_kind.clone())},${std.json.encode(st_wire.clone())},${std.json.encode(started_at.clone())},${std.json.encode(finished_at.clone())},${std.text.show(sr.telemetry.duration_ms)},${res_col},${std.json.encode(logs_j.clone())},${std.json.encode(tel_j.clone())},${err_col}]",
+    )
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    json_push_kv_str(mut out, "runId", run_id, true)
+    json_push_kv_str(mut out, "automationId", m.id, false)
+    json_push_kv_str(mut out, "automationName", m.name, false)
+    json_push_kv_str(mut out, "triggerKind", trigger_kind, false)
+    out.push_str(",\"triggerEventId\":null")
+    json_push_kv_str(mut out, "status", st_wire, false)
+    json_push_kv_str(mut out, "startedAt", started_at, false)
+    json_push_kv_str(mut out, "finishedAt", finished_at, false)
+    json_push_kv_i64(mut out, "durationMs", sr.telemetry.duration_ms, false)
+    if sr.status is .Ok {
+        json_push_kv_raw(mut out, "resultJson", sr.output_json, false)
+    }
+    json_push_kv_raw(mut out, "logs", logs_j, false)
+    json_push_kv_raw(mut out, "telemetry", tel_j, false)
+    if sr.error.len() > 0u64 {
+        json_push_kv_str(mut out, "error", sr.error, false)
+    } else {
+        out.push_str(",\"error\":null")
+    }
+    out.push_byte(125u8)
+    helmd_oplog.bytes_to_str(out)
+}
+
+/// Dispatch all 10 `automations.*` RPCs.
+pub fn automations_rpc_dispatch(
+    mut st: AloneState,
+    ctx: AloneRpcCtx,
+    ws_hub: view AloneWsHub,
+) -> AloneRpcDispatch needs { helmd_sqlite.Sqlite, std.sys.Host, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let m = ctx.method
+    let id = ctx.id
+    let pc = std.json.Cursor.new(std.bytes.of_str(ctx.params_raw.clone()).view_of())
+
+    // 1. `automations.list`
+    if m == "automations.list" {
+        auto_reconcile_from_mesh(st.eng.db, st.data_dir.clone())
+        let scope_f: Option<str> = match (try pc.opt_str("scope")) { .Ok(v) => v, _ => .None }
+        let kind_f: Option<str> = match (try pc.opt_str("kind")) { .Ok(v) => v, _ => .None }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"items\":[")
+        let seen: Vec<str> = []
+        let first = true
+        let scopes: Vec<str> = ["personal", "shared"]
+        for si in 0u64..scopes.len() {
+            let sc = scopes[si].clone()
+            if scope_f.clone() is .Some(sf) { if sf != sc { continue } }
+            let ids = auto_list_ids_in(st.data_dir.clone(), sc.clone())
+            for ii in 0u64..ids.len() {
+                let aid = ids[ii].clone()
+                if str_vec_contains(seen, aid.clone()) { continue }
+                let .Some(src) = auto_read_from_disk(st.data_dir.clone(), sc.clone(), aid.clone()) else { continue }
+                if kind_f.clone() is .Some(kf) { if src.manifest.kind != kf { continue } }
+                seen.push(aid)
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str(auto_summary_json(st.eng.db, src))
+            }
+        }
+        out.push_str("]}")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out))))
+    }
+
+    // 2. `automations.get`
+    if m == "automations.get" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let .Some(src) = auto_get(st.eng.db, st.data_dir.clone(), aid.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "automation not found: ${aid}")))
+        }
+        let res = "{\"source\":${encode_automation_source_json(src.clone())},\"summary\":${auto_summary_json(st.eng.db, src)}}"
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 3. `automations.save`
+    if m == "automations.save" {
+        let .Ok(.Some(mc)) = (try pc.opt_field("manifest")) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "manifest is required")))
+        }
+        let code = match (try pc.opt_str("code")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "code is required"))),
+        }
+        let ui_code: Option<str> = match (try pc.opt_str("uiCode")) { .Ok(v) => v, _ => .None }
+        let .Ok(man0) = parse_manifest_cursor(mc, .None, .None) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "invalid automation manifest")))
+        }
+        let man = man0
+        let existing = auto_read_from_disk(st.data_dir.clone(), man.scope.clone(), man.id.clone())
+        let now = alone_now_iso()
+        if man.created_at.len() == 0u64 {
+            man.created_at = match existing { .Some(ex) => if ex.manifest.created_at.len() > 0u64 { ex.manifest.created_at } else { now.clone() }, .None => now.clone() }
+        }
+        man.updated_at = now
+        if ui_code.clone() is .Some(uc) {
+            if man.ui_entry_file is .None {
+                let low = std.text.ascii_lower_str(uc.trim().clone())
+                let is_html = low.starts_with("<!doctype") || low.starts_with("<html") || low.starts_with("<head") || low.starts_with("<body") || low.starts_with("<div") || low.starts_with("<main") || low.starts_with("<section") || low.starts_with("<!--")
+                man.ui_entry_file = .Some(if is_html { "ui.html" } else { "ui.tsx" })
+            }
+        }
+        if man.kind == "ui" && (man.ui_mode ?? "") == "sandbox" && (ui_code is .None) && !code.contains("render") {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "sandbox UI automations need uiCode (ui.html / ui.tsx) or a render() that returns { html }")))
+        }
+        match auto_write_and_publish(mut st, man, code, ui_code) {
+            .Ok((src, _)) => {
+                let res = "{\"source\":${encode_automation_source_json(src.clone())}}"
+                let ev = "{\"type\":\"automation.saved\",\"id\":${std.json.encode(src.manifest.id)}}"
+                return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, res), .Some(("automations", "automation.saved", ev))))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", e))),
+        }
+    }
+
+    // 4. `automations.delete`
+    if m == "automations.delete" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        if !is_valid_automation_id(aid.clone()) {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"deleted\":false}")))
+        }
+        let dir = "${auto_scope_dir(st.data_dir.clone(), "personal")}/${aid}"
+        let existed = (try std.sys.Fs.stat("${dir}/${AUTO_MANIFEST_FILE}")) is .Ok(_)
+        if existed {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            let _ = auto_git_commit(auto_workspace_root(st.data_dir.clone()), "automations/personal/${aid}", "chore(automation): delete ${aid}")
+            let now = alone_now_iso()
+            let tomb = "{\"deletedAt\":${std.json.encode(now.clone())}}"
+            let sf = "{\"key\":${std.json.encode("${AUTO_MESH_PREFIX}${aid}")},\"value_json\":${std.json.encode(tomb)},\"updated_at\":${std.json.encode(now)}}"
+            let _ = st.eng.commit("settings", "${AUTO_MESH_PREFIX}${aid}", "upsert", sf, false, .None, .None)
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"deleted\":${if existed { "true" } else { "false" }}}")))
+    }
+
+    // 5. `automations.toggle`
+    if m == "automations.toggle" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let enabled = match (try pc.opt_bool("enabled")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "enabled is required"))),
+        }
+        let .Some(src) = auto_get(st.eng.db, st.data_dir.clone(), aid.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "automation not found: ${aid}")))
+        }
+        let next_m = src.manifest.clone()
+        next_m.enabled = enabled
+        next_m.updated_at = alone_now_iso()
+        match auto_write_and_publish(mut st, next_m.clone(), src.code, src.ui_code) {
+            .Ok(_) => return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"manifest\":${encode_automation_manifest_json(next_m)}}"))),
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "internal", e))),
+        }
+    }
+
+    // 6. `automations.run`
+    if m == "automations.run" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let .Some(src) = auto_get(st.eng.db, st.data_dir.clone(), aid.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "automation not found: ${aid}")))
+        }
+        let input_j = match (try pc.opt_field("input")) {
+            .Ok(.Some(ic)) => { let ib = std.bytes.Bytes.with_capacity(128u64); if helmd_oplog.write_canonical_cursor(ic, mut ib) { helmd_oplog.bytes_to_str(ib) } else { "{}" } },
+            _ => "{}",
+        }
+        let run_id = alone_new_id("arun")
+        let started_at = alone_now_iso()
+        let sreq = ScriptRunRequest {
+            automation_id: src.manifest.id.clone(),
+            run_id: run_id.clone(),
+            mode: .AutomationHeadless,
+            entry_name: "run",
+            kv_namespace: src.manifest.id.clone(),
+            source_code: src.code,
+            input_json: input_j,
+            scope: src.manifest.scope.clone(),
+            approved: true,
+            restrict_servers: false,
+            required_mcps: src.manifest.required_mcps.clone(),
+            budget: ScriptBudgetSpec {
+                max_duration_ms: src.manifest.max_duration_ms,
+                max_mcp_calls: src.manifest.max_mcp_calls.to_u32(),
+                max_calls_per_tool: src.manifest.max_calls_per_tool.to_u32(),
+                block_on_n_plus_one: src.manifest.block_on_n_plus_one,
+                max_rows_returned: src.manifest.max_rows_returned.to_u64(),
+            },
+        }
+        let sr = script_executor_start(sreq, st.eng.db)
+        let finished_at = alone_now_iso()
+        let run_json = record_automation_run_row(st.eng.db, run_id, src.manifest, "manual", sr, started_at, finished_at)
+        let ev = "{\"type\":\"automation.run\",\"run\":${run_json.clone()}}"
+        return rpc_reply_opt_ev((200u16, helmd_protocol.rpc_ok_raw(id, "{\"run\":${run_json}}"), .Some(("automations", "automation.run", ev))))
+    }
+
+    // 7. `automations.renderUi`
+    if m == "automations.renderUi" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let .Some(src) = auto_get(st.eng.db, st.data_dir.clone(), aid.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "automation not found: ${aid}")))
+        }
+        let params_j = match (try pc.opt_field("params")) {
+            .Ok(.Some(ic)) => { let ib = std.bytes.Bytes.with_capacity(128u64); if helmd_oplog.write_canonical_cursor(ic, mut ib) { helmd_oplog.bytes_to_str(ib) } else { "{}" } },
+            _ => "{}",
+        }
+        let ui_mode = src.manifest.ui_mode ?? "structured"
+        let run_id = alone_new_id("arun")
+        let started_at = alone_now_iso()
+        let sr = script_executor_start(ScriptRunRequest {
+            automation_id: src.manifest.id.clone(),
+            run_id: run_id.clone(),
+            mode: .AppPageReadOnly,
+            entry_name: "render",
+            kv_namespace: src.manifest.id.clone(),
+            source_code: src.code,
+            input_json: params_j,
+            scope: src.manifest.scope.clone(),
+            approved: true,
+        }, st.eng.db)
+        let finished_at = alone_now_iso()
+        let run_json = record_automation_run_row(st.eng.db, run_id, src.manifest.clone(), "ui_render", sr.clone(), started_at, finished_at)
+        let res = if ui_mode == "sandbox" {
+            let html = src.ui_code ?? "<!doctype html><html><body></body></html>"
+            "{\"mode\":\"sandbox\",\"html\":${std.json.encode(html)},\"run\":${run_json}}"
+        } else {
+            let spec_j = if sr.output_json.starts_with("{") && sr.output_json.contains("\"blocks\"") {
+                sr.output_json
+            } else {
+                "{\"title\":${std.json.encode(src.manifest.name)},\"blocks\":[]}"
+            }
+            "{\"mode\":\"structured\",\"spec\":${spec_j},\"run\":${run_json}}"
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 8. `automations.runUiAction`
+    if m == "automations.runUiAction" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let action = match (try pc.opt_str("action")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "action is required"))),
+        }
+        let .Some(src) = auto_get(st.eng.db, st.data_dir.clone(), aid.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "automation not found: ${aid}")))
+        }
+        let pay_j = match (try pc.opt_field("payload")) {
+            .Ok(.Some(ic)) => { let ib = std.bytes.Bytes.with_capacity(128u64); if helmd_oplog.write_canonical_cursor(ic, mut ib) { helmd_oplog.bytes_to_str(ib) } else { "{}" } },
+            _ => "{}",
+        }
+        let run_id = alone_new_id("arun")
+        let started_at = alone_now_iso()
+        let sr = script_executor_start(ScriptRunRequest {
+            automation_id: src.manifest.id.clone(),
+            run_id: run_id.clone(),
+            mode: .AppPageAction,
+            entry_name: "onAction",
+            kv_namespace: src.manifest.id.clone(),
+            source_code: src.code,
+            input_json: "{\"action\":${std.json.encode(action)},\"payload\":${pay_j}}",
+            scope: src.manifest.scope.clone(),
+            approved: true,
+        }, st.eng.db)
+        let finished_at = alone_now_iso()
+        let run_json = record_automation_run_row(st.eng.db, run_id, src.manifest.clone(), "ui_action", sr.clone(), started_at, finished_at)
+        let res = if sr.pending_confirm is .Some(cf) {
+            "{\"ok\":false,\"needsConfirm\":true,\"confirm\":{\"title\":${std.json.encode(cf.title)},\"message\":${std.json.encode(cf.message)}},\"run\":${run_json}}"
+        } else {
+            "{\"ok\":${if sr.status is .Ok { "true" } else { "false" }},\"result\":${sr.output_json},\"run\":${run_json}}"
+        }
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, res)))
+    }
+
+    // 9. `automations.runs`
+    if m == "automations.runs" {
+        let aid_f: Option<str> = match (try pc.opt_str("automationId")) { .Ok(v) => v, _ => .None }
+        let st_f: Option<str> = match (try pc.opt_str("status")) { .Ok(v) => v, _ => .None }
+        let since_f: Option<str> = match (try pc.opt_str("since")) { .Ok(v) => v, _ => .None }
+        let lim = match (try pc.opt_i64("limit")) {
+            .Ok(.Some(v)) => if v < 1i64 { 1i64 } else if v > 500i64 { 500i64 } else { v },
+            _ => 50i64,
+        }
+        let wh: Vec<str> = []
+        let pb = std.bytes.Bytes.with_capacity(128u64)
+        pb.push_byte(91u8)
+        let pf = true
+        if aid_f is .Some(v) {
+            wh.push("automation_id = ?")
+            if !pf { pb.push_byte(44u8) }
+            pf = false
+            pb.push_str(std.json.encode(v))
+        }
+        if st_f is .Some(v) {
+            wh.push("status = ?")
+            if !pf { pb.push_byte(44u8) }
+            pf = false
+            pb.push_str(std.json.encode(v))
+        }
+        if since_f is .Some(v) {
+            wh.push("started_at >= ?")
+            if !pf { pb.push_byte(44u8) }
+            pf = false
+            pb.push_str(std.json.encode(v))
+        }
+        if !pf { pb.push_byte(44u8) }
+        pb.push_str(std.text.show(lim))
+        pb.push_byte(93u8)
+        let where_sql = if wh.len() > 0u64 { "WHERE ${std.text.join(wh, " AND ")}" } else { "" }
+        let sql = "SELECT run_id, automation_id, automation_name, trigger_kind, trigger_event_id, status, started_at, finished_at, duration_ms, result_json, logs_json, telemetry_json, error FROM automation_runs ${where_sql} ORDER BY started_at DESC, run_id DESC LIMIT ?"
+
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"items\":[")
+        if st.eng.db.query_rows_bin(sql, helmd_oplog.bytes_to_str(pb)) is .Some(rb) {
+            let rv = rb.view_of()
+            if rv.len() >= 8u64 {
+                let nrows = helmd_oplog.bin_u32(rv, 0u64).to_u64()
+                let pos: u64 = 8u64
+                for r in 0u64..nrows {
+                    if r > 0u64 { out.push_byte(44u8) }
+                    let (rid, p1) = helmd_oplog.bin_str(rv, pos)
+                    let (aid, p2) = helmd_oplog.bin_str(rv, p1)
+                    let (anm, p3) = helmd_oplog.bin_str(rv, p2)
+                    let (tk, p4) = helmd_oplog.bin_str(rv, p3)
+                    let (tei, p5) = helmd_oplog.bin_opt_str(rv, p4)
+                    let (rst, p6) = helmd_oplog.bin_str(rv, p5)
+                    let (sat, p7) = helmd_oplog.bin_str(rv, p6)
+                    let (fat, p8) = helmd_oplog.bin_str(rv, p7)
+                    let (dur, p9) = helmd_oplog.bin_i64(rv, p8)
+                    let (rj, p10) = helmd_oplog.bin_opt_str(rv, p9)
+                    let (lj, p11) = helmd_oplog.bin_str(rv, p10)
+                    let (tj, p12) = helmd_oplog.bin_str(rv, p11)
+                    let (err_o, p13) = helmd_oplog.bin_opt_str(rv, p12)
+                    pos = p13
+                    out.push_byte(123u8)
+                    json_push_kv_str(mut out, "runId", rid, true)
+                    json_push_kv_str(mut out, "automationId", aid, false)
+                    json_push_kv_str(mut out, "automationName", anm, false)
+                    json_push_kv_str(mut out, "triggerKind", tk, false)
+                    match tei { .Some(v) => json_push_kv_str(mut out, "triggerEventId", v, false), .None => out.push_str(",\"triggerEventId\":null") }
+                    json_push_kv_str(mut out, "status", rst, false)
+                    json_push_kv_str(mut out, "startedAt", sat, false)
+                    json_push_kv_str(mut out, "finishedAt", fat, false)
+                    json_push_kv_i64(mut out, "durationMs", dur, false)
+                    if rj is .Some(v) {
+                        if v.len() > 0u64 { json_push_kv_raw(mut out, "resultJson", v, false) }
+                    }
+                    json_push_kv_raw(mut out, "logs", if lj.len() > 0u64 { lj } else { "[]" }, false)
+                    json_push_kv_raw(mut out, "telemetry", if tj.len() > 0u64 { tj } else { "{\"mcpCalls\":0,\"callsByTool\":{},\"sqlCount\":0,\"rowsReturned\":0,\"nPlusOneWarnings\":[]}" }, false)
+                    match err_o { .Some(v) => json_push_kv_str(mut out, "error", v, false), .None => out.push_str(",\"error\":null") }
+                    out.push_byte(125u8)
+                }
+            }
+        }
+        out.push_str("]}")
+        return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, helmd_oplog.bytes_to_str(out))))
+    }
+
+    // 10. `automations.publish` (gives to Company Setup on Hub via `POST /api/setup/give`)
+    if m == "automations.publish" {
+        let aid = match (try pc.opt_str("id")) {
+            .Ok(.Some(v)) => v,
+            _ => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "bad_request", "id is required"))),
+        }
+        let msg: Option<str> = match (try pc.opt_str("message")) { .Ok(v) => v, _ => .None }
+        let .Some(src) = auto_get(st.eng.db, st.data_dir.clone(), aid.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "not_found", "automation not found: ${aid}")))
+        }
+        let .Some((hu, hk, _, _, _)) = hub_load_full_config(st.eng.db, st.data_dir.clone()) else {
+            return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", "Connect to your company first.")))
+        }
+        let bge = capture_bg_env()
+        let data_wire = "{\"id\":${std.json.encode(src.manifest.id.clone())},\"name\":${std.json.encode(src.manifest.name.clone())},\"description\":${std.json.encode(src.manifest.description.clone())},\"kind\":${std.json.encode(src.manifest.kind.clone())},\"entryFile\":${std.json.encode(src.manifest.entry_file.clone())},\"code\":${std.json.encode(src.code.clone())}}"
+        let req_b = std.bytes.Bytes.with_capacity(data_wire.len() + 256u64)
+        req_b.push_str("{\"kind\":\"automation\",\"id\":${std.json.encode(aid.clone())},\"label\":${std.json.encode(src.manifest.name.clone())},\"who\":\"everybody\",\"must\":false,\"locked\":[],\"data\":${data_wire}")
+        if msg is .Some(w) { req_b.push_str(",\"words\":${std.json.encode(w)}") }
+        req_b.push_byte(125u8)
+        match hub_http_bg_text_req(bge.proxy_port, .Post, "${hu}/api/setup/give", .Some(hk), .Some(helmd_oplog.bytes_to_str(req_b))) {
+            .Ok((sc, resp)) => {
+                if sc >= 200u16 && sc < 300u16 {
+                    let shared_m = src.manifest.clone()
+                    shared_m.scope = "shared"
+                    return rpc_reply_plain((200u16, helmd_protocol.rpc_ok_raw(id, "{\"manifest\":${encode_automation_manifest_json(shared_m)}}")))
+                }
+                let err_m = if resp.len() > 0u64 { resp } else { "Your company's server could not accept that change." }
+                let code_s = if sc == 401u16 || sc == 403u16 { "forbidden" } else if sc == 400u16 { "bad_request" } else { "unavailable" }
+                return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, code_s, err_m)))
+            },
+            .Err(e) => return rpc_reply_plain((200u16, helmd_protocol.rpc_error_json(id, "unavailable", e))),
+        }
+    }
+
+    let _ = ws_hub
+    AloneRpcDispatch.Unhandled
+}
