@@ -1282,11 +1282,58 @@ export function beforeHubSetup(opts: ToolConfigOptions): { claude?: Record<strin
 const HARNESS = { claude: "claude-acp", codex: "codex-acp" } as const;
 
 /**
- * Keeps the CLIs that people use in a terminal on a provider of the Hub that this person may use and that answers. In a
- * Cloud Pod this sets up Claude Code and Codex, and gives them back what they had when somebody signs in to them there.
- * Elsewhere it only changes what `helm hub setup` wrote with the same key, when that provider can't be used any more.
- * In their settings files rather than in `ANTHROPIC_*` / `OPENAI_*`, because Codex ignores those and programs that run
- * already would keep them. A file that can't be read is left alone, for `failed` to report.
+ * Replace ONLY the provider URL in a Helm-managed config file, keeping formatting, comments, key order,
+ * permissions, symlinks, and the pre-Helm restore record in `cli-tools-state.json`. Never copies the Hub key
+ * into a new file. Returns true when the file was updated.
+ */
+export function replaceToolProviderUrl(
+  entry: Pick<ToolKey, "tool" | "file" | "providerUrl">,
+  newSlug: string,
+  newUrl: string,
+  opts: ToolConfigOptions = {},
+): boolean {
+  if (entry.providerUrl === newUrl || !existsSync(entry.file)) return false;
+  const text = readFileSync(entry.file, "utf8");
+  let next: string;
+  if (entry.tool === "claude") {
+    next = text.replace(
+      new RegExp(`("ANTHROPIC_BASE_URL"\\s*:\\s*)${escapeRegExp(JSON.stringify(entry.providerUrl))}`),
+      (_, prefix: string) => prefix + JSON.stringify(newUrl),
+    );
+  } else if (entry.tool === "codex") {
+    next = text.replace(blockOf("codex"), (block) =>
+      block.replace(
+        new RegExp(`(^\\s*base_url\\s*=\\s*)${escapeRegExp(tomlQuote(entry.providerUrl))}`, "m"),
+        (_, prefix: string) => prefix + tomlQuote(newUrl),
+      ),
+    );
+  } else {
+    const varName = entry.tool === "openai" ? "OPENAI_BASE_URL" : "GOOGLE_GEMINI_BASE_URL";
+    next = text.replace(blockOf(entry.tool), (block) =>
+      block.replace(
+        new RegExp(`(${varName}[\\s=]+)${escapeRegExp(shellDoubleQuote(entry.providerUrl))}`),
+        (_, prefix: string) => prefix + shellDoubleQuote(newUrl),
+      ),
+    );
+  }
+  if (next === text) return false;
+  writeAtomic(entry.file, next);
+  const state = loadCliToolsState(opts);
+  const saved = state.tools[entry.tool];
+  if (saved) {
+    saved.providerSlug = newSlug;
+    saved.providerUrl = newUrl;
+    saved.updatedAt = new Date().toISOString();
+    saveCliToolsState(state, opts);
+  }
+  return true;
+}
+
+/**
+ * Keeps the CLIs that people use in a terminal on the Hub's pooled `/p/<type>` provider. In a Cloud Pod this sets up
+ * Claude Code and Codex, and gives them back what they had when somebody signs in to them there. Elsewhere, where a
+ * file written by Helm still holds an old `/p/<old-slug>` address of the same Hub, it corrects only that address once
+ * in place (keeping format, comments and permissions). Files Helm did not write are left alone.
  */
 export async function keepToolsOnHub(opts: {
   env: Record<string, string | undefined>;
@@ -1301,18 +1348,25 @@ export async function keepToolsOnHub(opts: {
       const slug = extractSlugFromHubPath(hubSetup(tool, { env })?.providerUrl);
       const inPod = env.HELM_CLOUD_POD === "1" && tool !== "antigravity";
       if (!inPod && (!slug || hub.agentMode() === "never")) return;
-      const next = inPod ? await access.forTerminal(HARNESS[tool], slug) : await hub.agentProvider(tool, 10_000, slug);
+      const next = inPod ? await access.forTerminal(HARNESS[tool]) : await hub.agentProvider(tool, 10_000);
       // Read again: the person may have changed it meanwhile.
       const now = hubSetup(tool, { env });
       if (next === "own") {
         if (now && unsetupTool(tool, { env, keepOnboarding: true }).changed) opts.changed(tool, null);
         return;
       }
-      const to = next?.ready ? next : inPod ? next?.at : undefined;
+      const to = next?.ready ? next : next?.at;
       if (!to) return;
-      const cut = to.url.lastIndexOf("/p/"), hubUrl = to.url.slice(0, cut), ours = now?.key === to.apiKey && now.providerUrl.startsWith(`${hubUrl}/p/`);
-      if (ours ? [to.url, `${to.url}/v1`].includes(now.providerUrl) : !inPod) return;
-      setupTool(tool, { env, hubUrl, slug: to.url.slice(cut + 3), apiKey: to.apiKey, ...(tool === "antigravity" && { shellProfile: now?.file }) });
+      const cut = to.url.lastIndexOf("/p/"), hubUrl = to.url.slice(0, cut), targetSlug = to.url.slice(cut + 3);
+      const targetUrl = tool === "codex" ? `${to.url}/v1` : to.url;
+      const ours = now?.key === to.apiKey && now.providerUrl.startsWith(`${hubUrl}/p/`);
+      if (ours) {
+        if (now.providerUrl === targetUrl) return;
+        if (replaceToolProviderUrl(now, targetSlug, targetUrl, { env })) opts.changed(tool, to.url);
+        return;
+      }
+      if (!inPod) return;
+      setupTool(tool, { env, hubUrl, slug: targetSlug, apiKey: to.apiKey });
       opts.changed(tool, to.url);
     } catch (error) {
       opts.failed(tool, error as Error);
