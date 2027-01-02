@@ -220,7 +220,12 @@ export interface HelmDaemonOptions {
   pairingTicketTtlMs?: number;
   /** Override wrong-guess rate limit / slowdown settings on `/api/pair/exchange` (tests). */
   pairingRateLimit?: PairingRateLimitOptions;
+  /** Override wall clock in ms (tests). */
+  now?: () => number;
 }
+
+/** Hard ceiling for how long a retired ownerToken may keep serving a pre-rotation local CLI turn on `/mcp`. */
+const RETIRED_MCP_GRACE_MAX_MS = 2 * 60 * 60 * 1000;
 
 /** One bound `Bun.serve` listener. */
 export interface DaemonListener {
@@ -339,11 +344,11 @@ export class HelmDaemon {
   /** Active HTTP requests authenticated with `ownerToken` (aborted immediately on main-key rotation, excluding the rotation request itself). */
   private readonly ownerTokenControllers = new Set<AbortController>();
   /**
-   * Per-rotation grace entries for agent turns that were ALREADY running on THIS pod when the main key rotated.
-   * Each entry tracks only those pre-rotation run IDs by threadId, is pruned as each run finishes, never grants
-   * owner access, and is cleared on restart.
+   * Per-rotation grace entries for turns that were ALREADY `running` inside a local CLI child process
+   * started by Helm at rotation time. Bounded to 2 hours max, pruned as soon as the process exits or
+   * the turn leaves `running`, scoped strictly to that turn's own thread/task, and cleared on restart.
    */
-  private readonly retiredMcpGraces: { oldToken: string; runsByThread: Map<string, Set<string>> }[] = [];
+  private readonly retiredMcpGraces: { oldToken: string; expiresAt: number; runsByThread: Map<string, Map<string, number>> }[] = [];
   /** Every computer returned by Hub's `/api/mesh/announce` (including Hub-only cloud containers without `advertiseUrl`). */
   private readonly hubMeshPeers = new Map<string, HubMeshPeer>();
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
@@ -1137,7 +1142,7 @@ export class HelmDaemon {
     this.chatTitler = new ChatTitler({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger });
 
     this.unsubs.push(this.hub.subscribe((frame) => {
-      if (frame.event.type === "run.finished") this.pruneRetiredMcpGraces();
+      if (frame.event.type === "run.finished" || frame.event.type === "run.updated") this.pruneRetiredMcpGraces();
     }));
     this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
     this.rpcHandlers = this.withChatTitles(createRpcHandlers(this.core));
@@ -1691,18 +1696,38 @@ export class HelmDaemon {
     };
   }
 
-  /** Drop finished runs from `retiredMcpGraces` and remove any grace entry whose pre-rotation turns have all ended. */
+  /** Currently `running` turns on THIS pod that are actively executing inside a live local CLI process started by Helm. */
+  private liveCliRunPids(): Map<string, number> {
+    const live = new Map<string, number>();
+    for (const proc of this.runtime.harnessProcesses()) {
+      if (!(proc.pid > 0)) continue;
+      for (const runId of proc.runIds) {
+        const run = this.core.runs.get(runId);
+        if (run && run.podId === this.core.podId && run.status === "running") {
+          live.set(runId, proc.pid);
+        }
+      }
+    }
+    return live;
+  }
+
+  /** Drop expired graces and any pre-rotation turn whose local CLI process ended or left `running`. */
   private pruneRetiredMcpGraces(): void {
+    const now = (this.opts.now ?? Date.now)();
+    const live = this.liveCliRunPids();
     for (let i = this.retiredMcpGraces.length - 1; i >= 0; i--) {
       const grace = this.retiredMcpGraces[i]!;
-      for (const [threadId, runIds] of grace.runsByThread) {
-        for (const runId of [...runIds]) {
-          const run = this.core.runs.get(runId);
-          if (!run || run.status === "completed" || run.status === "failed" || run.status === "cancelled" || run.status === "skipped") {
-            runIds.delete(runId);
+      if (now >= grace.expiresAt) {
+        this.retiredMcpGraces.splice(i, 1);
+        continue;
+      }
+      for (const [threadId, runPids] of grace.runsByThread) {
+        for (const [runId, pid] of [...runPids]) {
+          if (live.get(runId) !== pid) {
+            runPids.delete(runId);
           }
         }
-        if (runIds.size === 0) grace.runsByThread.delete(threadId);
+        if (runPids.size === 0) grace.runsByThread.delete(threadId);
       }
       if (grace.runsByThread.size === 0) this.retiredMcpGraces.splice(i, 1);
     }
@@ -1729,18 +1754,23 @@ export class HelmDaemon {
       meshToken: this.config.meshToken,
     });
 
-    const activeRuns = this.core.listActiveRuns().filter((r) => r.podId === this.core.podId);
-    if (activeRuns.length > 0) {
-      const runsByThread = new Map<string, Set<string>>();
-      for (const run of activeRuns) {
-        let set = runsByThread.get(run.threadId);
-        if (!set) {
-          set = new Set();
-          runsByThread.set(run.threadId, set);
+    const liveCliRuns = this.liveCliRunPids();
+    if (liveCliRuns.size > 0) {
+      const runsByThread = new Map<string, Map<string, number>>();
+      for (const [runId, pid] of liveCliRuns) {
+        const run = this.core.runs.get(runId);
+        if (!run) continue;
+        let map = runsByThread.get(run.threadId);
+        if (!map) {
+          map = new Map();
+          runsByThread.set(run.threadId, map);
         }
-        set.add(run.id);
+        map.set(runId, pid);
       }
-      this.retiredMcpGraces.push({ oldToken, runsByThread });
+      if (runsByThread.size > 0) {
+        const now = (this.opts.now ?? Date.now)();
+        this.retiredMcpGraces.push({ oldToken, expiresAt: now + RETIRED_MCP_GRACE_MAX_MS, runsByThread });
+      }
     }
     this.config.ownerToken = newToken;
 
@@ -3203,8 +3233,9 @@ export class HelmDaemon {
       if (gate.ok) {
         return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait);
       }
-      // After a main-key rotation, the old key works ONLY for agent turns that were ALREADY running on this
-      // computer at the moment of rotation, strictly scoped to that thread (never as owner), until those runs end.
+      // After a main-key rotation, the old key works ONLY for turns that were ALREADY `running` in a local
+      // CLI process started by Helm at rotation time, for at most 2 hours and ending with that process,
+      // strictly scoped to that turn's own thread and task (everything else: 401).
       if (gate.res.status === 401) {
         this.pruneRetiredMcpGraces();
         const bearer = bearerOf(c.req.raw);
@@ -3215,9 +3246,15 @@ export class HelmDaemon {
         const hasFetchSite = Boolean(c.req.header("sec-fetch-site"));
         if (loopback && ownHost && !hasOrigin && !hasFetchSite && bearer && threadId) {
           const grace = this.retiredMcpGraces.find((g) => safeEqual(g.oldToken, bearer));
-          const runIds = grace?.runsByThread.get(threadId);
-          if (runIds && runIds.size > 0) {
-            return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait, { forcedThreadId: threadId });
+          const runPids = grace?.runsByThread.get(threadId);
+          const runId = runPids ? runPids.keys().next().value : undefined;
+          if (runId) {
+            const run = this.core.runs.get(runId);
+            const thread = this.core.getThread(threadId);
+            const taskId = run?.taskId ?? thread?.taskId ?? undefined;
+            return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait, {
+              retiredTurn: { threadId, runId, ...(taskId ? { taskId } : {}) },
+            });
           }
         }
       }
