@@ -39,7 +39,7 @@ const waitFor = async (check: () => boolean) => {
 
 test("message.delta streams text per thread and restarts on a new messageId", () => {
   const { pod, emit } = fakePod();
-  const store = new HelmStreamStore(pod, 10_000);
+  const store = new HelmStreamStore(pod, 10_000, undefined, undefined, 0);
   store.start();
   const run = runFixture();
   const messageId = messageFixture().id;
@@ -69,7 +69,7 @@ test("streamed text leaves the active-run map untouched, so screens selecting it
 
 test("message.live replaces live text: what a gap swallowed is back, and replies that ended in it are gone", () => {
   const { pod, emit, set } = fakePod();
-  const store = new HelmStreamStore(pod, 10_000);
+  const store = new HelmStreamStore(pod, 10_000, undefined, undefined, 0);
   store.start();
   const [run, over] = [runFixture(), runFixture()];
   const { threadId, id: runId } = run;
@@ -97,7 +97,7 @@ test("message.live replaces live text: what a gap swallowed is back, and replies
 
 test("a pod that cannot send live text again: the gap is marked once", () => {
   const { pod, emit, set } = fakePod();
-  const store = new HelmStreamStore(pod, 10_000);
+  const store = new HelmStreamStore(pod, 10_000, undefined, undefined, 0);
   store.start();
   const { threadId, id: runId } = runFixture();
   const messageId = messageFixture().id;
@@ -490,7 +490,7 @@ test("a thread's live view is the same object until that thread changes", async 
     "runs.list": () => ({ items: [{ ...run }, runFixture()] }),
     "threads.list": () => ({ items: [] }),
   });
-  const store = new HelmStreamStore(pod, 10_000);
+  const store = new HelmStreamStore(pod, 10_000, undefined, undefined, 0);
   store.start();
   const read = threadLiveReader(store, threadId);
   let last = read();
@@ -651,5 +651,91 @@ test("run.checking marks held runs with the shared Hub waiting text and continue
   store.handle({ type: "run.checking", runIds: [run.id] });
   store.reset();
   expect(store.getSnapshot().checkingRunIds).toEqual([]);
+  store.stop();
+});
+
+test("streamed text batches rapid deltas in ~50 ms steps and flushes before tool_call / message.created", async () => {
+  const { pod, emit } = fakePod();
+  const store = new HelmStreamStore(pod, 10_000, undefined, undefined, 50);
+  store.start();
+  const run = runFixture();
+  const messageId = messageFixture().id;
+
+  let streamNotifies = 0;
+  let messageNotifies = 0;
+  let listNotifies = 0;
+  let rowNotifies = 0;
+  let runNotifies = 0;
+  let streamingIdNotifies = 0;
+
+  store.subscribeThreadStream(run.threadId, () => { streamNotifies++; });
+  store.subscribeMessageStream(messageId, () => { messageNotifies++; });
+  store.subscribeThreadList("active", () => { listNotifies++; });
+  store.subscribeThreadRow(run.threadId, () => { rowNotifies++; });
+  store.subscribeThreadRun(run.threadId, () => { runNotifies++; });
+  store.subscribeStreamingId(run.threadId, () => { streamingIdNotifies++; });
+
+  // Emit 20 deltas synchronously: 1st commits on leading edge, next 19 coalesce into 1 trailing flush at ~50 ms.
+  for (let i = 0; i < 20; i++) {
+    emit({ type: "message.delta", threadId: run.threadId, runId: run.id, messageId, delta: `w${i} ` });
+  }
+  expect(store.getStreamingText(messageId)).toBe("w0 ");
+  expect(streamNotifies).toBe(1);
+  expect(messageNotifies).toBe(1);
+  expect(streamingIdNotifies).toBe(1);
+  expect([listNotifies, rowNotifies, runNotifies]).toEqual([0, 0, 0]);
+
+  await sleep(65);
+  expect(store.getStreamingText(messageId)).toBe(Array.from({ length: 20 }, (_, i) => `w${i} `).join(""));
+  expect(streamNotifies).toBe(2);
+  expect(messageNotifies).toBe(2);
+  expect(streamingIdNotifies).toBe(1);
+  expect([listNotifies, rowNotifies, runNotifies]).toEqual([0, 0, 0]);
+
+  // A buffered delta followed immediately by a tool_call must not lose the delta or misplace the tool offset.
+  emit({ type: "message.delta", threadId: run.threadId, runId: run.id, messageId, delta: "before-tool " });
+  emit({ type: "message.tool_call", threadId: run.threadId, runId: run.id, messageId, toolCall: toolCallFixture() });
+  const live = store.getSnapshot().streamingByThread[run.threadId]!;
+  expect(live.text.endsWith("before-tool ")).toBe(true);
+  expect(live.tools).toHaveLength(1);
+  expect(live.tools[0]!.at).toBe(live.text.length);
+  expect(runNotifies).toBe(1); // `doing` changed when tool started
+
+  // Finalizing with message.created clears any buffered delta and notifies streamingId once.
+  emit({ type: "message.delta", threadId: run.threadId, runId: run.id, messageId, delta: "tail" });
+  emit({ type: "message.created", message: messageFixture({ id: messageId, threadId: run.threadId }) });
+  expect(store.getSnapshot().streamingByThread[run.threadId]).toBeUndefined();
+  expect(store.getStreamingText(messageId)).toBe("");
+  expect(streamingIdNotifies).toBe(2);
+  store.stop();
+});
+
+test("equal refreshSummary and refreshThreads responses keep snapshot identity and fire zero listeners", async () => {
+  const thread = threadFixture({ title: "Stable", unreadCount: 1 });
+  const run = runFixture({ threadId: thread.id, status: "running" });
+  const secret = secretFixture({ threadId: thread.id });
+  const { pod } = fakePod({
+    "secrets.requests.list": () => ({ items: [{ ...secret }] }),
+    "runs.list": () => ({ items: [{ ...run }] }),
+    "threads.list": () => ({ items: [{ ...thread }] }),
+    "mesh.pods.list": () => ({ pods: [{ id: "pod_1", name: "Mac" }], computers: [{ podId: "pod_1", online: true }] }),
+  });
+  const store = new HelmStreamStore(pod, 10_000);
+  await store.refreshSummary();
+  const snapBefore = store.getSnapshot();
+  const listBefore = snapBefore.threads.active;
+  const threadBefore = listBefore!.items[0];
+  const runsBefore = snapBefore.activeRunsByThread;
+  const secretsBefore = snapBefore.pendingSecrets;
+
+  let notified = 0;
+  store.subscribe(() => { notified++; });
+  await store.refreshSummary();
+  expect(notified).toBe(0);
+  expect(store.getSnapshot()).toBe(snapBefore);
+  expect(store.getSnapshot().threads.active).toBe(listBefore);
+  expect(store.getSnapshot().threads.active!.items[0]).toBe(threadBefore);
+  expect(store.getSnapshot().activeRunsByThread).toBe(runsBefore);
+  expect(store.getSnapshot().pendingSecrets).toBe(secretsBefore);
   store.stop();
 });

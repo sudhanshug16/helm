@@ -1,4 +1,5 @@
 import type { AgentRun, MessageId, RpcInput, ThreadId, ThreadMessage, ToolCall, ToolValueKey } from "@helm/protocol";
+import { sameValue } from "./equality";
 
 const PAGE = 40;
 /** Characters of a tool call's input, output or error shown when it is expanded. */
@@ -62,21 +63,55 @@ function keepToolValues(known: ThreadMessage, next: ThreadMessage): ThreadMessag
   return { ...next, toolCalls };
 }
 
-/** Newest first, de-duplicated by id. Later lists win, but tool values that were already loaded stay. */
-export function mergeMessages(...lists: ThreadMessage[][]): ThreadMessage[] {
+/**
+ * Newest first, de-duplicated by id. Later lists win, but tool values that were already loaded stay.
+ * Equal messages keep their existing object reference, and when nothing changed relative to the
+ * first list, the first list's array reference is returned unchanged.
+ */
+export function mergeMessages(...lists: (readonly ThreadMessage[])[]): ThreadMessage[] {
+  const first = lists[0];
+  if (lists.length === 0) return [];
+  if (lists.length === 2 && lists[1]!.length === 0) return first as ThreadMessage[];
   const byId = new Map<string, ThreadMessage>();
-  for (const list of lists) for (const message of list) {
-    const known = byId.get(message.id);
-    byId.set(message.id, known ? keepToolValues(known, message) : message);
+  for (const list of lists) {
+    for (const message of list) {
+      const known = byId.get(message.id);
+      if (!known) {
+        byId.set(message.id, message);
+      } else {
+        const merged = keepToolValues(known, message);
+        byId.set(message.id, sameValue(known, merged) ? known : merged);
+      }
+    }
   }
-  return [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id)));
+  const sorted = [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id)));
+  if (first && sorted.length === first.length && sorted.every((item, i) => item === first[i])) {
+    return first as ThreadMessage[];
+  }
+  return sorted;
 }
 
-/** Newest first, de-duplicated by id. Later lists win. */
+/**
+ * Newest first, de-duplicated by id. Later lists win.
+ * Equal runs keep their existing object reference, and when nothing changed relative to the first
+ * list, the first list's array reference is returned unchanged.
+ */
 export function mergeRuns(...lists: (readonly AgentRun[])[]): AgentRun[] {
+  const first = lists[0];
+  if (lists.length === 0) return [];
+  if (lists.length === 2 && lists[1]!.length === 0) return first as AgentRun[];
   const byId = new Map<string, AgentRun>();
-  for (const list of lists) for (const run of list) byId.set(run.id, run);
-  return [...byId.values()].sort((a, b) => b.id.localeCompare(a.id));
+  for (const list of lists) {
+    for (const run of list) {
+      const known = byId.get(run.id);
+      byId.set(run.id, known && sameValue(known, run) ? known : run);
+    }
+  }
+  const sorted = [...byId.values()].sort((a, b) => b.id.localeCompare(a.id));
+  if (first && sorted.length === first.length && sorted.every((item, i) => item === first[i])) {
+    return first as AgentRun[];
+  }
+  return sorted;
 }
 
 export function preview(value: unknown, limit = TOOL_PREVIEW_CHARS): string {

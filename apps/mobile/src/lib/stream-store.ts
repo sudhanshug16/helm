@@ -1,14 +1,17 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
   isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, runningCallsText, runWaitingForComputer, runWaitingText,
-  type AgentRun, type ChatUi, type HelmStreamEvent, type MessageOrder, type ModelConfig, type PodId, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
+  type AgentRun, type ChatUi, type HelmStreamEvent, type MessageOrder, type ModelConfig, type PodId, type RunComputer, type SecretRequest, type Thread, type ThreadId, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
+import { reconcileArray, reconcileRecord, reconcileStrings, sameValue } from "./equality";
 import type { PodClient } from "./pod-client";
 import { localTimezone } from "./timezone";
-import { THREAD_LIST_LIMIT, applyThread, countUnread, type ThreadList } from "./thread-list";
+import { THREAD_LIST_LIMIT, applyThread, countUnread, reconcileThreadList, type ThreadList } from "./thread-list";
 
 /** The slice of `PodClient` the live store needs (keeps the store unit-testable with a fake pod). */
-export type StreamPod = Pick<PodClient, "onEvent" | "subscribe" | "getSnapshot" | "rpc" | "callSystem">;
+export type StreamPod = Pick<PodClient, "onEvent" | "subscribe" | "getSnapshot" | "rpc" | "callSystem"> & {
+  subscribeState?: PodClient["subscribeState"];
+};
 
 /** Assistant output streaming into a thread before `message.created` finalizes it. */
 export interface LiveStream {
@@ -63,29 +66,38 @@ export interface StreamSnapshot {
   summaryAt?: number;
 }
 
-export interface ThreadLive {
-  live?: LiveStream;
+export interface ThreadRunState {
   activeRun?: AgentRun;
   lastRun?: AgentRun;
   /** Wait until `activeRun` is done. */
   queuedRuns?: AgentRun[];
   /** What the run does right now, in words (`runningCallsText`), and when the oldest of its commands started. */
   doing?: { text: string; since?: string };
-  pendingSecrets: SecretRequest[];
-  /** Live inline UIs received for this thread. */
-  uis: ChatUi[];
   /** Live computer switch for the active turn, if it moved mid-run. */
   moved?: { from: PodId; to: PodId; back: boolean };
 }
 
+export interface ThreadLive extends ThreadRunState {
+  live?: LiveStream;
+  pendingSecrets: SecretRequest[];
+  /** Live inline UIs received for this thread. */
+  uis: ChatUi[];
+}
+
 export const ACTIVE_RUN_STATUSES = ["queued", "running", "waiting_input"] as const;
 export const isActiveRun = (run: Pick<AgentRun, "status">) => !isTerminalRunStatus(run.status);
+/** Streamed text deltas commit in ~50 ms steps from this single store so lists and rows never render per token. */
+export const STREAM_DELTA_FLUSH_MS = 50;
 const SUMMARY_DEBOUNCE_MS = 300;
 /** A failed chat list download is tried again after this long. */
 const THREADS_RETRY_MS = 10_000;
 /** Bounds how long a change no event announced (a data import, or a gap in an older pod) can stay unseen. */
 const RESYNC_MS = 5 * 60_000;
 const emptyBadges: Badges = { unreadThreads: 0, activeRuns: 0 };
+const EMPTY_SECRETS: SecretRequest[] = [];
+const EMPTY_UIS: ChatUi[] = [];
+const EMPTY_STRINGS: readonly string[] = [];
+const EMPTY_RECORD: Record<string, never> = {};
 
 const without = <T>(record: Record<string, T>, key: string): Record<string, T> => {
   if (!(key in record)) return record;
@@ -105,6 +117,44 @@ function withBadges(snapshot: StreamSnapshot, patch: Partial<Badges> = {}): Stre
   return same ? snapshot : { ...snapshot, badges };
 }
 
+function addToChannel(map: Map<string, Set<() => void>>, key: string, listener: () => void): () => void {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    set!.delete(listener);
+    if (set!.size === 0) map.delete(key);
+  };
+}
+
+function notifySet(set: Set<() => void> | undefined) {
+  if (!set || set.size === 0) return;
+  for (const listener of set) listener();
+}
+
+function indexThreads(threads: StreamSnapshot["threads"]): Map<string, Thread> {
+  const map = new Map<string, Thread>();
+  for (const status of ["archived", "active"] as const) {
+    const items = threads[status]?.items;
+    if (!items) continue;
+    for (let i = 0; i < items.length; i++) {
+      map.set(items[i]!.id, items[i]!);
+    }
+  }
+  return map;
+}
+
+function indexStreamingMessages(streamingByThread: Record<string, LiveStream>): Map<string, LiveStream> {
+  const map = new Map<string, LiveStream>();
+  for (const live of Object.values(streamingByThread)) {
+    map.set(live.messageId, live);
+  }
+  return map;
+}
+
 /** One `threads.list` download. Events that arrive meanwhile are newer than its response. */
 interface ThreadsLoad {
   promise?: Promise<void>;
@@ -114,7 +164,31 @@ interface ThreadsLoad {
 
 export class HelmStreamStore {
   private snapshot: StreamSnapshot;
+  private threadIndex: Map<string, Thread>;
+  private streamByMessageId = new Map<string, LiveStream>();
+
+  // Global listeners (legacy / useStreamSnapshot) + scoped channels so unrelated hooks never wake up.
   private listeners = new Set<() => void>();
+  private badgesListeners = new Set<() => void>();
+  private activeRunsListeners = new Set<() => void>();
+  private lastRunsListeners = new Set<() => void>();
+  private secretsListeners = new Set<() => void>();
+  private podMetaListeners = new Set<() => void>();
+  private threadListListeners = new Map<ThreadStatus, Set<() => void>>();
+  private threadStreamListeners = new Map<string, Set<() => void>>();
+  private messageStreamListeners = new Map<string, Set<() => void>>();
+  private streamingIdListeners = new Map<string, Set<() => void>>();
+  private threadRunListeners = new Map<string, Set<() => void>>();
+  private threadSecretsListeners = new Map<string, Set<() => void>>();
+  private threadMetaListeners = new Map<string, Set<() => void>>();
+  private threadLiveListeners = new Map<string, Set<() => void>>();
+  private threadRowListeners = new Map<string, Set<() => void>>();
+
+  // Buffered deltas for ~50 ms batching.
+  private pendingStreams = new Map<string, LiveStream>();
+  private deltaTimer?: ReturnType<typeof setTimeout>;
+  private deltaCooldown = false;
+
   private unsubscribe: (() => void)[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
@@ -140,43 +214,291 @@ export class HelmStreamStore {
     private readonly retryMs = THREADS_RETRY_MS,
     /** Chats kept on the phone, shown until the pod's answer. */
     private readonly saved: () => { threads: Thread[]; runs: AgentRun[] } | undefined = () => undefined,
+    /** Streamed text delta batch window in ms (default ~50 ms). */
+    private readonly deltaFlushMs = STREAM_DELTA_FLUSH_MS,
   ) {
     const current = pod.getSnapshot();
     this.snapshot = this.empty(current.revision);
+    this.threadIndex = indexThreads(this.snapshot.threads);
     this.podState = current.state;
     this.podStreaming = current.streaming;
   }
 
   getSnapshot = () => this.snapshot;
+
+  /** O(1) lookup for a thread in the active or archived lists. */
+  getThread = (threadId: string | undefined): Thread | undefined =>
+    threadId ? this.threadIndex.get(threadId) : undefined;
+
+  /** Current streamed text for one message id ("" when not streaming). */
+  getStreamingText = (messageId: string | undefined): string =>
+    messageId ? (this.streamByMessageId.get(messageId)?.text ?? "") : "";
+
+  /** Current streaming message id for one thread, if a live reply is in flight. */
+  getStreamingMessageId = (threadId: string | undefined): string | undefined =>
+    threadId ? this.snapshot.streamingByThread[threadId]?.messageId : undefined;
+
+  /** Current live stream for one thread, if any. */
+  getStreamingMessage = (threadId: string | undefined): LiveStream | undefined =>
+    threadId ? this.snapshot.streamingByThread[threadId] : undefined;
+
+  /** Global subscription (notified on every committed snapshot change). */
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
 
+  /** Scoped subscriptions that only fire when their specific slice changed. */
+  subscribeBadges = (listener: () => void) => {
+    this.badgesListeners.add(listener);
+    return () => { this.badgesListeners.delete(listener); };
+  };
+  subscribeActiveRuns = (listener: () => void) => {
+    this.activeRunsListeners.add(listener);
+    return () => { this.activeRunsListeners.delete(listener); };
+  };
+  subscribeLastRuns = (listener: () => void) => {
+    this.lastRunsListeners.add(listener);
+    return () => { this.lastRunsListeners.delete(listener); };
+  };
+  subscribePendingSecrets = (listener: () => void) => {
+    this.secretsListeners.add(listener);
+    return () => { this.secretsListeners.delete(listener); };
+  };
+  subscribePodMeta = (listener: () => void) => {
+    this.podMetaListeners.add(listener);
+    return () => { this.podMetaListeners.delete(listener); };
+  };
+  subscribeThreadList = (status: ThreadStatus, listener: () => void) => {
+    let set = this.threadListListeners.get(status);
+    if (!set) {
+      set = new Set();
+      this.threadListListeners.set(status, set);
+    }
+    set.add(listener);
+    return () => {
+      set!.delete(listener);
+      if (set!.size === 0) this.threadListListeners.delete(status);
+    };
+  };
+  subscribeThreadStream = (threadId: string | undefined, listener: () => void) =>
+    threadId ? addToChannel(this.threadStreamListeners, threadId, listener) : () => undefined;
+  subscribeMessageStream = (messageId: string | undefined, listener: () => void) =>
+    messageId ? addToChannel(this.messageStreamListeners, messageId, listener) : () => undefined;
+  subscribeStreamingId = (threadId: string | undefined, listener: () => void) =>
+    threadId ? addToChannel(this.streamingIdListeners, threadId, listener) : () => undefined;
+  subscribeThreadRun = (threadId: string | undefined, listener: () => void) =>
+    threadId ? addToChannel(this.threadRunListeners, threadId, listener) : () => undefined;
+  subscribeThreadSecrets = (threadId: string | undefined, listener: () => void) =>
+    threadId ? addToChannel(this.threadSecretsListeners, threadId, listener) : () => undefined;
+  subscribeThreadMeta = (threadId: string | undefined, listener: () => void) =>
+    threadId ? addToChannel(this.threadMetaListeners, threadId, listener) : () => undefined;
+  subscribeThreadLive = (threadId: string | undefined, listener: () => void) =>
+    threadId ? addToChannel(this.threadLiveListeners, threadId, listener) : () => undefined;
+  subscribeThreadRow = (threadId: string | undefined, listener: () => void) =>
+    threadId ? addToChannel(this.threadRowListeners, threadId, listener) : () => undefined;
+
   private empty(revision: number): StreamSnapshot {
     const saved = this.saved();
     const active = saved && { items: saved.threads, more: false };
     return {
-      revision, streamingByThread: {}, activeRunsByThread: {}, queuedRunsByThread: {},
+      revision, streamingByThread: EMPTY_RECORD, activeRunsByThread: EMPTY_RECORD, queuedRunsByThread: EMPTY_RECORD,
       // Whether a run still goes on, only the pod knows.
-      lastRunByThread: Object.fromEntries((saved?.runs ?? []).filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run])),
-      pendingSecrets: [], threads: active ? { active } : {},
-      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {}, awayPods: [], checkingRunIds: [],
-      uisByThread: {}, movedByThread: {},
+      lastRunByThread: saved?.runs.length
+        ? Object.fromEntries(saved.runs.filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run]))
+        : EMPTY_RECORD,
+      pendingSecrets: EMPTY_SECRETS, threads: active ? { active } : {},
+      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges,
+      podNamesById: EMPTY_RECORD, awayPods: EMPTY_STRINGS, checkingRunIds: EMPTY_STRINGS,
+      uisByThread: EMPTY_RECORD, movedByThread: EMPTY_RECORD,
     };
   }
 
   private set(next: StreamSnapshot) {
     if (next === this.snapshot) return;
+    const prev = this.snapshot;
+    const prevThreadIndex = this.threadIndex;
+    const prevStreamByMessage = this.streamByMessageId;
     this.snapshot = next;
-    this.listeners.forEach((listener) => listener());
+    if (prev.threads !== next.threads) this.threadIndex = indexThreads(next.threads);
+    if (prev.streamingByThread !== next.streamingByThread) this.streamByMessageId = indexStreamingMessages(next.streamingByThread);
+    this.notify(prev, next, prevThreadIndex, prevStreamByMessage);
+  }
+
+  private notify(
+    prev: StreamSnapshot,
+    next: StreamSnapshot,
+    prevThreadIndex: Map<string, Thread>,
+    prevStreamByMessage: Map<string, LiveStream>,
+  ) {
+    if (prev.badges !== next.badges) notifySet(this.badgesListeners);
+    if (prev.activeRunsByThread !== next.activeRunsByThread) notifySet(this.activeRunsListeners);
+    if (prev.lastRunByThread !== next.lastRunByThread) notifySet(this.lastRunsListeners);
+    if (prev.pendingSecrets !== next.pendingSecrets) notifySet(this.secretsListeners);
+
+    const podMetaChanged = prev.podNamesById !== next.podNamesById
+      || prev.awayPods !== next.awayPods
+      || prev.checkingRunIds !== next.checkingRunIds;
+    if (podMetaChanged) notifySet(this.podMetaListeners);
+
+    const errorChanged = prev.threadsError !== next.threadsError;
+    if (prev.threads !== next.threads || errorChanged) {
+      for (const status of ["active", "archived"] as const) {
+        if (prev.threads[status] !== next.threads[status] || errorChanged) {
+          notifySet(this.threadListListeners.get(status));
+        }
+      }
+    }
+
+    // Track per-thread notifications without scanning unaffected threads.
+    const liveNotify = new Set<string>();
+    const runNotify = new Set<string>();
+    const rowNotify = new Set<string>();
+
+    if (prev.streamingByThread !== next.streamingByThread) {
+      const changedStreamThreads = new Set<string>();
+      for (const id of Object.keys(prev.streamingByThread)) {
+        if (prev.streamingByThread[id] !== next.streamingByThread[id]) changedStreamThreads.add(id);
+      }
+      for (const id of Object.keys(next.streamingByThread)) {
+        if (prev.streamingByThread[id] !== next.streamingByThread[id]) changedStreamThreads.add(id);
+      }
+      for (const threadId of changedStreamThreads) {
+        const before = prev.streamingByThread[threadId];
+        const after = next.streamingByThread[threadId];
+        notifySet(this.threadStreamListeners.get(threadId));
+        liveNotify.add(threadId);
+        if (before?.messageId !== after?.messageId) {
+          notifySet(this.streamingIdListeners.get(threadId));
+        }
+        if (before?.toolCalls !== after?.toolCalls) {
+          const prevDoing = before && runningCallsText(before.toolCalls);
+          const nextDoing = after && runningCallsText(after.toolCalls);
+          if (!sameValue(prevDoing, nextDoing)) runNotify.add(threadId);
+        }
+      }
+      if (this.messageStreamListeners.size > 0) {
+        for (const [messageId, listeners] of this.messageStreamListeners) {
+          const prevText = prevStreamByMessage.get(messageId)?.text ?? "";
+          const nextText = this.streamByMessageId.get(messageId)?.text ?? "";
+          if (prevText !== nextText) notifySet(listeners);
+        }
+      }
+    }
+
+    const collectRecordDiff = (a: Record<string, unknown>, b: Record<string, unknown>, target: Set<string>, alsoRow?: Set<string>) => {
+      if (a === b) return;
+      for (const id of Object.keys(a)) {
+        if (a[id] !== b[id]) {
+          target.add(id);
+          alsoRow?.add(id);
+        }
+      }
+      for (const id of Object.keys(b)) {
+        if (a[id] !== b[id]) {
+          target.add(id);
+          alsoRow?.add(id);
+        }
+      }
+    };
+
+    collectRecordDiff(prev.activeRunsByThread, next.activeRunsByThread, runNotify, rowNotify);
+    collectRecordDiff(prev.lastRunByThread, next.lastRunByThread, runNotify, rowNotify);
+    collectRecordDiff(prev.queuedRunsByThread, next.queuedRunsByThread, runNotify);
+    collectRecordDiff(prev.movedByThread, next.movedByThread, runNotify);
+    collectRecordDiff(prev.uisByThread, next.uisByThread, liveNotify);
+
+    if (prev.pendingSecrets !== next.pendingSecrets) {
+      const secretThreads = new Set<string>();
+      for (const req of prev.pendingSecrets) if (req.threadId) secretThreads.add(req.threadId);
+      for (const req of next.pendingSecrets) if (req.threadId) secretThreads.add(req.threadId);
+      for (const threadId of secretThreads) {
+        const before = prev.pendingSecrets.filter((r) => r.threadId === threadId);
+        const after = next.pendingSecrets.filter((r) => r.threadId === threadId);
+        if (!sameValue(before, after)) {
+          notifySet(this.threadSecretsListeners.get(threadId));
+          liveNotify.add(threadId);
+          rowNotify.add(threadId);
+        }
+      }
+    }
+
+    if (prev.threads !== next.threads) {
+      for (const [threadId, prevThread] of prevThreadIndex) {
+        if (this.threadIndex.get(threadId) !== prevThread) {
+          notifySet(this.threadMetaListeners.get(threadId));
+          rowNotify.add(threadId);
+        }
+      }
+      for (const [threadId, nextThread] of this.threadIndex) {
+        if (prevThreadIndex.get(threadId) !== nextThread) {
+          notifySet(this.threadMetaListeners.get(threadId));
+          rowNotify.add(threadId);
+        }
+      }
+    }
+
+    if (podMetaChanged) {
+      // Only rows with an active run can change their pause text when pod availability/checking changes.
+      for (const threadId of Object.keys(next.activeRunsByThread)) rowNotify.add(threadId);
+      for (const threadId of Object.keys(prev.activeRunsByThread)) rowNotify.add(threadId);
+    }
+
+    for (const threadId of runNotify) {
+      notifySet(this.threadRunListeners.get(threadId));
+      liveNotify.add(threadId);
+    }
+    for (const threadId of liveNotify) notifySet(this.threadLiveListeners.get(threadId));
+    for (const threadId of rowNotify) notifySet(this.threadRowListeners.get(threadId));
+
+    notifySet(this.listeners);
+  }
+
+  /** Commits any buffered streamed text deltas immediately (used internally before non-delta events and in tests). */
+  flushStreaming(threadId?: string) {
+    if (this.pendingStreams.size === 0) return;
+    if (threadId !== undefined) {
+      const pending = this.pendingStreams.get(threadId);
+      if (!pending) return;
+      this.pendingStreams.delete(threadId);
+      this.set({
+        ...this.snapshot,
+        streamingByThread: { ...this.snapshot.streamingByThread, [threadId]: pending },
+      });
+      return;
+    }
+    const nextStreaming = { ...this.snapshot.streamingByThread };
+    for (const [id, live] of this.pendingStreams) {
+      nextStreaming[id] = live;
+    }
+    this.pendingStreams.clear();
+    this.set({ ...this.snapshot, streamingByThread: nextStreaming });
+  }
+
+  private onDeltaTimer() {
+    this.deltaTimer = undefined;
+    if (this.pendingStreams.size > 0) {
+      this.flushStreaming();
+      this.deltaCooldown = true;
+      this.deltaTimer = setTimeout(() => this.onDeltaTimer(), this.deltaFlushMs);
+    } else {
+      this.deltaCooldown = false;
+    }
+  }
+
+  private clearDeltaBuffer() {
+    clearTimeout(this.deltaTimer);
+    this.deltaTimer = undefined;
+    this.deltaCooldown = false;
+    this.pendingStreams.clear();
   }
 
   start() {
     if (this.unsubscribe.length) return;
+    const subPod = this.pod.subscribeState ?? this.pod.subscribe;
     this.unsubscribe = [
       this.pod.onEvent((event) => this.handle(event)),
-      this.pod.subscribe(() => this.onPodChange()),
+      subPod(() => this.onPodChange()),
     ];
     this.onPodChange();
     if (this.pod.getSnapshot().state === "online") this.scheduleFullRefresh();
@@ -186,6 +508,7 @@ export class HelmStreamStore {
     for (const off of this.unsubscribe) off();
     this.unsubscribe = [];
     this.clearTimers();
+    this.clearDeltaBuffer();
   }
 
   private clearTimers() {
@@ -200,19 +523,56 @@ export class HelmStreamStore {
   /** Drops in-memory inline views (e.g. company app snapshots) on sign-out, disable, or disconnect. */
   clearCompanyViews() {
     if (Object.keys(this.snapshot.uisByThread).length === 0) return;
-    this.set({ ...this.snapshot, uisByThread: {} });
+    this.set({ ...this.snapshot, uisByThread: EMPTY_RECORD });
   }
 
   /** Clears all live state (pod switch or disconnect). Only a pod switch drops the chat lists and machine names. */
   reset() {
     this.clearTimers();
+    this.clearDeltaBuffer();
     this.dirty = false;
     // A download from before the gap may hang until it times out: do not wait for it or use it.
     this.loads = {};
     const { revision } = this.pod.getSnapshot();
     const switched = revision !== this.snapshot.revision;
     if (switched) this.syncPhases.clear();
-    this.set({ ...this.empty(revision), ...(!switched && { threads: this.snapshot.threads, podNamesById: this.snapshot.podNamesById }) });
+    const base = this.empty(revision);
+    if (switched) {
+      this.set(base);
+      return;
+    }
+    // Preserve references for fields that were already empty/identical on disconnect.
+    const prev = this.snapshot;
+    const nextLastRuns = reconcileRecord(prev.lastRunByThread, base.lastRunByThread);
+    const nextBadges = sameValue(prev.badges, base.badges) ? prev.badges : base.badges;
+    const next: StreamSnapshot = {
+      revision,
+      streamingByThread: Object.keys(prev.streamingByThread).length ? EMPTY_RECORD : prev.streamingByThread,
+      activeRunsByThread: Object.keys(prev.activeRunsByThread).length ? EMPTY_RECORD : prev.activeRunsByThread,
+      queuedRunsByThread: Object.keys(prev.queuedRunsByThread).length ? EMPTY_RECORD : prev.queuedRunsByThread,
+      lastRunByThread: nextLastRuns,
+      pendingSecrets: prev.pendingSecrets.length ? EMPTY_SECRETS : prev.pendingSecrets,
+      threads: prev.threads,
+      threadsError: undefined,
+      badges: nextBadges,
+      podNamesById: prev.podNamesById,
+      awayPods: prev.awayPods.length ? EMPTY_STRINGS : prev.awayPods,
+      checkingRunIds: prev.checkingRunIds.length ? EMPTY_STRINGS : prev.checkingRunIds,
+      uisByThread: Object.keys(prev.uisByThread).length ? EMPTY_RECORD : prev.uisByThread,
+      movedByThread: Object.keys(prev.movedByThread).length ? EMPTY_RECORD : prev.movedByThread,
+    };
+    const unchanged = next.streamingByThread === prev.streamingByThread
+      && next.activeRunsByThread === prev.activeRunsByThread
+      && next.queuedRunsByThread === prev.queuedRunsByThread
+      && next.lastRunByThread === prev.lastRunByThread
+      && next.pendingSecrets === prev.pendingSecrets
+      && next.threadsError === prev.threadsError
+      && next.badges === prev.badges
+      && next.awayPods === prev.awayPods
+      && next.checkingRunIds === prev.checkingRunIds
+      && next.uisByThread === prev.uisByThread
+      && next.movedByThread === prev.movedByThread;
+    if (!unchanged) this.set(next);
   }
 
   private onPodChange() {
@@ -230,9 +590,12 @@ export class HelmStreamStore {
       this.reset();
       return;
     }
-    if (pod.streaming && !previousStreaming && Object.keys(this.snapshot.streamingByThread).length) {
-      const cut = Object.entries(this.snapshot.streamingByThread).map(([id, live]) => [id, { ...live, cut: true }] as const);
-      this.set({ ...this.snapshot, streamingByThread: Object.fromEntries(cut) });
+    if (pod.streaming && !previousStreaming) {
+      this.flushStreaming();
+      if (Object.keys(this.snapshot.streamingByThread).length) {
+        const cut = Object.entries(this.snapshot.streamingByThread).map(([id, live]) => [id, { ...live, cut: true }] as const);
+        this.set({ ...this.snapshot, streamingByThread: Object.fromEntries(cut) });
+      }
     }
     // Recovered, or the live stream (re)connected: events may have been missed.
     if (pod.state === "online" && (previousState !== "online" || (pod.streaming && !previousStreaming))) this.scheduleFullRefresh();
@@ -245,13 +608,14 @@ export class HelmStreamStore {
     if (this.resyncAt && now >= this.resyncAt) this.scheduleFullRefresh();
     switch (event.type) {
       case "message.delta": {
-        const entry = state.streamingByThread[event.threadId];
-        const added = (entry && entry.messageId === event.messageId && entry.cut ? " […] " : "") + event.delta;
-        const next: LiveStream = entry && entry.messageId === event.messageId
+        const entry = this.pendingStreams.get(event.threadId) ?? state.streamingByThread[event.threadId];
+        const sameMsg = Boolean(entry && entry.messageId === event.messageId);
+        const added = (sameMsg && entry!.cut ? " […] " : "") + event.delta;
+        const next: LiveStream = sameMsg
           ? {
-              ...entry,
-              text: entry.text + added,
-              order: appendTextOrder(entry.order, added.length),
+              ...entry!,
+              text: entry!.text + added,
+              order: appendTextOrder(entry!.order, added.length),
               updatedAt: now,
               cut: undefined,
             }
@@ -265,10 +629,19 @@ export class HelmStreamStore {
               startedAt: now,
               updatedAt: now,
             };
-        this.set({ ...state, streamingByThread: { ...state.streamingByThread, [event.threadId]: next } });
+        this.pendingStreams.set(event.threadId, next);
+        const isNewMessage = state.streamingByThread[event.threadId]?.messageId !== event.messageId;
+        if (this.deltaFlushMs <= 0 || isNewMessage || !this.deltaCooldown) {
+          this.flushStreaming();
+          if (this.deltaFlushMs > 0 && !this.deltaCooldown) {
+            this.deltaCooldown = true;
+            this.deltaTimer = setTimeout(() => this.onDeltaTimer(), this.deltaFlushMs);
+          }
+        }
         return;
       }
       case "message.live": {
+        this.pendingStreams.clear();
         const streamingByThread: Record<string, LiveStream> = {};
         let uisByThread = state.uisByThread;
         // The newest reply of a thread comes last.
@@ -283,9 +656,12 @@ export class HelmStreamStore {
           });
           const mergedUis = uis?.length ? mergeUiList(known?.uis, uis) : known?.uis;
           if (uis?.length) {
-            uisByThread = { ...uisByThread, [threadId]: mergeUiList(uisByThread[threadId], uis) };
+            const nextThreadUis = mergeUiList(uisByThread[threadId], uis);
+            if (nextThreadUis !== uisByThread[threadId]) {
+              uisByThread = { ...uisByThread, [threadId]: nextThreadUis };
+            }
           }
-          streamingByThread[threadId] = {
+          const nextLive: LiveStream = {
             messageId,
             runId,
             text,
@@ -296,19 +672,36 @@ export class HelmStreamStore {
             startedAt: known?.startedAt ?? now,
             updatedAt: now,
           };
+          // Preserve existing live stream reference if nothing observable changed on reconnect.
+          if (known && !known.cut
+            && known.text === nextLive.text
+            && sameValue(known.tools, nextLive.tools)
+            && sameValue(known.order, nextLive.order)
+            && sameValue(known.uis, nextLive.uis)) {
+            streamingByThread[threadId] = known;
+          } else {
+            streamingByThread[threadId] = nextLive;
+          }
         }
-        if (event.messages.length || Object.keys(state.streamingByThread).length) {
-          this.set({ ...state, streamingByThread, uisByThread });
+        const reconciledStreaming = Object.keys(streamingByThread).length === 0 && Object.keys(state.streamingByThread).length === 0
+          ? state.streamingByThread
+          : reconcileRecord(state.streamingByThread, streamingByThread);
+        if (reconciledStreaming !== state.streamingByThread || uisByThread !== state.uisByThread) {
+          this.set({ ...state, streamingByThread: reconciledStreaming, uisByThread });
         }
         return;
       }
       case "message.tool_call": {
-        const entry = state.streamingByThread[event.threadId];
+        const entry = this.pendingStreams.get(event.threadId) ?? state.streamingByThread[event.threadId];
+        this.pendingStreams.delete(event.threadId);
         const base: LiveStream = entry && entry.messageId === event.messageId
           ? entry
           : { messageId: event.messageId, runId: event.runId, text: "", tools: [], toolCalls: [], startedAt: now, updatedAt: now };
         const index = base.tools.findIndex((item) => item.call.id === event.toolCall.id);
         const at = typeof event.at === "number" ? event.at : base.text.length;
+        if (index !== -1 && base === state.streamingByThread[event.threadId] && sameValue(base.tools[index]!.call, event.toolCall)) {
+          return;
+        }
         const tools = index === -1
           ? [...base.tools, { at, call: event.toolCall }]
           : base.tools.map((item, position) => position === index ? { ...item, call: event.toolCall } : item);
@@ -327,29 +720,37 @@ export class HelmStreamStore {
         const existingUis = state.uisByThread[ui.threadId];
         const nextThreadUis = mergeUiList(existingUis, [ui]);
         let streamingByThread = state.streamingByThread;
-        const live = streamingByThread[ui.threadId];
+        const live = this.pendingStreams.get(ui.threadId) ?? streamingByThread[ui.threadId];
         if (live && (!ui.runId || ui.runId === live.runId)) {
-          streamingByThread = {
-            ...streamingByThread,
-            [ui.threadId]: { ...live, uis: mergeUiList(live.uis, [ui]), updatedAt: now },
-          };
+          this.pendingStreams.delete(ui.threadId);
+          const nextLiveUis = mergeUiList(live.uis, [ui]);
+          if (nextLiveUis !== live.uis || live !== streamingByThread[ui.threadId]) {
+            streamingByThread = {
+              ...streamingByThread,
+              [ui.threadId]: { ...live, uis: nextLiveUis, updatedAt: now },
+            };
+          }
         }
+        if (nextThreadUis === existingUis && streamingByThread === state.streamingByThread) return;
         this.set({
           ...state,
           streamingByThread,
-          uisByThread: { ...state.uisByThread, [ui.threadId]: nextThreadUis },
+          uisByThread: nextThreadUis === existingUis ? state.uisByThread : { ...state.uisByThread, [ui.threadId]: nextThreadUis },
         });
         return;
       }
       case "message.created": {
         const message = event.message;
-        const entry = state.streamingByThread[message.threadId];
+        const pending = this.pendingStreams.get(message.threadId);
+        const entry = pending ?? state.streamingByThread[message.threadId];
         const moved = state.movedByThread[message.threadId];
-        const clearMoved = moved && message.authorType === "agent" && message.podId === moved.to;
-        if ((entry && (message.id === entry.messageId || message.authorType === "agent")) || clearMoved) {
+        const clearStream = Boolean(entry && (message.id === entry.messageId || message.authorType === "agent"));
+        const clearMoved = Boolean(moved && message.authorType === "agent" && message.podId === moved.to);
+        if (clearStream) this.pendingStreams.delete(message.threadId);
+        if ((clearStream && message.threadId in state.streamingByThread) || clearMoved) {
           this.set({
             ...state,
-            streamingByThread: entry && (message.id === entry.messageId || message.authorType === "agent")
+            streamingByThread: clearStream
               ? without(state.streamingByThread, message.threadId)
               : state.streamingByThread,
             movedByThread: clearMoved ? without(state.movedByThread, message.threadId) : state.movedByThread,
@@ -371,15 +772,18 @@ export class HelmStreamStore {
       case "run.computers":
         this.set(withComputers(state, event.computers));
         return;
-      case "run.checking":
-        this.set(event.runIds.join() === state.checkingRunIds.join() ? state : { ...state, checkingRunIds: event.runIds });
+      case "run.checking": {
+        const nextIds = reconcileStrings(state.checkingRunIds, event.runIds);
+        if (nextIds !== state.checkingRunIds) this.set({ ...state, checkingRunIds: nextIds });
         return;
+      }
       case "secret_request.created":
       case "secret_request.resolved": {
         const request = event.request;
         const others = state.pendingSecrets.filter((pending) => pending.id !== request.id);
-        const pendingSecrets = request.status === "pending" ? [request, ...others] : others;
-        this.set({ ...state, pendingSecrets });
+        const rawNext = request.status === "pending" ? [request, ...others] : others;
+        const pendingSecrets = reconcileArray(state.pendingSecrets, rawNext, (item) => item.id);
+        if (pendingSecrets !== state.pendingSecrets) this.set({ ...state, pendingSecrets });
         return;
       }
       case "thread.created":
@@ -424,19 +828,32 @@ export class HelmStreamStore {
     // A run behind the one that goes on changes nothing but what waits.
     if (active && active.id !== run.id && active.status !== "queued" && (run.status === "queued" || (terminal && queued.some(({ id }) => id === run.id)))) {
       const others = queued.filter(({ id }) => id !== run.id);
-      this.set({ ...state, queuedRunsByThread: queue(terminal ? others : [...others, run].sort((a, b) => a.id < b.id ? -1 : 1)) });
+      const nextQueued = terminal ? others : [...others, run].sort((a, b) => a.id < b.id ? -1 : 1);
+      const reconciledQueued = reconcileArray(queued, nextQueued, (r) => r.id);
+      if (reconciledQueued === queued) return;
+      this.set({ ...state, queuedRunsByThread: queue(reconciledQueued) });
       return;
     }
     // A late terminal update for an older run must not hide the newer run that is still active.
     if (previous && previous.id !== run.id && !isTerminalRunStatus(previous.status) && terminal) return;
+
+    // Equal run already recorded: keep identity and skip notifying.
+    if (!terminal && active && sameValue(active, run) && previous && sameValue(previous, run)) return;
+    if (terminal && !active && previous && sameValue(previous, run) && !(run.threadId in state.streamingByThread) && !(run.threadId in state.movedByThread)) {
+      return;
+    }
+
     const activeRunsByThread = !terminal
-      ? { ...state.activeRunsByThread, [run.threadId]: run }
+      ? (active && sameValue(active, run) ? state.activeRunsByThread : { ...state.activeRunsByThread, [run.threadId]: run })
       : active && active.id !== run.id ? state.activeRunsByThread
       : queued[0] ? { ...state.activeRunsByThread, [run.threadId]: queued[0] } : without(state.activeRunsByThread, run.threadId);
     const began = activeRunsByThread[run.threadId]?.id;
     const queuedRunsByThread = queued.some(({ id }) => id === began) ? queue(queued.filter(({ id }) => id !== began)) : state.queuedRunsByThread;
-    const live = state.streamingByThread[run.threadId];
-    const streamingByThread = terminal && (!live || live.runId === run.id)
+    const pendingLive = this.pendingStreams.get(run.threadId);
+    const live = pendingLive ?? state.streamingByThread[run.threadId];
+    const clearLive = terminal && (!live || live.runId === run.id);
+    if (clearLive) this.pendingStreams.delete(run.threadId);
+    const streamingByThread = clearLive
       ? without(state.streamingByThread, run.threadId)
       : state.streamingByThread;
     let movedByThread = state.movedByThread;
@@ -451,9 +868,20 @@ export class HelmStreamStore {
         [run.threadId]: { runId: run.id, from: active.podId, to: run.podId, back, seen: back ? seen : [...seen, run.podId] },
       };
     }
+    const lastRunByThread = previous && sameValue(previous, run)
+      ? state.lastRunByThread
+      : { ...state.lastRunByThread, [run.threadId]: run };
+    if (
+      activeRunsByThread === state.activeRunsByThread
+      && queuedRunsByThread === state.queuedRunsByThread
+      && streamingByThread === state.streamingByThread
+      && movedByThread === state.movedByThread
+      && lastRunByThread === state.lastRunByThread
+    ) {
+      return;
+    }
     this.set(withBadges({
-      ...state, activeRunsByThread, queuedRunsByThread, streamingByThread, movedByThread,
-      lastRunByThread: { ...state.lastRunByThread, [run.threadId]: run },
+      ...state, activeRunsByThread, queuedRunsByThread, streamingByThread, movedByThread, lastRunByThread,
     }));
   }
 
@@ -469,10 +897,19 @@ export class HelmStreamStore {
     }, this.debounceMs * 5));
   }
 
-  private setThreads(status: ThreadStatus, list: ThreadList) {
-    if (list === this.snapshot.threads[status]) return;
-    const next = { ...this.snapshot, threads: { ...this.snapshot.threads, [status]: list } };
-    this.set(withBadges(next, status === "active" ? { unreadThreads: countUnread(list) } : {}));
+  private setThreads(status: ThreadStatus, list: ThreadList, clearError = false) {
+    const prev = this.snapshot.threads[status];
+    const reconciled = reconcileThreadList(prev, list);
+    const dropError = clearError && Boolean(this.snapshot.threadsError);
+    const nextUnread = status === "active" ? countUnread(reconciled) : this.snapshot.badges.unreadThreads;
+    if (reconciled === prev && !dropError && nextUnread === this.snapshot.badges.unreadThreads) return;
+    const threads = reconciled === prev ? this.snapshot.threads : { ...this.snapshot.threads, [status]: reconciled };
+    const next: StreamSnapshot = {
+      ...this.snapshot,
+      threads,
+      ...(dropError && { threadsError: undefined }),
+    };
+    this.set(withBadges(next, status === "active" ? { unreadThreads: nextUnread } : {}));
   }
 
   private applyThread(thread: Thread) {
@@ -534,8 +971,8 @@ export class HelmStreamStore {
         list = result.list;
         refetch ||= result.incomplete;
       }
-      if (this.snapshot.threadsError) this.set({ ...this.snapshot, threadsError: undefined });
-      this.setThreads(status, list);
+      // Clear error and commit list in one update; equal list keeps its identity (0 renders).
+      this.setThreads(status, list, true);
       if (refetch) this.scheduleThreads();
     } catch (error) {
       if (this.loads[status] !== load) return;
@@ -554,6 +991,7 @@ export class HelmStreamStore {
     void this.refreshThreads("archived");
     return () => {
       if (--this.archivedWatchers) return;
+      if (!("archived" in this.snapshot.threads)) return;
       const { archived: _, ...threads } = this.snapshot.threads;
       this.set({ ...this.snapshot, threads });
     };
@@ -627,40 +1065,71 @@ export class HelmStreamStore {
       this.pod.rpc("mesh.pods.list", {}),
     ]);
     if (this.pod.getSnapshot().revision !== revision || this.snapshot.revision !== revision) return;
-    let state = this.snapshot;
+    const initial = this.snapshot;
+    let state = initial;
     if (secrets.status === "fulfilled") {
-      state = { ...state, pendingSecrets: secrets.value.items.filter((request) => request.status === "pending") };
+      const nextSecrets = reconcileArray(
+        state.pendingSecrets,
+        secrets.value.items.filter((request) => request.status === "pending"),
+        (item) => item.id,
+      );
+      if (nextSecrets !== state.pendingSecrets) state = { ...state, pendingSecrets: nextSecrets };
     }
     if (runs.status === "fulfilled") {
-      const activeRunsByThread: Record<string, AgentRun> = {};
-      const queuedRunsByThread: Record<string, AgentRun[]> = {};
+      const rawActive: Record<string, AgentRun> = {};
+      const rawQueued: Record<string, AgentRun[]> = {};
       // Oldest first, so the first queued run is the next one.
       for (const run of [...runs.value.items].sort((a, b) => a.id < b.id ? -1 : 1)) {
         if (!isActiveRun(run)) continue;
-        const current = activeRunsByThread[run.threadId];
-        if (current && run.status === "queued") (queuedRunsByThread[run.threadId] ??= []).push(run);
-        else activeRunsByThread[run.threadId] = run;
+        const current = rawActive[run.threadId];
+        if (current && run.status === "queued") (rawQueued[run.threadId] ??= []).push(run);
+        else rawActive[run.threadId] = run;
       }
-      // Drop streaming entries whose run ended while events were missed.
-      const streamingByThread = Object.fromEntries(Object.entries(state.streamingByThread)
-        .filter(([threadId, live]) => activeRunsByThread[threadId]?.id === live.runId || Date.now() - live.updatedAt < 5_000));
-      state = {
-        ...state, activeRunsByThread, queuedRunsByThread, streamingByThread,
-        lastRunByThread: { ...state.lastRunByThread, ...activeRunsByThread },
-      };
+      const activeRunsByThread = reconcileRecord(state.activeRunsByThread, rawActive);
+      const queuedRunsByThread = reconcileRecord(state.queuedRunsByThread, rawQueued);
+
+      // Drop streaming entries whose run ended while events were missed, keeping identity when none dropped.
+      let streamingByThread = state.streamingByThread;
+      const streamEntries = Object.entries(state.streamingByThread);
+      const keptStreamEntries = streamEntries.filter(
+        ([threadId, live]) => activeRunsByThread[threadId]?.id === live.runId || Date.now() - live.updatedAt < 5_000,
+      );
+      if (keptStreamEntries.length !== streamEntries.length) {
+        streamingByThread = keptStreamEntries.length ? Object.fromEntries(keptStreamEntries) : EMPTY_RECORD;
+      }
+
+      // Merge active runs into lastRunByThread without allocating when nothing changed.
+      let lastRunByThread = state.lastRunByThread;
+      for (const [threadId, run] of Object.entries(activeRunsByThread)) {
+        const known = lastRunByThread[threadId];
+        if (!known || !sameValue(known, run)) {
+          if (lastRunByThread === state.lastRunByThread) lastRunByThread = { ...state.lastRunByThread };
+          lastRunByThread[threadId] = run;
+        }
+      }
+
+      if (
+        activeRunsByThread !== state.activeRunsByThread
+        || queuedRunsByThread !== state.queuedRunsByThread
+        || streamingByThread !== state.streamingByThread
+        || lastRunByThread !== state.lastRunByThread
+      ) {
+        state = { ...state, activeRunsByThread, queuedRunsByThread, streamingByThread, lastRunByThread };
+      }
     }
     if (meshPods.status === "fulfilled") {
       const nextNames: Record<string, string> = { ...(meshPods.value.podNames ?? {}) };
       for (const entry of meshPods.value.pods) {
         if (entry.name.trim()) nextNames[entry.id] = entry.name.trim();
       }
-      const prev = state.podNamesById;
-      const keys = Object.keys(nextNames);
-      const unchanged = keys.length === Object.keys(prev).length && keys.every((k) => prev[k] === nextNames[k]);
-      if (!unchanged) state = { ...state, podNamesById: nextNames };
+      const podNamesById = reconcileRecord(state.podNamesById, nextNames);
+      if (podNamesById !== state.podNamesById) state = { ...state, podNamesById };
       state = withComputers(state, meshPods.value.computers ?? []);
     }
-    this.set(withBadges({ ...state, summaryAt: Date.now() }));
+    // Equal summary keeps snapshot identity once summaryAt has been recorded.
+    const next = withBadges(state);
+    if (next === initial && initial.summaryAt !== undefined) return;
+    this.set({ ...next, summaryAt: Date.now() });
   }
 
   /* Actions — all agent work routes through the pod's canonical run RPCs. */
@@ -719,32 +1188,47 @@ function appendToolOrder(order: MessageOrder | undefined, toolId: string, textLe
 }
 
 function mergeUiList(existing: readonly ChatUi[] | undefined, incoming: readonly ChatUi[]): ChatUi[] {
+  if (!incoming.length) return (existing as ChatUi[] | undefined) ?? EMPTY_UIS;
   if (!existing?.length) return [...incoming];
   const byId = new Map<string, ChatUi>();
   for (const ui of existing) byId.set(ui.id, ui);
-  for (const ui of incoming) byId.set(ui.id, ui);
-  return [...byId.values()];
+  let changed = false;
+  for (const ui of incoming) {
+    const known = byId.get(ui.id);
+    if (!known || !sameValue(known, ui)) {
+      byId.set(ui.id, ui);
+      changed = true;
+    }
+  }
+  return changed ? [...byId.values()] : (existing as ChatUi[]);
 }
 
-const EMPTY_UIS: ChatUi[] = [];
-
-export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): ThreadLive {
+export function selectThreadRun(snapshot: StreamSnapshot, threadId: string): ThreadRunState {
   const live = snapshot.streamingByThread[threadId];
   const doing = live && runningCallsText(live.toolCalls);
   const movedRaw = snapshot.movedByThread[threadId];
   return {
-    live,
     activeRun: snapshot.activeRunsByThread[threadId],
     lastRun: snapshot.lastRunByThread[threadId],
     queuedRuns: snapshot.queuedRunsByThread[threadId],
     doing,
-    pendingSecrets: snapshot.pendingSecrets.filter((request) => request.threadId === threadId),
-    uis: snapshot.uisByThread[threadId] ?? EMPTY_UIS,
     ...(movedRaw && { moved: { from: movedRaw.from, to: movedRaw.to, back: movedRaw.back } }),
   };
 }
 
-const NO_THREAD: ThreadLive = { pendingSecrets: [], uis: EMPTY_UIS };
+export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): ThreadLive {
+  const runState = selectThreadRun(snapshot, threadId);
+  const secrets = snapshot.pendingSecrets.filter((request) => request.threadId === threadId);
+  return {
+    live: snapshot.streamingByThread[threadId],
+    ...runState,
+    pendingSecrets: secrets.length ? secrets : EMPTY_SECRETS,
+    uis: snapshot.uisByThread[threadId] ?? EMPTY_UIS,
+  };
+}
+
+const NO_THREAD: ThreadLive = { pendingSecrets: EMPTY_SECRETS, uis: EMPTY_UIS };
+const NO_THREAD_RUN: ThreadRunState = {};
 
 /** Reads one thread's live view, returning the same object until something in that thread changes. */
 export function threadLiveReader(store: Pick<HelmStreamStore, "getSnapshot">, threadId: string | undefined): () => ThreadLive {
@@ -756,27 +1240,114 @@ export function threadLiveReader(store: Pick<HelmStreamStore, "getSnapshot">, th
     if (snapshot === seen) return view;
     seen = snapshot;
     const next = selectThreadLive(snapshot, threadId);
-    const sameSecrets = next.pendingSecrets.length === view.pendingSecrets.length
-      && (next.pendingSecrets.every((req, i) => req === view.pendingSecrets[i])
-        || JSON.stringify(next.pendingSecrets) === JSON.stringify(view.pendingSecrets));
-    const sameMoved = next.moved?.from === view.moved?.from
-      && next.moved?.to === view.moved?.to
-      && next.moved?.back === view.moved?.back;
-    const stabilized: ThreadLive = {
-      ...next,
+    const sameSecrets = sameValue(view.pendingSecrets, next.pendingSecrets);
+    const sameMoved = sameValue(view.moved, next.moved);
+    const sameDoing = sameValue(view.doing, next.doing);
+    const sameActive = sameValue(view.activeRun, next.activeRun);
+    const sameLast = sameValue(view.lastRun, next.lastRun);
+    const sameQueued = sameValue(view.queuedRuns, next.queuedRuns);
+    if (
+      next.live === view.live
+      && next.uis === view.uis
+      && sameSecrets
+      && sameMoved
+      && sameDoing
+      && sameActive
+      && sameLast
+      && sameQueued
+    ) {
+      return view;
+    }
+    view = {
+      live: next.live,
+      activeRun: sameActive ? view.activeRun : next.activeRun,
+      lastRun: sameLast ? view.lastRun : next.lastRun,
+      queuedRuns: sameQueued ? view.queuedRuns : next.queuedRuns,
+      doing: sameDoing ? view.doing : next.doing,
       pendingSecrets: sameSecrets ? view.pendingSecrets : next.pendingSecrets,
+      uis: next.uis,
       ...(sameMoved ? (view.moved ? { moved: view.moved } : {}) : next.moved ? { moved: next.moved } : {}),
     };
-    // Streamed text and inline UIs can be large and keep object identity unless changed.
-    // The rest comes fresh from each summary refresh, so compare by value to avoid needless re-renders.
-    const same = stabilized.live === view.live
-      && stabilized.uis === view.uis
-      && stabilized.pendingSecrets === view.pendingSecrets
-      && stabilized.moved === view.moved
-      && JSON.stringify({ ...stabilized, live: undefined, uis: undefined, pendingSecrets: undefined, moved: undefined })
-        === JSON.stringify({ ...view, live: undefined, uis: undefined, pendingSecrets: undefined, moved: undefined });
-    if (!same) view = stabilized;
     return view;
+  };
+}
+
+/** Reads one thread's run/activity state (excluding streamed text), keeping object identity until it changes. */
+export function threadRunReader(store: Pick<HelmStreamStore, "getSnapshot">, threadId: string | undefined): () => ThreadRunState {
+  if (!threadId) return () => NO_THREAD_RUN;
+  let seen: StreamSnapshot | undefined;
+  let view = NO_THREAD_RUN;
+  return () => {
+    const snapshot = store.getSnapshot();
+    if (snapshot === seen) return view;
+    seen = snapshot;
+    const next = selectThreadRun(snapshot, threadId);
+    const sameActive = sameValue(view.activeRun, next.activeRun);
+    const sameLast = sameValue(view.lastRun, next.lastRun);
+    const sameQueued = sameValue(view.queuedRuns, next.queuedRuns);
+    const sameDoing = sameValue(view.doing, next.doing);
+    const sameMoved = sameValue(view.moved, next.moved);
+    if (sameActive && sameLast && sameQueued && sameDoing && sameMoved) return view;
+    view = {
+      activeRun: sameActive ? view.activeRun : next.activeRun,
+      lastRun: sameLast ? view.lastRun : next.lastRun,
+      queuedRuns: sameQueued ? view.queuedRuns : next.queuedRuns,
+      doing: sameDoing ? view.doing : next.doing,
+      ...(sameMoved ? (view.moved ? { moved: view.moved } : {}) : next.moved ? { moved: next.moved } : {}),
+    };
+    return view;
+  };
+}
+
+/** Reads pending secret requests for one thread only, keeping array identity until that thread's secrets change. */
+export function threadSecretsReader(store: Pick<HelmStreamStore, "getSnapshot">, threadId: string | undefined): () => readonly SecretRequest[] {
+  if (!threadId) return () => EMPTY_SECRETS;
+  let seen: readonly SecretRequest[] | undefined;
+  let cached: readonly SecretRequest[] = EMPTY_SECRETS;
+  return () => {
+    const all = store.getSnapshot().pendingSecrets;
+    if (all === seen) return cached;
+    seen = all;
+    const next = all.filter((request) => request.threadId === threadId);
+    if (next.length === 0) {
+      cached = EMPTY_SECRETS;
+    } else if (!sameValue(cached, next)) {
+      cached = next;
+    }
+    return cached;
+  };
+}
+
+/** Reads ordered thread ids for one list status, keeping array identity when row contents change without changing order. */
+export function threadIdsReader(
+  store: Pick<HelmStreamStore, "getSnapshot">,
+  status: ThreadStatus,
+): () => { ids: readonly ThreadId[]; more: boolean; loaded: boolean; error?: { message: string } } {
+  const EMPTY_IDS: readonly ThreadId[] = [];
+  let seenList: ThreadList | undefined;
+  let seenError: { message: string } | undefined;
+  let cached: { ids: readonly ThreadId[]; more: boolean; loaded: boolean; error?: { message: string } } = {
+    ids: EMPTY_IDS,
+    more: false,
+    loaded: false,
+    error: undefined,
+  };
+  return () => {
+    const snapshot = store.getSnapshot();
+    const list = snapshot.threads[status];
+    const error = snapshot.threadsError;
+    if (list === seenList && error === seenError) return cached;
+    seenList = list;
+    seenError = error;
+    const rawIds = list ? list.items.map((thread) => thread.id) : EMPTY_IDS;
+    const ids = reconcileStrings(cached.ids, rawIds);
+    const more = list?.more ?? false;
+    const loaded = list !== undefined;
+    if (ids === cached.ids && more === cached.more && loaded === cached.loaded && error === cached.error) {
+      return cached;
+    }
+    cached = { ids, more, loaded, error };
+    return cached;
   };
 }
 
@@ -787,17 +1358,19 @@ export function useStreamSnapshot(store: HelmStreamStore): StreamSnapshot {
 }
 
 export function useThreadLive(store: HelmStreamStore, threadId: string | undefined): ThreadLive {
+  const subscribe = useMemo(() => (listener: () => void) => store.subscribeThreadLive(threadId, listener), [store, threadId]);
   const read = useMemo(() => threadLiveReader(store, threadId), [store, threadId]);
-  return useSyncExternalStore(store.subscribe, read, read);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 export function useBadges(store: HelmStreamStore): Badges {
-  return useStreamSnapshot(store).badges;
+  const read = useMemo(() => () => store.getSnapshot().badges, [store]);
+  return useSyncExternalStore(store.subscribeBadges, read, read);
 }
 
 function withComputers(state: StreamSnapshot, computers: readonly RunComputer[]): StreamSnapshot {
-  const awayPods = computers.filter((computer) => !computer.online).map((computer) => computer.podId);
-  return awayPods.join() === state.awayPods.join() ? state : { ...state, awayPods };
+  const nextAway = reconcileStrings(state.awayPods, computers.filter((computer) => !computer.online).map((computer) => computer.podId));
+  return nextAway === state.awayPods ? state : { ...state, awayPods: nextAway };
 }
 
 /** Why nothing happens in this run right now: waiting for the Hub (`run.checking`), for any able computer (`NOBODY`), or for a computer that is away. */

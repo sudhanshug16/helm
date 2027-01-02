@@ -182,6 +182,7 @@ test("an open chat follows its own thread and ignores text streaming into others
   expect(chat.renders()).toBe(0);
 
   await act(async () => open(other.threadId));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 65)); });
   expect(chat.text()).toBe("xxxxxxxxxxx undefined undefined undefined 0");
   await act(async () => open(mine.threadId));
   expect(chat.text()).toBe("Hello running running Running ls 1");

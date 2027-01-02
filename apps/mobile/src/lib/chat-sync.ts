@@ -4,7 +4,9 @@ import { PodRpcError, type PodClient } from "./pod-client";
 import type { StreamPod } from "./stream-store";
 import { TOOL_BUDGET_CHARS, TOOL_PREVIEW_REQUEST_CHARS, messagePage } from "./tool-preview";
 
-type SyncPod = Pick<PodClient, "getSnapshot" | "subscribe" | "onEvent" | "rpc" | "callSystem">;
+type SyncPod = Pick<PodClient, "getSnapshot" | "subscribe" | "onEvent" | "rpc" | "callSystem"> & {
+  subscribeState?: PodClient["subscribeState"];
+};
 /** Read chats whose messages are downloaded ahead, so they open offline too. Unread ones always are. */
 const RECENT_CHATS = 20;
 /** How long the phone waits for pods to catch up with it, before it takes what they have: see `pull`. */
@@ -35,6 +37,7 @@ export class ChatSync implements StreamPod {
 
   getSnapshot = () => this.pod.getSnapshot();
   subscribe = (listener: () => void) => this.pod.subscribe(listener);
+  subscribeState = (listener: () => void) => (this.pod.subscribeState ? this.pod.subscribeState(listener) : this.pod.subscribe(listener));
   onEvent = (listener: (event: HelmStreamEvent) => void) => this.pod.onEvent(listener);
   /** Every message that reaches the phone: a pod sends no event for one that came to it in a large batch, but the next sync brings it. */
   onMessages = (listener: (messages: readonly ThreadMessage[]) => void) => {
@@ -44,6 +47,13 @@ export class ChatSync implements StreamPod {
       this.messageListeners.delete(listener);
       off();
     };
+  };
+  /** Messages arriving for one specific thread only (ignores activity in other chats). */
+  onThreadMessages = (threadId: string, listener: (messages: readonly ThreadMessage[]) => void) => {
+    return this.onMessages((messages) => {
+      const matched = messages.filter((message) => message.threadId === threadId);
+      if (matched.length) listener(matched);
+    });
   };
   callSystem: PodClient["callSystem"] = (method, input, signal) => this.pod.callSystem(method, input, signal);
 
