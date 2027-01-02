@@ -8,7 +8,7 @@ const AsyncStorage = (await import("@react-native-async-storage/async-storage"))
 const SecureStore = await import("expo-secure-store");
 const { ChatStore } = await import("../lib/chat-store");
 const { ChatOutbox } = await import("../lib/outbox");
-const { clearAllDrafts, getDraft, setDraft } = await import("../lib/drafts");
+const { clearAllDrafts, getDraft, hydrateMobileDrafts, setDraft } = await import("../lib/drafts");
 const { purgeMobileCompanyData, remoteSignOutNotice } = await import("../lib/company-data");
 const { PENDING_PURGE_KEY, PodClient, podTokenKey } = await import("../lib/pod-client");
 
@@ -509,5 +509,32 @@ describe("Round 15 mobile security — mesh isolation, remote sign-out notice, h
     expect(client.getSnapshot().url).toBe(urlB);
     expect(streamTouched).toBe(false);
     expect(bridgeTouched).toBe(false);
+  });
+
+  test("what an older app kept: drafts follow to the connected computer, chats are downloaded again, unsent messages stay, and a sign-out leaves nothing", async () => {
+    const sql = openSql();
+    sql.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, status TEXT NOT NULL, unread INTEGER NOT NULL, updated_at TEXT NOT NULL, paged INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+      INSERT INTO threads VALUES ('thr_old', 'active', 0, '2027-01-01', 1, '{}');
+      INSERT INTO messages VALUES ('msg_old', 'thr_old', '2027-01-01', '{"content":"private"}');
+      INSERT INTO meta VALUES ('cursor', '{"pod_a":7}');`);
+    sql.run("INSERT INTO outbox VALUES (?, ?)", ["msg_wait", JSON.stringify({ id: "msg_wait", threadId: "thr_old", content: "Waits", files: [], createdAt: "2027-01-01", state: "waiting" })]);
+    await AsyncStorage.setItem("helm.draft.chat:thr_old", "Half written");
+
+    const store = new ChatStore(sql);
+    expect(sql.all("SELECT * FROM messages")).toEqual([]);
+    expect(store.cursor()).toBeUndefined();
+    expect(store.outbox()).toHaveLength(1);
+
+    const client = new PodClient();
+    client.onPurgeCompanyData = (reason, podUrl, meshKey) => purgeMobileCompanyData({ reason, podUrl, meshKey, pod: client, chats: store });
+    await client.addPod("http://100.64.0.41:4242", "hp_x", "Mac", true);
+    await hydrateMobileDrafts();
+    expect(getDraft("chat:thr_old")).toBe("Half written");
+    await client.removePod("http://100.64.0.41:4242");
+    expect(getDraft("chat:thr_old")).toBeUndefined();
+    expect([...storage.keys()].filter((key) => key.startsWith("helm.draft"))).toEqual([]);
   });
 });

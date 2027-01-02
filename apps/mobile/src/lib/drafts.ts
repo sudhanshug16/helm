@@ -131,6 +131,11 @@ export function setActiveDraftScope(scope: string): void {
   const next = scope.trim();
   if (next === activeDraftScope) return;
   activeDraftScope = next;
+  // What was written before any computer was connected belongs to the first one.
+  if (next && !scopeRedirects.has("")) {
+    scopeRedirects.set("", next);
+    moveInMemoryDraftScope("", next);
+  }
   for (const key of [...listeners.keys()]) emit(key);
 }
 
@@ -140,11 +145,10 @@ export function getActiveDraftScope(): string {
 }
 
 function moveInMemoryDraftScope(fromScope: string, toScope: string): void {
-  const prefix = `${fromScope}${SCOPE_SEP}`;
   const movedKeys = new Set<string>();
   for (const [stored, value] of [...drafts.entries()]) {
-    if (!stored.startsWith(prefix)) continue;
-    const rawKey = stored.slice(prefix.length);
+    const { scope, key: rawKey } = splitScopedKey(stored);
+    if (scope !== fromScope) continue;
     const nextStored = scopedKey(rawKey, toScope);
     const owner = draftOwners.get(stored);
     drafts.delete(stored);

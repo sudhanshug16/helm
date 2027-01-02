@@ -351,38 +351,6 @@ test("Chat list hides child handoff threads, groups Needs you first, and strips 
   expect(text.indexOf("Reconcile Q4 billing")).toBeLessThan(text.indexOf("Morning brief"));
 });
 
-test("pre-existing phone SQLite database (no chat_uis table, no message order) loads cleanly", () => {
-  const sql = openSql();
-  // Simulate pre-C3 phone database schema before `chat_uis` existed.
-  sql.exec(`
-    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE threads (id TEXT PRIMARY KEY, status TEXT NOT NULL, unread INTEGER NOT NULL, updated_at TEXT NOT NULL, paged INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL);
-    CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, json TEXT NOT NULL);
-    CREATE TABLE runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, json TEXT NOT NULL);
-    CREATE TABLE outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL);
-  `);
-  const legacyThread = threadFixture({ title: "Legacy chat" });
-  const legacyMsg = messageFixture({
-    threadId: legacyThread.id,
-    authorType: "owner",
-    content: "[Browser Tab #1 (Docs): Guide — https://docs.example.com]\n\nLegacy question",
-  });
-  // Ensure `order` is absent like v0.2.25 rows.
-  delete (legacyMsg as { order?: unknown }).order;
-  sql.run("INSERT INTO threads (id, status, unread, updated_at, paged, json) VALUES (?, ?, ?, ?, ?, ?)",
-    [legacyThread.id, "active", 0, legacyThread.updatedAt, 1, JSON.stringify(legacyThread)]);
-  sql.run("INSERT INTO messages (id, thread_id, created_at, json) VALUES (?, ?, ?, ?)",
-    [legacyMsg.id, legacyThread.id, legacyMsg.createdAt, JSON.stringify(legacyMsg)]);
-
-  const store = new ChatStore(sql);
-  expect(store.durable).toBe(true);
-  expect(store.thread(legacyThread.id)?.title).toBe("Legacy chat");
-  expect(store.messages(legacyThread.id)).toHaveLength(1);
-  expect(store.messages(legacyThread.id)[0]!.content).toContain("Legacy question");
-  expect(store.uis(legacyThread.id)).toEqual([]);
-  sql.close();
-});
-
 test("long chat streaming benchmark: 0 historical Markdown re-parses per streamed word", async () => {
   const threadId = newId("thread") as ThreadId;
   const run = runFixture({ threadId, status: "running" });

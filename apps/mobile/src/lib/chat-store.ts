@@ -76,13 +76,12 @@ export class ChatStore {
     try {
       const runCols = file.all<{ name: string }>("PRAGMA table_info(runs)");
       if (runCols.length && !runCols.some((col) => col.name === "id")) file.exec("DROP TABLE runs");
-      file.exec(SCHEMA);
-      for (const table of ["threads", "messages", "runs", "chat_uis"] as const) {
-        const cols = file.all<{ name: string }>(`PRAGMA table_info(${table})`);
-        if (cols.length && !cols.some((col) => col.name === "mesh_key")) {
-          file.exec(`ALTER TABLE ${table} ADD COLUMN mesh_key TEXT NOT NULL DEFAULT ''`);
-        }
+      // Chats kept before they belonged to a mesh: nobody could clear them at a sign-out. They are downloaded again.
+      const threadCols = file.all<{ name: string }>("PRAGMA table_info(threads)");
+      if (threadCols.length && !threadCols.some((col) => col.name === "mesh_key")) {
+        for (const table of ["threads", "messages", "runs", "chat_uis", "meta"]) file.exec(`DROP TABLE IF EXISTS ${table}`);
       }
+      file.exec(SCHEMA);
       const oldest = new Date(now - KEEP_DAYS * 86_400_000).toISOString();
       file.run("DELETE FROM messages WHERE created_at < ?", [oldest]);
       // A chat keeps its newest run, whatever its age.
