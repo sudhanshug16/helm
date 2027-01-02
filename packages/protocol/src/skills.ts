@@ -87,7 +87,7 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillTemplate[] = [
   {
     slug: "general",
     title: "General background task",
-    description: "Default background worker: complete a self-contained brief and report back.",
+    description: "Handles a task in the background and reports back when done.",
     defaultEffort: "high",
     body: [
       "# General background task",
@@ -101,7 +101,7 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillTemplate[] = [
   {
     slug: "builder",
     title: "Build and verify",
-    description: "Build, change, or fix code or configuration, then verify it and report checks.",
+    description: "Makes changes to apps, code, or settings and checks that they work.",
     defaultEffort: "high",
     body: [
       "# Build and verify",
@@ -115,7 +115,7 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillTemplate[] = [
   {
     slug: "browser",
     title: "Browser worker",
-    description: "Browser-only worker: read or drive web tabs and report observations with sources.",
+    description: "Reads or uses web pages in your browser and reports what it finds.",
     defaultEffort: "low",
     scopeTools: ["helm_browser_*", "skill_read"],
     body: [
