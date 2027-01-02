@@ -257,7 +257,7 @@ describe("Phone company data cleanup", () => {
     await saveChangeThreadId(appId, pageId, threadId);
     chats.saveUis([{ ...ui, threadId }]);
     streamStore.handle({ type: "message.ui", ui: { ...ui, threadId } });
-    await dom.mount(<MarkdownText text="Company secret paragraph" cached />);
+    await dom.mount(<MarkdownText text="Company **secret** paragraph" cached />);
     await dom.unmount();
 
     expect([...storage.keys()].some((k) => k.startsWith("helm.apps.cache.v1."))).toBe(true);

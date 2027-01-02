@@ -25,7 +25,7 @@ setDefaultTimeout(30_000);
 const { default: AppsScreen } = await import("../../app/(tabs)/apps");
 const { default: AppInUseScreen } = await import("../../app/app/[id]");
 const { default: CompanySettingsScreen } = await import("../../app/company");
-const { default: DeviceScreen } = await import("../../app/(tabs)/device");
+const { default: DeviceScreen } = await import("../../app/settings");
 const { UiPart } = await import("../components/chat/UiPart");
 const { HistorySheet } = await import("../components/apps/HistorySheet");
 const { ShareAppSheet } = await import("../components/apps/ShareAppSheet");
@@ -871,10 +871,10 @@ test("Company settings screen renders first steps, items, what's new, approvals,
   pod.start();
   await until(() => pod.getSnapshot().state === "online");
 
-  // Device (Settings) tab shows the Company card
+  // Settings screen shows the flat Company row
   screen = await openScreen(createElement(DeviceScreen));
   await until(() => screen!.text().includes("Company"));
-  expect(screen.text()).toContain("Shared apps, what you changed, updates & go back");
+  expect(screen.labelled("Company").length).toBeGreaterThan(0);
   await screen.close();
 
   // Company screen renders everything

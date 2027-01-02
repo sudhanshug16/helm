@@ -1,15 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import type { ComponentId, QueryId, StudioFiltersComponent } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { Button, Chip, ModalSheet, useUi } from "../ui";
-import { CloseIcon, SearchIcon } from "../Icons";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Button, Field, Icon, Sheet, Text } from "../kit";
 import { searchA11yLabel, searchPlaceholder, type InputValues, type MobileAppHost } from "./types";
 
 /**
  * Phone-native search & filters bar:
- * - If the filter group has a text field, puts a thumb-friendly search box right on the page.
- * - All filters open in a clean bottom sheet ("Filters") with an active-count pill and 1-tap removable chips.
+ * - If the filter group has a text field, puts a clean flat search field right on the page.
+ * - All filters open in a shared bottom Sheet ("Filters") with active count and 1-tap removable pills.
  */
 export function FiltersPart({
   host,
@@ -20,12 +19,10 @@ export function FiltersPart({
   cid: ComponentId;
   component: StudioFiltersComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const current = host.inputs(cid);
   const [open, setOpen] = useState(false);
   const [draft, showDraft] = useState<Record<string, string>>({});
-  // What is typed, at once: "search" right after the last letter comes before the screen is drawn again.
   const typed = useRef<Record<string, string>>({});
   const setDraft = (next: Record<string, string>) => {
     typed.current = next;
@@ -33,14 +30,12 @@ export function FiltersPart({
   };
   const type = (key: string, text: string) => setDraft({ ...typed.current, [key]: text });
 
-  // Pick the first text field for inline quick search so the person can search without opening a sheet.
   const searchField = useMemo(
     () => component.fields.find((f) => f.input === "text"),
     [component.fields],
   );
   const sheetFields = component.fields;
 
-  // Discover sortable columns from any table on this page so Sort lives inside the Filters sheet.
   const pageSortTarget = useMemo(() => {
     const page = host.doc.pages[host.entry.pageId];
     if (!page) return undefined;
@@ -136,133 +131,190 @@ export function FiltersPart({
       ? `Filters (${activeEntries.length})`
       : "Filters";
 
+  const pillOption = (label: string, selected: boolean, onPress: () => void, disabled = false) => (
+    <Pressable
+      key={label}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected, disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.pill,
+        {
+          backgroundColor: selected ? c.primary : pressed ? c.press : c.surface,
+          borderRadius: radius.sm,
+          opacity: disabled ? 0.45 : 1,
+        },
+      ]}
+    >
+      <Text variant="meta" weight="medium" tone={selected ? "primaryInk" : "muted"}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+
   return (
-    <View style={{ gap: 8 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+    <View style={styles.wrap}>
+      <View style={styles.bar}>
         {searchField ? (
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 44 }}>
-            <SearchIcon size={15} color={c.muted} />
-            <TextInput
-              value={draft[searchField.key] ?? ""}
-              onChangeText={(text) => type(searchField.key, text)}
-              placeholder={searchPlaceholder(searchField.label)}
-              placeholderTextColor={c.muted}
-              returnKeyType="search"
-              autoCapitalize="none"
-              autoCorrect={false}
-              onSubmitEditing={() => commitValues(typed.current)}
-              onBlur={() => commitValues(typed.current)}
-              accessibilityLabel={searchA11yLabel(searchField.label)}
-              style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 15, paddingVertical: 7 }}
-            />
-            {draft[searchField.key] ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Clear ${searchField.label}`}
-                hitSlop={6}
-                onPress={() => removeOne(searchField.key)}
-                style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
-              >
-                <CloseIcon size={14} color={c.muted} />
-              </Pressable>
-            ) : null}
-          </View>
+          <Field
+            value={draft[searchField.key] ?? ""}
+            onChangeText={(text) => type(searchField.key, text)}
+            placeholder={searchPlaceholder(searchField.label)}
+            returnKeyType="search"
+            autoCapitalize="none"
+            autoCorrect={false}
+            onSubmitEditing={() => commitValues(typed.current)}
+            onBlur={() => commitValues(typed.current)}
+            accessibilityLabel={searchA11yLabel(searchField.label)}
+            leading={<Icon name="search" size={16} color={c.subtle} />}
+            onClear={() => removeOne(searchField.key)}
+            containerStyle={styles.flex1}
+          />
         ) : null}
 
         {sheetFields.length > (searchField ? 1 : 0) || Boolean(pageSortTarget) ? (
           <Button
             label={filterButtonLabel}
-            tone={nonSearchActiveCount > 0 || (!searchField && activeEntries.length > 0) ? "accent" : "normal"}
+            tone={nonSearchActiveCount > 0 || (!searchField && activeEntries.length > 0) ? "accent" : "secondary"}
             onPress={() => setOpen(true)}
             accessibilityLabel="Open filters"
-            style={{ flexShrink: 0 }}
+            style={styles.filterBtn}
           />
         ) : null}
       </View>
 
       {activeEntries.length > 0 ? (
-        <View style={s.actions}>
+        <View style={styles.pillRow}>
           {activeEntries.map(({ field, display }) => (
-            <Chip
+            <Pressable
               key={field.key}
-              label={`${field.label}: ${display} ✕`}
-              tone="accent"
-              selected
+              accessibilityRole="button"
+              accessibilityLabel={`${field.label}: ${display} ✕`}
               onPress={() => removeOne(field.key)}
-            />
+              style={[styles.activePill, { backgroundColor: c.accentSoft, borderRadius: radius.sm }]}
+            >
+              <Text variant="caption" weight="medium" tone="accent">
+                {field.label}: {display}
+              </Text>
+              <Icon name="close" size={12} color={c.accent} />
+            </Pressable>
           ))}
           {activeEntries.length > 1 ? (
-            <Chip label="Clear all" onPress={clearAll} />
+            <Button size="sm" tone="ghost" label="Clear all" onPress={clearAll} />
           ) : null}
         </View>
       ) : null}
 
-      <ModalSheet
-        visible={open}
+      <Sheet
+        open={open}
         onClose={() => setOpen(false)}
         title="Filters"
         footer={
-          <View style={[s.actions, { justifyContent: "space-between" }]}>
-            <Button label="Clear all" disabled={Object.values(draft).every((v) => !v)} onPress={clearAll} />
+          <View style={styles.footerRow}>
+            <Button label="Clear all" tone="ghost" disabled={Object.values(draft).every((v) => !v)} onPress={clearAll} />
             <Button tone="primary" label="Show results" onPress={applySheet} />
           </View>
         }
       >
         {sheetFields.map((field) => (
-          <View key={field.key} style={{ gap: 6 }}>
-            <Text style={s.label}>{field.label}</Text>
+          <View key={field.key} style={styles.fieldGroup}>
             {field.input === "select" ? (
-              <View style={s.actions}>
-                {(field.options ?? []).map((option) => {
-                  const selected = draft[field.key] === String(option.value);
-                  return (
-                    <Chip
-                      key={String(option.value)}
-                      label={option.label}
-                      selected={selected}
-                      onPress={() =>
-                        type(field.key, selected ? "" : String(option.value))
-                      }
-                    />
-                  );
-                })}
-              </View>
+              <>
+                <Text variant="meta" weight="medium" tone="muted">{field.label}</Text>
+                <View style={styles.pillRow}>
+                  {(field.options ?? []).map((option) => {
+                    const selected = draft[field.key] === String(option.value);
+                    return pillOption(option.label, selected, () =>
+                      type(field.key, selected ? "" : String(option.value)),
+                    );
+                  })}
+                </View>
+              </>
             ) : (
-              <TextInput
+              <Field
+                label={field.label}
                 value={draft[field.key] ?? ""}
                 onChangeText={(text) => type(field.key, text)}
                 placeholder={field.input === "date" ? "YYYY-MM-DD" : field.label}
-                placeholderTextColor={c.muted}
                 keyboardType={field.input === "number" ? "decimal-pad" : "default"}
                 autoCapitalize="none"
                 autoCorrect={false}
                 returnKeyType="done"
-                style={s.input}
                 accessibilityLabel={field.label}
               />
             )}
           </View>
         ))}
+
         {pageSortTarget ? (
-          <View style={[s.divider, { gap: 6, paddingTop: 10 }]}>
-            <Text style={s.label}>Sort by</Text>
-            <View style={s.actions}>
+          <View style={[styles.sortGroup, { borderTopColor: c.line }]}>
+            <Text variant="meta" weight="medium" tone="muted">Sort by</Text>
+            <View style={styles.pillRow}>
               {pageSortTarget.columns.map((col) => {
                 const isSelected = activeSort?.field === col.field;
-                return (
-                  <Chip
-                    key={col.field}
-                    label={`${col.label}${isSelected ? (activeSort?.dir === "asc" ? " ↑" : " ↓") : ""}`}
-                    selected={isSelected}
-                    disabled={host.offline}
-                    onPress={() => host.setSort(pageSortTarget.queryId, col.field)}
-                  />
+                return pillOption(
+                  `${col.label}${isSelected ? (activeSort?.dir === "asc" ? " ↑" : " ↓") : ""}`,
+                  isSelected,
+                  () => host.setSort(pageSortTarget.queryId, col.field),
+                  host.offline,
                 );
               })}
             </View>
           </View>
         ) : null}
-      </ModalSheet>
+      </Sheet>
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  wrap: {
+    gap: space.sm,
+  },
+  bar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+  },
+  filterBtn: {
+    flexShrink: 0,
+  },
+  pillRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  pill: {
+    minHeight: 36,
+    paddingHorizontal: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  activePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 32,
+    paddingHorizontal: 10,
+  },
+  fieldGroup: {
+    gap: space.xs,
+  },
+  sortGroup: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: space.md,
+    gap: space.xs,
+  },
+  footerRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: space.sm,
+  },
+});

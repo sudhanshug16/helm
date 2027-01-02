@@ -7,6 +7,7 @@ import {
   type RpcInput, type RpcMethod, type RpcOutput, type SyncCursor, type TaskId,
 } from "@helm/protocol";
 import { getPhoneDeviceName, getPhoneIdentity } from "./device-name";
+import { reconcileArray, sameValue } from "./equality";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
 import { covers, freshest } from "./pod-choice";
 import { purgeMobileCompanyData, type MobileCompanyPurgeReason } from "./company-data";
@@ -223,6 +224,7 @@ export class PodClient {
   private nextId = 0;
   private cache = new Map<string, unknown>();
   private listeners = new Set<() => void>();
+  private stateListeners = new Set<() => void>();
   private events = new Set<(event: HelmStreamEvent) => void>();
   private queue: PendingTask[] = [];
   /** Session whose flush is running. */
@@ -264,6 +266,11 @@ export class PodClient {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
+  /** Runs only when `getSnapshot()` actually changed, never on unchanged 15 s health polls. */
+  subscribeState = (listener: () => void) => {
+    this.stateListeners.add(listener);
+    return () => { this.stateListeners.delete(listener); };
+  };
   onEvent = (listener: (event: HelmStreamEvent) => void) => {
     this.events.add(listener);
     return () => { this.events.delete(listener); };
@@ -280,12 +287,18 @@ export class PodClient {
   private update(snapshot: Partial<PodSnapshot>) {
     const next = { ...this.snapshot, ...snapshot };
     // Every screen reads the snapshot: keep the object when nothing in it changed, so they do not re-render.
-    if (JSON.stringify(next) !== JSON.stringify(this.snapshot)) this.snapshot = next;
+    const changed = !sameValue(next, this.snapshot);
+    if (changed) {
+      this.snapshot = next;
+      this.stateListeners.forEach((listener) => listener());
+    }
     this.listeners.forEach((listener) => listener());
   }
 
   private setQueue(queue: PendingTask[]) {
-    this.queue = queue;
+    const reconciled = reconcileArray(this.queue, queue, (entry) => entry.id);
+    if (reconciled === this.queue) return;
+    this.queue = reconciled;
     this.queueListeners.forEach((listener) => listener());
   }
 
@@ -302,7 +315,9 @@ export class PodClient {
   /* ---------------------------------------------------------------------- */
 
   private setPods(pods: SavedPod[]) {
-    this.pods = pods;
+    const reconciled = reconcileArray(this.pods, pods, (entry) => entry.url);
+    if (reconciled === this.pods) return;
+    this.pods = reconciled;
     this.podListeners.forEach((listener) => listener());
   }
 
@@ -870,7 +885,11 @@ export class PodClient {
     const params = parseRpcParams(method, input);
     const result = await this.postRpc(this.settings, method, params);
     const value = RpcMethods[method].output.parse(result) as RpcOutput<M>;
-    if (method.endsWith(".list") || method === "threads.messages") this.cache.set(JSON.stringify([method, input]), value);
+    if (method.endsWith(".list") || method === "threads.messages") {
+      const key = JSON.stringify([method, input]);
+      const prev = this.cache.get(key);
+      if (prev === undefined || !sameValue(prev, value)) this.cache.set(key, value);
+    }
     return value;
   }
 

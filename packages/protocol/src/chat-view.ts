@@ -2481,7 +2481,7 @@ export interface ChatPreview {
 }
 
 export interface ChatPreviewInput {
-  thread: Pick<Thread, "id" | "title" | "kind" | "status" | "taskId" | "unreadCount" | "firstQuestion" | "handoff" | "parentThreadId" | "createdAt" | "updatedAt">;
+  thread: Pick<Thread, "id" | "title" | "kind" | "status" | "taskId" | "unreadCount" | "firstQuestion" | "lastMessage" | "handoff" | "parentThreadId" | "createdAt" | "updatedAt">;
   task?: Pick<Task, "id" | "key" | "title" | "threadId">;
   messages?: readonly ThreadMessage[];
   firstOwnerMessage?: string;
@@ -2525,6 +2525,8 @@ export function chatPreview(input: ChatPreviewInput): ChatPreview {
   let line = "";
   if (latest) {
     line = cleanPreviewText(plainText(messageParts(latest, { uis }), { mode: "plain", redact: true })).slice(0, 140);
+  } else if (thread.lastMessage?.text) {
+    line = thread.lastMessage.text;
   } else if (thread.firstQuestion) {
     line = searchSnippet(thread.firstQuestion, [], 140);
   }

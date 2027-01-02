@@ -101,8 +101,8 @@ const row = (words: string, status = "Done") => screen.labelled(words, `, ${stat
 test("a closed row needs no values; opening one loads its whole message once", async () => {
   await openChat();
   await expandGroup("2 steps · 1 failed", () => row("Old first"));
-  expect(row("Old first").textContent).toBe("Old first  old input A▸");
-  expect(row("Old second", "Failed").textContent).toBe("Old second  old input BFailed▸");
+  expect(row("Old first").textContent).toBe("Old first  old input A");
+  expect(row("Old second", "Failed").textContent).toBe("Old second  old input BFailed");
   expect(sentOf("threads.message")).toEqual([]);
   let release!: () => void;
   respond = async (method, _params, send) => {
@@ -142,7 +142,7 @@ test("a failed load says so and can be retried", async () => {
   await expandGroup("2 steps · 1 failed", () => row("Old first"));
   respond = (method, _params, send) => method === "threads.message" ? Promise.reject(new Error("Network request failed")) : send();
   row("Old first").press!();
-  await shows("Could not load details: Network request failed");
+  await shows("Could not load details:");
   respond = (_method, _params, send) => send();
   screen.labelled("Retry")[0]!.press!();
   await shows("old output A");

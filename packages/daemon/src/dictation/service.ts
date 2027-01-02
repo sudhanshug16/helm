@@ -441,10 +441,10 @@ export class DictationService {
       providers,
       polishAvailable: !!chosenPolish,
       polishDetail: !config.polish
-        ? "Disabled (raw transcript)"
+        ? "Off — using your exact words"
         : chosenPolish
           ? `${chosenPolish.provider} · ${chosenPolish.model}${polishUrl ? ` · ${new URL(polishUrl).host} (${chosenPolish.apiKey ? "own key" : "no key"})` : ""}`
-          : "No LLM key configured — will return raw transcript",
+          : "No AI key set up — using your exact words",
     };
   }
 

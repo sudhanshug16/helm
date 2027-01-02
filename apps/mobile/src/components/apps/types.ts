@@ -5,8 +5,9 @@ import type {
 } from "@helm/protocol";
 import { detectMoneyField, formatDisplayNumber, readCurrencyFromRecord, readField, statusTone } from "@helm/protocol";
 import type { ThemeColors } from "../../lib/theme";
-import type { Tone } from "../ui";
 import { parseDate } from "../../lib/dates";
+
+export type BadgeTone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
 export type InputValues = Record<string, StudioInputValue>;
 export type RowId = string | number;
@@ -204,22 +205,22 @@ export function displayValue(
 }
 
 /** Shared status -> colour mapping across desktop, phone, chat views, and Hub. */
-export function badgeToneFor(value: unknown): Tone {
+export function badgeToneFor(value: unknown): BadgeTone {
   switch (statusTone(value)) {
-    case "ok": return "green";
-    case "bad": return "red";
-    case "warn": return "gold";
+    case "ok": return "ok";
+    case "bad": return "danger";
+    case "warn": return "warn";
     case "info": return "accent";
     default: return "neutral";
   }
 }
 
-export function toneOf(tone: StudioTone | undefined): Tone {
+export function toneOf(tone: StudioTone | undefined): BadgeTone {
   switch (tone) {
     case "accent": return "accent";
-    case "success": return "green";
-    case "warning": return "gold";
-    case "danger": return "red";
+    case "success": return "ok";
+    case "warning": return "warn";
+    case "danger": return "danger";
     default: return "neutral";
   }
 }
@@ -227,9 +228,9 @@ export function toneOf(tone: StudioTone | undefined): Tone {
 export function toneColor(c: ThemeColors, tone: StudioTone | undefined): string {
   switch (tone) {
     case "accent": return c.accent;
-    case "success": return c.green;
-    case "warning": return c.gold;
-    case "danger": return c.red;
+    case "success": return c.ok;
+    case "warning": return c.warn;
+    case "danger": return c.danger;
     default: return c.text;
   }
 }

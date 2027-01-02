@@ -1,14 +1,14 @@
 import { memo, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import {
   isHandoffActive, isTerminalRunStatus,
   type AgentRun, type SecretRequest, type Thread, type ThreadId,
 } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
-import { StatusDot } from "../ui";
+import { radius, space, useThemeColors } from "../../lib/theme";
+import { Icon, StatusDot, Text } from "../kit";
 
 /**
- * Active background child handoffs pinned above the composer (matching desktop's docked `BackgroundWork`).
+ * Active background child handoffs rendered quietly inside the feed footer (never as a boxed dock above composer).
  * Settled handoffs appear chronologically in the transcript via `timeline()`.
  */
 export const BackgroundWork = memo(function BackgroundWork({
@@ -40,10 +40,8 @@ export const BackgroundWork = memo(function BackgroundWork({
       accessibilityRole="summary"
       accessibilityLabel={`Background work, ${children.length} active`}
       style={{
-        borderRadius: 14,
-        borderWidth: 1,
-        borderColor: c.line,
-        backgroundColor: c.panel,
+        borderRadius: radius.sm,
+        backgroundColor: c.surface,
         overflow: "hidden",
       }}
     >
@@ -59,11 +57,11 @@ export const BackgroundWork = memo(function BackgroundWork({
           <View
             key={child.id}
             style={{
-              borderTopWidth: index === 0 ? 0 : 1,
+              borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
               borderTopColor: c.line,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: 8 }}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ expanded: isOpen }}
@@ -71,19 +69,19 @@ export const BackgroundWork = memo(function BackgroundWork({
                 onPress={() => setExpandedId(isOpen ? undefined : child.id)}
                 style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 7, minHeight: 28 }}
               >
-                <Text style={{ color: c.muted, fontSize: 11 }}>{isOpen ? "▾" : "▸"}</Text>
-                <StatusDot color={waiting ? c.gold : c.accent} size={7} pulse={!waiting} />
+                <Icon name={isOpen ? "chevron-down" : "chevron-right"} size={14} color={c.subtle} />
+                <StatusDot tone={waiting ? "warn" : "accent"} size={6} />
                 <View style={{ flex: 1, gap: 1 }}>
-                  <Text numberOfLines={1} style={{ color: c.text, fontSize: 13, fontWeight: "700" }}>
+                  <Text numberOfLines={1} variant="meta" weight="medium">
                     {child.title}
                   </Text>
                   {liveSummary && !isOpen ? (
-                    <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11.5 }}>
+                    <Text numberOfLines={1} variant="caption" tone="muted">
                       {liveSummary}
                     </Text>
                   ) : null}
                 </View>
-                <Text style={{ color: waiting ? c.gold : c.accent, fontSize: 11.5, fontWeight: "700" }}>
+                <Text variant="caption" weight="medium" tone={waiting ? "warn" : "accent"}>
                   {status}
                 </Text>
               </Pressable>
@@ -91,22 +89,20 @@ export const BackgroundWork = memo(function BackgroundWork({
                 accessibilityRole="button"
                 accessibilityLabel={`Open background chat ${child.title}`}
                 onPress={() => onOpenThread(child.id)}
+                hitSlop={6}
                 style={({ pressed }) => ({
-                  paddingHorizontal: 9,
-                  paddingVertical: 5,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: c.line,
-                  backgroundColor: c.panelAlt,
-                  opacity: pressed ? 0.7 : 1,
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: radius.sm,
+                  backgroundColor: pressed ? c.press : "transparent",
                 })}
               >
-                <Text style={{ color: c.text, fontSize: 11.5, fontWeight: "700" }}>Open ↗</Text>
+                <Text variant="caption" weight="medium" tone="accent">Open</Text>
               </Pressable>
             </View>
             {isOpen ? (
-              <View style={{ paddingHorizontal: 12, paddingBottom: 10, paddingTop: 2, gap: 6, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.bg }}>
-                <Text style={{ color: c.muted, fontSize: 12.5, lineHeight: 18 }}>
+              <View style={{ paddingHorizontal: space.md, paddingBottom: 10, paddingTop: 2 }}>
+                <Text variant="caption" tone="muted">
                   {liveSummary || (waiting ? "Waiting for your input in this background chat." : "Working in the background…")}
                 </Text>
               </View>

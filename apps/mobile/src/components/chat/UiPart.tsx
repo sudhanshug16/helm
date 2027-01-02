@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { Linking, Platform, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, View } from "react-native";
 import { useRouter, type Href } from "expo-router";
 import {
   CHAT_UI_MAX_HEIGHT,
@@ -18,7 +18,7 @@ import {
 import { parseDate } from "../../lib/dates";
 import { formatRemoteFieldValue, useFieldFormDraft, type DraftOwner } from "../../lib/drafts";
 import { errorText, useHelm } from "../../lib/helm";
-import { useTheme, type ThemeColors } from "../../lib/theme";
+import { radius, space, useTheme, type ThemeColors } from "../../lib/theme";
 import { MarkdownText } from "./MarkdownText";
 import {
   createViewDraftGate,
@@ -31,8 +31,9 @@ import {
   type ViewIssueGate,
   type ViewLinkGate,
 } from "./sandbox-gate";
-import { badgeToneFor, humanizeValue } from "../apps/types";
-import { Banner, Button, Chip, Feedback, ModalSheet, monoFont, useUi, type ButtonTone, type Tone } from "../ui";
+import { badgeToneFor, humanizeValue, type BadgeTone } from "../apps/types";
+import { AppBadge, AppNotice, AppOptionPill } from "../apps/AppPrimitives";
+import { Button, ErrorLine, Field, Icon, Sheet, Text, type ButtonTone } from "../kit";
 
 export type MobileUiActionOutcome = DaemonSystemOutput<"chats.uiAction">;
 export type MobileUiActionSummary = Extract<MobileUiActionOutcome, { status: "confirm_required" }>["summary"];
@@ -301,12 +302,12 @@ class MobileUiBoundary extends Component<{ onError: (msg: string) => void; child
 
 type Payload = Record<string, unknown>;
 
-function uiTone(tone?: AutomationUiTone): Tone {
+function uiTone(tone?: AutomationUiTone): BadgeTone {
   switch (tone) {
     case "accent": return "accent";
-    case "ok": return "green";
-    case "warn": return "gold";
-    case "danger": return "red";
+    case "ok": return "ok";
+    case "warn": return "warn";
+    case "danger": return "danger";
     default: return "neutral";
   }
 }
@@ -314,7 +315,7 @@ function uiTone(tone?: AutomationUiTone): Tone {
 function buttonTone(tone?: AutomationUiTone): ButtonTone {
   if (tone === "danger") return "danger";
   if (tone === "accent" || tone === "ok") return "primary";
-  return "normal";
+  return "secondary";
 }
 
 function formatCell(value: unknown, kind?: string): string {
@@ -348,10 +349,9 @@ interface NativeBlockCtx {
 }
 
 function NativeActionRow({ actions, ctx, payload }: { actions?: AutomationUiActionDef[]; ctx: NativeBlockCtx; payload?: (d: AutomationUiActionDef) => Payload | undefined }) {
-  const s = useUi();
   if (!actions?.length) return null;
   return (
-    <View style={s.actions}>
+    <View style={uiStyles.wrapRow}>
       {actions.map((def) => (
         <Button key={def.id} size="sm" tone={buttonTone(def.tone)} label={def.label} disabled={ctx.busy}
           onPress={() => ctx.onAction(def.action, payload?.(def) ?? def.payload)} />
@@ -361,7 +361,6 @@ function NativeActionRow({ actions, ctx, payload }: { actions?: AutomationUiActi
 }
 
 function NativeTableBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type: "table" }>; ctx: NativeBlockCtx }) {
-  const s = useUi();
   const { colors: c } = useTheme();
   const [page, setPage] = useState(0);
   const pageSize = 15;
@@ -372,51 +371,57 @@ function NativeTableBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { 
   const [first, ...rest] = block.columns;
 
   return (
-    <View style={{ gap: 8 }}>
+    <View style={uiStyles.smallGap}>
       {block.title ? (
-        <View style={s.spread}>
-          <Text style={[s.label, { fontSize: 14, flex: 1 }]}>{block.title}</Text>
-          {total > 0 ? <Text style={s.muted}>{total} {total === 1 ? "row" : "rows"}</Text> : null}
+        <View style={uiStyles.spread}>
+          <Text variant="body" weight="semibold" style={uiStyles.flex1}>{block.title}</Text>
+          {total > 0 ? <Text variant="caption" tone="muted" tabular>{total} {total === 1 ? "row" : "rows"}</Text> : null}
         </View>
       ) : null}
       {slice.length === 0 ? (
-        <View style={[s.panel, { padding: 12 }]}><Text style={s.muted}>{block.emptyMessage ?? "No rows."}</Text></View>
-      ) : slice.map((row, idx) => {
-        const key = `${String(row[block.rowIdKey] ?? "")}-${safePage}-${idx}`;
-        const inner = (pressed: boolean) => (
-          <View style={[s.panel, { padding: 12, gap: 6, backgroundColor: pressed ? c.panelAlt : c.panel }]}>
-            {first ? (
-              <View style={s.spread}>
-                <Text style={[s.label, { flex: 1, fontSize: 14 }]} numberOfLines={2}>{formatCell(row[first.key], first.kind)}</Text>
-                {block.detailAction ? <Text style={{ color: c.muted, fontSize: 16 }}>›</Text> : null}
+        <Text variant="meta" tone="muted">{block.emptyMessage ?? "No rows."}</Text>
+      ) : (
+        <View style={[uiStyles.hairlineList, { borderTopColor: c.line }]}>
+          {slice.map((row, idx) => {
+            const key = `${String(row[block.rowIdKey] ?? "")}-${safePage}-${idx}`;
+            const inner = (pressed: boolean) => (
+              <View style={[uiStyles.tableRow, { borderBottomColor: c.line, backgroundColor: pressed ? c.press : "transparent" }]}>
+                {first ? (
+                  <View style={uiStyles.spread}>
+                    <Text variant="body" weight="semibold" style={uiStyles.flex1} numberOfLines={2}>
+                      {formatCell(row[first.key], first.kind)}
+                    </Text>
+                    {block.detailAction ? <Icon name="chevron-right" size={15} color={c.subtle} /> : null}
+                  </View>
+                ) : null}
+                {rest.map((col) => {
+                  const text = formatCell(row[col.key], col.kind);
+                  const isNeg = col.kind === "number" && Number(row[col.key]) < 0;
+                  return (
+                    <View key={col.key} style={uiStyles.kvRow}>
+                      <Text variant="caption" tone="muted" numberOfLines={2} style={uiStyles.kvLabel}>{col.label}</Text>
+                      {col.kind === "badge" && text !== "—"
+                        ? <View style={uiStyles.kvVal}><AppBadge label={text} tone={badgeToneFor(row[col.key])} /></View>
+                        : <Text selectable variant="meta" mono={col.kind === "mono"} tone={isNeg ? "warn" : "default"} style={uiStyles.flex1}>{text}</Text>}
+                    </View>
+                  );
+                })}
+                <NativeActionRow actions={block.rowActions} ctx={ctx} payload={(def) => ({ ...def.payload, rowId: row[block.rowIdKey], row })} />
               </View>
-            ) : null}
-            {rest.map((col) => {
-              const text = formatCell(row[col.key], col.kind);
-              const isNeg = col.kind === "number" && Number(row[col.key]) < 0;
-              return (
-                <View key={col.key} style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
-                  <Text style={{ color: c.muted, fontSize: 12, width: "34%", maxWidth: 112, flexShrink: 0 }} numberOfLines={2}>{col.label}</Text>
-                  {col.kind === "badge" && text !== "—"
-                    ? <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start" }}><Chip label={text} tone={badgeToneFor(row[col.key])} selected /></View>
-                    : <Text selectable style={{ flex: 1, minWidth: 0, color: isNeg ? c.gold : c.text, fontSize: 13, fontFamily: col.kind === "mono" ? monoFont : undefined }}>{text}</Text>}
-                </View>
-              );
-            })}
-            <NativeActionRow actions={block.rowActions} ctx={ctx} payload={(def) => ({ ...def.payload, rowId: row[block.rowIdKey], row })} />
-          </View>
-        );
-        return block.detailAction ? (
-          <Pressable key={key} accessibilityRole="button" disabled={ctx.busy} onPress={() => ctx.onAction(block.detailAction!, row)}>
-            {({ pressed }) => inner(pressed)}
-          </Pressable>
-        ) : <View key={key}>{inner(false)}</View>;
-      })}
+            );
+            return block.detailAction ? (
+              <Pressable key={key} accessibilityRole="button" unstable_pressDelay={0} disabled={ctx.busy} onPress={() => ctx.onAction(block.detailAction!, row)}>
+                {({ pressed }) => inner(pressed)}
+              </Pressable>
+            ) : <View key={key}>{inner(false)}</View>;
+          })}
+        </View>
+      )}
       {pages > 1 ? (
-        <View style={[s.row, { justifyContent: "space-between" }]}>
-          <Button size="sm" label="‹ Prev" disabled={safePage <= 0} onPress={() => setPage((p) => Math.max(0, p - 1))} />
-          <Text style={s.muted}>Page {safePage + 1} of {pages}</Text>
-          <Button size="sm" label="Next ›" disabled={safePage >= pages - 1} onPress={() => setPage((p) => Math.min(pages - 1, p + 1))} />
+        <View style={uiStyles.spread}>
+          <Button size="sm" tone="secondary" label="‹ Prev" disabled={safePage <= 0} onPress={() => setPage((p) => Math.max(0, p - 1))} />
+          <Text variant="caption" tone="muted" tabular>Page {safePage + 1} of {pages}</Text>
+          <Button size="sm" tone="secondary" label="Next ›" disabled={safePage >= pages - 1} onPress={() => setPage((p) => Math.min(pages - 1, p + 1))} />
         </View>
       ) : null}
     </View>
@@ -424,7 +429,6 @@ function NativeTableBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { 
 }
 
 function NativeChartBlock({ block }: { block: Extract<AutomationUiBlock, { type: "chart" }> }) {
-  const s = useUi();
   const { colors: c } = useTheme();
   const points = block.data.flatMap((row) => {
     const raw = row[block.yKey];
@@ -433,28 +437,28 @@ function NativeChartBlock({ block }: { block: Extract<AutomationUiBlock, { type:
     return Number.isFinite(value) ? [{ label: formatCell(row[block.xKey]), value }] : [];
   });
   if (!points.length) {
-    return <View style={[s.panel, { padding: 12 }]}><Text style={s.muted}>{block.title ?? "No chart data."}</Text></View>;
+    return <Text variant="meta" tone="muted">{block.title ?? "No chart data."}</Text>;
   }
   const suffix = block.valueSuffix ?? "";
   const maxAbs = Math.max(1, ...points.map((p) => Math.abs(p.value)));
-  const colorFor = (v: number) => (v < 0 ? c.gold : c.accent); // colorblind-safe blue vs amber
+  const colorFor = (v: number) => (v < 0 ? c.warn : c.accent);
 
   return (
-    <View style={[s.panel, { padding: 12, gap: 8 }]}>
-      <View style={s.spread}>
-        {block.title ? <Text style={[s.label, { flex: 1 }]}>{block.title}</Text> : null}
-        <Text style={s.muted}>{points.length} {points.length === 1 ? "point" : "points"}</Text>
+    <View style={[uiStyles.innerSurface, { backgroundColor: c.canvas, borderRadius: radius.sm }]}>
+      <View style={uiStyles.spread}>
+        {block.title ? <Text variant="meta" weight="semibold" style={uiStyles.flex1}>{block.title}</Text> : null}
+        <Text variant="caption" tone="subtle" tabular>{points.length} {points.length === 1 ? "point" : "points"}</Text>
       </View>
       {points.slice(0, 30).map((point, i) => (
-        <View key={`${point.label}-${i}`} style={{ gap: 3 }}>
-          <View style={s.spread}>
-            <Text style={[s.muted, { flex: 1, fontSize: 12 }]} numberOfLines={1}>{point.label}</Text>
-            <Text style={{ color: point.value < 0 ? c.gold : c.text, fontSize: 12, fontWeight: "600" }}>
+        <View key={`${point.label}-${i}`} style={uiStyles.tightGap}>
+          <View style={uiStyles.spread}>
+            <Text variant="caption" tone="muted" style={uiStyles.flex1} numberOfLines={1}>{point.label}</Text>
+            <Text variant="caption" weight="medium" tabular tone={point.value < 0 ? "warn" : "default"}>
               {point.value.toLocaleString(undefined, { maximumFractionDigits: 1 })}{suffix}
             </Text>
           </View>
-          <View style={{ height: 7, borderRadius: 4, backgroundColor: c.panelAlt, overflow: "hidden" }}>
-            <View style={{ width: `${Math.max(2, (Math.abs(point.value) / maxAbs) * 100)}%`, height: "100%", backgroundColor: colorFor(point.value), borderRadius: 4 }} />
+          <View style={[uiStyles.track, { backgroundColor: c.surface, borderRadius: radius.full }]}>
+            <View style={{ width: `${Math.max(2, (Math.abs(point.value) / maxAbs) * 100)}%`, height: "100%", backgroundColor: colorFor(point.value), borderRadius: radius.full }} />
           </View>
         </View>
       ))}
@@ -463,7 +467,6 @@ function NativeChartBlock({ block }: { block: Extract<AutomationUiBlock, { type:
 }
 
 function NativeFormBlock({ block, ctx, blockIndex }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: NativeBlockCtx; blockIndex: number }) {
-  const s = useUi();
   const { colors: c } = useTheme();
   const savedDefaults = useMemo<Payload>(
     () => Object.fromEntries(block.fields.map((f) => [f.name, f.defaultValue ?? (f.type === "boolean" ? false : "")])),
@@ -490,65 +493,71 @@ function NativeFormBlock({ block, ctx, blockIndex }: { block: Extract<Automation
     clearSubmitted(submitted);
   };
   return (
-    <View style={[s.panel, { padding: 12, gap: 10 }]}>
-      {block.title ? <Text style={[s.label, { fontSize: 14 }]}>{block.title}</Text> : null}
-      {block.description ? <Text style={s.muted}>{block.description}</Text> : null}
+    <View style={uiStyles.formStack}>
+      {block.title ? <Text variant="body" weight="semibold">{block.title}</Text> : null}
+      {block.description ? <Text variant="meta" tone="muted">{block.description}</Text> : null}
       {block.fields.map((field: AutomationUiField) => {
         const hasRemoteChange = Object.prototype.hasOwnProperty.call(remoteChanges, field.name);
         const remoteValue = hasRemoteChange ? remoteChanges[field.name] : undefined;
+        const fieldLabel = field.required ? `${field.label} *` : field.label;
         return (
-          <View key={field.name} style={{ gap: 4 }}>
+          <View key={field.name} style={uiStyles.tightGap}>
             {field.type === "boolean" ? (
-              <View style={s.spread}>
-                <Text style={s.label}>{field.label}</Text>
-                <Switch value={Boolean(values[field.name])} onValueChange={(v) => setField(field.name, v)} />
+              <View style={uiStyles.spread}>
+                <Text variant="meta" weight="medium">{field.label}</Text>
+                <Switch
+                  value={Boolean(values[field.name])}
+                  onValueChange={(v) => setField(field.name, v)}
+                  thumbColor={Boolean(values[field.name]) ? c.ok : c.subtle}
+                  trackColor={{ false: c.canvas, true: c.okSoft }}
+                />
               </View>
             ) : field.type === "select" ? (
               <>
-                <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
-                <View style={s.actions}>
+                <Text variant="meta" weight="medium" tone="muted">{fieldLabel}</Text>
+                <View style={uiStyles.wrapRow}>
                   {(field.options ?? []).map((opt) => (
-                    <Chip key={opt.value} label={opt.label} selected={values[field.name] === opt.value}
-                      onPress={() => setField(field.name, values[field.name] === opt.value ? "" : opt.value)} />
+                    <AppOptionPill
+                      key={opt.value}
+                      label={opt.label}
+                      selected={values[field.name] === opt.value}
+                      onPress={() => setField(field.name, values[field.name] === opt.value ? "" : opt.value)}
+                    />
                   ))}
                 </View>
               </>
             ) : (
-              <>
-                <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
-                <TextInput
-                  value={String(values[field.name] ?? "")}
-                  onChangeText={(text) => setField(field.name, text)}
-                  placeholder={field.placeholder}
-                  placeholderTextColor={c.muted}
-                  keyboardType={field.type === "number" ? "decimal-pad" : "default"}
-                  multiline={field.type === "textarea"}
-                  accessibilityLabel={field.label}
-                  style={[s.input, field.type === "textarea" && { minHeight: 72, textAlignVertical: "top" }]}
-                />
-              </>
+              <Field
+                label={fieldLabel}
+                value={String(values[field.name] ?? "")}
+                onChangeText={(text) => setField(field.name, text)}
+                placeholder={field.placeholder}
+                keyboardType={field.type === "number" ? "decimal-pad" : "default"}
+                multiline={field.type === "textarea"}
+                accessibilityLabel={field.label}
+                inputContainerStyle={{ backgroundColor: c.canvas }}
+              />
             )}
             {hasRemoteChange ? (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+              <View style={uiStyles.remoteRow}>
+                <Text variant="caption" tone="muted" style={uiStyles.flexShrink} numberOfLines={1}>
                   Updated elsewhere: {formatRemoteFieldValue(remoteValue)}
                 </Text>
                 <Pressable accessibilityRole="button" hitSlop={6} onPress={() => useRemoteValue(field.name)}>
-                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+                  <Text variant="caption" weight="semibold" tone="accent">Use it</Text>
                 </Pressable>
               </View>
             ) : null}
           </View>
         );
       })}
-      <Feedback text={error} error />
-      <Button tone="primary" label={block.submitLabel ?? "Submit"} disabled={ctx.busy} onPress={submit} />
+      {error ? <ErrorLine error={error} /> : null}
+      <Button tone="primary" fullWidth label={block.submitLabel ?? "Submit"} disabled={ctx.busy} onPress={submit} />
     </View>
   );
 }
 
 function NativeFiltersBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type: "filters" }>; ctx: NativeBlockCtx }) {
-  const s = useUi();
   const { colors: c } = useTheme();
   const defaults = useMemo(() => {
     const out: Payload = {};
@@ -584,31 +593,36 @@ function NativeFiltersBlock({ block, ctx }: { block: Extract<AutomationUiBlock, 
   };
 
   return (
-    <View style={[s.panel, { padding: 12, gap: 10 }]}>
+    <View style={uiStyles.formStack}>
       {block.fields.map((field) => {
         const cur = values[field.name];
         if (field.type === "boolean") {
           return (
-            <View key={field.name} style={[s.row, { justifyContent: "space-between" }]}>
-              <Text style={s.label}>{field.label}</Text>
-              <Switch value={Boolean(cur)} onValueChange={(v) => setValues((prev) => ({ ...prev, [field.name]: v }))} />
+            <View key={field.name} style={uiStyles.spread}>
+              <Text variant="meta" weight="medium">{field.label}</Text>
+              <Switch
+                value={Boolean(cur)}
+                onValueChange={(v) => setValues((prev) => ({ ...prev, [field.name]: v }))}
+                thumbColor={Boolean(cur) ? c.ok : c.subtle}
+                trackColor={{ false: c.canvas, true: c.okSoft }}
+              />
             </View>
           );
         }
         if (field.type === "select" && field.options?.length) {
           return (
-            <View key={field.name} style={{ gap: 6 }}>
-              <Text style={s.label}>{field.label}</Text>
-              <View style={s.actions}>
+            <View key={field.name} style={uiStyles.tightGap}>
+              <Text variant="meta" weight="medium" tone="muted">{field.label}</Text>
+              <View style={uiStyles.wrapRow}>
                 {!field.required ? (
-                  <Chip
+                  <AppOptionPill
                     label={field.placeholder ?? "Any"}
                     selected={!cur}
                     onPress={() => setValues((prev) => ({ ...prev, [field.name]: "" }))}
                   />
                 ) : null}
                 {field.options.map((opt) => (
-                  <Chip
+                  <AppOptionPill
                     key={opt.value}
                     label={opt.label}
                     selected={String(cur ?? "") === opt.value}
@@ -620,23 +634,22 @@ function NativeFiltersBlock({ block, ctx }: { block: Extract<AutomationUiBlock, 
           );
         }
         return (
-          <View key={field.name} style={{ gap: 4 }}>
-            <Text style={s.label}>{field.label}</Text>
-            <TextInput
-              value={cur === undefined || cur === null ? "" : String(cur)}
-              onChangeText={(text) => setValues((prev) => ({ ...prev, [field.name]: text }))}
-              placeholder={field.placeholder}
-              placeholderTextColor={c.muted}
-              keyboardType={field.type === "number" ? "decimal-pad" : "default"}
-              accessibilityLabel={field.label}
-              style={s.input}
-            />
-          </View>
+          <Field
+            key={field.name}
+            label={field.label}
+            value={cur === undefined || cur === null ? "" : String(cur)}
+            onChangeText={(text) => setValues((prev) => ({ ...prev, [field.name]: text }))}
+            placeholder={field.placeholder}
+            keyboardType={field.type === "number" ? "decimal-pad" : "default"}
+            accessibilityLabel={field.label}
+            inputContainerStyle={{ backgroundColor: c.canvas }}
+          />
         );
       })}
-      <View style={s.actions}>
+      <View style={uiStyles.wrapRow}>
         <Button
           size="sm"
+          tone="secondary"
           label="Reset"
           disabled={ctx.busy}
           onPress={() => {
@@ -657,32 +670,35 @@ function NativeFiltersBlock({ block, ctx }: { block: Extract<AutomationUiBlock, 
 }
 
 function NativeBlock({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx: NativeBlockCtx; blockIndex: number }) {
-  const s = useUi();
   const { colors: c } = useTheme();
   switch (block.type) {
     case "header":
       return (
-        <View style={{ gap: 6 }}>
-          <Text style={s.subheading}>{block.title}</Text>
-          {block.subtitle ? <Text style={s.muted}>{block.subtitle}</Text> : null}
-          {block.badges?.length ? <View style={s.actions}>{block.badges.map((b, i) => <Chip key={i} label={b.label} tone={uiTone(b.tone)} selected />)}</View> : null}
+        <View style={uiStyles.tightGap}>
+          <Text variant="row" weight="semibold">{block.title}</Text>
+          {block.subtitle ? <Text variant="meta" tone="muted">{block.subtitle}</Text> : null}
+          {block.badges?.length ? (
+            <View style={uiStyles.wrapRow}>
+              {block.badges.map((b, i) => <AppBadge key={i} label={b.label} tone={uiTone(b.tone)} />)}
+            </View>
+          ) : null}
           <NativeActionRow actions={block.actions} ctx={ctx} />
         </View>
       );
     case "metrics":
       return (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        <View style={uiStyles.metricsRow}>
           {block.items.map((item, i) => {
             const tone = uiTone(item.tone);
             const isNeg = typeof item.value === "number" && item.value < 0;
-            const ink = tone === "green" ? c.green : tone === "gold" ? c.gold : tone === "red" ? c.red : tone === "accent" ? c.accent : isNeg ? c.gold : c.text;
+            const ink = tone === "ok" ? c.ok : tone === "warn" ? c.warn : tone === "danger" ? c.danger : tone === "accent" ? c.accent : isNeg ? c.warn : c.text;
             return (
-              <View key={`${item.label}-${i}`} style={[s.panel, { padding: 11, gap: 2, flexGrow: 1, flexBasis: "45%", minWidth: 120 }]}>
-                <Text style={s.muted} numberOfLines={1}>{item.label}</Text>
-                <Text style={{ fontSize: 21, fontWeight: "700", color: ink }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
+              <View key={`${item.label}-${i}`} style={[uiStyles.metricTile, { backgroundColor: c.canvas, borderRadius: radius.sm }]}>
+                <Text variant="caption" tone="muted" numberOfLines={1}>{item.label}</Text>
+                <Text variant="title" weight="semibold" tabular style={{ color: ink }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
                   {typeof item.value === "number" ? item.value.toLocaleString() : item.value}
                 </Text>
-                {item.delta ? <Text style={[s.muted, { fontSize: 12 }]} numberOfLines={1}>{item.delta}</Text> : null}
+                {item.delta ? <Text variant="caption" tone="subtle" numberOfLines={1}>{item.delta}</Text> : null}
               </View>
             );
           })}
@@ -693,20 +709,20 @@ function NativeBlock({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx
     case "form": return <NativeFormBlock block={block} ctx={ctx} blockIndex={blockIndex} />;
     case "detail":
       return (
-        <View style={[s.panel, { padding: 12, gap: 8 }]}>
-          <Text style={[s.label, { fontSize: 14 }]}>{block.title}</Text>
-          {block.subtitle ? <Text style={s.muted}>{block.subtitle}</Text> : null}
+        <View style={[uiStyles.innerSurface, { backgroundColor: c.canvas, borderRadius: radius.sm }]}>
+          <Text variant="body" weight="semibold">{block.title}</Text>
+          {block.subtitle ? <Text variant="meta" tone="muted">{block.subtitle}</Text> : null}
           {block.fields.map((f, i) => (
-            <View key={`${f.label}-${i}`} style={{ flexDirection: "row", gap: 10 }}>
-              <Text style={{ color: c.muted, fontSize: 12, width: 96 }}>{f.label}</Text>
-              <Text selectable style={{ flex: 1, color: c.text, fontSize: 13, fontFamily: f.mono ? monoFont : undefined }}>{formatCell(f.value)}</Text>
+            <View key={`${f.label}-${i}`} style={uiStyles.kvRow}>
+              <Text variant="caption" tone="muted" style={uiStyles.detailLabel}>{f.label}</Text>
+              <Text selectable variant="meta" mono={f.mono} style={uiStyles.flex1}>{formatCell(f.value)}</Text>
             </View>
           ))}
           <NativeActionRow actions={block.actions} ctx={ctx} />
         </View>
       );
     case "markdown": return <MarkdownText text={block.content} />;
-    case "alert": return <Banner tone={uiTone(block.tone) === "neutral" ? "accent" : uiTone(block.tone)} title={block.title ?? "Note"} body={block.message} />;
+    case "alert": return <AppNotice tone={uiTone(block.tone) === "neutral" ? "accent" : uiTone(block.tone)} title={block.title ?? "Note"} body={block.message} />;
     case "filters": return <NativeFiltersBlock block={block} ctx={ctx} />;
     default: return null;
   }
@@ -768,7 +784,6 @@ export function UiPart({
   bootTimeoutMs = 5_000,
 }: MobileUiPartProps) {
   const router = useRouter();
-  const s = useUi();
   const { scheme, colors: c } = useTheme();
   const { pod } = useHelm();
 
@@ -990,13 +1005,13 @@ export function UiPart({
   }, []);
 
   const renderFallback = (reason?: string) => (
-    <View style={{ gap: 8 }}>
+    <View style={uiStyles.smallGap}>
       {reason !== undefined ? (
-        <Banner
-          tone="gold"
+        <AppNotice
+          tone="warn"
           title="Something in this view broke"
           body={reason || undefined}
-          action={<Button size="sm" label="Show again" onPress={showAgain} />}
+          action={<Button size="sm" tone="secondary" label="Show again" onPress={showAgain} />}
         />
       ) : null}
       <MarkdownText text={ui.fallback} onOpenLink={onOpenLink} />
@@ -1071,26 +1086,18 @@ export function UiPart({
               <View
                 accessibilityRole="summary"
                 accessibilityLabel="Open this address?"
-                style={{
-                  borderTopWidth: 1,
-                  borderTopColor: c.line,
-                  backgroundColor: c.panelAlt,
-                  borderRadius: 10,
-                  paddingHorizontal: 10,
-                  paddingVertical: 8,
-                  gap: 6,
-                }}
+                style={[uiStyles.gateBox, { backgroundColor: c.canvas, borderRadius: radius.sm }]}
               >
-                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", gap: 6 }}>
-                  <Text style={{ color: c.text, fontSize: 12, fontWeight: "700" }}>Open this address?</Text>
-                  <Text selectable style={{ color: c.muted, fontSize: 12, fontWeight: "600" }}>{pendingLink.host}</Text>
+                <View style={uiStyles.gateHead}>
+                  <Text variant="caption" weight="semibold">Open this address?</Text>
+                  <Text selectable variant="caption" weight="medium" tone="muted">{pendingLink.host}</Text>
                 </View>
-                <Text selectable style={{ color: c.muted, fontSize: 11, fontFamily: monoFont, lineHeight: 16 }}>
+                <Text selectable variant="caption" tone="muted" mono>
                   {pendingLink.href}
                 </Text>
-                <View style={[s.actions, { justifyContent: "flex-end" }]}>
-                  <Button label="Cancel" onPress={cancelPendingLink} />
-                  <Button tone="primary" label="Open" onPress={confirmPendingLink} />
+                <View style={uiStyles.endRow}>
+                  <Button size="sm" tone="ghost" label="Cancel" onPress={cancelPendingLink} />
+                  <Button size="sm" tone="primary" label="Open" onPress={confirmPendingLink} />
                 </View>
               </View>
             ) : null}
@@ -1098,29 +1105,19 @@ export function UiPart({
               <View
                 accessibilityRole="summary"
                 accessibilityLabel="Tell the owner"
-                style={{
-                  borderTopWidth: 1,
-                  borderTopColor: c.line,
-                  backgroundColor: c.panelAlt,
-                  borderRadius: 10,
-                  paddingHorizontal: 10,
-                  paddingVertical: 8,
-                  gap: 8,
-                }}
+                style={[uiStyles.gateBox, { backgroundColor: c.canvas, borderRadius: radius.sm }]}
               >
-                <Text style={{ color: c.text, fontSize: 12, fontWeight: "700" }}>Tell the owner</Text>
-                <TextInput
+                <Text variant="caption" weight="semibold">Tell the owner</Text>
+                <Field
                   value={issueText}
                   onChangeText={(next) => setIssueText(next.slice(0, MAX_VIEW_ISSUE_CHARS))}
                   maxLength={MAX_VIEW_ISSUE_CHARS}
                   accessibilityLabel="Note for the owner"
                   placeholder="Write a short note…"
-                  placeholderTextColor={c.muted}
-                  style={[s.input, { minHeight: 40, fontSize: 13 }]}
                 />
-                <View style={[s.actions, { justifyContent: "flex-end" }]}>
-                  <Button label="Cancel" onPress={cancelPendingIssue} />
-                  <Button tone="primary" label="Send" disabled={!issueText.trim()} onPress={confirmPendingIssue} />
+                <View style={uiStyles.endRow}>
+                  <Button size="sm" tone="ghost" label="Cancel" onPress={cancelPendingIssue} />
+                  <Button size="sm" tone="primary" label="Send" disabled={!issueText.trim()} onPress={confirmPendingIssue} />
                 </View>
               </View>
             ) : null}
@@ -1134,9 +1131,9 @@ export function UiPart({
 
     // `kind: "app"` or any future kind: clean snapshot note + Markdown fallback
     return (
-      <View style={{ gap: 8 }}>
+      <View style={uiStyles.smallGap}>
         {ui.kind === "app" && ui.payload.snapshotAt ? (
-          <Text style={s.muted}>Saved snapshot from {new Date(ui.payload.snapshotAt).toLocaleDateString([], { day: "numeric", month: "long" })}</Text>
+          <Text variant="caption" tone="muted">Saved snapshot from {new Date(ui.payload.snapshotAt).toLocaleDateString([], { day: "numeric", month: "long" })}</Text>
         ) : null}
         <MarkdownText text={ui.fallback} />
       </View>
@@ -1144,16 +1141,16 @@ export function UiPart({
   };
 
   return (
-    <View style={[s.panel, { padding: 12, gap: 10 }]}>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-        <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 140, gap: 2 }}>
-          <Text style={[s.label, { fontSize: 15 }]} numberOfLines={2}>{ui.title}</Text>
+    <View style={[uiStyles.card, { backgroundColor: c.surface, borderRadius: radius.md }]}>
+      <View style={uiStyles.cardHead}>
+        <View style={uiStyles.titleWrap}>
+          <Text variant="body" weight="semibold" numberOfLines={2}>{ui.title}</Text>
           {ui.kind === "mcp_app" && ui.payload.mcpServer ? (
-            <Text style={[s.muted, { fontSize: 11 }]}>From {ui.payload.mcpServer}</Text>
+            <Text variant="caption" tone="subtle">From {ui.payload.mcpServer}</Text>
           ) : null}
         </View>
-        <View style={[s.actions, { flexShrink: 0 }]}>
-          <Button size="sm" tone="normal" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
+        <View style={uiStyles.headActions}>
+          <Button size="sm" tone="ghost" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
           {!hideKeepAsApp ? (
             keptAppId ? (
               <Button
@@ -1166,65 +1163,198 @@ export function UiPart({
                 }}
               />
             ) : (
-              <Button size="sm" tone="normal" label={busy ? "Keeping…" : "Keep as app"} disabled={busy} onPress={() => void keepAsApp()} />
+              <Button size="sm" tone="secondary" label={busy ? "Keeping…" : "Keep as app"} disabled={busy} onPress={() => void keepAsApp()} />
             )
           ) : null}
         </View>
       </View>
 
       {blockedDomains.length > 0 ? (
-        <Text style={[s.muted, { fontSize: 12 }]}>
+        <Text variant="caption" tone="muted">
           External network addresses requested by {ui.payload.mcpServer ?? "this view"} are blocked in this version ({blockedDomains.join(", ")}).
         </Text>
       ) : null}
 
-      <Feedback text={status?.text} error={status?.error} />
+      {status ? (
+        status.error ? (
+          <ErrorLine error={status.text} />
+        ) : (
+          <Text variant="meta" tone="ok">{status.text}</Text>
+        )
+      ) : null}
 
       <MobileUiBoundary onError={(msg) => setBrokenReason(msg)}>
         {renderBody()}
       </MobileUiBoundary>
 
-      <ModalSheet
-        visible={Boolean(pendingConfirm)}
+      <Sheet
+        open={Boolean(pendingConfirm)}
         onClose={() => setPendingConfirm(undefined)}
         title="Confirm action"
         footer={pendingConfirm ? (
-          <View style={[s.actions, { justifyContent: "flex-end" }]}>
-            <Button label="Cancel" disabled={busy} onPress={() => setPendingConfirm(undefined)} />
+          <View style={uiStyles.endRow}>
+            <Button tone="ghost" label="Cancel" disabled={busy} onPress={() => setPendingConfirm(undefined)} />
             <Button tone="primary" label={busy ? "Working…" : "Confirm"} disabled={busy} onPress={() => void confirmAction()} />
           </View>
         ) : undefined}
       >
         {pendingConfirm ? (
-          <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: 10 }}>
-            <Text style={s.body}>
-              Run <Text style={{ fontWeight: "700" }}>{humanizeValue(pendingConfirm.summary.action)}</Text>
+          <ScrollView style={uiStyles.confirmScroll} contentContainerStyle={uiStyles.confirmContent}>
+            <Text variant="body">
+              Run <Text variant="body" weight="semibold">{humanizeValue(pendingConfirm.summary.action)}</Text>
               {pendingConfirm.summary.server !== "helm" ? ` via ${humanizeValue(pendingConfirm.summary.server)}` : ""}?
             </Text>
-            <Text style={s.muted}>Helm asks before taking any action that can make changes.</Text>
-            <View style={[s.panel, { padding: 10, gap: 4 }]}>
-              <Text style={s.muted}>Values to send</Text>
+            <Text variant="meta" tone="muted">Helm asks before taking any action that can make changes.</Text>
+            <View style={[uiStyles.innerSurface, { backgroundColor: c.canvas, borderRadius: radius.sm }]}>
+              <Text variant="caption" tone="subtle">Values to send</Text>
               {Object.keys(pendingConfirm.summary.arguments).length ? (
                 Object.entries(pendingConfirm.summary.arguments).map(([k, v]) => (
-                  <View key={k} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                    <Text style={[s.muted, { width: "34%", maxWidth: 108, flexShrink: 0 }]} numberOfLines={2}>{humanizeValue(k)}</Text>
-                    <Text style={[s.body, { flex: 1, minWidth: 0, fontSize: 13 }]} selectable>
+                  <View key={k} style={uiStyles.kvRow}>
+                    <Text variant="caption" tone="muted" style={uiStyles.kvLabel} numberOfLines={2}>{humanizeValue(k)}</Text>
+                    <Text variant="meta" style={uiStyles.flex1} selectable>
                       {typeof v === "string" ? v : JSON.stringify(v)}
                     </Text>
                   </View>
                 ))
               ) : (
-                <Text style={s.muted}>No values</Text>
+                <Text variant="meta" tone="muted">No values</Text>
               )}
             </View>
-            <Text style={[s.muted, { fontSize: 11, fontFamily: monoFont }]}>
+            <Text variant="caption" tone="subtle" mono>
               {pendingConfirm.summary.server === "helm"
                 ? pendingConfirm.summary.tool
                 : `${pendingConfirm.summary.server} / ${pendingConfirm.summary.tool}`}
             </Text>
           </ScrollView>
         ) : null}
-      </ModalSheet>
+      </Sheet>
     </View>
   );
 }
+
+const uiStyles = StyleSheet.create({
+  card: {
+    padding: space.md,
+    gap: space.sm,
+  },
+  cardHead: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.xs,
+  },
+  titleWrap: {
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 140,
+    gap: 2,
+  },
+  headActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.xs,
+    flexShrink: 0,
+  },
+  innerSurface: {
+    padding: space.md,
+    gap: space.sm,
+  },
+  smallGap: {
+    gap: space.sm,
+  },
+  tightGap: {
+    gap: space.xxs,
+  },
+  formStack: {
+    gap: space.sm,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  wrapRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.xs,
+  },
+  endRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  flexShrink: {
+    flexShrink: 1,
+  },
+  hairlineList: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  tableRow: {
+    paddingVertical: space.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: space.xs,
+  },
+  kvRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: space.sm,
+  },
+  kvLabel: {
+    width: "34%",
+    maxWidth: 112,
+    flexShrink: 0,
+  },
+  kvVal: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: "flex-start",
+  },
+  detailLabel: {
+    width: 96,
+    flexShrink: 0,
+  },
+  track: {
+    height: 7,
+    overflow: "hidden",
+  },
+  metricsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.sm,
+  },
+  metricTile: {
+    padding: space.md,
+    gap: 2,
+    flexGrow: 1,
+    flexBasis: "45%",
+    minWidth: 120,
+  },
+  remoteRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  gateBox: {
+    padding: space.sm,
+    gap: space.xs,
+  },
+  gateHead: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "baseline",
+    gap: space.xs,
+  },
+  confirmScroll: {
+    maxHeight: 320,
+  },
+  confirmContent: {
+    gap: space.sm,
+  },
+});

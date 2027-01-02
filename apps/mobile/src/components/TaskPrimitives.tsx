@@ -1,80 +1,110 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
-import type { CiStatus, Project, Task, TaskPriority, TaskStatus } from "@helm/protocol";
-import { Banner, Button, Chip, StatusDot, VoiceWaveform, useUi, type Tone } from "./ui";
-import { MicIcon, StopIcon } from "./Icons";
+import { Pressable, StyleSheet, View } from "react-native";
+import type { CiStatus, Project, Task, TaskStatus } from "@helm/protocol";
 import { formatElapsed } from "./chat";
+import { Button, ErrorLine, Icon, IconButton, Row, StatusDot, TaskPriorityIcon, TaskStatusIcon, Text } from "./kit";
 import { useDictation } from "../lib/helm";
-import { useThemeColors } from "../lib/theme";
+import { radius, space, useThemeColors } from "../lib/theme";
 
 export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
-  backlog: "Backlog", working: "Working", needs_decision: "Needs decision", parked: "Parked", ready: "Ready",
-  shipped: "Shipped", archived: "Archived", blocked: "Blocked", in_review: "In review",
+  backlog: "Backlog",
+  working: "Working",
+  needs_decision: "Needs decision",
+  parked: "Parked",
+  ready: "Ready",
+  shipped: "Shipped",
+  archived: "Archived",
+  blocked: "Blocked",
+  in_review: "In review",
 };
 
-export const TASK_STATUS_TONE: Record<TaskStatus, Tone> = {
-  backlog: "neutral", working: "accent", needs_decision: "gold", parked: "neutral", ready: "green",
-  shipped: "green", archived: "neutral", blocked: "red", in_review: "violet",
-};
-
-export const PRIORITY_TONE: Record<TaskPriority, Tone> = { urgent: "red", high: "gold", normal: "neutral", low: "neutral" };
-
-const CI_META: Record<CiStatus, { label: string; tone: Tone } | undefined> = {
+const CI_LABEL: Record<CiStatus, string | undefined> = {
   none: undefined,
-  pending: { label: "CI pending", tone: "gold" },
-  running: { label: "CI running", tone: "accent" },
-  passed: { label: "CI passed", tone: "green" },
-  failed: { label: "CI failed", tone: "red" },
-  cancelled: { label: "CI cancelled", tone: "neutral" },
+  pending: "CI pending",
+  running: "CI running",
+  passed: "CI passed",
+  failed: "CI failed",
+  cancelled: "CI cancelled",
 };
 
-export function TaskStatusPill({ status }: { status: TaskStatus }) {
-  return <Chip label={TASK_STATUS_LABEL[status]} tone={TASK_STATUS_TONE[status]} selected={TASK_STATUS_TONE[status] !== "neutral"} />;
+export function ciSummary(status: CiStatus): string | undefined {
+  return CI_LABEL[status];
 }
 
-export function PriorityPill({ priority, hideNormal = false }: { priority: TaskPriority; hideNormal?: boolean }) {
-  if (hideNormal && (priority === "normal" || priority === "low")) return null;
-  return <Chip label={priority[0]!.toUpperCase() + priority.slice(1)} tone={PRIORITY_TONE[priority]} selected={PRIORITY_TONE[priority] !== "neutral"} />;
-}
-
-export function CiBadge({ status }: { status: CiStatus }) {
-  const meta = CI_META[status];
-  return meta ? <Chip label={meta.label} tone={meta.tone} selected /> : null;
-}
-
-export function ProjectPill({ project }: { project?: Pick<Project, "name" | "color"> }) {
-  const c = useThemeColors();
-  if (!project) return null;
+export function TaskStatusTag({ status }: { status: TaskStatus }) {
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 5, borderRadius: 20, borderWidth: 1, borderColor: c.line, backgroundColor: c.panelAlt, paddingVertical: 5, paddingHorizontal: 9 }}>
-      <StatusDot color={project.color} size={7} />
-      <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, fontWeight: "700", maxWidth: 120 }}>{project.name}</Text>
+    <View style={styles.inlineTag}>
+      <TaskStatusIcon status={status} size={14} />
+      <Text variant="meta" weight="medium" tone="muted">
+        {TASK_STATUS_LABEL[status]}
+      </Text>
     </View>
   );
 }
 
-/** One tappable task card: key, title, status, priority, project and PR CI. */
-export function TaskCard({ task, project, onPress }: { task: Task; project?: Project; onPress: () => void }) {
-  const c = useThemeColors();
-  const s = useUi();
+export function ProjectTag({ project }: { project?: Pick<Project, "name" | "color"> }) {
+  if (!project) return null;
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={`${task.key} ${task.title}`} onPress={onPress}>
-      {({ pressed }) => (
-        <View style={{ backgroundColor: pressed ? c.panelAlt : c.panel, borderRadius: 16, borderWidth: 1, borderColor: c.line, padding: 14, gap: 8 }}>
-          <View style={s.spread}>
-            <Text style={s.mono}>{task.key}</Text>
-            <TaskStatusPill status={task.status} />
-          </View>
-          <Text numberOfLines={3} style={{ color: c.text, fontSize: 15, fontWeight: "700", lineHeight: 21 }}>{task.title}</Text>
-          <View style={[s.actions, { gap: 6 }]}>
-            <PriorityPill priority={task.priority} hideNormal />
-            <ProjectPill project={project} />
-            {task.pr ? <Chip label={`#${task.pr.number}`} /> : null}
-            {task.pr ? <CiBadge status={task.pr.ciStatus} /> : null}
-          </View>
-        </View>
-      )}
-    </Pressable>
+    <View style={styles.inlineTag}>
+      <StatusDot color={project.color} size={7} />
+      <Text variant="meta" tone="muted" numberOfLines={1} style={styles.projectName}>
+        {project.name}
+      </Text>
+    </View>
+  );
+}
+
+/** Flat task row on canvas — status glyph left, title + quiet metadata middle, priority glyph right. */
+export function TaskRow({ task, project, onPress }: { task: Task; project?: Project; onPress: () => void }) {
+  const parts: string[] = [task.key];
+  if (project) parts.push(project.name);
+  if (task.pr) {
+    parts.push(`#${task.pr.number}`);
+    const ci = CI_LABEL[task.pr.ciStatus];
+    if (ci) parts.push(ci);
+  }
+  const showPriority = task.priority === "urgent" || task.priority === "high";
+  return (
+    <Row
+      title={task.title}
+      subtitle={parts.join(" · ")}
+      subtitleLines={1}
+      accessibilityLabel={`${task.key} ${task.title}`}
+      leading={<TaskStatusIcon status={task.status} size={16} />}
+      trailing={showPriority ? <TaskPriorityIcon priority={task.priority} size={14} /> : undefined}
+      onPress={onPress}
+    />
+  );
+}
+
+const WAVEFORM_BARS = 24;
+
+export function VoiceWaveform({ level, color, height = 24 }: { level: number; color?: string; height?: number }) {
+  const c = useThemeColors();
+  const [history, setHistory] = useState<number[]>(() => Array.from({ length: WAVEFORM_BARS }, () => 0));
+  const last = useRef(-1);
+  useEffect(() => {
+    if (level === last.current) return;
+    last.current = level;
+    setHistory((values) => [...values.slice(-(WAVEFORM_BARS - 1)), Math.max(0, Math.min(1, level))]);
+  }, [level]);
+  const ink = color ?? c.accent;
+  return (
+    <View accessibilityLabel="Recording level" style={[styles.waveform, { height }]}>
+      {history.map((value, index) => (
+        <View
+          key={index}
+          style={{
+            flex: 1,
+            maxWidth: 3,
+            borderRadius: 2,
+            backgroundColor: ink,
+            height: Math.max(3, value * height),
+            opacity: 0.35 + value * 0.65,
+          }}
+        />
+      ))}
+    </View>
   );
 }
 
@@ -126,24 +156,29 @@ export function useInlineDictation(onText: (text: string) => void) {
     setOwns(false);
   }, [controller]);
   return {
-    recording, working, error, level: dictation.level, durationMs: dictation.durationMs,
-    otherBusy: !owns && controller.busy, retryable: owns && dictation.retryable, toggle, retry, cancel, dismiss,
+    recording,
+    working,
+    error,
+    level: dictation.level,
+    durationMs: dictation.durationMs,
+    otherBusy: !owns && controller.busy,
+    retryable: owns && dictation.retryable,
+    toggle,
+    retry,
+    cancel,
+    dismiss,
   };
 }
 
 export function MicButton({ recording, disabled, onPress }: { recording: boolean; disabled?: boolean; onPress: () => void }) {
-  const c = useThemeColors();
   return (
-    <Pressable
-      accessibilityRole="button" accessibilityLabel={recording ? "Stop dictation" : "Dictate"} disabled={disabled} onPress={onPress}
-      style={({ pressed }) => ({
-        width: 46, height: 46, borderRadius: 23, alignItems: "center", justifyContent: "center", borderWidth: 1,
-        backgroundColor: recording ? c.redDark : c.panelAlt, borderColor: recording ? c.red : c.line,
-        opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
-      })}
-    >
-      {recording ? <StopIcon size={15} color={c.red} /> : <MicIcon size={18} color={c.text} />}
-    </Pressable>
+    <IconButton
+      icon={recording ? "stop" : "mic"}
+      tone={recording ? "danger" : "surface"}
+      accessibilityLabel={recording ? "Stop dictation" : "Dictate"}
+      disabled={disabled}
+      onPress={onPress}
+    />
   );
 }
 
@@ -151,10 +186,12 @@ export function DictationStrip({ state }: { state: ReturnType<typeof useInlineDi
   const c = useThemeColors();
   if (state.recording) {
     return (
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: c.bg, borderRadius: 12, borderWidth: 1, borderColor: c.accent + "55", paddingHorizontal: 10, paddingVertical: 6 }}>
-        <StatusDot color={c.red} pulse />
-        <Text style={{ color: c.text, fontSize: 13, fontVariant: ["tabular-nums"], minWidth: 38 }}>{formatElapsed(state.durationMs)}</Text>
-        <VoiceWaveform level={state.level} height={24} />
+      <View style={[styles.recordingBar, { backgroundColor: c.surface, borderRadius: radius.sm }]}>
+        <StatusDot tone="danger" size={7} />
+        <Text variant="meta" tabular style={styles.elapsed}>
+          {formatElapsed(state.durationMs)}
+        </Text>
+        <VoiceWaveform level={state.level} height={22} />
         <Button label="Cancel" size="sm" tone="ghost" onPress={state.cancel} />
         <Button label="Done" size="sm" tone="accent" onPress={() => void state.toggle()} />
       </View>
@@ -162,22 +199,84 @@ export function DictationStrip({ state }: { state: ReturnType<typeof useInlineDi
   }
   if (state.working) {
     return (
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <StatusDot color={c.accent} pulse />
-        <Text style={{ color: c.muted, fontSize: 13, flex: 1 }}>Transcribing…</Text>
+      <View style={styles.workingBar}>
+        <StatusDot tone="accent" size={7} />
+        <Text variant="meta" tone="muted" style={styles.flex1}>
+          Transcribing…
+        </Text>
         <Button label="Cancel" size="sm" tone="ghost" onPress={state.cancel} />
       </View>
     );
   }
   if (state.error) {
     return (
-      <Banner
-        tone="red" title="Dictation failed" body={state.error} onDismiss={state.dismiss}
-        action={state.retryable ? (
-          <View style={{ flexDirection: "row" }}><Button label="Retry" size="sm" tone="danger" onPress={() => void state.retry()} /></View>
-        ) : undefined}
-      />
+      <View style={[styles.errorWrap, { backgroundColor: c.dangerSoft, borderRadius: radius.sm }]}>
+        <View style={styles.errorHead}>
+          <Icon name="alert-circle" size={16} color={c.danger} />
+          <Text variant="meta" style={styles.flex1}>
+            {state.error}
+          </Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Dismiss" hitSlop={8} onPress={state.dismiss}>
+            <Icon name="close" size={15} color={c.subtle} />
+          </Pressable>
+        </View>
+        {state.retryable ? (
+          <View style={styles.errorActions}>
+            <Button label="Retry" size="sm" tone="danger" onPress={() => void state.retry()} />
+          </View>
+        ) : null}
+      </View>
     );
   }
   return null;
 }
+
+export { ErrorLine };
+
+const styles = StyleSheet.create({
+  inlineTag: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  projectName: {
+    maxWidth: 140,
+  },
+  waveform: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flex: 1,
+  },
+  recordingBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  elapsed: {
+    minWidth: 38,
+  },
+  workingBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+  },
+  errorWrap: {
+    paddingHorizontal: space.md,
+    paddingVertical: 10,
+    gap: space.sm,
+  },
+  errorHead: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: space.sm,
+  },
+  errorActions: {
+    flexDirection: "row",
+  },
+});

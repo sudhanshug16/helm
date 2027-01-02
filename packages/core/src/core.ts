@@ -861,6 +861,13 @@ export class HelmCore {
     if (before.unreadCount > 0) this.emit({ type: "thread.updated", thread: this.threads.require(threadId) });
   }
 
+  markThreadUnread(threadId: string): Thread {
+    const before = this.threads.require(threadId);
+    const thread = this.threads.markUnread(threadId);
+    if (thread.unreadCount !== before.unreadCount) this.emit({ type: "thread.updated", thread });
+    return thread;
+  }
+
   /**
    * Rename a thread (replicated) and emit `thread.updated`. With `ifTitle`, only when the title is
    * still exactly that (returns `undefined` otherwise, nothing written or emitted).

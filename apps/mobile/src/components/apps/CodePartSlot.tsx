@@ -1,10 +1,14 @@
 import { memo, useCallback, useMemo } from "react";
-import { Text, View } from "react-native";
-import { appActionId, buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ChatUi, type ChatUiId, type ComponentId, type ThreadId } from "@helm/protocol";
-import { useThemeColors } from "../../lib/theme";
+import { StyleSheet, View } from "react-native";
+import {
+  appActionId, buildMakeItLivePrompt,
+  type ActionId, type AppCodeComponent, type ChatUi, type ChatUiId, type ComponentId, type ThreadId,
+} from "@helm/protocol";
+import { radius, space, useThemeColors } from "../../lib/theme";
 import { MarkdownText } from "../chat/MarkdownText";
 import { UiPart, type MobileUiActionOutcome } from "../chat/UiPart";
-import { Button, Chip, useUi } from "../ui";
+import { Button, Text } from "../kit";
+import { AppBadge } from "./AppPrimitives";
 import { formatSnapshotStamp, type MobileAppHost } from "./types";
 
 function composeCodeHtml(component: AppCodeComponent): string {
@@ -16,12 +20,9 @@ function composeCodeHtml(component: AppCodeComponent): string {
 }
 
 /**
- * Sandboxed `code` part host on mobile backed by Helm's single mobile `UiPart` sandbox
- * (from `xd/chat-4`: strict CSP WebView with opaque origin and nonce bridge).
- *
+ * Sandboxed `code` part host on mobile backed by Helm's single mobile `UiPart` sandbox.
  * Offline, or when WebView isn't linked (e.g. Expo Go / tests), cleanly shows the
- * plain-text `component.fallback` summary plus any declared actions, which always
- * run through Helm's confirm sheet (never auto-fired silently).
+ * plain-text `component.fallback` summary plus any declared actions.
  */
 export const CodePartSlot = memo(function CodePartSlot({
   host,
@@ -32,7 +33,6 @@ export const CodePartSlot = memo(function CodePartSlot({
   cid: ComponentId;
   component: AppCodeComponent;
 }) {
-  const s = useUi();
   const c = useThemeColors();
   const declaredActions = useMemo(
     () =>
@@ -100,12 +100,13 @@ export const CodePartSlot = memo(function CodePartSlot({
 
   if (!host.offline && html.trim().length > 0) {
     return (
-      <View style={{ gap: 8 }}>
+      <View style={styles.liveWrap}>
         {snapshotLabel ? (
-          <View style={[s.spread, { paddingHorizontal: 2 }]}>
-            <Text style={s.muted}>{snapshotLabel}</Text>
+          <View style={styles.spread}>
+            <Text variant="meta" tone="muted">{snapshotLabel}</Text>
             <Button
               size="sm"
+              tone="secondary"
               label="Make it live"
               onPress={() =>
                 host.fixWithHelm({
@@ -130,14 +131,14 @@ export const CodePartSlot = memo(function CodePartSlot({
           }}
         />
         {declaredActions.length > 0 ? (
-          <View style={s.actions}>
+          <View style={styles.actions}>
             {declaredActions.map(({ id, action }) => {
               const actionKey = appActionId({ kind: "codeAction", actionId: id });
               return (
                 <Button
                   key={id}
                   size="sm"
-                  tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "normal"}
+                  tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "secondary"}
                   label={action.label}
                   disabled={!actionKey}
                   onPress={() => {
@@ -164,45 +165,27 @@ export const CodePartSlot = memo(function CodePartSlot({
     <View
       accessibilityRole="summary"
       accessibilityLabel={component.title ?? "Custom view"}
-      style={{
-        borderWidth: 1,
-        borderColor: c.line,
-        backgroundColor: c.panel,
-        borderRadius: 16,
-        overflow: "hidden",
-      }}
+      style={[styles.fallbackCard, { backgroundColor: c.surface, borderRadius: radius.md }]}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 14,
-          paddingVertical: 10,
-          backgroundColor: c.panelAlt,
-          borderBottomWidth: 1,
-          borderBottomColor: c.line,
-        }}
-      >
-        <Text numberOfLines={2} style={{ flex: 1, color: c.text, fontSize: 14, fontWeight: "800" }}>
+      <View style={[styles.fallbackHead, { borderBottomColor: c.line }]}>
+        <Text variant="body" weight="semibold" numberOfLines={2} style={styles.flex1}>
           {component.title ?? "Custom view"}
         </Text>
-        <Chip label={host.offline ? "Offline summary" : "Summary view"} />
+        <AppBadge label={host.offline ? "Offline summary" : "Summary view"} />
       </View>
 
-      <View style={{ padding: 14, gap: 10 }}>
+      <View style={styles.fallbackBody}>
         <MarkdownText text={component.fallback} />
 
         {declaredActions.length > 0 ? (
-          <View style={[s.actions, s.divider]}>
+          <View style={[styles.actions, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line, paddingTop: space.sm }]}>
             {declaredActions.map(({ id, action }) => {
               const actionKey = appActionId({ kind: "codeAction", actionId: id });
               return (
                 <Button
                   key={id}
                   size="sm"
-                  tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "normal"}
+                  tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "secondary"}
                   label={action.label}
                   disabled={host.offline || !actionKey}
                   onPress={() => {
@@ -224,4 +207,41 @@ export const CodePartSlot = memo(function CodePartSlot({
       </View>
     </View>
   );
+});
+
+const styles = StyleSheet.create({
+  liveWrap: {
+    gap: space.sm,
+  },
+  spread: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  actions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.sm,
+  },
+  fallbackCard: {
+    overflow: "hidden",
+  },
+  fallbackHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: space.sm,
+    paddingHorizontal: space.gutter,
+    paddingVertical: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  fallbackBody: {
+    padding: space.gutter,
+    gap: space.md,
+  },
 });
