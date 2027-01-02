@@ -11,7 +11,6 @@ import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
 import { hapticSend } from "../../lib/haptics";
 import { monoFont, radius, typeScale, useTheme, type ThemeColors } from "../../lib/theme";
 import {
-  MarkdownText,
   prepareNativeMarkdown,
   resolveImageUri,
   safeImageUrl,
@@ -210,11 +209,9 @@ const HAS_MARKDOWN_OR_LINK = /[\n\r`*_~[\]\\<>]|^\s{0,3}(?:#|[-*+]|\d+[.)])|\b(?
 
 /**
  * Native C++ `md4c` Markdown renderer powered by `react-native-enriched-markdown` (MIT).
- * - Settled replies render in `EnrichedMarkdownText` (`flavor="github"`) for syntax-highlighted
- *   code blocks with Copy, scrollable native tables, and native partial text selection + "Details".
- * - Live streaming replies use incremental block-cached `MarkdownText`: `react-native-enriched-markdown`
- *   1.2.0 targets RN 0.83+, and on RN 0.81.5 Fabric its async `forceHeightRecalculationCounter`
- *   updates inside `LegendList` overshoot `scrollY` and blank the viewport while a long reply grows.
+ * - Both finished assistant blocks and the single bounded trailing live block render in
+ *   `EnrichedMarkdownText` (`flavor="github"`) with identical styles so transitioning from
+ *   live streaming to settled causes 0 px height change and zero native view remounts.
  * - Preserves Helm's safety guarantees (no raw HTML, only `safeLinkUrl` / `safeImageUrl` URLs).
  */
 export const NativeMarkdownText = memo(function NativeMarkdownText({
@@ -228,7 +225,7 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
   const dark = scheme === "dark";
 
   const markdownStyle = getCachedMarkdownStyle(c, dark, fontScale);
-  const prepared = useMemo(() => (streaming ? "" : prepareNativeMarkdown(text)), [streaming, text]);
+  const prepared = useMemo(() => prepareNativeMarkdown(text), [text]);
 
   const handleLinkPress = useCallback(
     ({ url }: { url: string }) => {
@@ -258,15 +255,12 @@ export const NativeMarkdownText = memo(function NativeMarkdownText({
     [onOpenMenu],
   );
 
-  if (streaming) {
-    return <MarkdownText text={text} streaming onOpenLink={onOpenLink} />;
-  }
-
   if (!prepared.trim()) return null;
 
   // Fast path for short, settled plain-text bubbles (e.g. 1-line user messages): native <Text>
   // avoids allocating a GFM container view while still allowing native selection.
-  if (!HAS_MARKDOWN_OR_LINK.test(prepared) && !onOpenMenu) {
+  // Never taken while `streaming` so a live block never swaps view type or height when settling.
+  if (!streaming && !HAS_MARKDOWN_OR_LINK.test(prepared) && !onOpenMenu) {
     return (
       <Text
         selectable

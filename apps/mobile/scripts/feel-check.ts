@@ -371,11 +371,11 @@ export function measureAnchorShift(afterNodes: readonly A11yNode[], anchor: Anch
   };
 }
 
-/** Strips markdown / numbered-list markers so a DB message line matches rendered Android TextView text. */
+/** Strips markdown / numbered-list markers and picks the END line of a message so open-at-end matches long replies. */
 export function extractVisibleSnippet(markdown: string): string {
   const lines = markdown.split(/\r?\n/);
-  for (const raw of lines) {
-    const cleaned = raw
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]!
       .replace(/^\s*(?:\d+\.\s+|[-*+]\s+|#+\s+|>\s*|```.*|\|\s*)/, "")
       .replace(/\*\*|__|`/g, "")
       .trim();
@@ -383,10 +383,10 @@ export function extractVisibleSnippet(markdown: string): string {
       return cleaned;
     }
   }
-  return normalize(markdown).slice(0, 80);
+  return normalize(markdown).slice(-80);
 }
 
-/** Checks that opening a chat lands at the newest message with no "Latest" jump pill visible. */
+/** Checks that opening a chat lands at the newest message (its visible end) with no "Latest" jump pill visible. */
 export function checkOpenedAtEnd(
   nodes: readonly A11yNode[],
   options: { newestSnippet?: string } = {},
@@ -398,17 +398,22 @@ export function checkOpenedAtEnd(
   const snippet = options.newestSnippet ? normalize(options.newestSnippet) : undefined;
   let newestVisible = true;
   if (snippet && snippet.length >= 8) {
-    const probe = snippet.slice(0, Math.min(36, snippet.length)).toLowerCase();
-    newestVisible = nodes.some((n) => nodeText(n).toLowerCase().includes(probe));
+    const len = Math.min(36, snippet.length);
+    const tailProbe = snippet.slice(-len).toLowerCase();
+    const headProbe = snippet.slice(0, len).toLowerCase();
+    newestVisible = nodes.some((n) => {
+      const lower = nodeText(n).toLowerCase();
+      return lower.includes(tailProbe) || lower.includes(headProbe);
+    });
   }
   const reasons: string[] = [];
   if (hasJumpLatest) reasons.push('"Latest" jump button is already visible on open');
-  if (!newestVisible) reasons.push(`newest message ("${snippet?.slice(0, 40)}…") is not visible on open`);
+  if (!newestVisible) reasons.push(`newest message end ("…${snippet?.slice(-40)}") is not visible on open`);
   return {
     ok: reasons.length === 0,
     hasJumpLatest,
     newestVisible,
-    newestSnippet: snippet?.slice(0, 60),
+    newestSnippet: snippet?.slice(-60),
     ...(reasons.length ? { reason: reasons.join("; ") } : {}),
   };
 }
@@ -659,7 +664,7 @@ function parseArgs(argv: string[]): CliOptions {
     runs: Math.max(1, Number(get("--runs") ?? 1)),
     maxMovePx: Number(get("--max-move-px") ?? DEFAULT_THRESHOLDS.maxMovePx),
     maxJankPct: Number(get("--max-jank-pct") ?? DEFAULT_THRESHOLDS.maxJankPct),
-    record: !argv.includes("--no-record"),
+    record: argv.includes("--record"),
     screenshots: argv.includes("--screenshots"),
   };
 }
@@ -870,27 +875,41 @@ async function runSingleWalk(
       };
     });
 
-    // 5. Stream at the end: follow live stream at bottom for ~3.5s.
+    // 5. Stream at the end: follow live stream at bottom for ~1.8s so the stream stays active into step 6.
+    const isWorkingNodes = (nodes: readonly A11yNode[]) =>
+      nodes.some((n) => /working|cancel run|\bstop\b|steer helm|▍/i.test(`${n.label} ${n.text}`));
+
+    let streamAtEndNodes: A11yNode[] = [];
     await recordStep("stream_at_end", async () => {
-      await sleep(3200);
-      const nodes = dev.snapshot("05-stream-at-end");
+      await sleep(1800);
+      streamAtEndNodes = dev.snapshot("05-stream-at-end");
       if (opts.screenshots) dev.screenshot("05-stream-at-end");
-      return { rawJsonError: findRawJsonError(nodes) };
+      const hasVisibleMessage = pickAnchorMessage(streamAtEndNodes) !== undefined;
+      return {
+        rawJsonError: findRawJsonError(streamAtEndNodes),
+        ...(!hasVisibleMessage ? { note: "blank feed viewport during stream_at_end" } : {}),
+      };
     });
 
-    // 6. Stream while reading: scroll up while streaming continues; marked message must move <= 2 px.
+    // 6. Stream while reading: ensure a stream is actively running, scroll up mid-stream, and check anchor <= 2 px.
     let readingAnchor: AnchorRef | undefined;
     await recordStep("stream_while_reading", async () => {
-      dev.scroll("down", 0.45, 200);
-      await sleep(350);
+      if (!isWorkingNodes(streamAtEndNodes)) {
+        await dev.fillAndSend(streamAtEndNodes, "give me another detailed list", "06-retrigger", false);
+        await sleep(900);
+      }
+      dev.scroll("down", 0.55, 200);
+      await sleep(300);
       const beforeNodes = dev.snapshot("06-stream-reading-before");
+      const activeBefore = isWorkingNodes(beforeNodes);
       readingAnchor = pickAnchorMessage(beforeNodes);
-      await sleep(2800);
+      await sleep(2200);
       const afterNodes = dev.snapshot("06-stream-reading-after");
       return {
         mustNotMove: true,
         anchorShift: readingAnchor ? measureAnchorShift(afterNodes, readingAnchor) : undefined,
         rawJsonError: findRawJsonError(afterNodes),
+        note: activeBefore ? "scrolled up mid-stream" : "stream finished before scroll-up",
       };
     });
 

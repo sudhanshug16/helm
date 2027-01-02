@@ -54,7 +54,7 @@ export interface ThreadInitialScrollProps {
   readonly initialScrollOffset?: number;
 }
 
-export const INITIAL_FEED_WINDOW_ROWS = 5;
+export const INITIAL_FEED_WINDOW_ROWS = 14;
 
 /**
  * Slices a feed to its newest `windowSize` rows during the initial route transition so
@@ -73,32 +73,57 @@ export function sliceInitialFeedRows<Row>(
   return rows.slice(rows.length - windowSize);
 }
 
-/** Deterministic row heights (including the 14 px bottom row gap) for one-line & folded rows. */
+/** Deterministic row heights (including bottom row gap) for one-line & folded rows. */
 export const FIXED_ROW_HEIGHTS = {
   foldedTools: 44,
+  foldedToolsInMessage: 32,
   settledHandoff: 44,
   settledT3: 40,
   moved: 34,
   waitingNote: 34,
+  assistantFooter: 48,
+  ruleInMessage: 15,
+  ruleEnd: 27,
 } as const;
 
 export function resolveChatFixedItemSize(
-  item:
-    | { readonly kind: "tools"; readonly key: string; readonly cutShort?: string; readonly group: { readonly live: boolean } }
-    | { readonly kind: "settled_handoff" | "settled_t3" | "moved" | "waiting_note"; readonly key: string }
-    | { readonly kind: string; readonly key: string },
+  item: { readonly kind: string; readonly key: string; readonly [k: string]: unknown },
   expandedToolKeys: ReadonlySet<string>,
   fontScale: number,
 ): number | undefined {
   if (fontScale > 1.01) return undefined;
-  switch (item.kind) {
+  if (item.kind === "assistant_footer") {
+    const footer = item as { readonly isLastAssistant?: boolean; readonly meta?: { readonly cutShort?: string } };
+    if (footer.meta?.cutShort || !footer.isLastAssistant) return undefined;
+    return FIXED_ROW_HEIGHTS.assistantFooter;
+  }
+  if (item.kind === "assistant_block") {
+    const block = item as { readonly blockKind?: string; readonly sameMessageBelow?: boolean };
+    if (block.blockKind === "rule") {
+      return block.sameMessageBelow ? FIXED_ROW_HEIGHTS.ruleInMessage : FIXED_ROW_HEIGHTS.ruleEnd;
+    }
+    return undefined;
+  }
+  if (item.kind === "assistant_part") {
+    const part = item as {
+      readonly key: string;
+      readonly sameMessageBelow?: boolean;
+      readonly block?: { readonly kind: string; readonly group?: { readonly live: boolean } };
+    };
+    if (part.block?.kind === "tools" && part.block.group && !part.block.group.live && !expandedToolKeys.has(part.key)) {
+      return part.sameMessageBelow ? FIXED_ROW_HEIGHTS.foldedToolsInMessage : FIXED_ROW_HEIGHTS.foldedTools;
+    }
+    return undefined;
+  }
+  const inner = (item.kind === "timeline" && item.item ? item.item : item) as {
+    readonly kind: string;
+    readonly key: string;
+    readonly cutShort?: string;
+    readonly group?: { readonly live: boolean };
+  };
+  switch (inner.kind) {
     case "tools": {
-      const toolRow = item as {
-        readonly key: string;
-        readonly cutShort?: string;
-        readonly group: { readonly live: boolean };
-      };
-      if (toolRow.group.live || toolRow.cutShort || expandedToolKeys.has(toolRow.key)) {
+      if (inner.group?.live || inner.cutShort || expandedToolKeys.has(item.key) || expandedToolKeys.has(inner.key)) {
         return undefined;
       }
       return FIXED_ROW_HEIGHTS.foldedTools;
@@ -114,6 +139,35 @@ export function resolveChatFixedItemSize(
     default:
       return undefined;
   }
+}
+
+/**
+ * Guard against Android ScrollView / LegendList overshoot where `state.scroll` drifts past
+ * `contentLength - scrollLength` (`state.contentLength` from `LegendList.getState()` ALREADY
+ * includes `getContentInsetEnd(ctx)` — composer + keyboard inset). Returns the clamped real-end
+ * offset whenever `scroll` overshoots `maxScroll` by more than `tolerancePx`, or `null` if valid.
+ */
+export function resolveClampedEndOffset(
+  state: {
+    readonly scroll: number;
+    readonly contentLength: number;
+    readonly scrollLength: number;
+  },
+  tolerancePx = 24,
+): number | null {
+  if (
+    !Number.isFinite(state.scroll) ||
+    !Number.isFinite(state.contentLength) ||
+    !Number.isFinite(state.scrollLength) ||
+    state.scrollLength <= 0
+  ) {
+    return null;
+  }
+  const maxScroll = Math.max(0, state.contentLength - state.scrollLength);
+  if (state.scroll > maxScroll + tolerancePx) {
+    return maxScroll;
+  }
+  return null;
 }
 
 export function resolveThreadInitialScroll(

@@ -14,16 +14,19 @@ import { Button, Icon, Menu, StatusDot, Text, type MenuItem } from "../kit";
 import { RunFailedBanner, RunMissedBanner } from "./ActiveRunBar";
 import { AttachmentList, CitationCard, ContextChips } from "./ContextParts";
 import { formatTime, formatTokenCount, runTokenUsage } from "./format";
+import {
+  extractLiveTailChunk,
+  type AssistantMessageMeta,
+  type FeedRow,
+  type TranscriptItem,
+} from "./feed-blocks";
 import { safeLinkUrl } from "./MarkdownText";
 import { NativeMarkdownText } from "./NativeMarkdownText";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { ToolGroup } from "./ToolGroup";
 import { UiPart } from "./UiPart";
 
-export type TranscriptItem =
-  | TimelineRow
-  | { kind: "unsent"; key: string; entry: OutboxEntry }
-  | { kind: "secret"; key: string; request: SecretRequest };
+export type { AssistantMessageMeta, FeedRow, TranscriptItem };
 
 /* ------------------------------------------------------------------------ */
 /* Native-driver typing dots (zero setInterval)                             */
@@ -851,6 +854,7 @@ export interface TranscriptRowCallbacks {
   onCancelSecret?: (id: SecretRequest["id"]) => Promise<unknown>;
   onOpenThread: (threadId: ThreadId) => void;
   onOpenLink?: (url: string) => void;
+  onOpenAssistantMenu?: (meta: AssistantMessageMeta, anchorKey: string) => void;
   onJumpToMessage: (messageId: string) => void;
   onDraftMessage?: (text: string) => void;
 }
@@ -1008,5 +1012,320 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           onDismiss={() => callbacks.onDismissRun(item.run.id)}
         />
       );
+  }
+});
+
+/* ------------------------------------------------------------------------ */
+/* Block-split assistant rows + single shared whole-message menu            */
+/* ------------------------------------------------------------------------ */
+
+/** Whole-message actions menu (mounted once in ChatConversation when opened). */
+export const AssistantMessageMenu = memo(function AssistantMessageMenu({
+  meta,
+  machineLabel,
+  retrying,
+  onRetryRun,
+  onClose,
+}: {
+  meta: AssistantMessageMeta;
+  machineLabel?: string;
+  retrying?: boolean;
+  onRetryRun?: () => void;
+  onClose: () => void;
+}) {
+  const time = meta.message ? formatTime(meta.message.createdAt) : "";
+  const title = [time, machineLabel].filter(Boolean).join(" · ") || "Reply";
+
+  const tokenSummary = useMemo(() => {
+    if (!meta.usage || !isTerminalRunStatus(meta.usage.run.status)) return undefined;
+    const usage = runTokenUsage(meta.usage.run);
+    if (!usage.total) return undefined;
+    const breakdown = [
+      `Input ${formatTokenCount(usage.input)}`,
+      ...(usage.cached ? [`cached ${formatTokenCount(usage.cached)}`] : []),
+      `output ${formatTokenCount(usage.output)}`,
+      ...(meta.usage.toolCount ? [`${meta.usage.toolCount} ${meta.usage.toolCount === 1 ? "step" : "steps"}`] : []),
+    ].join(" · ");
+    return { total: `${formatTokenCount(usage.total)} tokens`, breakdown };
+  }, [meta.usage]);
+
+  const items = useMemo<MenuItem[]>(() => {
+    const out: MenuItem[] = [];
+    if (meta.copyBody) {
+      out.push({
+        key: "copy",
+        label: "Copy",
+        icon: "copy",
+        onPress: () => { void copyText(meta.copyBody); },
+      });
+    }
+    if (onRetryRun) {
+      out.push({
+        key: "retry",
+        label: "Try again",
+        icon: "retry",
+        disabled: retrying,
+        onPress: onRetryRun,
+      });
+    }
+    if (tokenSummary) {
+      out.push({
+        key: "tokens",
+        label: tokenSummary.total,
+        subtitle: tokenSummary.breakdown,
+        icon: "info",
+        disabled: true,
+        onPress: () => undefined,
+      });
+    }
+    return out;
+  }, [meta.copyBody, onRetryRun, retrying, tokenSummary]);
+
+  return <Menu open onClose={onClose} title={title} items={items} />;
+});
+
+/** Single settled Markdown block row (renders in native EnrichedMarkdownText even while later blocks stream). */
+const AssistantBlockRow = memo(
+  function AssistantBlockRow({
+    row,
+    callbacks,
+  }: {
+    row: Extract<FeedRow, { kind: "assistant_block" }>;
+    callbacks: TranscriptRowCallbacks;
+  }) {
+    const hasMenu = Boolean(row.meta.copyBody && callbacks.onOpenAssistantMenu);
+    const openMenu = useMemo(
+      () =>
+        hasMenu
+          ? () => {
+              hapticSelection();
+              callbacks.onOpenAssistantMenu?.(row.meta, row.key);
+            }
+          : undefined,
+      [callbacks, hasMenu, row.key, row.meta],
+    );
+    return (
+      <View
+        style={{ alignSelf: "stretch" }}
+        accessibilityLabel={
+          row.partIndex === 0 && row.chunkIndex === 0
+            ? `Assistant message: ${(row.meta.copyBody || row.markdown).slice(0, 80)}`
+            : undefined
+        }
+      >
+        <NativeMarkdownText
+          text={row.markdown}
+          cached
+          onOpenLink={callbacks.onOpenLink}
+          onOpenMenu={openMenu}
+        />
+      </View>
+    );
+  },
+  (prev, next) =>
+    prev.row.key === next.row.key &&
+    prev.row.markdown === next.row.markdown &&
+    prev.row.meta.copyBody === next.row.meta.copyBody &&
+    prev.callbacks.onOpenLink === next.callbacks.onOpenLink &&
+    prev.callbacks.onOpenAssistantMenu === next.callbacks.onOpenAssistantMenu,
+);
+
+/** Single trailing live block row; subscribes locally to `useStreamingMessage` so settled blocks never re-render. */
+const LiveTailRow = memo(function LiveTailRow({
+  row,
+  onOpenLink,
+}: {
+  row: Extract<FeedRow, { kind: "live_tail" }>;
+  onOpenLink?: (url: string) => void;
+}) {
+  const activeStream = useStreamingMessage(row.threadId);
+  const live = activeStream && activeStream.messageId === row.messageId ? activeStream : undefined;
+
+  if (row.blockKind === "typing") {
+    return (
+      <View style={{ alignSelf: "stretch" }}>
+        <TypingDots />
+      </View>
+    );
+  }
+
+  const chunk =
+    live && row.partIndex >= 0
+      ? extractLiveTailChunk(live, row.partIndex, row.chunkIndex, row.uis)
+      : null;
+  const text = chunk?.markdown ?? row.fallbackMarkdown ?? "";
+  const activeCount = row.runningCommandCount ?? 0;
+  if (!text.trim() && activeCount === 0) return null;
+
+  return (
+    <View style={{ alignSelf: "stretch", gap: 6 }}>
+      {text.trim() ? (
+        <NativeMarkdownText text={text} cached={false} streaming onOpenLink={onOpenLink} />
+      ) : null}
+      {activeCount > 0 ? (
+        <Text variant="caption" tone="muted">
+          {activeCount === 1 ? "1 command running" : `${activeCount} commands running`}
+        </Text>
+      ) : null}
+    </View>
+  );
+});
+
+/** Single non-text part inside an assistant message (tool group, UiPart, attachments, citations, chips). */
+const AssistantPartRow = memo(function AssistantPartRow({
+  row,
+  callbacks,
+}: {
+  row: Extract<FeedRow, { kind: "assistant_part" }>;
+  callbacks: TranscriptRowCallbacks;
+}) {
+  if (row.attachments?.length) {
+    return <AttachmentList attachments={row.attachments} align="start" />;
+  }
+  if (row.block.kind === "tools") {
+    return (
+      <ToolGroup
+        group={row.block.group}
+        onLoadDetails={callbacks.onLoadDetails}
+        anchorKey={row.key}
+        onBeforeToggle={callbacks.onPreservePosition}
+        onExpandedChange={callbacks.onToolExpandedChange}
+      />
+    );
+  }
+  const { part } = row.block;
+  switch (part.kind) {
+    case "ui":
+      return (
+        <UiPart
+          ui={part.ui}
+          call={part.call}
+          onOpenLink={callbacks.onOpenLink}
+          onDraftMessage={callbacks.onDraftMessage}
+        />
+      );
+    case "context":
+      return <ContextChips parts={[part]} align="start" />;
+    case "citation":
+      return <CitationCard citation={part} onJumpToMessage={callbacks.onJumpToMessage} />;
+    case "event":
+      return (
+        <Text variant="meta" tone="muted">
+          {part.summary}
+        </Text>
+      );
+    default:
+      return null;
+  }
+});
+
+/** Whole-message footer under the last block of an assistant message (Copy, Try again, "..." menu, cutShort). */
+const AssistantFooterRow = memo(function AssistantFooterRow({
+  row,
+  callbacks,
+}: {
+  row: Extract<FeedRow, { kind: "assistant_footer" }>;
+  callbacks: TranscriptRowCallbacks;
+}) {
+  const c = useThemeColors();
+  const [copied, setCopied] = useState(false);
+  const { copyBody, cutShort } = row.meta;
+
+  const copy = () => {
+    if (!copyBody) return;
+    hapticSelection();
+    void copyText(copyBody).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  return (
+    <View style={{ alignSelf: "stretch", gap: 4 }}>
+      {row.isLastAssistant && (copyBody || callbacks.onRetryRun) ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginLeft: -8, marginTop: -2 }}>
+          {copyBody ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copied ? "Copied message" : "Copy message"}
+              onPress={copy}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? c.press : "transparent",
+              })}
+            >
+              <Icon name={copied ? "check" : "copy"} size={15} color={copied ? c.ok : c.subtle} />
+            </Pressable>
+          ) : null}
+          {callbacks.onRetryRun ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Try again"
+              disabled={callbacks.retrying}
+              onPress={callbacks.onRetryRun}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? c.press : "transparent",
+                opacity: callbacks.retrying ? 0.45 : 1,
+              })}
+            >
+              <Icon name="retry" size={15} color={c.subtle} />
+            </Pressable>
+          ) : null}
+          {callbacks.onOpenAssistantMenu ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Message actions"
+              onPress={() => {
+                hapticSelection();
+                callbacks.onOpenAssistantMenu?.(row.meta, row.key);
+              }}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? c.press : "transparent",
+              })}
+            >
+              <Icon name="more" size={15} color={c.subtle} />
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+      {cutShort ? <MessageNote text={cutShort} /> : null}
+    </View>
+  );
+});
+
+/** Top-level row renderer for block-split `FeedRow` items in `ChatConversation`. */
+export const FeedRowView = memo(function FeedRowView({
+  row,
+  callbacks,
+}: {
+  row: FeedRow;
+  callbacks: TranscriptRowCallbacks;
+}) {
+  switch (row.kind) {
+    case "assistant_block":
+      return <AssistantBlockRow row={row} callbacks={callbacks} />;
+    case "live_tail":
+      return <LiveTailRow row={row} onOpenLink={callbacks.onOpenLink} />;
+    case "assistant_part":
+      return <AssistantPartRow row={row} callbacks={callbacks} />;
+    case "assistant_footer":
+      return <AssistantFooterRow row={row} callbacks={callbacks} />;
+    case "timeline":
+      return <TranscriptRowView item={row.item} callbacks={callbacks} />;
   }
 });
