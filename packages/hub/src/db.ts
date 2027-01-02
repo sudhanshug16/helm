@@ -2,10 +2,13 @@ import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
   HUB_API_KEY_PROVIDER_TYPES,
+  HUB_POOLED_PROVIDER_NAMES,
+  HUB_POOLED_PROVIDER_TYPES,
   HubAccountAccessSchema,
   HubAccountKindSchema,
   HubAppPartRecallSchema,
   inferHubAppPartRecallKind,
+  isPooledProviderType,
   type HubAccountAccess,
   type HubAccountKind,
   type HubAppPartRecall,
@@ -16,6 +19,8 @@ import {
   type HubBirdseyeUsageOverview,
   type HubBirdseyeUserRow,
   type HubNPlusOneWarning,
+  type HubPooledProviderType,
+  type HubProviderAccountLimit,
   type HubProviderAccountSummary,
   type HubProviderConfig,
   type HubProviderConfigSummary,
@@ -50,7 +55,7 @@ import { HubSyncCloudStore } from "./sync-cloud-store";
  */
 
 /** Ordered schema migrations; `PRAGMA user_version` records the last one applied. Exported for upgrade tests. */
-export const HUB_MIGRATIONS: readonly { version: number; sql: string; foreignKeysOff?: boolean }[] = [
+export const HUB_MIGRATIONS: readonly { version: number; sql: string; foreignKeysOff?: boolean; run?: (db: Database) => void }[] = [
   {
     version: 1,
     sql: `
@@ -836,7 +841,344 @@ ALTER TABLE hub_mesh_peers ADD COLUMN harnesses_json TEXT;
 ALTER TABLE hub_mesh_peers ADD COLUMN always_on INTEGER;
 `,
   },
+  {
+    // One pooled provider row per type for claude / codex / antigravity, legacy slug redirects,
+    // durable per-chat account affinity, and per-model-group rate-limit rests.
+    version: 23,
+    sql: `
+CREATE TABLE IF NOT EXISTS hub_provider_addresses (
+  slug TEXT PRIMARY KEY,
+  provider_id TEXT NOT NULL REFERENCES hub_providers(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS hub_chat_accounts (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  provider_id TEXT NOT NULL REFERENCES hub_providers(id) ON DELETE CASCADE,
+  chat TEXT NOT NULL,
+  account_id TEXT NOT NULL REFERENCES hub_provider_accounts(id) ON DELETE CASCADE,
+  used_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, provider_id, chat)
+);
+CREATE INDEX IF NOT EXISTS idx_hub_chat_accounts_account_used ON hub_chat_accounts(account_id, used_at);
+CREATE INDEX IF NOT EXISTS idx_hub_chat_accounts_used ON hub_chat_accounts(used_at);
+
+CREATE TABLE IF NOT EXISTS hub_account_limits (
+  account_id TEXT NOT NULL REFERENCES hub_provider_accounts(id) ON DELETE CASCADE,
+  model_group TEXT NOT NULL,
+  until TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (account_id, model_group)
+);
+CREATE INDEX IF NOT EXISTS idx_hub_account_limits_until ON hub_account_limits(until);
+`,
+    run(db: Database) {
+      migrateProviderPools(db);
+    },
+  },
 ];
+
+/** Merge multiple claude/codex/antigravity provider connections into one pooled row per type (migration 23). */
+function migrateProviderPools(db: Database): void {
+  const providers = db
+    .query("SELECT * FROM hub_providers ORDER BY created_at ASC, id ASC")
+    .all() as ProviderRow[];
+
+  const oldSlugToCanonical = new Map<string, HubPooledProviderType>();
+  const nowMs = Date.now();
+
+  const parseObj = <T>(raw: string | null, fallback: T): T => {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  };
+
+  for (const type of HUB_POOLED_PROVIDER_TYPES) {
+    const rows = providers.filter((p) => p.type === type);
+    if (rows.length === 0) continue;
+
+    const kept = rows[0]!;
+    const keptEnabled = rows.some((r) => r.enabled === 1) ? 1 : 0;
+
+    // If a non-pooled row (e.g. openai_compatible) happens to occupy the canonical slug, rename it out of the way.
+    const slugBlocker = db
+      .query("SELECT id, slug FROM hub_providers WHERE slug = ? AND type <> ?")
+      .get(type, type) as { id: string; slug: string } | null;
+    if (slugBlocker) {
+      let candidate = `${type}-custom`;
+      let suffix = 2;
+      while (db.query("SELECT 1 FROM hub_providers WHERE slug = ?").get(candidate)) {
+        candidate = `${type}-custom-${suffix++}`;
+      }
+      db.query("UPDATE hub_providers SET slug = ? WHERE id = ?").run(candidate, slugBlocker.id);
+    }
+
+    interface MigratingAccount {
+      row: ProviderAccountRow;
+      metadata: Record<string, unknown>;
+      label: string;
+      disabled: number;
+    }
+
+    const collected: MigratingAccount[] = [];
+    for (const r of rows) {
+      if (r.slug !== type) oldSlugToCanonical.set(r.slug, type);
+      const rCfg = parseObj<HubProviderConfig>(r.config_json, {});
+      const accts = db
+        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? ORDER BY created_at ASC, id ASC")
+        .all(r.id) as ProviderAccountRow[];
+
+      for (const acc of accts) {
+        const disabled = r.enabled === 0 ? 1 : acc.disabled;
+        const metadata: Record<string, unknown> = { ...parseObj<Record<string, unknown>>(acc.metadata_json, {}) };
+        if (type === "antigravity") {
+          if (rCfg.clientVariant && !metadata.clientVariant) metadata.clientVariant = rCfg.clientVariant;
+          if (rCfg.oauthClientId && !metadata.oauthClientId) metadata.oauthClientId = rCfg.oauthClientId;
+          if (rCfg.oauthClientSecret && !metadata.oauthClientSecret) metadata.oauthClientSecret = rCfg.oauthClientSecret;
+        }
+        let label = acc.label.trim();
+        if (!label) {
+          const connName = r.name.trim();
+          const emailLower = (acc.email ?? "").trim().toLowerCase();
+          if (connName && connName.toLowerCase() !== emailLower && connName.toLowerCase() !== type) {
+            label = connName;
+          }
+        }
+        collected.push({ row: acc, metadata, label, disabled });
+      }
+    }
+
+    // Group duplicate accounts (same kind + same account_id, or same kind + same lower(email), or identical api_key).
+    const parent = collected.map((_, i) => i);
+    const find = (i: number): number => {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]!]!;
+        i = parent[i]!;
+      }
+      return i;
+    };
+    const union = (a: number, b: number) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    };
+
+    for (let i = 0; i < collected.length; i++) {
+      for (let j = i + 1; j < collected.length; j++) {
+        const a = collected[i]!.row;
+        const b = collected[j]!.row;
+        if (a.kind !== b.kind) continue;
+        const sameAccountId = Boolean(a.account_id && b.account_id && a.account_id.trim() === b.account_id.trim());
+        const sameEmail = Boolean(a.email && b.email && a.email.trim().toLowerCase() === b.email.trim().toLowerCase());
+        const sameApiKey = a.kind === "api_key" && a.access_token === b.access_token;
+        if (sameAccountId || sameEmail || sameApiKey) union(i, j);
+      }
+    }
+
+    const clusters = new Map<number, MigratingAccount[]>();
+    for (let i = 0; i < collected.length; i++) {
+      const root = find(i);
+      const list = clusters.get(root) ?? [];
+      list.push(collected[i]!);
+      clusters.set(root, list);
+    }
+
+    const isRefreshableOrValid = (m: MigratingAccount): boolean => {
+      if (m.row.kind === "api_key" || m.row.refresh_token) return true;
+      if (!m.row.expires_at) return true;
+      const exp = Date.parse(m.row.expires_at);
+      return Number.isNaN(exp) || exp > nowMs;
+    };
+
+    const compareWinner = (a: MigratingAccount, b: MigratingAccount): number => {
+      // 1. Enabled before disabled
+      if (a.disabled !== b.disabled) return a.disabled - b.disabled;
+      // 2. Working (no last_error) before errored
+      const aErr = a.row.last_error ? 1 : 0;
+      const bErr = b.row.last_error ? 1 : 0;
+      if (aErr !== bErr) return aErr - bErr;
+      // 3. Refreshable / non-expired before expired without refresh token
+      const aValid = isRefreshableOrValid(a) ? 0 : 1;
+      const bValid = isRefreshableOrValid(b) ? 0 : 1;
+      if (aValid !== bValid) return aValid - bValid;
+      // 4. Newest sign-in first
+      return (
+        b.row.updated_at.localeCompare(a.row.updated_at) ||
+        b.row.created_at.localeCompare(a.row.created_at) ||
+        b.row.id.localeCompare(a.row.id)
+      );
+    };
+
+    const hasGoodQuota = (raw: string | null): boolean => {
+      if (!raw) return false;
+      const q = parseObj<ProviderQuotaSnapshot | null>(raw, null);
+      return Boolean(q && !q.error && Array.isArray(q.windows));
+    };
+
+    for (const cluster of clusters.values()) {
+      cluster.sort(compareWinner);
+      const winner = cluster[0]!;
+      let label = winner.label;
+      let email = winner.row.email;
+      let accountId = winner.row.account_id;
+      let projectId = winner.row.project_id;
+      let planType = winner.row.plan_type;
+      let quotaJson = winner.row.quota_json;
+      let quotaUpdatedAt = winner.row.quota_updated_at;
+      let lastUsedAt = winner.row.last_used_at;
+
+      for (let i = 1; i < cluster.length; i++) {
+        const loser = cluster[i]!;
+        if (!label && loser.label) label = loser.label;
+        if (!email && loser.row.email) email = loser.row.email;
+        if (!accountId && loser.row.account_id) accountId = loser.row.account_id;
+        if (!projectId && loser.row.project_id) projectId = loser.row.project_id;
+        if (!planType && loser.row.plan_type) planType = loser.row.plan_type;
+        if (loser.row.quota_json) {
+          const winnerGood = hasGoodQuota(quotaJson);
+          const loserGood = hasGoodQuota(loser.row.quota_json);
+          const loserNewer = (loser.row.quota_updated_at ?? "") > (quotaUpdatedAt ?? "");
+          if (!quotaJson || (!winnerGood && loserGood) || (loserGood && loserNewer)) {
+            quotaJson = loser.row.quota_json;
+            quotaUpdatedAt = loser.row.quota_updated_at;
+          }
+        }
+        if (loser.row.last_used_at && (!lastUsedAt || loser.row.last_used_at > lastUsedAt)) {
+          lastUsedAt = loser.row.last_used_at;
+        }
+        db.query("UPDATE hub_usage_logs SET account_id = ? WHERE account_id = ?").run(winner.row.id, loser.row.id);
+        db.query("DELETE FROM hub_provider_accounts WHERE id = ?").run(loser.row.id);
+      }
+
+      db.query(
+        `UPDATE hub_provider_accounts
+         SET provider_id = $providerId, label = $label, email = $email, account_id = $accountId,
+             project_id = $projectId, plan_type = $planType, metadata_json = $metadata,
+             quota_json = $quota, quota_updated_at = $quotaUpdatedAt, last_used_at = $lastUsedAt,
+             disabled = $disabled
+         WHERE id = $id`,
+      ).run({
+        id: winner.row.id,
+        providerId: kept.id,
+        label,
+        email,
+        accountId,
+        projectId,
+        planType,
+        metadata: JSON.stringify(winner.metadata),
+        quota: quotaJson,
+        quotaUpdatedAt,
+        lastUsedAt,
+        disabled: winner.disabled,
+      });
+    }
+
+    // Merge provider-level config for the kept row.
+    const keptConfig: HubProviderConfig = { ...parseObj<HubProviderConfig>(kept.config_json, {}) };
+    if (type === "codex") {
+      const modelUnion: string[] = [];
+      const seenModels = new Set<string>();
+      for (const r of rows) {
+        const cfg = parseObj<HubProviderConfig>(r.config_json, {});
+        for (const m of cfg.models ?? []) {
+          const clean = typeof m === "string" ? m.trim() : "";
+          if (clean && !seenModels.has(clean)) {
+            seenModels.add(clean);
+            modelUnion.push(clean);
+          }
+        }
+      }
+      if (modelUnion.length > 0) keptConfig.models = modelUnion;
+    }
+    if (type === "claude" || type === "codex") {
+      if (!keptConfig.firstKind) {
+        for (const r of rows) {
+          const cfg = parseObj<HubProviderConfig>(r.config_json, {});
+          if (cfg.firstKind) {
+            keptConfig.firstKind = cfg.firstKind;
+            break;
+          }
+        }
+      }
+    }
+    if (type === "antigravity") {
+      delete keptConfig.clientVariant;
+      delete keptConfig.oauthClientId;
+      delete keptConfig.oauthClientSecret;
+    }
+
+    // Remove superseded provider rows before updating kept.slug to the canonical type.
+    for (let i = 1; i < rows.length; i++) {
+      db.query("DELETE FROM hub_providers WHERE id = ?").run(rows[i]!.id);
+    }
+
+    db.query(
+      `UPDATE hub_providers SET slug = $slug, name = $name, enabled = $enabled, config_json = $config WHERE id = $id`,
+    ).run({
+      id: kept.id,
+      slug: type,
+      name: HUB_POOLED_PROVIDER_NAMES[type],
+      enabled: keptEnabled,
+      config: JSON.stringify(keptConfig),
+    });
+
+    // Preserve old slugs so existing client settings keep working via /p/<old-slug>.
+    for (const r of rows) {
+      if (r.slug !== type) {
+        db.query("INSERT OR IGNORE INTO hub_provider_addresses (slug, provider_id) VALUES (?, ?)").run(r.slug, kept.id);
+      }
+    }
+  }
+
+  db.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_hub_providers_pooled_type
+     ON hub_providers(type) WHERE type IN ('claude', 'codex', 'antigravity')`,
+  );
+
+  // Remap usage log provider slugs to canonical pooled types.
+  for (const [oldSlug, canonical] of oldSlugToCanonical) {
+    db.query("UPDATE hub_usage_logs SET provider = ? WHERE provider = ?").run(canonical, oldSlug);
+  }
+
+  // Remap user allowed_providers_json entries from old pooled slugs to canonical types, deduplicated.
+  if (oldSlugToCanonical.size > 0) {
+    const users = db.query("SELECT id, allowed_providers_json FROM hub_users").all() as {
+      id: string;
+      allowed_providers_json: string;
+    }[];
+    for (const u of users) {
+      const list = parseObj<string[]>(u.allowed_providers_json, []);
+      if (!Array.isArray(list) || list.length === 0) continue;
+      let changed = false;
+      const next: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of list) {
+        let mapped = raw;
+        const direct = oldSlugToCanonical.get(raw);
+        if (direct) {
+          mapped = direct;
+        } else {
+          const m = /^(p|llm)([:/])(.+)$/.exec(raw);
+          if (m && oldSlugToCanonical.has(m[3]!)) {
+            mapped = `${m[1]}${m[2]}${oldSlugToCanonical.get(m[3]!)!}`;
+          }
+        }
+        if (mapped !== raw) changed = true;
+        if (!seen.has(mapped)) {
+          seen.add(mapped);
+          next.push(mapped);
+        } else {
+          changed = true;
+        }
+      }
+      if (changed) {
+        db.query("UPDATE hub_users SET allowed_providers_json = ? WHERE id = ?").run(JSON.stringify(next), u.id);
+      }
+    }
+  }
+}
 
 /** Events are kept this long after they are done, so that a sender who repeats one is known, and for the dashboard. */
 const DONE_EVENTS_KEPT_MS = 30 * 24 * 3_600_000;
@@ -1490,6 +1832,19 @@ export function sanitizeProviderAccount(account: HubProviderAccount): HubProvide
   };
 }
 
+/** Build a sanitized account summary enriched with live pool metrics (`chats`, `limits`, `inUse`). */
+export function summarizeProviderAccount(
+  account: HubProviderAccount,
+  live?: { chats?: number; limits?: HubProviderAccountLimit[]; inUse?: number },
+): HubProviderAccountSummary {
+  return {
+    ...sanitizeProviderAccount(account),
+    chats: live?.chats ?? 0,
+    limits: live?.limits ?? [],
+    inUse: live?.inUse ?? 0,
+  };
+}
+
 /** Produce a secret-free summary of a provider's config (never exposes `apiKey`, `oauthClientSecret`, or `headers`). */
 export function summarizeProviderConfig(provider: Pick<HubProvider, "type" | "config">): HubProviderConfigSummary | undefined {
   const out: HubProviderConfigSummary = {};
@@ -1932,6 +2287,7 @@ export class HubStore {
       try {
         this.raw.transaction(() => {
           this.raw.exec(m.sql);
+          m.run?.(this.raw);
           this.raw.exec(`PRAGMA user_version = ${m.version}`);
         })();
       } finally {
@@ -2727,10 +3083,56 @@ export class HubStore {
     return row ? toProvider(row) : null;
   }
 
+  getProviderByType(type: HubProviderType): HubProvider | null {
+    const row = this.raw.query("SELECT * FROM hub_providers WHERE type = ? ORDER BY created_at ASC, id ASC LIMIT 1").get(type) as ProviderRow | null;
+    return row ? toProvider(row) : null;
+  }
+
+  /** Resolve `/p/<slug>` to its provider, including legacy slugs preserved in `hub_provider_addresses`. */
+  resolveProviderByAddress(slug: string): HubProvider | null {
+    const direct = this.getProviderBySlug(slug);
+    if (direct) return direct;
+    const row = this.raw
+      .query(
+        `SELECT p.* FROM hub_provider_addresses a
+         JOIN hub_providers p ON p.id = a.provider_id
+         WHERE a.slug = ? LIMIT 1`,
+      )
+      .get(slug) as ProviderRow | null;
+    return row ? toProvider(row) : null;
+  }
+
+  /** Legacy `/p/<old-slug>` aliases pointing to `providerId` (for tests/admin inspection; never listed publicly). */
+  listProviderAddresses(providerId?: string): { slug: string; providerId: string }[] {
+    const rows = (
+      providerId
+        ? this.raw.query("SELECT slug, provider_id FROM hub_provider_addresses WHERE provider_id = ? ORDER BY slug ASC").all(providerId)
+        : this.raw.query("SELECT slug, provider_id FROM hub_provider_addresses ORDER BY slug ASC").all()
+    ) as { slug: string; provider_id: string }[];
+    return rows.map((r) => ({ slug: r.slug, providerId: r.provider_id }));
+  }
+
+  /** Return the single pooled provider row for `claude` / `codex` / `antigravity`, creating it if absent. */
+  ensurePooledProvider(
+    type: HubPooledProviderType,
+    opts: { enabled?: boolean; config?: HubProviderConfig } = {},
+  ): { provider: HubProvider; created: boolean } {
+    const existing = this.getProviderByType(type);
+    if (existing) return { provider: existing, created: false };
+    const created = this.createProvider({
+      slug: type,
+      name: HUB_POOLED_PROVIDER_NAMES[type],
+      type,
+      enabled: opts.enabled,
+      config: opts.config,
+    });
+    return { provider: created, created: true };
+  }
+
   createProvider(input: CreateProviderInput): HubProvider {
-    const slug = HubProviderSlugSchema.parse(input.slug.trim());
     const type = HubProviderTypeSchema.parse(input.type);
-    const name = input.name.trim();
+    const slug = isPooledProviderType(type) ? type : HubProviderSlugSchema.parse(input.slug.trim());
+    const name = isPooledProviderType(type) ? HUB_POOLED_PROVIDER_NAMES[type] : input.name.trim();
     if (!name) throw new Error("provider name must not be empty");
     const id = newHubId("prv");
     const now = nowIso();
@@ -2754,8 +3156,16 @@ export class HubStore {
   updateProvider(idOrSlug: string, patch: UpdateProviderPatch): HubProvider | null {
     const current = this.getProvider(idOrSlug);
     if (!current) return null;
-    const slug = patch.slug !== undefined ? HubProviderSlugSchema.parse(patch.slug.trim()) : current.slug;
-    const name = patch.name !== undefined ? patch.name.trim() : current.name;
+    const slug = isPooledProviderType(current.type)
+      ? current.type
+      : patch.slug !== undefined
+        ? HubProviderSlugSchema.parse(patch.slug.trim())
+        : current.slug;
+    const name = isPooledProviderType(current.type)
+      ? HUB_POOLED_PROVIDER_NAMES[current.type]
+      : patch.name !== undefined
+        ? patch.name.trim()
+        : current.name;
     if (!name) throw new Error("provider name must not be empty");
     const enabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
     const config: HubProviderConfig =
@@ -2788,9 +3198,15 @@ export class HubStore {
 
   /**
    * Secret-free provider summary for public/admin endpoints.
-   * `activeAccountCount` counts enabled accounts whose cooldown is absent or expired.
+   * `activeAccountCount` counts enabled accounts whose whole-account cooldown is absent or expired.
    */
-  summarizeProvider(provider: HubProvider, publicUrl: string, includeAccounts = false, now: Date = new Date()): HubProviderSummary {
+  summarizeProvider(
+    provider: HubProvider,
+    publicUrl: string,
+    includeAccounts = false,
+    now: Date = new Date(),
+    inUseCounts?: ReadonlyMap<string, number>,
+  ): HubProviderSummary {
     const accounts = this.listProviderAccounts(provider.id);
     const nowMs = now.getTime();
     const activeAccountCount = accounts.filter((a) => {
@@ -2801,6 +3217,18 @@ export class HubStore {
     }).length;
     const base = publicUrl.replace(/\/+$/, "");
     const configSummary = summarizeProviderConfig(provider);
+    let summarizedAccounts: HubProviderAccountSummary[] | undefined;
+    if (includeAccounts) {
+      const recentChats = this.countRecentChatsByAccount(provider.id, new Date(nowMs - 24 * 3_600_000).toISOString());
+      const limitsByAccount = this.listProviderAccountLimits(provider.id, now);
+      summarizedAccounts = accounts.map((a) =>
+        summarizeProviderAccount(a, {
+          chats: recentChats.get(a.id) ?? 0,
+          limits: (limitsByAccount.get(a.id) ?? []).map(({ group, until }) => ({ group, until })),
+          inUse: inUseCounts?.get(a.id) ?? 0,
+        }),
+      );
+    }
     return {
       id: provider.id,
       slug: provider.slug,
@@ -2813,10 +3241,119 @@ export class HubStore {
       ...(configSummary ? { configSummary } : {}),
       accountCount: accounts.length,
       activeAccountCount,
-      ...(includeAccounts ? { accounts: accounts.map(sanitizeProviderAccount) } : {}),
+      ...(summarizedAccounts ? { accounts: summarizedAccounts } : {}),
       createdAt: provider.createdAt,
       updatedAt: provider.updatedAt,
     };
+  }
+
+  // -- per-chat account affinity (`hub_chat_accounts`) ----------------------
+
+  getChatAccount(userId: string, providerId: string, chatHash: string, now: Date = new Date()): { accountId: string; usedAt: string } | null {
+    const cutoff = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+    const row = this.raw
+      .query(
+        `SELECT account_id, used_at FROM hub_chat_accounts
+         WHERE user_id = ? AND provider_id = ? AND chat = ? AND used_at >= ?`,
+      )
+      .get(userId, providerId, chatHash, cutoff) as { account_id: string; used_at: string } | null;
+    return row ? { accountId: row.account_id, usedAt: row.used_at } : null;
+  }
+
+  /**
+   * Persist which account answered a chat. Writes immediately when the account changed or is new;
+   * throttles `used_at` updates to at most once a minute when the chat stayed on the same account.
+   */
+  setChatAccount(userId: string, providerId: string, chatHash: string, accountId: string, now: Date = new Date()): boolean {
+    const nowMs = now.getTime();
+    const existing = this.raw
+      .query("SELECT account_id, used_at FROM hub_chat_accounts WHERE user_id = ? AND provider_id = ? AND chat = ?")
+      .get(userId, providerId, chatHash) as { account_id: string; used_at: string } | null;
+    if (existing && existing.account_id === accountId) {
+      const prevMs = Date.parse(existing.used_at);
+      if (Number.isFinite(prevMs) && nowMs - prevMs < 60_000) return false;
+    }
+    const ts = now.toISOString();
+    this.raw
+      .query(
+        `INSERT INTO hub_chat_accounts (user_id, provider_id, chat, account_id, used_at)
+         VALUES ($userId, $providerId, $chat, $accountId, $usedAt)
+         ON CONFLICT(user_id, provider_id, chat) DO UPDATE SET account_id = excluded.account_id, used_at = excluded.used_at`,
+      )
+      .run({ userId, providerId, chat: chatHash, accountId, usedAt: ts });
+    return true;
+  }
+
+  /** Remove chat-account affinity rows older than `cutoffIso` (default 30 days). */
+  pruneChatAccounts(now: Date = new Date()): number {
+    const cutoff = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+    return this.raw.query("DELETE FROM hub_chat_accounts WHERE used_at < ?").run(cutoff).changes;
+  }
+
+  /** Count how many distinct chats used each account of `providerId` last since `sinceIso`. */
+  countRecentChatsByAccount(providerId: string, sinceIso: string): Map<string, number> {
+    const rows = this.raw
+      .query(
+        `SELECT account_id, COUNT(*) AS n FROM hub_chat_accounts
+         WHERE provider_id = ? AND used_at >= ? GROUP BY account_id`,
+      )
+      .all(providerId, sinceIso) as { account_id: string; n: number }[];
+    return new Map(rows.map((r) => [r.account_id, r.n]));
+  }
+
+  // -- per-model-group rests (`hub_account_limits`) -------------------------
+
+  listAccountLimits(accountId: string, now: Date = new Date()): { group: string; until: string; reason: string }[] {
+    const nowIsoStr = now.toISOString();
+    const rows = this.raw
+      .query(
+        `SELECT model_group, until, reason FROM hub_account_limits
+         WHERE account_id = ? AND until > ? ORDER BY model_group ASC`,
+      )
+      .all(accountId, nowIsoStr) as { model_group: string; until: string; reason: string }[];
+    return rows.map((r) => ({ group: r.model_group, until: r.until, reason: r.reason }));
+  }
+
+  listProviderAccountLimits(providerId: string, now: Date = new Date()): Map<string, { group: string; until: string; reason: string }[]> {
+    const nowIsoStr = now.toISOString();
+    const rows = this.raw
+      .query(
+        `SELECT l.account_id, l.model_group, l.until, l.reason
+         FROM hub_account_limits l
+         JOIN hub_provider_accounts a ON a.id = l.account_id
+         WHERE a.provider_id = ? AND l.until > ?
+         ORDER BY l.account_id ASC, l.model_group ASC`,
+      )
+      .all(providerId, nowIsoStr) as { account_id: string; model_group: string; until: string; reason: string }[];
+    const map = new Map<string, { group: string; until: string; reason: string }[]>();
+    for (const r of rows) {
+      const list = map.get(r.account_id) ?? [];
+      list.push({ group: r.model_group, until: r.until, reason: r.reason });
+      map.set(r.account_id, list);
+    }
+    return map;
+  }
+
+  setAccountLimit(accountId: string, modelGroup: string, until: string, reason = ""): void {
+    this.raw
+      .query(
+        `INSERT INTO hub_account_limits (account_id, model_group, until, reason)
+         VALUES ($accountId, $group, $until, $reason)
+         ON CONFLICT(account_id, model_group) DO UPDATE SET until = excluded.until, reason = excluded.reason`,
+      )
+      .run({ accountId, group: modelGroup, until, reason });
+  }
+
+  clearAccountLimit(accountId: string, modelGroup: string): void {
+    this.raw.query("DELETE FROM hub_account_limits WHERE account_id = ? AND model_group = ?").run(accountId, modelGroup);
+  }
+
+  clearAllAccountLimits(accountId: string): void {
+    this.raw.query("DELETE FROM hub_account_limits WHERE account_id = ?").run(accountId);
+  }
+
+  pruneExpiredAccountLimits(now: Date = new Date()): number {
+    return this.raw.query("DELETE FROM hub_account_limits WHERE until <= ?").run(now.toISOString()).changes;
   }
 
   listProviderAccounts(providerId: string): HubProviderAccount[] {
@@ -2899,23 +3436,24 @@ export class HubStore {
   }
 
   /**
-   * Insert a provider account, or update an existing account under the same provider
-   * when `(providerId, accountId)` or `(providerId, lower(email))` already matches
+   * Insert a provider account, or update an existing account of the same kind under the same provider
+   * when `(providerId, kind, accountId)` or `(providerId, kind, lower(email))` already matches
    * so re-authenticating updates tokens cleanly instead of creating duplicates.
    */
-  upsertProviderAccount(input: CreateProviderAccountInput): HubProviderAccount {
+  upsertProviderAccountWithStatus(input: CreateProviderAccountInput): { account: HubProviderAccount; renewed: boolean } {
+    const kind = input.kind ?? "subscription";
     let existingRow: ProviderAccountRow | null = null;
     if (input.accountId) {
       existingRow = this.raw
-        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND account_id = ? LIMIT 1")
-        .get(input.providerId, input.accountId) as ProviderAccountRow | null;
+        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND kind = ? AND account_id = ? LIMIT 1")
+        .get(input.providerId, kind, input.accountId) as ProviderAccountRow | null;
     }
     if (!existingRow && input.email) {
       existingRow = this.raw
-        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND LOWER(email) = LOWER(?) LIMIT 1")
-        .get(input.providerId, input.email) as ProviderAccountRow | null;
+        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND kind = ? AND LOWER(email) = LOWER(?) LIMIT 1")
+        .get(input.providerId, kind, input.email) as ProviderAccountRow | null;
     }
-    if (!existingRow) return this.createProviderAccount(input);
+    if (!existingRow) return { account: this.createProviderAccount(input), renewed: false };
 
     const existing = toProviderAccount(existingRow);
     const now = nowIso();
@@ -2954,7 +3492,12 @@ export class HubStore {
         disabled: input.disabled !== undefined ? (input.disabled ? 1 : 0) : existing.disabled ? 1 : 0,
         now,
       });
-    return this.getProviderAccount(existing.id) as HubProviderAccount;
+    this.clearAllAccountLimits(existing.id);
+    return { account: this.getProviderAccount(existing.id) as HubProviderAccount, renewed: true };
+  }
+
+  upsertProviderAccount(input: CreateProviderAccountInput): HubProviderAccount {
+    return this.upsertProviderAccountWithStatus(input).account;
   }
 
   updateProviderAccountTokens(accountId: string, patch: UpdateProviderAccountTokensPatch): HubProviderAccount | null {
@@ -3047,6 +3590,9 @@ export class HubStore {
         lastError: patch.lastError !== undefined ? patch.lastError : existing.lastError,
         now: nowIso(),
       });
+    if (patch.cooldownUntil === null) {
+      this.clearAllAccountLimits(existing.id);
+    }
     return this.getProviderAccount(existing.id);
   }
 
