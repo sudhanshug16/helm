@@ -271,10 +271,16 @@ export const RUN_CHECKING_TEXT = "Waiting for Helm Hub…";
 export const RUN_CHECKING_WHY = "While it does not answer, another computer may have gone on with this.";
 export const runWaitingText = (computer: string): string => `Waiting for ${computer}`;
 export function runWaitingForComputer(
-  config?: Pick<ModelConfig, "provider" | "acpPreset" | "acpCommand" | "acpCwd">,
+  config?: Pick<ModelConfig, "provider" | "acpPreset" | "acpCommand" | "acpCwd" | "acpArgs" | "baseUrl" | "apiKeyEnvOrRef">,
 ): { text: string; why: string } {
   const label = config ? modelConfigLabel(config) : undefined;
-  const custom = config?.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom");
+  const noStandIn = Boolean(
+    config && (
+      (config.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom" || Boolean(config.acpArgs?.length)))
+      || config.provider === "openai-compatible"
+      || Boolean(config.baseUrl)
+    ),
+  );
   if (label && config?.acpCwd) {
     return {
       text: `Waits for a computer with ${label} and its folder`,
@@ -284,7 +290,7 @@ export function runWaitingForComputer(
   if (label) {
     return {
       text: `Waits for a computer with ${label}`,
-      why: custom
+      why: noStandIn
         ? `No online computer has ${label} ready to run.`
         : `No online computer has ${label} or another signed-in AI ready to run.`,
     };

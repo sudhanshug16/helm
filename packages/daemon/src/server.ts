@@ -2070,9 +2070,9 @@ export class HelmDaemon {
           const next = JSON.stringify(await this.harnessAccess.refresh());
           this.harnessesChecked = true;
           if (next !== before) this.mesh.registerSelf();
+          this.computers.publish();
           if (!wasChecked || next !== before) {
             this.publishSelfFacts();
-            this.computers.publish();
             this.continuity.news();
             if (this.hubSync.active) void this.hubSync.announceMesh().catch(() => undefined);
           }

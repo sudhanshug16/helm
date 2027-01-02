@@ -368,6 +368,47 @@ describe("stand-in selection rules", () => {
     // Direct-API config refuses CLI escalation even if standInConfig is called directly.
     expect(() => standInConfig(restricted.modelConfig, "claude-acp")).toThrow();
   });
+
+  test("custom baseUrl, openai-compatible, and hand-pinned direct-API credentials get no stand-in", () => {
+    const privateGateway: ModelConfig = {
+      provider: "openai",
+      model: "gpt-5",
+      baseUrl: "https://private-gateway.internal/v1",
+      apiKeyEnvOrRef: "secret:corp_key",
+    };
+    const localOllama: ModelConfig = {
+      provider: "openai-compatible",
+      model: "llama3.3-local",
+      baseUrl: "http://127.0.0.1:11434/v1",
+    };
+    const customUrlOnly: ModelConfig = {
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      baseUrl: "https://anthropic-proxy.internal",
+    };
+    const pinnedCred: ModelConfig = {
+      provider: "openai",
+      model: "gpt-5",
+      apiKeyEnvOrRef: "secret:team_openai_key",
+    };
+
+    for (const cfg of [privateGateway, localOllama, customUrlOnly, pinnedCred]) {
+      expect(allowsStandIn(cfg)).toBe(false);
+      expect(standInOrder(cfg)).toEqual([]);
+      expect(canStandInFor(cfg, "api:anthropic")).toBe(false);
+      expect(canStandInFor(cfg, "claude-acp")).toBe(false);
+      expect(() => standInConfig(cfg, "api:anthropic")).toThrow();
+    }
+
+    expect(runWaitingForComputer(localOllama)).toEqual({
+      text: "Waits for a computer with OpenAI-compatible",
+      why: "No online computer has OpenAI-compatible ready to run.",
+    });
+    expect(runWaitingForComputer(privateGateway)).toEqual({
+      text: "Waits for a computer with OpenAI",
+      why: "No online computer has OpenAI ready to run.",
+    });
+  });
 });
 
 /* -------------------------------------------------------------------------- */

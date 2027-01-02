@@ -2,6 +2,7 @@ import type { HelmCore } from "@helm/core";
 import {
   ACP_DEFAULT_MODEL,
   ACP_PRESETS,
+  DEFAULT_FLAGSHIP_MODEL,
   DIRECT_PROVIDER_MODELS,
   HARNESS_LABEL,
   modelConfigLabel,
@@ -92,9 +93,27 @@ export interface StandInContext {
   fromOutside?: boolean;
 }
 
-/** Custom ACP commands and custom CLI args get no stand-in: they wait for a computer that has that exact setup. */
-export const allowsStandIn = (config: ModelConfig): boolean =>
-  !(config.provider === "acp" && (Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom" || Boolean(config.acpArgs?.length)));
+/** True only for Helm's auto-seeded default flagship config (not a credential/endpoint pinned by hand). */
+const isSeededDefaultFlagship = (config: ModelConfig): boolean =>
+  config.provider === DEFAULT_FLAGSHIP_MODEL.provider
+  && config.model === DEFAULT_FLAGSHIP_MODEL.model
+  && config.apiKeyEnvOrRef === DEFAULT_FLAGSHIP_MODEL.apiKeyEnvOrRef
+  && !config.baseUrl;
+
+/**
+ * Whether `config` permits a stand-in AI when its exact harness/provider is unavailable.
+ * Custom ACP commands/args, `openai-compatible`/local models, any custom `baseUrl`, and any
+ * hand-pinned direct-API credential ref get no stand-in: they stay on their configured endpoint.
+ */
+export const allowsStandIn = (config: ModelConfig): boolean => {
+  if (config.provider === "acp") {
+    return !(Boolean(config.acpCommand) || (config.acpPreset ?? "custom") === "custom" || Boolean(config.acpArgs?.length));
+  }
+  if (config.provider === "openai-compatible") return false;
+  if (config.baseUrl) return false;
+  if (config.apiKeyEnvOrRef && !isSeededDefaultFlagship(config)) return false;
+  return true;
+};
 
 /**
  * Single pure least-privilege predicate: may `candidateKey` stand in for `original`?
@@ -166,7 +185,7 @@ export function standInConfig(
   key: string,
   knownModels?: (preset: Harness) => readonly string[] | undefined,
 ): ModelConfig {
-  if (!canStandInFor(original, key, { folderAvailable: true })) {
+  if (original.baseUrl || !canStandInFor(original, key, { folderAvailable: true })) {
     throw new Error(`refused stand-in ${key} for ${harnessKey(original)}`);
   }
   const exact = harnessKey(original);
