@@ -711,10 +711,15 @@ pub fn run_alone_server(opts: CliOpts) needs { std.sys.Host, std.sys.Threads, he
     let bg_stop = std.sync.Shared.new_atomic(0u64)
     let bg_stop_t = std.sync.Shared.share(bg_stop)
     let bg_thread_opt = area_continuity_start_bg(writer, ws_hub, move bg_stop_t)
+    let agents_stop_t = std.sync.Shared.share(bg_stop)
+    let agents_thread_opt = area_agents_start_bg(writer, ws_hub, move agents_stop_t)
 
     run_alone_bound(writer, ws_hub, pending_ws, started_ns, opts.port, pod_id)
 
     std.sync.Shared.with(bg_stop, |a| a.store(1u64, .Release))
+    if move agents_thread_opt is .Some(at) {
+        let _ = std.sys.Thread.join(move at)
+    }
     if move bg_thread_opt is .Some(t) {
         let _ = std.sys.Thread.join(move t)
     }
