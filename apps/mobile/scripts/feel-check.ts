@@ -805,6 +805,9 @@ async function runSingleWalk(
   }
 
   try {
+    // Relaunch cleanly on each run so session scroll memory from a prior run does not affect open-at-end.
+    dev.ad("open", opts.pkg, "--relaunch", "--no-snapshot");
+    await sleep(1600);
     // Start on Chats list so opening the 400-message chat measures a real chat open.
     dev.openUrl("helm://chat");
     await sleep(1400);
@@ -832,13 +835,13 @@ async function runSingleWalk(
       return { rawJsonError: findRawJsonError(nodes) };
     });
 
-    // 3. Load older messages: scroll near top, record anchor, load older, check anchor stayed within <= 2 px.
+    // 3. Load older messages: scroll near top to trigger auto-load, record anchor, wait for prepend without moving, check <= 2 px.
     await recordStep("older_load", async () => {
       for (let i = 0; i < 5; i++) {
         dev.scroll("up", 0.8, 90);
         await sleep(160);
       }
-      await sleep(400);
+      await sleep(200);
       const beforeNodes = dev.snapshot("03-older-before");
       const anchor = pickAnchorMessage(beforeNodes);
       const loadBtn = beforeNodes.find((n) => n.ref && /load older messages/i.test(`${n.label} ${n.text}`));
@@ -846,8 +849,8 @@ async function runSingleWalk(
         dev.ad("press", loadBtn.ref);
         await sleep(1800);
       } else {
-        dev.scroll("up", 0.3, 160);
-        await sleep(1500);
+        // Wait for automatic older-history prepend to settle without injecting another scroll after recording `beforeNodes`.
+        await sleep(1800);
       }
       const afterNodes = dev.snapshot("03-older-after");
       if (opts.screenshots) dev.screenshot("03-older-after");
