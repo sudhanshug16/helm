@@ -1,4 +1,4 @@
-import { useEffect, type PropsWithChildren, type ReactNode } from "react";
+import { createContext, useContext, useEffect, type PropsWithChildren, type ReactNode } from "react";
 import {
   KeyboardAvoidingView,
   Modal,
@@ -22,6 +22,11 @@ import { motion, radius, space, useReducedMotion, useThemeColors } from "../../l
 import { IconButton } from "./IconButton";
 import { Text } from "./Text";
 
+const SheetContext = createContext(false);
+
+/** True when rendered inside a bottom Sheet (so fields/pills contrast cleanly with `c.sheet`). */
+export const useInsideSheet = () => useContext(SheetContext);
+
 export interface SheetProps extends PropsWithChildren {
   open: boolean;
   onClose: () => void;
@@ -44,25 +49,17 @@ function SheetBody({
   footer,
   scrollable,
   dismissDisabled,
+  bottomInset,
+  handleGesture,
   children,
-}: Omit<SheetProps, "open">) {
+}: Omit<SheetProps, "open"> & {
+  bottomInset: number;
+  handleGesture?: ReturnType<typeof Gesture.Pan>;
+}) {
   const c = useThemeColors();
-  const insets = useSafeAreaInsets();
 
-  const body = scrollable ? (
-    <ScrollView
-      keyboardShouldPersistTaps="handled"
-      showsVerticalScrollIndicator={false}
-      contentContainerStyle={styles.scrollContent}
-    >
-      {children}
-    </ScrollView>
-  ) : (
-    <View style={styles.plainContent}>{children}</View>
-  );
-
-  return (
-    <View style={{ paddingBottom: Math.max(insets.bottom, space.md) }}>
+  const handle = (
+    <View>
       <View style={styles.grabberRow}>
         <View style={[styles.grabber, { backgroundColor: c.lineStrong }]} />
       </View>
@@ -86,14 +83,35 @@ function SheetBody({
           ) : null}
         </View>
       ) : null}
-      {body}
-      {footer ? <View style={[styles.footer, { borderTopColor: c.line }]}>{footer}</View> : null}
     </View>
+  );
+
+  const body = scrollable ? (
+    <ScrollView
+      keyboardShouldPersistTaps="handled"
+      showsVerticalScrollIndicator={false}
+      contentContainerStyle={styles.scrollContent}
+    >
+      {children}
+    </ScrollView>
+  ) : (
+    <View style={styles.plainContent}>{children}</View>
+  );
+
+  return (
+    <SheetContext.Provider value={true}>
+      <View style={[styles.bodyWrap, { paddingBottom: bottomInset }]}>
+        {handleGesture ? <GestureDetector gesture={handleGesture}>{handle}</GestureDetector> : handle}
+        {body}
+        {footer ? <View style={[styles.footer, { borderTopColor: c.line }]}>{footer}</View> : null}
+      </View>
+    </SheetContext.Provider>
   );
 }
 
 function WebSheet(props: SheetProps) {
   const c = useThemeColors();
+  const insets = useSafeAreaInsets();
   if (!props.open) return null;
   return (
     <Modal visible transparent animationType="none" onRequestClose={props.dismissDisabled ? undefined : props.onClose}>
@@ -112,7 +130,7 @@ function WebSheet(props: SheetProps) {
             { backgroundColor: c.sheet, borderColor: c.line },
           ]}
         >
-          <SheetBody {...props} />
+          <SheetBody {...props} bottomInset={Math.max(insets.bottom, space.md)} />
         </View>
       </View>
     </Modal>
@@ -122,6 +140,9 @@ function WebSheet(props: SheetProps) {
 function NativeSheet(props: SheetProps) {
   const c = useThemeColors();
   const reducedMotion = useReducedMotion();
+  // Read safe area inset BEFORE entering <Modal>, because Android Modals report bottom=0 inside.
+  const outerInsets = useSafeAreaInsets();
+  const bottomInset = Math.max(outerInsets.bottom, Platform.OS === "android" ? 28 : space.md);
   const translateY = useSharedValue(0);
   const backdrop = useSharedValue(0);
 
@@ -132,9 +153,9 @@ function NativeSheet(props: SheetProps) {
       backdrop.value = 1;
       return;
     }
-    translateY.value = 48;
+    translateY.value = 36;
     backdrop.value = 0;
-    translateY.value = withTiming(0, { duration: motion.normal, easing: Easing.out(Easing.cubic) });
+    translateY.value = withTiming(0, { duration: motion.fast, easing: Easing.out(Easing.cubic) });
     backdrop.value = withTiming(1, { duration: motion.fast, easing: Easing.out(Easing.quad) });
   }, [backdrop, props.open, reducedMotion, translateY]);
 
@@ -165,6 +186,24 @@ function NativeSheet(props: SheetProps) {
 
   if (!props.open) return null;
 
+  // For scrollable sheets, attach pan to the grabber+header handle so inner scrolling never fights drag-to-close.
+  // For non-scrollable sheets (menus), dragging anywhere on the sheet closes it.
+  const sheetContent = (
+    <Animated.View
+      style={[
+        styles.sheet,
+        { backgroundColor: c.sheet, borderTopColor: c.line },
+        sheetStyle,
+      ]}
+    >
+      <SheetBody
+        {...props}
+        bottomInset={bottomInset}
+        handleGesture={props.scrollable ? pan : undefined}
+      />
+    </Animated.View>
+  );
+
   return (
     <Modal
       visible
@@ -184,21 +223,11 @@ function NativeSheet(props: SheetProps) {
           />
         </Animated.View>
         <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          behavior="padding"
           style={styles.keyboardWrap}
           pointerEvents="box-none"
         >
-          <GestureDetector gesture={pan}>
-            <Animated.View
-              style={[
-                styles.sheet,
-                { backgroundColor: c.sheet, borderTopColor: c.line },
-                sheetStyle,
-              ]}
-            >
-              <SheetBody {...props} />
-            </Animated.View>
-          </GestureDetector>
+          {props.scrollable ? sheetContent : <GestureDetector gesture={pan}>{sheetContent}</GestureDetector>}
         </KeyboardAvoidingView>
       </GestureHandlerRootView>
     </Modal>
@@ -230,6 +259,10 @@ const styles = StyleSheet.create({
     borderTopRightRadius: radius.md,
     borderTopWidth: StyleSheet.hairlineWidth,
     overflow: "hidden",
+  },
+  bodyWrap: {
+    flexShrink: 1,
+    maxHeight: "100%",
   },
   webSheet: {
     maxWidth: 480,

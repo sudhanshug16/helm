@@ -249,7 +249,7 @@ export default function VoiceScreen() {
   }));
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right"]}>
+    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right", "bottom"]}>
       <ScreenHeader
         back
         title="Voice"
@@ -423,7 +423,7 @@ export default function VoiceScreen() {
                           }
                         />
                       ) : (
-                        <Button size="sm" tone="primary" label="Enable" loading={busy === "perm-ime"} onPress={permission("ime")} />
+                        <Button size="sm" tone="secondary" label="Enable" loading={busy === "perm-ime"} onPress={permission("ime")} />
                       )
                     }
                   />
@@ -432,7 +432,7 @@ export default function VoiceScreen() {
                       title="Microphone"
                       value="Needed"
                       leading={<StatusDot tone="warn" size={8} />}
-                      trailing={<Button size="sm" tone="primary" label="Allow" loading={busy === "perm-microphone"} onPress={permission("microphone")} />}
+                      trailing={<Button size="sm" tone="secondary" label="Allow" loading={busy === "perm-microphone"} onPress={permission("microphone")} />}
                     />
                   ) : null}
                   <Row
@@ -461,7 +461,7 @@ export default function VoiceScreen() {
                       ) : (
                         <Button
                           size="sm"
-                          tone="primary"
+                          tone="secondary"
                           label="Start"
                           loading={busy === "overlay"}
                           onPress={() =>
@@ -484,8 +484,8 @@ export default function VoiceScreen() {
                   />
                   {!capabilities?.accessibilityService ? (
                     <Row
-                      title="Auto-insert"
-                      subtitle="Type directly into focused fields instead of copying"
+                      title="Type into open box"
+                      subtitle="Type directly into the active box instead of copying"
                       value="Off"
                       trailing={
                         <Button size="sm" tone="secondary" label="Enable" loading={busy === "perm-accessibility"} onPress={permission("accessibility")} />
@@ -493,7 +493,7 @@ export default function VoiceScreen() {
                     />
                   ) : null}
                   <Row
-                    title="Android sync"
+                    title="Phone sync"
                     value={capabilities?.voiceConfigured ? "Synced" : "Not synced"}
                     leading={<StatusDot tone={capabilities?.voiceConfigured ? "ok" : "warn"} size={8} />}
                   />

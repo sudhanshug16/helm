@@ -146,7 +146,7 @@ export default function MemoryScreen() {
   );
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right"]}>
+    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right", "bottom"]}>
       <ScreenHeader
         back
         title="Memory"

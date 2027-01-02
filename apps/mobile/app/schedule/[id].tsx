@@ -367,7 +367,7 @@ export default function ScheduleScreen() {
     : "Auto";
   const tz = trigger && trigger.when.kind !== "event" ? trigger.when.timezone : timezone;
 
-  const pillToggle = (label: string, selected: boolean, onPress: () => void) => (
+  const pillToggle = (label: string, selected: boolean, onPress: () => void, compact = false) => (
     <Pressable
       key={label}
       accessibilityRole="button"
@@ -375,20 +375,21 @@ export default function ScheduleScreen() {
       onPress={onPress}
       style={({ pressed }) => [
         styles.togglePill,
+        compact ? styles.dayPill : undefined,
         {
           backgroundColor: selected ? c.accentSoft : pressed ? c.press : c.surface,
           borderRadius: radius.sm,
         },
       ]}
     >
-      <Text variant="meta" weight={selected ? "semibold" : "medium"} tone={selected ? "accent" : "muted"}>
+      <Text variant="meta" weight={selected ? "semibold" : "medium"} tone={selected ? "accent" : "muted"} numberOfLines={1}>
         {label}
       </Text>
     </Pressable>
   );
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right"]}>
+    <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right", "bottom"]}>
       <ScreenHeader
         back
         title={isNew ? "New schedule" : (trigger?.name ?? "Schedule")}
@@ -505,8 +506,8 @@ export default function ScheduleScreen() {
                       {pillToggle("Weekdays", !customCron && sameSet(days, WORKDAYS), () => setPreset(WORKDAYS))}
                       {pillToggle("Weekends", !customCron && sameSet(days, WEEKEND), () => setPreset(WEEKEND))}
                     </View>
-                    <View style={styles.wrapRow}>
-                      {WEEKDAYS.map((day) => pillToggle(day.short, !customCron && days.includes(day.cron), () => toggleDay(day.cron)))}
+                    <View style={styles.dayRow}>
+                      {WEEKDAYS.map((day) => pillToggle(day.short, !customCron && days.includes(day.cron), () => toggleDay(day.cron), true))}
                     </View>
                     <Field
                       label="Time (24-hour, HH:MM)"
@@ -654,11 +655,22 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: space.xs,
   },
+  dayRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
   togglePill: {
     minHeight: 36,
     paddingHorizontal: 12,
     alignItems: "center",
     justifyContent: "center",
+  },
+  dayPill: {
+    flexGrow: 1,
+    flexBasis: "12%",
+    minWidth: 38,
+    paddingHorizontal: 4,
   },
   noPad: {
     paddingHorizontal: 0,
