@@ -21,6 +21,8 @@ const { copyText } = await import("../lib/clipboard");
 const { acquireScreenSecure, resetScreenSecurityForTests } = await import("../lib/screen-security");
 
 let dom: Awaited<ReturnType<typeof installDom>>;
+// Other test files of the same run go on with the phone they found.
+const [osBefore, supportedBefore] = [platform.OS, android.isSupported];
 beforeAll(async () => { dom = await installDom(); });
 afterAll(() => dom.restore());
 
@@ -35,8 +37,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   await dom.unmount();
-  android.isSupported = false;
-  platform.OS = "ios";
+  android.isSupported = supportedBefore;
+  platform.OS = osBefore;
   resetScreenSecurityForTests();
 });
 
@@ -161,12 +163,14 @@ describe("Round 14 mobile security — full sign-out purge, unsent warning, Andr
       return new Response(JSON.stringify({ hubName: "Acme", email: "a@acme.test", name: "Ada" }), { status: 200 });
     }) as unknown as typeof fetch;
 
+    const { mock } = await import("bun:test");
+    const routerBefore = { ...(await import("expo-router")) };
     try {
-      const { mock } = await import("bun:test");
       const inviteLink = "https://hub.evil.example/join#inv_0123456789abcdef";
       const params = { link: inviteLink };
       const router = { replace: () => undefined, push: () => undefined, back: () => undefined };
       mock.module("expo-router", () => ({
+        ...routerBefore,
         useLocalSearchParams: () => params,
         useRouter: () => router,
       }));
@@ -180,6 +184,7 @@ describe("Round 14 mobile security — full sign-out purge, unsent warning, Andr
       expect(rendered.text()).toContain("Nothing has been sent");
     } finally {
       globalThis.fetch = prevFetch;
+      mock.module("expo-router", () => routerBefore); // a mocked module stays for the files after this one
     }
   });
 });
