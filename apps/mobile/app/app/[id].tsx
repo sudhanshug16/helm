@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  KeyboardAvoidingView, Linking, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View,
+  Linking, Pressable, RefreshControl, StyleSheet, View,
 } from "react-native";
+import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
@@ -941,8 +942,11 @@ export default function AppInUseScreen() {
         </View>
       ) : null}
 
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView
+      <View style={{ flex: 1 }}>
+        <KeyboardAwareScrollView
+          style={{ flex: 1 }}
+          bottomOffset={28}
+          extraKeyboardSpace={20}
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
             width: "100%",
@@ -963,8 +967,8 @@ export default function AppInUseScreen() {
             <EmptyState icon="computer" title="Not connected yet" body="Connect your computer in Settings to open apps." />
           ) : null}
 
-          {appError ? (
-            <ErrorLine error={appError} onRetry={!isOffline ? () => void refreshAll() : undefined} />
+          {!isOffline && appError ? (
+            <ErrorLine error={appError} onRetry={() => void refreshAll()} />
           ) : null}
 
           {feedback?.text ? (
@@ -1024,13 +1028,13 @@ export default function AppInUseScreen() {
             </View>
           ) : null}
 
-          {pageError ? (
-            <ErrorLine error={pageError} onRetry={!isOffline ? () => setReloadTick((n) => n + 1) : undefined} />
+          {!isOffline && pageError ? (
+            <ErrorLine error={pageError} onRetry={() => setReloadTick((n) => n + 1)} />
           ) : null}
 
           {/* Main page content */}
           {renderHost ? <AppPageRenderer host={renderHost} /> : null}
-        </ScrollView>
+        </KeyboardAwareScrollView>
 
         {/* Record actions pinned at the foot of the phone screen for thumb reach */}
         {footActions.length > 0 ? (
@@ -1058,7 +1062,7 @@ export default function AppInUseScreen() {
             </View>
           </SafeAreaView>
         ) : null}
-      </KeyboardAvoidingView>
+      </View>
 
       {/* More options menu */}
       <Menu open={moreOpen} onClose={() => setMoreOpen(false)} title={appTitle} items={moreItems} />

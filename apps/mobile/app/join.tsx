@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from "react-native";
+import { StyleSheet, View } from "react-native";
+import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { PairExchangeResult, parsePhonePairInput, type HubInvite, type PairCodePayload } from "@helm/protocol";
@@ -117,11 +118,13 @@ export default function JoinScreen() {
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: c.canvas }]} edges={["top", "left", "right", "bottom"]}>
       <ScreenHeader back title="Connect" />
-      <KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={[styles.scrollContent, { paddingBottom: space.xxl + insets.bottom }]}
-        >
+      <KeyboardAwareScrollView
+        style={styles.safe}
+        bottomOffset={28}
+        extraKeyboardSpace={16}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: space.xxl + insets.bottom }]}
+      >
           <View style={styles.inner}>
             {asked?.kind === "company" ? (
               <View style={styles.block}>
@@ -190,8 +193,7 @@ export default function JoinScreen() {
 
             <ErrorLine error={error} />
           </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAwareScrollView>
     </SafeAreaView>
   );
 }

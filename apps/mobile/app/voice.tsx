@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Switch, View } from "react-native";
+import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Switch, View } from "react-native";
+import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, type Href } from "expo-router";
 import type { PermissionKind, VoiceEvent } from "@helm/android-control";
@@ -274,12 +275,14 @@ export default function VoiceScreen() {
         }
       />
 
-      <KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={styles.scrollContent}
-          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.subtle} colors={[c.accent]} />}
-        >
+      <KeyboardAwareScrollView
+        style={styles.safe}
+        bottomOffset={28}
+        extraKeyboardSpace={16}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.subtle} colors={[c.accent]} />}
+      >
           <View style={styles.inner}>
             {error ? (
               <View style={styles.gutterPad}>
@@ -802,8 +805,7 @@ export default function VoiceScreen() {
               </Section>
             ) : null}
           </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAwareScrollView>
 
       <Menu open={providerMenu} onClose={() => setProviderMenu(false)} title="Speech service" items={providerMenuItems} />
       <Menu open={sarvamMenu} onClose={() => setSarvamMenu(false)} title="Indian languages" items={sarvamMenuItems} />

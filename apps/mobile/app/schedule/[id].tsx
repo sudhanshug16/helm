@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Switch, View } from "react-native";
+import { Pressable, RefreshControl, StyleSheet, Switch, View } from "react-native";
+import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
@@ -396,12 +397,14 @@ export default function ScheduleScreen() {
         subtitle={trigger ? (trigger.next ? `Next: ${formatWhen(trigger.next, tz)}` : trigger.inWords) : undefined}
         right={!isNew ? <IconButton icon="refresh" accessibilityLabel="Refresh" loading={refreshing} onPress={() => void refresh()} /> : undefined}
       />
-      <KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={styles.scrollContent}
-          refreshControl={!isNew ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.subtle} colors={[c.accent]} /> : undefined}
-        >
+      <KeyboardAwareScrollView
+        style={styles.safe}
+        bottomOffset={28}
+        extraKeyboardSpace={16}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={!isNew ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.subtle} colors={[c.accent]} /> : undefined}
+      >
           <View style={styles.inner}>
             {!connection.url ? (
               <EmptyState icon="computer" title="No computer connected" body="Connect your computer in Settings to manage schedules." />
@@ -414,7 +417,7 @@ export default function ScheduleScreen() {
               </View>
             ) : null}
 
-            {error ? (
+            {online && error ? (
               <View style={styles.gutterPad}>
                 <ErrorLine error={error} onRetry={() => void load()} />
               </View>
@@ -602,8 +605,7 @@ export default function ScheduleScreen() {
               </Section>
             ) : null}
           </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAwareScrollView>
 
       <RunOnSheet visible={runOnSheet} value={runOn} noun="schedule" onPick={(next) => setRunOn(next ?? undefined)} onClose={() => setRunOnSheet(false)} />
     </SafeAreaView>

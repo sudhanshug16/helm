@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
-import { StyleSheet, TextInput, View, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
-import { layout, radius, space, typeScale, useThemeColors } from "../../lib/theme";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Platform, StyleSheet, TextInput, View, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
+import { layout, motion, radius, space, typeScale, useReducedMotion, useThemeColors } from "../../lib/theme";
 import { IconButton } from "./IconButton";
 import { useInsideSheet } from "./Sheet";
 import { Text } from "./Text";
@@ -33,12 +33,23 @@ export function Field({
   onBlur,
   value,
   multiline,
+  autoFocus,
   ...props
 }: FieldProps) {
   const c = useThemeColors();
   const inSheet = useInsideSheet();
+  const reducedMotion = useReducedMotion();
+  const inputRef = useRef<TextInput>(null);
   const [focused, setFocused] = useState(false);
   const showClear = Boolean(onClear && typeof value === "string" && value.length > 0);
+  // Let a bottom sheet finish sliding in before raising the native keyboard so opening stays smooth.
+  const deferSheetFocus = Boolean(autoFocus && inSheet && Platform.OS !== "web" && !reducedMotion);
+
+  useEffect(() => {
+    if (!deferSheetFocus) return;
+    const timer = setTimeout(() => inputRef.current?.focus(), motion.fast + 40);
+    return () => clearTimeout(timer);
+  }, [deferSheetFocus]);
 
   return (
     <View style={[styles.wrap, containerStyle]}>
@@ -62,7 +73,9 @@ export function Field({
       >
         {leading ? <View style={styles.adornment}>{leading}</View> : null}
         <TextInput
+          ref={inputRef}
           {...props}
+          autoFocus={deferSheetFocus ? false : autoFocus}
           value={value}
           multiline={multiline}
           accessibilityLabel={props.accessibilityLabel ?? label ?? props.placeholder}
